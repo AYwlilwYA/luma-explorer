@@ -1,0 +1,543 @@
+use crate::operations::Target;
+use crate::{Browser, Error, Request};
+use calamine::Reader;
+use image::ImageEncoder;
+use pdfium_render::prelude::*;
+use quick_xml::events::Event;
+use resvg::{tiny_skia, usvg};
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, OnceLock};
+
+const MAX_EDGE: u32 = 2048;
+const MAX_INPUT: usize = 32 * 1024 * 1024;
+const MAX_SVG: usize = 2 * 1024 * 1024;
+const MAX_TEXT: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub struct PreviewOptions {
+    pub max_edge: u32,
+    pub pdf_page: u16,
+}
+
+impl Default for PreviewOptions {
+    fn default() -> Self {
+        Self {
+            max_edge: 1280,
+            pdf_page: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Preview {
+    Png {
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+        pdf_page_count: Option<u32>,
+    },
+    Text {
+        text: String,
+        truncated: bool,
+    },
+    Table {
+        sheet: String,
+        rows: Vec<Vec<String>>,
+        truncated: bool,
+    },
+    Archive {
+        entries: Vec<ArchiveEntry>,
+        total_entries: usize,
+    },
+    Media {
+        mime_type: &'static str,
+        size: u64,
+    },
+}
+
+#[derive(Debug)]
+pub struct ArchiveEntry {
+    pub name: String,
+    pub size: u64,
+    pub directory: bool,
+}
+
+impl Browser {
+    pub fn preview(
+        &self,
+        target: Target,
+        options: PreviewOptions,
+    ) -> Result<Request<Preview>, Error> {
+        if !(1..=MAX_EDGE).contains(&options.max_edge) {
+            return Err(Error::InvalidInput);
+        }
+        self.submit_preview(move |cancel| {
+            let (path, file) = target.open_preview()?;
+            let extension = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if let Some(mime_type) = media_type(&extension) {
+                return Ok(Preview::Media {
+                    mime_type,
+                    size: file.metadata()?.len(),
+                });
+            }
+            let limit = match extension.as_str() {
+                "svg" => MAX_SVG,
+                "pdf" | "png" | "jpg" | "jpeg" | "jpe" | "webp" | "gif" | "ico" | "bmp" | "tif"
+                | "tiff" | "docx" | "docm" | "pptx" | "pptm" | "odt" | "odp" | "xlsx" | "xlsm"
+                | "xlsb" | "ods" | "zip" | "cbz" | "jar" => MAX_INPUT,
+                "txt" | "log" | "md" | "csv" | "tsv" | "json" | "xml" | "html" | "htm" | "css"
+                | "rs" | "toml" | "yaml" | "yml" | "ini" | "js" | "ts" | "py" | "ps1" => MAX_TEXT,
+                _ => return Err(Error::Unsupported),
+            };
+            let mut data = Vec::new();
+            file.take(limit as u64 + 1).read_to_end(&mut data)?;
+            if cancel.load(Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            if limit == MAX_TEXT {
+                return text_preview(data);
+            }
+            if data.len() > limit {
+                return Err(Error::PreviewTooLarge);
+            }
+            match extension.as_str() {
+                "svg" => svg_preview(&data, options.max_edge),
+                "pdf" => pdf_preview(&data, options),
+                "zip" | "cbz" | "jar" => archive_preview(&data),
+                "docx" | "docm" | "pptx" | "pptm" | "odt" | "odp" | "ods" => {
+                    document_preview(&data, &extension)
+                }
+                "xlsx" | "xlsm" | "xlsb" => spreadsheet_preview(&data, &extension),
+                _ => raster_preview(&data, &extension, options.max_edge),
+            }
+        })
+    }
+
+    pub fn preview_media_range(
+        &self,
+        target: Target,
+        offset: u64,
+        length: u32,
+    ) -> Result<Request<Vec<u8>>, Error> {
+        if !(1..=4 * 1024 * 1024).contains(&length) {
+            return Err(Error::InvalidInput);
+        }
+        self.submit("preview_media_range", move |_| {
+            let (path, mut file) = target.open_preview()?;
+            let extension = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if media_type(&extension).is_none() {
+                return Err(Error::Unsupported);
+            }
+            if offset > file.metadata()?.len() {
+                return Err(Error::InvalidInput);
+            }
+            file.seek(SeekFrom::Start(offset))?;
+            let mut bytes = Vec::new();
+            file.take(u64::from(length)).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    }
+}
+
+fn media_type(extension: &str) -> Option<&'static str> {
+    Some(match extension {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        _ => return None,
+    })
+}
+
+fn open_zip(data: &[u8]) -> Result<zip::ZipArchive<Cursor<&[u8]>>, Error> {
+    zip::ZipArchive::new(Cursor::new(data)).map_err(|_| Error::InvalidRecord)
+}
+
+fn archive_preview(data: &[u8]) -> Result<Preview, Error> {
+    let mut zip = open_zip(data)?;
+    let total_entries = zip.len();
+    let mut entries = Vec::with_capacity(total_entries.min(256));
+    for index in 0..total_entries.min(256) {
+        let item = zip.by_index_raw(index).map_err(|_| Error::InvalidRecord)?;
+        entries.push(ArchiveEntry {
+            name: item.name().chars().take(1024).collect(),
+            size: item.size(),
+            directory: item.is_dir(),
+        });
+    }
+    Ok(Preview::Archive {
+        entries,
+        total_entries,
+    })
+}
+
+fn document_preview(data: &[u8], extension: &str) -> Result<Preview, Error> {
+    let mut zip = open_zip(data)?;
+    let entries: Vec<String> = match extension {
+        "docx" | "docm" => vec!["word/document.xml".into()],
+        "pptx" | "pptm" => {
+            let mut slides: Vec<_> = zip
+                .file_names()
+                .filter_map(|name| {
+                    let slide: u32 = name
+                        .strip_prefix("ppt/slides/slide")?
+                        .strip_suffix(".xml")?
+                        .parse()
+                        .ok()?;
+                    Some((slide, name.to_owned()))
+                })
+                .collect();
+            slides.sort_unstable_by_key(|slide| slide.0);
+            slides.into_iter().map(|(_, name)| name).collect()
+        }
+        _ => vec!["content.xml".into()],
+    };
+    if entries.is_empty() {
+        return Err(Error::InvalidRecord);
+    }
+    let mut text = String::new();
+    let mut budget = MAX_SVG;
+    let mut truncated = entries.len() > 16;
+    for name in entries.iter().take(16) {
+        let entry = zip.by_name(name).map_err(|_| Error::InvalidRecord)?;
+        if entry.size() > budget as u64 {
+            truncated = true;
+            break;
+        }
+        let mut xml = Vec::new();
+        entry.take(budget as u64 + 1).read_to_end(&mut xml)?;
+        if xml.len() > budget {
+            return Err(Error::PreviewTooLarge);
+        }
+        budget -= xml.len();
+        if append_document_text(&xml, &mut text)? {
+            truncated = true;
+            break;
+        }
+    }
+    if text.is_empty() && truncated {
+        return Err(Error::PreviewTooLarge);
+    }
+    Ok(Preview::Text { text, truncated })
+}
+
+fn append_document_text(xml: &[u8], text: &mut String) -> Result<bool, Error> {
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut depth = 0_usize;
+    let mut text_depth = None;
+    loop {
+        match reader.read_event().map_err(|_| Error::InvalidRecord)? {
+            Event::Start(tag) => {
+                depth += 1;
+                if text_depth.is_none() && matches!(tag.local_name().as_ref(), b"p" | b"t" | b"h") {
+                    text_depth = Some(depth);
+                }
+            }
+            Event::End(tag) => {
+                if text_depth == Some(depth) {
+                    text_depth = None;
+                }
+                depth = depth.saturating_sub(1);
+                if matches!(tag.local_name().as_ref(), b"p" | b"h") && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+            }
+            Event::Text(value) if text_depth.is_some() => {
+                let value = value.xml_content().map_err(|_| Error::InvalidRecord)?;
+                if text.len() + value.len() > MAX_TEXT {
+                    return Ok(true);
+                }
+                text.push_str(&value);
+            }
+            Event::GeneralRef(value) if text_depth.is_some() => {
+                if let Some(ch) = value.resolve_char_ref().map_err(|_| Error::InvalidRecord)? {
+                    text.push(ch);
+                } else if let Some(entity) = quick_xml::escape::resolve_predefined_entity(
+                    &value.decode().map_err(|_| Error::InvalidRecord)?,
+                ) {
+                    text.push_str(entity);
+                }
+            }
+            Event::Eof => return Ok(false),
+            _ => {}
+        }
+        if text.len() >= MAX_TEXT {
+            return Ok(true);
+        }
+    }
+}
+
+fn spreadsheet_preview(data: &[u8], extension: &str) -> Result<Preview, Error> {
+    let mut zip = open_zip(data)?;
+    let mut decoded_size = 0_u64;
+    for index in 0..zip.len() {
+        decoded_size = decoded_size.saturating_add(
+            zip.by_index_raw(index)
+                .map_err(|_| Error::InvalidRecord)?
+                .size(),
+        );
+        if decoded_size > MAX_INPUT as u64 {
+            return Err(Error::PreviewTooLarge);
+        }
+    }
+    drop(zip);
+    if extension == "xlsb" {
+        let mut workbook: calamine::Xlsb<_> =
+            calamine::open_workbook_from_rs(Cursor::new(data)).map_err(|_| Error::InvalidRecord)?;
+        let sheet = workbook
+            .sheet_names()
+            .into_iter()
+            .next()
+            .ok_or(Error::InvalidRecord)?;
+        let mut reader = workbook
+            .worksheet_cells_reader(&sheet)
+            .map_err(|_| Error::InvalidRecord)?;
+        collect_sheet(sheet, || {
+            reader.next_cell().map_err(|_| Error::InvalidRecord)
+        })
+    } else {
+        let mut workbook: calamine::Xlsx<_> =
+            calamine::open_workbook_from_rs(Cursor::new(data)).map_err(|_| Error::InvalidRecord)?;
+        let sheet = workbook
+            .sheet_names()
+            .into_iter()
+            .next()
+            .ok_or(Error::InvalidRecord)?;
+        let mut reader = workbook
+            .worksheet_cells_reader(&sheet)
+            .map_err(|_| Error::InvalidRecord)?;
+        collect_sheet(sheet, || {
+            reader.next_cell().map_err(|_| Error::InvalidRecord)
+        })
+    }
+}
+
+fn collect_sheet<'a>(
+    sheet: String,
+    mut next: impl FnMut() -> Result<Option<calamine::Cell<calamine::DataRef<'a>>>, Error>,
+) -> Result<Preview, Error> {
+    let mut rows = vec![vec![String::new(); 40]; 100];
+    let (mut height, mut width) = (0, 0);
+    let mut truncated = false;
+    for index in 0..40_000 {
+        let Some(cell) = next()? else { break };
+        let (row, column) = cell.get_position();
+        if row >= 100 || index == 39_999 {
+            truncated = true;
+            break;
+        }
+        if column >= 40 {
+            truncated = true;
+            continue;
+        }
+        let (row, column) = (row as usize, column as usize);
+        height = height.max(row + 1);
+        width = width.max(column + 1);
+        let value = calamine::Data::from(cell.get_value().clone()).to_string();
+        rows[row][column] = if value.len() > 1024 {
+            truncated = true;
+            let boundary = value
+                .char_indices()
+                .map(|(offset, _)| offset)
+                .take_while(|offset| *offset <= 1024)
+                .last()
+                .unwrap_or(0);
+            value[..boundary].to_owned()
+        } else {
+            value
+        };
+    }
+    rows.truncate(height);
+    for row in &mut rows {
+        row.truncate(width);
+    }
+    Ok(Preview::Table {
+        sheet,
+        rows,
+        truncated,
+    })
+}
+
+fn text_preview(mut data: Vec<u8>) -> Result<Preview, Error> {
+    let truncated = data.len() > MAX_TEXT;
+    data.truncate(MAX_TEXT);
+    let text = if data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]) {
+        let little_endian = data[0] == 0xff;
+        let mut chunks = data[2..].chunks_exact(2);
+        let mut units: Vec<u16> = chunks
+            .by_ref()
+            .map(|chunk| {
+                let bytes = [chunk[0], chunk[1]];
+                if little_endian {
+                    u16::from_le_bytes(bytes)
+                } else {
+                    u16::from_be_bytes(bytes)
+                }
+            })
+            .collect();
+        if !chunks.remainder().is_empty() && !truncated {
+            return Err(Error::InvalidRecord);
+        }
+        if truncated
+            && units
+                .last()
+                .is_some_and(|unit| (0xd800..=0xdbff).contains(unit))
+        {
+            units.pop();
+        }
+        String::from_utf16(&units).map_err(|_| Error::InvalidRecord)?
+    } else {
+        let bytes = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&data);
+        match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_owned(),
+            Err(error) if truncated && error.error_len().is_none() => {
+                String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
+            }
+            Err(_) => return Err(Error::InvalidRecord),
+        }
+    };
+    if text.contains('\0') {
+        return Err(Error::InvalidRecord);
+    }
+    Ok(Preview::Text { text, truncated })
+}
+
+fn raster_preview(data: &[u8], extension: &str, edge: u32) -> Result<Preview, Error> {
+    let format = image::ImageFormat::from_extension(extension).ok_or(Error::Unsupported)?;
+    let (width, height) = image::ImageReader::with_format(Cursor::new(data), format)
+        .into_dimensions()
+        .map_err(|_| Error::InvalidRecord)?;
+    if width.max(height) > 16_384 || u64::from(width) * u64::from(height) > 64_000_000 {
+        return Err(Error::PreviewTooLarge);
+    }
+    let mut reader = image::ImageReader::with_format(Cursor::new(data), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|error| match error {
+        image::ImageError::Limits(_) => Error::PreviewTooLarge,
+        _ => Error::InvalidRecord,
+    })?;
+    let image = if image.width().max(image.height()) > edge {
+        image.thumbnail(edge, edge)
+    } else {
+        image
+    };
+    let rgba = image.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|_| Error::InvalidRecord)?;
+    Ok(Preview::Png {
+        width,
+        height,
+        bytes,
+        pdf_page_count: None,
+    })
+}
+
+fn svg_preview(data: &[u8], edge: u32) -> Result<Preview, Error> {
+    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    if data.starts_with(&[0x1f, 0x8b]) {
+        return Err(Error::Unsupported);
+    }
+    let fonts = FONTS.get_or_init(|| {
+        let mut fonts = usvg::fontdb::Database::new();
+        fonts.load_system_fonts();
+        Arc::new(fonts)
+    });
+    let options = usvg::Options {
+        fontdb: fonts.clone(),
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let tree = usvg::Tree::from_data(data, &options).map_err(|_| Error::InvalidRecord)?;
+    let original = tree.size();
+    let scale = (edge as f32 / original.width().max(original.height())).min(1.0);
+    let width = (original.width() * scale).ceil().max(1.0) as u32;
+    let height = (original.height() * scale).ceil().max(1.0) as u32;
+    let mut pixmap =
+        tiny_skia::Pixmap::new(width.min(edge), height.min(edge)).ok_or(Error::PreviewTooLarge)?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let bytes = pixmap.encode_png().map_err(|_| Error::InvalidRecord)?;
+    Ok(Preview::Png {
+        width: pixmap.width(),
+        height: pixmap.height(),
+        bytes,
+        pdf_page_count: None,
+    })
+}
+
+fn pdf_preview(data: &[u8], options: PreviewOptions) -> Result<Preview, Error> {
+    static PDFIUM: OnceLock<Option<Pdfium>> = OnceLock::new();
+    let pdfium = PDFIUM
+        .get_or_init(|| {
+            let executable = std::env::current_exe().ok()?;
+            let library = executable
+                .parent()?
+                .join("preview-runtime")
+                .join("pdfium.dll");
+            Pdfium::bind_to_library(library).ok().map(Pdfium::new)
+        })
+        .as_ref()
+        .ok_or(Error::PreviewUnavailable)?;
+    let document = pdfium
+        .load_pdf_from_byte_slice(data, None)
+        .map_err(|_| Error::InvalidRecord)?;
+    let pages = document.pages();
+    let page = pages
+        .get(i32::from(options.pdf_page))
+        .map_err(|_| Error::InvalidInput)?;
+    let edge = options.max_edge as i32;
+    let config = PdfRenderConfig::new()
+        .set_target_width(edge)
+        .set_maximum_width(edge)
+        .set_maximum_height(edge);
+    let bitmap = page
+        .render_with_config(&config)
+        .map_err(|_| Error::InvalidRecord)?;
+    let width = bitmap.width() as u32;
+    let height = bitmap.height() as u32;
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(
+            &bitmap.as_rgba_bytes(),
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|_| Error::InvalidRecord)?;
+    Ok(Preview::Png {
+        width,
+        height,
+        bytes,
+        pdf_page_count: Some(pages.len() as u32),
+    })
+}
