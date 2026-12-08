@@ -23,7 +23,7 @@ use thiserror::Error;
 use windows::core::{w, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
+    DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_CLOAKED,
     DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND,
@@ -37,7 +37,10 @@ use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT};
@@ -1408,12 +1411,135 @@ struct HookContext {
 static HOOK_CTX: OnceLock<HookContext> = OnceLock::new();
 static TASKBAR_SUPPRESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SUPPRESSED_PRIMARY_TRAY: AtomicIsize = AtomicIsize::new(0);
+static SUPPRESSED_NATIVE_TOAST_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// Enables or disables instant zero-polling taskbar suppression inside `WinEventHookThread`.
+/// Enables or disables instant zero-polling taskbar + native toast suppression inside `WinEventHookThread`.
 pub fn set_taskbar_suppression_active(active: bool) {
     TASKBAR_SUPPRESSION_ACTIVE.store(active, Ordering::Release);
     if !active {
         SUPPRESSED_PRIMARY_TRAY.store(0, Ordering::Release);
+        let prev_toast = SUPPRESSED_NATIVE_TOAST_HWND.swap(0, Ordering::AcqRel);
+        if prev_toast != 0 {
+            unsafe {
+                let hwnd = HWND(prev_toast as *mut c_void);
+                let uncloak: u32 = 0;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAK,
+                    std::ptr::from_ref(&uncloak).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+}
+
+fn read_hwnd_process_exe_name(hwnd: HWND) -> String {
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return String::new();
+        }
+        let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_h,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(proc_h);
+        if !ok || len == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        full.rsplit(['\\', '/']).next().unwrap_or("").to_string()
+    }
+}
+
+#[inline]
+fn is_native_toast_hwnd(hwnd: HWND) -> bool {
+    unsafe {
+        let mut cbuf = [0u16; 48];
+        let clen = GetClassNameW(hwnd, &mut cbuf);
+        if clen <= 0 {
+            return false;
+        }
+        let cls = String::from_utf16_lossy(&cbuf[..clen as usize]);
+        if cls != "Windows.UI.Core.CoreWindow" {
+            return false;
+        }
+        let exe = read_hwnd_process_exe_name(hwnd);
+        if !exe.eq_ignore_ascii_case("shellexperiencehost.exe") {
+            return false;
+        }
+        let title = read_window_title(hwnd);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let is_topmost_noactivate =
+            (ex & WS_EX_TOPMOST.0) != 0 && (ex & WS_EX_NOACTIVATE.0) != 0;
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rc);
+        let dpi = window_dpi(hwnd).max(96.0);
+        let scale = 96.0 / dpi;
+        let w_dip = ((rc.right - rc.left).max(0) as f32) * scale;
+        let h_dip = ((rc.bottom - rc.top).max(0) as f32) * scale;
+        crate::is_native_toast_window_match(
+            &cls,
+            &exe,
+            &title,
+            is_topmost_noactivate,
+            w_dip,
+            h_dip,
+        )
+    }
+}
+
+#[inline]
+fn suppress_native_toast_hwnd_async(hwnd: HWND) {
+    unsafe {
+        let cloak: u32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            std::ptr::from_ref(&cloak).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            -32000,
+            -32000,
+            0,
+            0,
+            SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_HIDEWINDOW
+                | SWP_ASYNCWINDOWPOS,
+        );
+    }
+}
+
+/// Immediately enumerates top-level windows and suppresses any visible Windows native notification toast popup
+/// hosted by `ShellExperienceHost.exe` without disabling WpnUserService / wpndatabase delivery.
+pub fn suppress_native_toast_windows() {
+    unsafe extern "system" fn enum_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        ffi_guard(BOOL(1), || {
+            if is_native_toast_hwnd(hwnd) {
+                SUPPRESSED_NATIVE_TOAST_HWND.store(hwnd.0 as isize, Ordering::Release);
+                suppress_native_toast_hwnd_async(hwnd);
+            }
+            BOOL(1)
+        })
+    }
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(0));
     }
 }
 
@@ -1672,6 +1798,12 @@ unsafe extern "system" fn win_event_proc(
                         }
                         return;
                     }
+                    let cached_toast = SUPPRESSED_NATIVE_TOAST_HWND.load(Ordering::Acquire);
+                    if (raw_hwnd == cached_toast && cached_toast != 0) || is_native_toast_hwnd(hwnd) {
+                        SUPPRESSED_NATIVE_TOAST_HWND.store(raw_hwnd, Ordering::Release);
+                        suppress_native_toast_hwnd_async(hwnd);
+                        return;
+                    }
                 }
                 if event == EVENT_OBJECT_SHOW {
                     if let Some(id) = ctx.registry.get(raw_hwnd) {
@@ -1684,11 +1816,16 @@ unsafe extern "system" fn win_event_proc(
             }
             EVENT_OBJECT_LOCATIONCHANGE => {
                 // O(1) integer check so normal window drags incur zero GetClassNameW overhead.
-                if TASKBAR_SUPPRESSION_ACTIVE.load(Ordering::Acquire)
-                    && raw_hwnd == SUPPRESSED_PRIMARY_TRAY.load(Ordering::Acquire)
-                {
-                    suppress_taskbar_hwnd_async(hwnd);
-                    return;
+                if TASKBAR_SUPPRESSION_ACTIVE.load(Ordering::Acquire) {
+                    if raw_hwnd == SUPPRESSED_PRIMARY_TRAY.load(Ordering::Acquire) {
+                        suppress_taskbar_hwnd_async(hwnd);
+                        return;
+                    }
+                    let cached_toast = SUPPRESSED_NATIVE_TOAST_HWND.load(Ordering::Acquire);
+                    if cached_toast != 0 && raw_hwnd == cached_toast {
+                        suppress_native_toast_hwnd_async(hwnd);
+                        return;
+                    }
                 }
                 if let Some(id) = ctx.registry.get(raw_hwnd) {
                     let rect = read_window_visible_bounds(hwnd);
@@ -1716,6 +1853,14 @@ unsafe extern "system" fn win_event_proc(
                 }
             }
             EVENT_OBJECT_UNCLOAKED => {
+                if TASKBAR_SUPPRESSION_ACTIVE.load(Ordering::Acquire) {
+                    let cached_toast = SUPPRESSED_NATIVE_TOAST_HWND.load(Ordering::Acquire);
+                    if (cached_toast != 0 && raw_hwnd == cached_toast) || is_native_toast_hwnd(hwnd) {
+                        SUPPRESSED_NATIVE_TOAST_HWND.store(raw_hwnd, Ordering::Release);
+                        suppress_native_toast_hwnd_async(hwnd);
+                        return;
+                    }
+                }
                 if let Some(id) = ctx.registry.get(raw_hwnd) {
                     ctx.inbox.push_critical(SystemEvent::WindowCloakChanged {
                         id,
@@ -2046,6 +2191,59 @@ pub fn disable_dwm_backdrop(hwnd: HWND) {
         );
     }
     set_dwm_transitions_disabled(hwnd, true);
+}
+
+/// Enables or disables Win11 DWM Acrylic blur on a Dock/Bar window according to MotionLevel (`Off` = no blur, `Reduced/Full` = blur).
+pub fn set_window_blur_enabled(hwnd: HWND, enabled: bool, dark_mode: bool, rounded: bool) {
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    };
+    if enabled {
+        let _ = apply_win11_acrylic_backdrop(hwnd, dark_mode);
+    } else {
+        disable_dwm_backdrop(hwnd);
+    }
+    let corner = if rounded { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&corner).cast::<c_void>(),
+            std::mem::size_of_val(&corner) as u32,
+        );
+    }
+}
+
+/// Clips a bottom 3-island status bar window strictly to its Left Start pill + Right Status pill,
+/// leaving the center gap over the Dock 100% transparent, blur-free, and click-through.
+pub fn set_window_two_pill_region(
+    hwnd: HWND,
+    left: (i32, i32, i32, i32),
+    right: (i32, i32, i32, i32),
+    radius_px: i32,
+) {
+    use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
+    let dia = (radius_px * 2).max(2);
+    unsafe {
+        let r1 = CreateRoundRectRgn(left.0, left.1, left.2 + 1, left.3 + 1, dia, dia);
+        let r2 = CreateRoundRectRgn(right.0, right.1, right.2 + 1, right.3 + 1, dia, dia);
+        let combined = CreateRoundRectRgn(0, 0, 1, 1, 1, 1);
+        let _ = CombineRgn(Some(combined), Some(r1), Some(r2), RGN_OR);
+        let _ = DeleteObject(r1.into());
+        let _ = DeleteObject(r2.into());
+        // SetWindowRgn takes ownership of `combined` on success.
+        if SetWindowRgn(hwnd, Some(combined), true) == 0 {
+            let _ = DeleteObject(combined.into());
+        }
+    }
+}
+
+/// Clears any custom window region (restoring full-rectangle hit-testing & rendering for Flush Top mode).
+pub fn clear_window_region(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::SetWindowRgn;
+    unsafe {
+        let _ = SetWindowRgn(hwnd, None, true);
+    }
 }
 
 /// Creates a floating top-bar window (`WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`).

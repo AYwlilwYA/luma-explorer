@@ -108,6 +108,59 @@ pub fn build_wlan_profile_xml(opts: &WifiConnectOptions) -> String {
 }
 
 /// Snapshot of live Windows 11 Quick Settings states probed on a background thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub download_url: String,
+    pub release_page_url: String,
+    pub status_message: String,
+}
+
+/// Compares two semantic version strings (e.g. "0.163.0" vs "v0.164.0"). Returns true if `latest > current`.
+pub fn is_newer_semver(current: &str, latest: &str) -> bool {
+    let parse = |v: &str| -> Vec<u32> {
+        v.trim()
+            .trim_start_matches(['v', 'V', 'r', 'R'])
+            .split('.')
+            .map(|seg| seg.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().unwrap_or(0))
+            .collect()
+    };
+    let a = parse(current);
+    let b = parse(latest);
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let av = *a.get(i).unwrap_or(&0);
+        let bv = *b.get(i).unwrap_or(&0);
+        if bv != av {
+            return bv > av;
+        }
+    }
+    false
+}
+
+/// Splits a Windows IFEO `Debugger` command line into `(exe_path, args)`.
+pub fn split_debugger_command_line(raw: &str) -> Option<(String, String)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            let exe = rest[..end].trim().to_string();
+            let args = rest[end + 1..].trim().to_string();
+            if !exe.is_empty() {
+                return Some((exe, args));
+            }
+        }
+    }
+    let mut parts = s.splitn(2, char::is_whitespace);
+    let exe = parts.next()?.trim().to_string();
+    let args = parts.next().unwrap_or("").trim().to_string();
+    if exe.is_empty() { None } else { Some((exe, args)) }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct QuickSettingsState {
     pub wifi_enabled: bool,
@@ -1003,6 +1056,222 @@ mod win_flyout {
     }
 
     /// Safely locks, dismounts, and ejects a removable USB volume (`drive_letter`, e.g. `"G"`).
+        /// Reads Windows IFEO `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe\Debugger`
+    /// so LumaShell respects any user-configured replacement Task Manager (System Informer, Process Explorer, etc.).
+    pub fn detect_registry_task_manager() -> Option<(String, String)> {
+        use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, RegCloseKey, RegOpenKeyExW, RegQueryValueExW, REG_VALUE_TYPE};
+        use windows::core::PCWSTR;
+        let sub: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\taskmgr.exe\0".encode_utf16().collect();
+        let val: Vec<u16> = "Debugger\0".encode_utf16().collect();
+        for wow in [KEY_READ | KEY_WOW64_64KEY, KEY_READ | KEY_WOW64_32KEY] {
+            let mut hkey = Default::default();
+            let ok = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(sub.as_ptr()), Some(0), wow, &mut hkey) };
+            if ok.is_ok() {
+                let mut rtype = REG_VALUE_TYPE(0);
+                let mut cb = 0u32;
+                let q1 = unsafe { RegQueryValueExW(hkey, PCWSTR(val.as_ptr()), None, Some(&mut rtype), None, Some(&mut cb)) };
+                let mut found = None;
+                if q1.is_ok() && cb >= 4 {
+                    let mut buf = vec![0u16; (cb as usize / 2) + 2];
+                    let mut cb2 = (buf.len() * 2) as u32;
+                    let q2 = unsafe { RegQueryValueExW(hkey, PCWSTR(val.as_ptr()), None, Some(&mut rtype), Some(buf.as_mut_ptr() as *mut u8), Some(&mut cb2)) };
+                    if q2.is_ok() {
+                        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                        let raw = String::from_utf16_lossy(&buf[..nul]);
+                        if let Some((exe, args)) = super::split_debugger_command_line(&raw)
+                            && std::path::Path::new(&exe).exists()
+                        {
+                            found = Some((exe, args));
+                        }
+                    }
+                }
+                unsafe { let _ = RegCloseKey(hkey); }
+                if found.is_some() {
+                    return found;
+                }
+            }
+        }
+        None
+    }
+
+    pub fn detected_task_manager_display_name() -> String {
+        if let Some((exe, _)) = detect_registry_task_manager() {
+            std::path::Path::new(&exe)
+                .file_name()
+                .map(|n| format!("{}（注册表指定）", n.to_string_lossy()))
+                .unwrap_or(exe)
+        } else {
+            "系统默认 (taskmgr.exe)".to_string()
+        }
+    }
+
+    /// Launches the registry-designated Task Manager (IFEO Debugger) if configured, falling back to `taskmgr.exe`.
+    pub fn launch_registered_task_manager_async() {
+        std::thread::spawn(|| {
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            use windows::core::{PCWSTR, HSTRING};
+            if let Some((exe, args)) = detect_registry_task_manager() {
+                let exe_h = HSTRING::from(&exe);
+                let args_h = HSTRING::from(&args);
+                unsafe {
+                    let _ = ShellExecuteW(
+                        None,
+                        PCWSTR::null(),
+                        &exe_h,
+                        if args.is_empty() { PCWSTR::null() } else { PCWSTR(args_h.as_ptr()) },
+                        PCWSTR::null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+            } else {
+                let tm = HSTRING::from("taskmgr.exe");
+                unsafe {
+                    let _ = ShellExecuteW(None, PCWSTR::null(), &tm, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                }
+            }
+        });
+    }
+
+    /// Takes over Windows default file manager cleanly in user scope (`HKCU\Software\Classes\{Folder,Directory,Drive}\shell\open\command`),
+    /// leaving Explorer COM / Control Panel / File Dialogs untouched and 100% reversible.
+    pub fn apply_default_file_manager_takeover(luma_files_exe: &std::path::Path) -> Result<(), String> {
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, REG_SZ, RegCloseKey, RegCreateKeyW, RegSetValueExW};
+        use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+        use windows::core::PCWSTR;
+        let exe_str = luma_files_exe.to_string_lossy();
+        let cmd = format!("\"{exe_str}\" \"%1\"");
+        let cmd_w: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+        let empty_w: Vec<u16> = vec![0];
+        let del_name: Vec<u16> = "DelegateExecute\0".encode_utf16().collect();
+        let mark_name: Vec<u16> = "LumaShellManaged\0".encode_utf16().collect();
+        let one: u32 = 1;
+        for root in ["Folder", "Directory", "Drive"] {
+            let sub = format!("Software\\Classes\\{root}\\shell\\open\\command\0");
+            let sub_w: Vec<u16> = sub.encode_utf16().collect();
+            let mut hkey = Default::default();
+            let rc = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(sub_w.as_ptr()), &mut hkey) };
+            if rc.is_err() {
+                return Err(format!("无法写入 HKCU\\{root} 关联"));
+            }
+            unsafe {
+                let _ = RegSetValueExW(
+                    hkey,
+                    PCWSTR::null(),
+                    Some(0),
+                    REG_SZ,
+                    Some(std::slice::from_raw_parts(cmd_w.as_ptr() as *const u8, cmd_w.len() * 2)),
+                );
+                let _ = RegSetValueExW(
+                    hkey,
+                    PCWSTR(del_name.as_ptr()),
+                    Some(0),
+                    REG_SZ,
+                    Some(std::slice::from_raw_parts(empty_w.as_ptr() as *const u8, empty_w.len() * 2)),
+                );
+                let _ = RegSetValueExW(
+                    hkey,
+                    PCWSTR(mark_name.as_ptr()),
+                    Some(0),
+                    REG_DWORD,
+                    Some(&one.to_le_bytes()),
+                );
+                let _ = RegCloseKey(hkey);
+            }
+        }
+        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None); }
+        Ok(())
+    }
+
+    /// Cleanly reverts `HKCU` default file manager takeover back to native Windows Explorer.
+    pub fn revert_default_file_manager_takeover() -> Result<(), String> {
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+        use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+        use windows::core::PCWSTR;
+        for root in ["Folder", "Directory", "Drive"] {
+            let sub = format!("Software\\Classes\\{root}\\shell\\open\\command\0");
+            let sub_w: Vec<u16> = sub.encode_utf16().collect();
+            unsafe {
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(sub_w.as_ptr()));
+            }
+        }
+        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None); }
+        Ok(())
+    }
+
+    /// Checks latest GitHub Release at `https://api.github.com/repos/AYwlilwYA/luma-explorer/releases/latest`.
+    pub fn check_github_release_update(current_version: &str) -> super::UpdateCheckResult {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let api_url = shell_protocol::LUMA_RELEASES_API_URL;
+        let web_url = shell_protocol::LUMA_RELEASES_WEB_URL.to_string();
+        let ps = format!(
+            "$ProgressPreference='SilentlyContinue'; try {{ $r = Invoke-RestMethod -Uri '{api_url}' -Headers @{{'User-Agent'='LumaShell-Updater'}} -TimeoutSec 10; $asset = ($r.assets | Where-Object {{ $_.name -match '\\.exe$' }} | Select-Object -First 1).browser_download_url; if (-not $asset) {{ $asset = ($r.assets | Select-Object -First 1).browser_download_url }}; Write-Output ($r.tag_name + '|' + $r.html_url + '|' + $asset) }} catch {{ Write-Output ('ERR|' + $_.Exception.Message) }}"
+        );
+        let raw = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        let line = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        if let Some(err) = line.strip_prefix("ERR|") {
+            return super::UpdateCheckResult {
+                current_version: current_version.to_string(),
+                latest_version: String::new(),
+                has_update: false,
+                download_url: String::new(),
+                release_page_url: web_url,
+                status_message: format!("检查更新失败（仓库尚无 Release 或网络不可达）：{err}"),
+            };
+        }
+        let parts: Vec<&str> = line.split('|').collect();
+        let tag = parts.first().copied().unwrap_or("").trim();
+        let html = parts.get(1).copied().unwrap_or("").trim();
+        let dl = parts.get(2).copied().unwrap_or("").trim();
+        if tag.is_empty() {
+            return super::UpdateCheckResult {
+                current_version: current_version.to_string(),
+                latest_version: String::new(),
+                has_update: false,
+                download_url: String::new(),
+                release_page_url: web_url,
+                status_message: "当前已是最新版本（或仓库尚未发布正式 Release）".to_string(),
+            };
+        }
+        let newer = super::is_newer_semver(current_version, tag);
+        super::UpdateCheckResult {
+            current_version: current_version.to_string(),
+            latest_version: tag.to_string(),
+            has_update: newer,
+            download_url: dl.to_string(),
+            release_page_url: if html.is_empty() { web_url } else { html.to_string() },
+            status_message: if newer {
+                format!("发现新版本 {tag}（当前 v{current_version}），点击右侧按钮更新")
+            } else {
+                format!("已是最新版本（v{current_version} / 远端 {tag}）")
+            },
+        }
+    }
+
+    pub fn download_and_launch_update_async(download_url: String, fallback_page_url: String) {
+        std::thread::spawn(move || {
+            if download_url.ends_with(".exe") {
+                let dest = std::env::temp_dir().join("LumaShell-Update-Setup.exe");
+                let dest_s = dest.to_string_lossy().replace('\'', "''");
+                let url_s = download_url.replace('\'', "''");
+                let ps = format!(
+                    "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{url_s}' -OutFile '{dest_s}' -Headers @{{'User-Agent'='LumaShell-Updater'}}; if (Test-Path '{dest_s}') {{ Start-Process -FilePath '{dest_s}' }}"
+                );
+                let _ = run_hidden_cmd("powershell.exe", &["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps]);
+            } else {
+                let target = if !download_url.is_empty() { download_url } else { fallback_page_url };
+                open_ms_settings_uri(&target);
+            }
+        });
+    }
+
     pub fn eject_usb_drive_async(drive_letter: String) {
         let _ = std::thread::Builder::new()
             .name("luma-usb-eject".to_string())
@@ -3467,7 +3736,7 @@ mod win_flyout {
 pub use win_flyout::{
     active_ime_short_label, switch_ime_layout_for_hwnd,
     connect_wifi_ssid_async, connect_wifi_with_options_async, detect_active_media_label, disconnect_wifi_async, forget_wifi_profile_async, run_p1_wifi_probe_json, list_bluetooth_devices, list_bluetooth_devices_ex, list_ime_layouts, list_windows_notifications,
-    list_ethernet_adapters, list_wifi_networks, list_wifi_networks_after_scan, probe_bluetooth_adapter_present, probe_network_adapters_summary, eject_usb_drive_async, list_removable_usb_drives, toggle_show_desktop, probe_ime_cn_mode, toggle_ime_cn_en_mode, open_cast_flyout_async, probe_quick_settings_state,
+    list_ethernet_adapters, list_wifi_networks, list_wifi_networks_after_scan, probe_bluetooth_adapter_present, probe_network_adapters_summary, detect_registry_task_manager, detected_task_manager_display_name, launch_registered_task_manager_async, apply_default_file_manager_takeover, revert_default_file_manager_takeover, check_github_release_update, download_and_launch_update_async, eject_usb_drive_async, list_removable_usb_drives, toggle_show_desktop, probe_ime_cn_mode, toggle_ime_cn_en_mode, open_cast_flyout_async, probe_quick_settings_state,
     set_display_projection_async, switch_ime_layout, toggle_airplane_mode_async,
     toggle_bluetooth_device_async, toggle_bluetooth_radio_async, toggle_dnd_async, toggle_color_filter_async, toggle_energy_saver_async,
     toggle_hotspot_async, toggle_live_captions_async, toggle_magnifier_async,
@@ -3485,6 +3754,29 @@ pub fn probe_bluetooth_adapter_present() -> bool { false }
 pub fn toggle_show_desktop() {}
 #[cfg(not(windows))]
 pub fn list_removable_usb_drives() -> Vec<QuickFlyoutEntry> { Vec::new() }
+#[cfg(not(windows))]
+pub fn detect_registry_task_manager() -> Option<(String, String)> { None }
+#[cfg(not(windows))]
+pub fn detected_task_manager_display_name() -> String { "系统默认 (taskmgr.exe)".to_string() }
+#[cfg(not(windows))]
+pub fn launch_registered_task_manager_async() {}
+#[cfg(not(windows))]
+pub fn apply_default_file_manager_takeover(_luma_files_exe: &std::path::Path) -> Result<(), String> { Ok(()) }
+#[cfg(not(windows))]
+pub fn revert_default_file_manager_takeover() -> Result<(), String> { Ok(()) }
+#[cfg(not(windows))]
+pub fn check_github_release_update(current_version: &str) -> UpdateCheckResult {
+    UpdateCheckResult {
+        current_version: current_version.to_string(),
+        latest_version: String::new(),
+        has_update: false,
+        download_url: String::new(),
+        release_page_url: shell_protocol::LUMA_RELEASES_WEB_URL.to_string(),
+        status_message: "仅支持 Windows 在线检查".to_string(),
+    }
+}
+#[cfg(not(windows))]
+pub fn download_and_launch_update_async(_download_url: String, _fallback_page_url: String) {}
 #[cfg(not(windows))]
 pub fn eject_usb_drive_async(_drive_letter: String) {}
 #[cfg(not(windows))]

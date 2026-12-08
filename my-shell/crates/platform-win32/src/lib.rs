@@ -37,7 +37,7 @@ pub use recovery::{load_and_clear_layered_guard, save_layered_guard, RecoverySto
 pub use registry::{WindowIdRegistry, WindowIdentity};
 pub use quick_flyout::{
     build_wlan_profile_xml, connect_wifi_ssid_async, connect_wifi_with_options_async, detect_active_media_label, disconnect_wifi_async, forget_wifi_profile_async, run_p1_wifi_probe_json, WifiConnectOptions, WifiConnectStatus, list_accessibility_entries,
-    list_bluetooth_devices, list_bluetooth_devices_ex, list_ime_layouts, list_project_entries, list_ethernet_adapters, list_wifi_networks, probe_bluetooth_adapter_present, probe_network_adapters_summary, eject_usb_drive_async, list_removable_usb_drives, toggle_show_desktop, list_wifi_networks_after_scan, probe_ime_cn_mode, toggle_ime_cn_en_mode, list_windows_notifications,
+    list_bluetooth_devices, list_bluetooth_devices_ex, list_ime_layouts, list_project_entries, list_ethernet_adapters, list_wifi_networks, probe_bluetooth_adapter_present, probe_network_adapters_summary, UpdateCheckResult, is_newer_semver, split_debugger_command_line, detect_registry_task_manager, detected_task_manager_display_name, launch_registered_task_manager_async, apply_default_file_manager_takeover, revert_default_file_manager_takeover, check_github_release_update, download_and_launch_update_async, eject_usb_drive_async, list_removable_usb_drives, toggle_show_desktop, list_wifi_networks_after_scan, probe_ime_cn_mode, toggle_ime_cn_en_mode, list_windows_notifications,
     open_cast_flyout_async, probe_quick_settings_state, set_display_projection_async,
     active_ime_short_label, switch_ime_layout, switch_ime_layout_for_hwnd, toggle_airplane_mode_async, toggle_bluetooth_device_async, toggle_bluetooth_radio_async, toggle_dnd_async,
     toggle_color_filter_async, toggle_energy_saver_async, toggle_hotspot_async,
@@ -169,5 +169,133 @@ mod uia_role_tests {
         assert!(UiaWindowRole::StartMenu.is_keyboard_focusable());
         assert!(UiaWindowRole::ContextMenu.is_keyboard_focusable());
         assert!(!UiaWindowRole::TopBar.is_keyboard_focusable());
+    }
+}
+
+
+/// Pure cross-platform classifier for Windows native notification toast popup windows.
+/// Matches ONLY `ShellExperienceHost.exe` `Windows.UI.Core.CoreWindow` toast popups while
+/// excluding Action Center, Quick Settings, Start Menu, Emoji/Clipboard, and normal apps.
+pub fn is_native_toast_window_match(
+    class_name: &str,
+    exe_name: &str,
+    title: &str,
+    is_topmost_noactivate: bool,
+    width_dip: f32,
+    height_dip: f32,
+) -> bool {
+    if class_name != "Windows.UI.Core.CoreWindow"
+        || !exe_name.eq_ignore_ascii_case("shellexperiencehost.exe")
+    {
+        return false;
+    }
+    let t = title.trim().to_lowercase();
+    if matches!(
+        t.as_str(),
+        "notification center"
+            | "通知中心"
+            | "quick settings"
+            | "快速设置"
+            | "action center"
+            | "操作中心"
+            | "calendar"
+            | "日历"
+    ) {
+        return false;
+    }
+    if matches!(
+        t.as_str(),
+        "new notification"
+            | "新通知"
+            | "新的通知"
+            | "新訊息通知"
+            | "新しい通知"
+            | "새 알림"
+            | "neue benachrichtigung"
+            | "nouvelle notification"
+            | "nueva notificación"
+            | "nuova notifica"
+            | "новое уведомление"
+            | "notification"
+    ) {
+        return true;
+    }
+    is_topmost_noactivate
+        && width_dip > 0.0
+        && width_dip <= 560.0
+        && height_dip > 0.0
+        && height_dip <= 480.0
+}
+
+#[cfg(test)]
+mod native_toast_match_tests {
+    use super::is_native_toast_window_match;
+
+    #[test]
+    fn matches_native_toast_and_excludes_action_center_and_other_hosts() {
+        assert!(is_native_toast_window_match(
+            "Windows.UI.Core.CoreWindow",
+            "ShellExperienceHost.exe",
+            "New notification",
+            true,
+            396.0,
+            132.0
+        ));
+        assert!(is_native_toast_window_match(
+            "Windows.UI.Core.CoreWindow",
+            "shellexperiencehost.exe",
+            "新通知",
+            true,
+            396.0,
+            132.0
+        ));
+        assert!(is_native_toast_window_match(
+            "Windows.UI.Core.CoreWindow",
+            "ShellExperienceHost.exe",
+            "新しい通知",
+            false,
+            396.0,
+            132.0
+        ));
+        assert!(is_native_toast_window_match(
+            "Windows.UI.Core.CoreWindow",
+            "ShellExperienceHost.exe",
+            "",
+            true,
+            380.0,
+            160.0
+        ));
+        assert!(!is_native_toast_window_match(
+            "Windows.UI.Core.CoreWindow",
+            "ShellExperienceHost.exe",
+            "通知中心",
+            true,
+            400.0,
+            720.0
+        ));
+        assert!(!is_native_toast_window_match(
+            "Windows.UI.Core.CoreWindow",
+            "ShellExperienceHost.exe",
+            "Quick settings",
+            true,
+            360.0,
+            420.0
+        ));
+        assert!(!is_native_toast_window_match(
+            "Windows.UI.Core.CoreWindow",
+            "StartMenuExperienceHost.exe",
+            "Start",
+            true,
+            640.0,
+            720.0
+        ));
+        assert!(!is_native_toast_window_match(
+            "Windows.UI.Core.CoreWindow",
+            "TextInputHost.exe",
+            "",
+            true,
+            340.0,
+            400.0
+        ));
     }
 }

@@ -292,6 +292,16 @@ pub struct ShellConfig {
     #[serde(default)]
     pub alttab_hint_seen_count: u32,
     #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default = "default_true")]
+    pub takeover_taskbar: bool,
+    #[serde(default = "default_true")]
+    pub takeover_desktop: bool,
+    #[serde(default = "default_true")]
+    pub takeover_file_manager: bool,
+    #[serde(default)]
+    pub topbar_bottom: bool,
+    #[serde(default)]
     pub alttab_group_stacks: bool,
     #[serde(default = "default_glass_opacity")]
     pub glass_opacity: f32,
@@ -341,6 +351,11 @@ impl Default for ShellConfig {
             show_notification_center: true,
             theme_mode: ThemeMode::Dark,
             alttab_hint_seen_count: 0,
+            onboarding_completed: false,
+            takeover_taskbar: true,
+            takeover_desktop: true,
+            takeover_file_manager: true,
+            topbar_bottom: false,
             alttab_group_stacks: false,
             glass_opacity: default_glass_opacity(),
             anim_stiffness_entrance: default_stiffness_entrance(),
@@ -1098,3 +1113,10 @@ mod tests {
         assert_eq!(back.state as u8, 1);
     }
 }
+
+
+/// Official LumaShell version and GitHub Releases update repository.
+pub const LUMA_APP_VERSION: &str = "0.163.0";
+pub const LUMA_GITHUB_REPO: &str = "AYwlilwYA/luma-explorer";
+pub const LUMA_RELEASES_API_URL: &str = "https://api.github.com/repos/AYwlilwYA/luma-explorer/releases/latest";
+pub const LUMA_RELEASES_WEB_URL: &str = "https://github.com/AYwlilwYA/luma-explorer/releases";

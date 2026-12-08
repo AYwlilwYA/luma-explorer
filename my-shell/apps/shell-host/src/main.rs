@@ -16,7 +16,7 @@ use shell_protocol::ShellHostMode;
 #[cfg(windows)]
 fn run_windows_host() {
     use gpu_raw::{
-        compute_tray_overflow_height_dip, compute_tray_overflow_rect, compute_clock_popup_rect, compute_control_center_rect, compute_volume_popup_height_dip_v2, compute_control_center_height_dip, compute_cc_desktop_layout_dip, compute_cc_edit_grid_slot, compute_cc_edit_insert_slot, compute_cc_edit_preview_max_scroll, compute_topbar_right_layout_v3, compute_topbar_right_layout_v4, hit_test_control_center_edit, hit_test_control_center_modular, hit_test_topbar_controls_v4, CcTileVisual, ControlCenterAction, ControlCenterEditVisual, TopbarModuleVisual, TopbarRightLayoutV3, CONTROL_CENTER_EDIT_HEIGHT_DIP, CONTROL_CENTER_EDIT_WIDTH_DIP, CONTROL_CENTER_HEIGHT_DIP, CONTROL_CENTER_WIDTH_DIP, hit_test_volume_popup_v2, volume_mixer_slider_rect, VolumeSessionVisual, compute_quick_list_height_dip, compute_quick_list_height_dip_items, hit_test_quick_list_ex, quick_list_content_h_dip, QuickListAction, QuickListItemVisual, QuickListWifiFormVisual, QUICK_LIST_WIDTH_DIP, hit_test_monitor_popup, hit_test_privacy_popup, dock_preview_card_w_dip, DOCK_PREVIEW_GAP_DIP, DOCK_PREVIEW_PAD_DIP, ControlCenterExtras, ControlCenterTelemetry, SettingsMonitorSlider, SettingsWinAction, SettingsWinState, SETTINGS_HEADER_H_DIP, SETTINGS_TAB_COUNT, SETTINGS_WIN_HEIGHT_DIP, SETTINGS_WIN_WIDTH_DIP, hit_test_settings_window_scrolled, settings_tab_content_height, MonitorPopupAction, MONITOR_POPUP_HEIGHT_DIP, MONITOR_POPUP_WIDTH_DIP, PrivacyPopupAction, PRIVACY_POPUP_HEIGHT_DIP, PRIVACY_POPUP_WIDTH_DIP, TopbarPrivacyVisual, TopbarTelemetryVisual, PinnedControlVisual, VolumeDeviceVisual, VolumePopupAction, VOLUME_POPUP_WIDTH_DIP, compute_dock_preview_rect, compute_dock_preview_size_dip, compute_dock_preview_thumb_slots_dip, compute_monitor_picker_rect, compute_monitor_picker_size_dip, hit_test_clock_popup_scrolled, hit_test_dock_preview_ex, hit_test_monitor_picker, DockPreviewHit, MonitorPickerItem, hit_test_tray_overflow, ClockPopupAction, DesktopFolderChildVisual, FileManagerAction, FileManagerVisualState, FmPlaceVisual, FmRowVisual, FM_WIN_HEIGHT_DIP, FM_WIN_WIDTH_DIP, hit_test_file_manager, DesktopFolderOverlayVisual, DesktopIconRenderItem, hit_test_desktop_folder_overlay, NotificationVisual, TopbarControlHit, CLOCK_POPUP_HEIGHT_DIP, CLOCK_POPUP_WIDTH_DIP, NOTIF_CENTER_HEIGHT_DIP, NOTIF_CENTER_WIDTH_DIP, TOAST_BANNER_HEIGHT_DIP, TOAST_BANNER_WIDTH_DIP, TrayIconVisual, TOPBAR_TRAY_MAX_VISIBLE, TRAY_OVERFLOW_WIDTH_DIP, compute_radial_rect, compute_alttab_fullscreen_slots, compute_secondary_bottom_emerged_pos,
+        compute_tray_overflow_height_dip, compute_tray_overflow_rect, compute_clock_popup_rect, compute_control_center_rect, compute_volume_popup_height_dip_v2, compute_control_center_height_dip, compute_cc_desktop_layout_dip, compute_cc_edit_grid_slot, compute_cc_edit_insert_slot, compute_cc_edit_preview_max_scroll, hit_test_onboarding_dialog, OnboardingAction, ONBOARDING_WIDTH_DIP, ONBOARDING_HEIGHT_DIP, compute_topbar_right_layout_v3, compute_topbar_right_layout_v4, hit_test_control_center_edit, hit_test_control_center_modular_ex, hit_test_topbar_controls_v4, CcTileVisual, ControlCenterAction, ControlCenterEditVisual, TopbarModuleVisual, TopbarRightLayoutV3, CONTROL_CENTER_EDIT_HEIGHT_DIP, CONTROL_CENTER_EDIT_WIDTH_DIP, CONTROL_CENTER_HEIGHT_DIP, CONTROL_CENTER_WIDTH_DIP, hit_test_volume_popup_v2, volume_mixer_slider_rect, VolumeSessionVisual, compute_quick_list_height_dip, compute_quick_list_height_dip_items, hit_test_quick_list_ex, quick_list_content_h_dip, QuickListAction, QuickListItemVisual, QuickListWifiFormVisual, QUICK_LIST_WIDTH_DIP, hit_test_monitor_popup, hit_test_privacy_popup, dock_preview_card_w_dip, DOCK_PREVIEW_GAP_DIP, DOCK_PREVIEW_PAD_DIP, ControlCenterExtras, ControlCenterTelemetry, SettingsMonitorSlider, SettingsWinAction, SettingsWinState, SETTINGS_HEADER_H_DIP, SETTINGS_TAB_COUNT, SETTINGS_WIN_HEIGHT_DIP, SETTINGS_WIN_WIDTH_DIP, hit_test_settings_window_scrolled, settings_tab_content_height, MonitorPopupAction, MONITOR_POPUP_HEIGHT_DIP, MONITOR_POPUP_WIDTH_DIP, PrivacyPopupAction, PRIVACY_POPUP_HEIGHT_DIP, PRIVACY_POPUP_WIDTH_DIP, TopbarPrivacyVisual, TopbarTelemetryVisual, PinnedControlVisual, VolumeDeviceVisual, VolumePopupAction, VOLUME_POPUP_WIDTH_DIP, compute_dock_preview_rect, compute_dock_preview_size_dip, compute_dock_preview_thumb_slots_dip, compute_monitor_picker_rect, compute_monitor_picker_size_dip, hit_test_clock_popup_scrolled, hit_test_dock_preview_ex, hit_test_monitor_picker, DockPreviewHit, MonitorPickerItem, hit_test_tray_overflow, ClockPopupAction, DesktopFolderChildVisual, FileManagerAction, FileManagerVisualState, FmPlaceVisual, FmRowVisual, FM_WIN_HEIGHT_DIP, FM_WIN_WIDTH_DIP, hit_test_file_manager, DesktopFolderOverlayVisual, DesktopIconRenderItem, hit_test_desktop_folder_overlay, NotificationVisual, TopbarControlHit, CLOCK_POPUP_HEIGHT_DIP, CLOCK_POPUP_WIDTH_DIP, NOTIF_CENTER_HEIGHT_DIP, NOTIF_CENTER_WIDTH_DIP, TOAST_BANNER_HEIGHT_DIP, TOAST_BANNER_WIDTH_DIP, TrayIconVisual, TOPBAR_TRAY_MAX_VISIBLE, TRAY_OVERFLOW_WIDTH_DIP, compute_radial_rect, compute_alttab_fullscreen_slots, compute_secondary_bottom_emerged_pos,
         hit_test_alttab_fullscreen,
         radial_hover_slot_index, radial_selected_index, AltTabGroupVisual, AltTabHitTarget, AltTabItemVisual,
         RadialItemVisual, RADIAL_SIZE_DIP,
@@ -24,7 +24,7 @@ fn run_windows_host() {
     use platform_win32::{
         create_floating_alttab_window, is_test_radial_enabled, register_test_radial_hotkeys,
         capture_monitor_backdrop_bgra, is_system_light_theme, luma_debug_enabled, set_alttab_hook_active, extract_shell_file_icon_bgra, ExtractedIcon, IconExtractorWorker, process_exe_name_for_pid, process_exe_path_for_pid, LiveThumbSlot, WindowCaptureWorker, WindowFlyOverlay, ALTTAB_EVENT_BACKTICK,
-        ALTTAB_EVENT_CANCEL, ALTTAB_EVENT_CHAR, ALTTAB_EVENT_COMMIT, ALTTAB_EVENT_DELETE, ALTTAB_EVENT_TAB, GLOBAL_EVENT_LBUTTON_DOWN, format_net_rate_compact, is_any_modifier_or_extra_key_down, is_left_mouse_button_down, connect_wifi_with_options_async, detect_active_media_label, disconnect_wifi_async, forget_wifi_profile_async, WifiConnectOptions, WifiConnectStatus, list_accessibility_entries, list_bluetooth_devices, list_bluetooth_devices_ex, list_ime_layouts, list_project_entries, eject_usb_drive_async, list_ethernet_adapters, list_removable_usb_drives, list_wifi_networks, list_wifi_networks_after_scan, toggle_show_desktop, list_windows_notifications, probe_ime_cn_mode, toggle_ime_cn_en_mode, open_cast_flyout_async, open_pen_workspace, open_privacy_settings, open_touch_keyboard, probe_quick_settings_state, active_ime_short_label, execute_power_action, launch_app_as_admin, load_user_avatar_bgra, set_display_projection_async, switch_ime_layout_for_hwnd, toggle_airplane_mode_async, toggle_bluetooth_radio_async, toggle_color_filter_async, toggle_energy_saver_async, toggle_hotspot_async, toggle_ime_input_method, toggle_live_captions_async, toggle_magnifier_async, toggle_mono_audio_async, toggle_narrator_async, toggle_nearby_sharing_async, create_new_item_in_dir, execute_shell_menu_command, open_native_explorer_context_menu, scan_desktop_files, scan_shell_context_menu_cache, set_native_desktop_hidden, toggle_bluetooth_device_async, toggle_dnd_async, toggle_wifi_radio_async, user_desktop_dir, DesktopFileItem, QuickFlyoutEntry, QuickSettingsState, ShellMenuCache, ShellMenuEntry, WindowsNotificationItem, SystemTelemetrySampler, SystemTelemetrySnapshot, RADIAL_EVENT_ARM_HOLD,
+        ALTTAB_EVENT_CANCEL, ALTTAB_EVENT_CHAR, ALTTAB_EVENT_COMMIT, ALTTAB_EVENT_DELETE, ALTTAB_EVENT_TAB, GLOBAL_EVENT_LBUTTON_DOWN, format_net_rate_compact, is_any_modifier_or_extra_key_down, is_left_mouse_button_down, connect_wifi_with_options_async, detect_active_media_label, disconnect_wifi_async, forget_wifi_profile_async, WifiConnectOptions, WifiConnectStatus, list_accessibility_entries, list_bluetooth_devices, list_bluetooth_devices_ex, list_ime_layouts, list_project_entries, UpdateCheckResult, detected_task_manager_display_name, launch_registered_task_manager_async, apply_default_file_manager_takeover, revert_default_file_manager_takeover, check_github_release_update, download_and_launch_update_async, eject_usb_drive_async, list_ethernet_adapters, list_removable_usb_drives, list_wifi_networks, list_wifi_networks_after_scan, toggle_show_desktop, list_windows_notifications, probe_ime_cn_mode, toggle_ime_cn_en_mode, open_cast_flyout_async, open_pen_workspace, open_privacy_settings, open_touch_keyboard, probe_quick_settings_state, active_ime_short_label, execute_power_action, launch_app_as_admin, load_user_avatar_bgra, set_display_projection_async, switch_ime_layout_for_hwnd, toggle_airplane_mode_async, toggle_bluetooth_radio_async, toggle_color_filter_async, toggle_energy_saver_async, toggle_hotspot_async, toggle_ime_input_method, toggle_live_captions_async, toggle_magnifier_async, toggle_mono_audio_async, toggle_narrator_async, toggle_nearby_sharing_async, create_new_item_in_dir, execute_shell_menu_command, open_native_explorer_context_menu, scan_desktop_files, scan_shell_context_menu_cache, set_native_desktop_hidden, toggle_bluetooth_device_async, toggle_dnd_async, toggle_wifi_radio_async, user_desktop_dir, DesktopFileItem, QuickFlyoutEntry, QuickSettingsState, ShellMenuCache, ShellMenuEntry, WindowsNotificationItem, SystemTelemetrySampler, SystemTelemetrySnapshot, RADIAL_EVENT_ARM_HOLD,
         RADIAL_EVENT_CANCEL, RADIAL_EVENT_CANCEL_HOLD, RADIAL_EVENT_COMMIT, RADIAL_EVENT_STEP,
         RADIAL_EVENT_WHEEL,
     };
@@ -41,7 +41,7 @@ fn run_windows_host() {
         MENU_ROW_H_DIP,
     };
     use platform_win32::{
-        acquire_single_instance_mutex, capture_mouse, disable_dwm_backdrop, capture_original_shell_state,
+        acquire_single_instance_mutex, capture_mouse, disable_dwm_backdrop, set_window_blur_enabled, set_window_two_pill_region, clear_window_region, capture_original_shell_state,
         cancel_radial_hook_state, close_window_graceful, create_desktop_window, create_floating_bar_window, create_floating_context_menu_window, create_floating_clock_popup_window, create_floating_dock_preview_window, create_floating_drag_icon_window, create_floating_monitor_picker_window, create_floating_tray_overflow_window, build_calendar_month_grid, current_local_date, create_floating_dock_window, create_floating_launcher_window, create_floating_radial_window,
         current_foreground_title, current_local_clock, current_private_memory_mb,
         cursor_screen_pos, default_wnd_proc, enumerate_all_monitors, enumerate_initial_windows, handle_wm_getobject, set_ime_caret_position, UiaWindowRole,
@@ -53,7 +53,7 @@ fn run_windows_host() {
         read_window_pid_tid, read_window_restore_bounds, read_window_visible_bounds, register_alt_space_hotkey,
         register_top_appbar, release_mouse_capture, reposition_shell_window, reposition_shell_window_topmost,
         request_mouse_leave_tracking, restore_original_shell_state, scan_default_projects,
-        scan_start_menu_apps, begin_real_window_alpha, deregister_shell_hook_window, is_window_maximized_or_restore_max, peek_dim_window, peek_restore_window, register_shell_hook_window, register_shellhook_message, set_bar_window_visible, set_dwm_transitions_disabled, is_taskbar_suppression_active, set_taskbar_suppression_active, set_taskman_window, minimize_window_preserving_normal_rect, read_window_raw_normal_position, read_window_raw_rect, restore_window_sync_and_focus, save_layered_guard, update_real_window_alpha,
+        scan_start_menu_apps, begin_real_window_alpha, deregister_shell_hook_window, is_window_maximized_or_restore_max, peek_dim_window, peek_restore_window, register_shell_hook_window, register_shellhook_message, set_bar_window_visible, set_dwm_transitions_disabled, is_taskbar_suppression_active, set_taskbar_suppression_active, suppress_native_toast_windows, set_taskman_window, minimize_window_preserving_normal_rect, read_window_raw_normal_position, read_window_raw_rect, restore_window_sync_and_focus, save_layered_guard, update_real_window_alpha,
         show_and_focus_launcher, teleport_window_to_monitor, trigger_win_hold_timeout, unregister_appbar, unregister_hotkey,
         verify_or_enable_dpi_awareness, window_dpi, write_clipboard_text_with_owner, AppAudioSession, AudioOutputDevice, AudioVolumeMonitor, get_ddc_brightness, list_ddc_monitors, send_media_key, set_ddc_brightness, set_monitor_ddc_brightness, MonitorBrightnessInfo,
         ConfigStore, DockContextMenuChoice,
@@ -539,6 +539,8 @@ fn run_windows_host() {
         mixer_spring: SpringValue,
         open_spring: SpringValue,
         last_closed_at: Option<std::time::Instant>,
+        click_ripple: Option<((f32, f32), f32)>,
+        opened_from_cc: bool,
     }
 
     struct MonitorPopupInstance {
@@ -551,6 +553,7 @@ fn run_windows_host() {
         cursor_dip: Option<(f32, f32)>,
         open_spring: SpringValue,
         last_closed_at: Option<std::time::Instant>,
+        click_ripple: Option<((f32, f32), f32)>,
     }
 
     struct PrivacyPopupInstance {
@@ -563,6 +566,7 @@ fn run_windows_host() {
         cursor_dip: Option<(f32, f32)>,
         open_spring: SpringValue,
         last_closed_at: Option<std::time::Instant>,
+        click_ripple: Option<((f32, f32), f32)>,
     }
 
     /// Self-contained Topbar System Module catalog & hardware-aware slot resolver.
@@ -706,6 +710,9 @@ fn run_windows_host() {
         click_ripple: Option<((f32, f32), f32)>,
         selected_wifi_id: Option<String>,
         status_toast: Option<(String, bool, f32)>,
+        opened_from_cc: bool,
+        scroll_overscroll: SpringValue,
+        kb_focus_idx: Option<usize>,
     }
 
     impl Drop for QuickListPopupInstance {
@@ -806,6 +813,7 @@ fn run_windows_host() {
         notif_scroll_y: f32,
         notif_scroll_spring: SpringValue,
         notif_overscroll: SpringValue,
+        click_ripple: Option<((f32, f32), f32)>,
     }
 
     struct ToastBannerInstance {
@@ -1955,6 +1963,7 @@ fn run_windows_host() {
             notif_scroll_y: 0.0,
             notif_scroll_spring: SpringValue::scroll(0.0),
             notif_overscroll: SpringValue::hover_wave(0.0),
+            click_ripple: None,
         })
     }
 
@@ -2169,6 +2178,7 @@ fn run_windows_host() {
             cursor_dip: None,
             open_spring: SpringValue::entrance(0.0),
             last_closed_at: None,
+            click_ripple: None,
         })
     }
 
@@ -2206,6 +2216,7 @@ fn run_windows_host() {
             cursor_dip: None,
             open_spring: SpringValue::entrance(0.0),
             last_closed_at: None,
+            click_ripple: None,
         })
     }
 
@@ -2256,6 +2267,9 @@ fn run_windows_host() {
             click_ripple: None,
             selected_wifi_id: None,
             status_toast: None,
+            opened_from_cc: false,
+            scroll_overscroll: SpringValue::snappy(0.0),
+            kb_focus_idx: None,
         })
     }
 
@@ -2305,6 +2319,8 @@ fn run_windows_host() {
             mixer_spring: SpringValue::entrance(0.0),
             open_spring: SpringValue::entrance(0.0),
             last_closed_at: None,
+            click_ripple: None,
+            opened_from_cc: false,
         })
     }
 
@@ -2743,6 +2759,8 @@ fn run_windows_host() {
         user_avatar_icon_key: Option<u64>,
         control_center: Option<ControlCenterInstance>,
         topbar_fade_anim: Option<(f32, Option<Vec<String>>)>,
+        update_result: Arc<std::sync::Mutex<Option<UpdateCheckResult>>>,
+        detected_task_manager: String,
         volume_popup: Option<VolumePopupInstance>,
         monitor_popup: Option<MonitorPopupInstance>,
         privacy_popup: Option<PrivacyPopupInstance>,
@@ -3456,6 +3474,116 @@ fn run_windows_host() {
             })
         }
 
+        fn sync_bar_and_dock_blur(&self) {
+            let blur_on = self.config.motion_level != shell_protocol::MotionLevel::Off;
+            let dark = !self.gpu.is_light_theme();
+            let bar_rounded = self.config.topbar_bottom;
+            for b in &self.bars {
+                set_window_blur_enabled(b.hwnd, blur_on, dark, bar_rounded);
+            }
+            for d in &self.docks {
+                set_window_blur_enabled(d.hwnd, blur_on, dark, true);
+            }
+            if let Some(em) = &self.emerged_primary {
+                set_window_blur_enabled(em.hwnd, blur_on, dark, true);
+            }
+        }
+
+        fn cap_tray_for_bottom_island(
+            &self,
+            bar_idx: usize,
+            modules: &[TopbarModuleVisual],
+            mut exposed: Vec<TrayItemWire>,
+            mut folded: Vec<TrayItemWire>,
+        ) -> (Vec<TrayItemWire>, Vec<TrayItemWire>) {
+            if !self.config.topbar_bottom {
+                return (exposed, folded);
+            }
+            let Some(bar) = self.bars.get(bar_idx) else {
+                return (exposed, folded);
+            };
+            let scale = bar.surface.dpi.max(96.0) / 96.0;
+            let w_dip = bar.surface.width_px as f32 / scale;
+            let h_dip = bar.surface.height_px as f32 / scale;
+            let max_right_w = (w_dip * 0.34).max(220.0);
+            while !exposed.is_empty() {
+                let lay = compute_topbar_right_layout_v4(w_dip, h_dip, exposed.len(), folded.len(), 0.0, modules);
+                let right_w = w_dip - lay.right_zone_left;
+                if right_w <= max_right_w {
+                    break;
+                }
+                if let Some(moved) = exposed.pop() {
+                    folded.insert(0, moved);
+                }
+            }
+            (exposed, folded)
+        }
+
+        fn update_bar_island_region(&self, bar_idx: usize, modules: &[TopbarModuleVisual], exposed_n: usize, folded_n: usize) {
+            let Some(bar) = self.bars.get(bar_idx) else { return; };
+            if !self.config.topbar_bottom {
+                clear_window_region(bar.hwnd);
+                return;
+            }
+            let scale = bar.surface.dpi.max(96.0) / 96.0;
+            let w_dip = bar.surface.width_px as f32 / scale;
+            let h_dip = bar.surface.height_px as f32 / scale;
+            let lay = compute_topbar_right_layout_v4(w_dip, h_dip, exposed_n, folded_n, 0.0, modules);
+            let left_px = (
+                (10.0 * scale).round() as i32,
+                0,
+                (99.0 * scale).round() as i32,
+                bar.surface.height_px as i32,
+            );
+            let right_l_dip = (lay.right_zone_left - 8.0).clamp(120.0, (w_dip - 48.0).max(120.0));
+            let right_px = (
+                (right_l_dip * scale).round() as i32,
+                0,
+                ((w_dip - 10.0) * scale).round() as i32,
+                bar.surface.height_px as i32,
+            );
+            let rad_px = (14.0 * scale).round() as i32;
+            set_window_two_pill_region(bar.hwnd, left_px, right_px, rad_px);
+        }
+
+        fn apply_topbar_position_live(&mut self) {
+            let bottom = self.config.topbar_bottom;
+            self.gpu.set_open_from_bottom(bottom);
+            for bar in &mut self.bars {
+                unregister_appbar(bar.hwnd);
+                let (bx, by, bw, bh, appbar_rect) =
+                    compute_monitor_bar_geometry_ex(bar.monitor.bounds, bar.monitor.dpi, bottom);
+                bar.appbar_rect = appbar_rect;
+                let dpi = bar.surface.dpi.max(96.0);
+                if bar.surface.width_px != bw as u32 || bar.surface.height_px != bh as u32 {
+                    let _ = self.gpu.resize_surface(&mut bar.surface, bw as u32, bh as u32, dpi);
+                }
+                reposition_shell_window_topmost(bar.hwnd, bx, by, bw, bh);
+                if !bottom && self.config.takeover_taskbar {
+                    let _ = register_top_appbar(bar.hwnd, appbar_rect);
+                }
+            }
+            self.sync_bar_and_dock_blur();
+            self.repaint_all_visible();
+        }
+
+        fn popup_y_for_bar(&self, bar_idx: usize, pop_h: i32) -> i32 {
+            let b_idx = bar_idx.min(self.bars.len().saturating_sub(1));
+            let bar = &self.bars[b_idx];
+            let mon = &bar.monitor;
+            if self.config.topbar_bottom {
+                (bar.appbar_rect.top - pop_h - 8).clamp(
+                    mon.work_area.top + 8,
+                    (mon.work_area.bottom - pop_h - 8).max(mon.work_area.top),
+                )
+            } else {
+                (bar.appbar_rect.bottom + 6).clamp(
+                    mon.work_area.top,
+                    (mon.work_area.bottom - pop_h - 8).max(mon.work_area.top),
+                )
+            }
+        }
+
         fn topbar_modules_alpha(&self) -> f32 {
             match &self.topbar_fade_anim {
                 None => 1.0,
@@ -3495,10 +3623,7 @@ fn run_windows_host() {
             let w_px = (w_dip * scale).round() as i32;
             let h_px = (h_dip * scale).round() as i32;
             let px = (mon.work_area.right - w_px - 10).max(mon.work_area.left + 8);
-            let py = (bar.appbar_rect.bottom + 6).clamp(
-                mon.work_area.top,
-                (mon.work_area.bottom - h_px - 8).max(mon.work_area.top),
-            );
+            let py = self.popup_y_for_bar(bar_idx, h_px);
             if let Some(cc) = &mut self.control_center {
                 if cc.surface.width_px != w_px as u32 || cc.surface.height_px != h_px as u32 {
                     let _ = self.gpu.resize_surface(&mut cc.surface, w_px as u32, h_px as u32, dpi);
@@ -3519,6 +3644,7 @@ fn run_windows_host() {
             let hit = self.bars[bar_idx].hovered_hit;
             let title = self.title_for_bar(hit);
             let show_tray = self.config.topbar_modules.iter().any(|m| m == "tray");
+            let modules = self.build_topbar_modules();
             let (exposed, folded) = if show_tray { self.split_dual_tier_tray() } else { (Vec::new(), Vec::new()) };
             let visuals: Vec<TrayIconVisual> = exposed
                 .iter()
@@ -3532,7 +3658,6 @@ fn run_windows_host() {
                 .collect();
             let ov_open = self.is_tray_overflow_open();
             let priv_vis = self.topbar_privacy_visual(hit);
-            let modules = self.build_topbar_modules();
             let _ = self.gpu.render_topbar_v4(
                 &self.bars[bar_idx].surface,
                 &title,
@@ -3543,7 +3668,9 @@ fn run_windows_host() {
                 hit,
                 ov_open,
                 self.topbar_modules_alpha(),
+                self.config.topbar_bottom,
             );
+            self.update_bar_island_region(bar_idx, &modules, exposed.len(), folded.len());
         }
 
         fn repaint_all_visible(&mut self) {
@@ -3560,7 +3687,7 @@ fn run_windows_host() {
             let cp_open = self.is_clock_popup_open();
 
             let mut needs_rebuild = false;
-            for bar in &self.bars {
+            for (bi, bar) in self.bars.iter().enumerate() {
                 if bar.hidden_by_fullscreen {
                     continue;
                 }
@@ -3588,7 +3715,7 @@ fn run_windows_host() {
                 match {
                     let _ = (&clock, &meta, &pinned, &tele, ime_lbl, cc_act, clk_act, &title);
                     let modules = self.build_topbar_modules();
-                    self.gpu.render_topbar_v4(
+                    let res = self.gpu.render_topbar_v4(
                         &bar.surface,
                         &bar_title,
                         &visuals,
@@ -3598,7 +3725,12 @@ fn run_windows_host() {
                         bar.hovered_hit,
                         ov_open,
                         self.topbar_modules_alpha(),
-                    )
+                        self.config.topbar_bottom,
+                    );
+                    if res.is_ok() {
+                        self.update_bar_island_region(bi, &modules, exposed.len(), folded.len());
+                    }
+                    res
                 } {
                     Ok(()) => {}
                     Err(GpuError::DeviceLost { .. } | GpuError::RecreateTarget) => {
@@ -3658,6 +3790,7 @@ fn run_windows_host() {
                         bar.hovered_hit,
                         ov_open,
                         self.topbar_modules_alpha(),
+                        self.config.topbar_bottom,
                     )
                 };
                     }
@@ -4464,7 +4597,9 @@ fn run_windows_host() {
                     muted: s.muted,
                 })
                 .collect();
-            self.gpu.render_volume_popup(
+            self.gpu.set_active_ripple(vp.click_ripple);
+            self.gpu.set_show_back_arrow(vp.opened_from_cc);
+            let r = self.gpu.render_volume_popup(
                 &vp.surface,
                 self.state.audio.volume,
                 self.state.audio.muted,
@@ -4478,7 +4613,9 @@ fn run_windows_host() {
                 vp.pressed,
                 vp.cursor_dip,
                 vp.open_spring.value,
-            )
+            );
+            self.gpu.set_active_ripple(None);
+            r
         }
 
         fn relayout_volume_popup(&mut self, bar_idx: usize) {
@@ -4509,7 +4646,7 @@ fn run_windows_host() {
             let min_x = mon.work_area.left + 8;
             let max_x = (mon.work_area.right - pop_w - 8).max(min_x);
             let px = (btn_cx - pop_w / 2).clamp(min_x, max_x);
-            let py = (bar_bottom_y + 6).clamp(mon.work_area.top, (mon.work_area.bottom - pop_h - 8).max(mon.work_area.top));
+            let py = self.popup_y_for_bar(bar_idx, pop_h);
             if let Some(vp) = &mut self.volume_popup {
                 vp.visible_mixer_rows = vis_rows;
                 let max_scroll = vp.sessions.len().saturating_sub(vis_rows.max(1));
@@ -4539,6 +4676,9 @@ fn run_windows_host() {
                 return;
             }
             self.close_all_popovers_except(Some("vol"));
+            if let Some(vp) = &mut self.volume_popup {
+                vp.opened_from_cc = false;
+            }
 
             let devices = self
                 .audio_monitor
@@ -4643,6 +4783,11 @@ fn run_windows_host() {
                 && !point_in_hwnd(cp.hwnd)
             {
                 self.begin_close_clock_popup();
+            }
+            for bi in 0..self.bars.len() {
+                let (exp, fld) = self.visible_tray_split();
+                let mods = self.build_topbar_modules();
+                self.update_bar_island_region(bi, &mods, exp.len(), fld.len());
             }
             if let Some(ov) = &self.tray_overflow
                 && ov.visible
@@ -4867,6 +5012,10 @@ fn run_windows_host() {
                     }
                 }
             }
+            if self.config.topbar_bottom && !self.bars.is_empty() && !exposed.is_empty() {
+                let modules = self.build_topbar_modules();
+                return self.cap_tray_for_bottom_island(0, &modules, exposed, folded);
+            }
             (exposed, folded)
         }
 
@@ -4893,7 +5042,10 @@ fn run_windows_host() {
                 return Ok(());
             }
             let tele = self.control_center_telemetry();
-            self.gpu.render_monitor_popup(&mp.surface, &tele, mp.hovered_action, mp.pressed, mp.cursor_dip, mp.open_spring.value)
+            self.gpu.set_active_ripple(mp.click_ripple);
+            let r = self.gpu.render_monitor_popup(&mp.surface, &tele, mp.hovered_action, mp.pressed, mp.cursor_dip, mp.open_spring.value);
+            self.gpu.set_active_ripple(None);
+            r
         }
 
         fn topbar_v3_layout_for_bar(&self, bar_idx: usize) -> Option<(TopbarRightLayoutV3, f32)> {
@@ -4947,7 +5099,7 @@ fn run_windows_host() {
             let mon = &bar.monitor;
             let dpi = bar.surface.dpi.max(96.0);
             let scale = dpi / 96.0;
-            let bar_bottom_y = bar.appbar_rect.bottom;
+            let _bar_bottom_y = bar.appbar_rect.bottom;
             let pop_w = (MONITOR_POPUP_WIDTH_DIP * scale).round() as i32;
             let pop_h = (MONITOR_POPUP_HEIGHT_DIP * scale).round() as i32;
             let btn_cx = lay_opt
@@ -4956,7 +5108,7 @@ fn run_windows_host() {
             let min_x = mon.work_area.left + 8;
             let max_x = (mon.work_area.right - pop_w - 8).max(min_x);
             let px = (btn_cx - pop_w / 2).clamp(min_x, max_x);
-            let py = (bar_bottom_y + 6).clamp(mon.work_area.top, (mon.work_area.bottom - pop_h - 8).max(mon.work_area.top));
+            let py = self.popup_y_for_bar(bar_idx, pop_h);
             if let Some(mp) = &mut self.monitor_popup {
                 if mp.surface.width_px != pop_w as u32 || mp.surface.height_px != pop_h as u32 {
                     let _ = self.gpu.resize_surface(&mut mp.surface, pop_w as u32, pop_h as u32, dpi);
@@ -4996,7 +5148,8 @@ fn run_windows_host() {
                 return Ok(());
             }
             let mic_muted = self.control_center.as_ref().map(|c| c.mic_muted).unwrap_or(false);
-            self.gpu.render_privacy_popup(
+            self.gpu.set_active_ripple(pp.click_ripple);
+            let r = self.gpu.render_privacy_popup(
                 &pp.surface,
                 self.telemetry_snap.mic_in_use_app.as_deref(),
                 self.telemetry_snap.loc_in_use_app.as_deref(),
@@ -5006,7 +5159,9 @@ fn run_windows_host() {
                 pp.pressed,
                 pp.cursor_dip,
                 pp.open_spring.value,
-            )
+            );
+            self.gpu.set_active_ripple(None);
+            r
         }
 
         fn toggle_privacy_popup(&mut self, bar_idx: usize) {
@@ -5046,7 +5201,7 @@ fn run_windows_host() {
             let min_x = mon.work_area.left + 8;
             let max_x = (mon.work_area.right - pop_w - 8).max(min_x);
             let px = (btn_cx - pop_w / 2).clamp(min_x, max_x);
-            let py = (bar.appbar_rect.bottom + 6).clamp(mon.work_area.top, (mon.work_area.bottom - pop_h - 8).max(mon.work_area.top));
+            let py = self.popup_y_for_bar(bar_idx, pop_h);
             if let Some(pp) = &mut self.privacy_popup {
                 if pp.surface.width_px != pop_w as u32 || pp.surface.height_px != pop_h as u32 {
                     let _ = self.gpu.resize_surface(&mut pp.surface, pop_w as u32, pop_h as u32, dpi);
@@ -5177,6 +5332,7 @@ fn run_windows_host() {
                 dock_style_idx,
                 theme_mode_idx,
                 motion_level_idx: self.config.motion_level.as_u8(),
+                topbar_bottom: self.config.topbar_bottom,
                 show_monitor_bar: self.config.monitor_on_topbar,
                 show_cpu: self.config.monitor_show_cpu,
                 show_ram: self.config.monitor_show_ram,
@@ -5207,6 +5363,23 @@ fn run_windows_host() {
                 files_group_by_idx,
                 ctx_load_shell_exts: cm_bool("load_shell_extensions", true),
                 ctx_show_open_with: cm_bool("show_open_with", true),
+                takeover_taskbar: self.config.takeover_taskbar,
+                takeover_desktop: self.config.takeover_desktop,
+                takeover_file_manager: self.config.takeover_file_manager,
+                detected_task_manager: self.detected_task_manager.clone(),
+                app_version: shell_protocol::LUMA_APP_VERSION.to_string(),
+                update_status: self
+                    .update_result
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|r| r.status_message.clone()))
+                    .unwrap_or_else(|| "点击「检查更新」获取最新版本".to_string()),
+                has_update_download: self
+                    .update_result
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|r| r.has_update))
+                    .unwrap_or(false),
                 ctx_show_new_tab: cm_bool("show_new_tab", true),
                 ctx_show_copy_path: cm_bool("show_copy_path", true),
                 ctx_show_zip: cm_bool("show_zip", true),
@@ -5457,6 +5630,7 @@ fn run_windows_host() {
                     title: e.title.clone(),
                     subtitle: e.subtitle.clone(),
                     active: e.active,
+                    selected: false,
                     secondary_label: e.secondary_action.clone(),
                     is_section_header: e.id.starts_with("sec:"),
                 })
@@ -5583,17 +5757,20 @@ fn run_windows_host() {
             let visuals: Vec<QuickListItemVisual> = ql
                 .items
                 .iter()
-                .map(|e| {
+                .enumerate()
+                .map(|(idx_i, e)| {
                     let is_sel = ql.mode == QuickListMode::Wifi
                         && !e.active
                         && !e.id.starts_with("sec:")
                         && e.id != "wifi:__hidden__"
                         && !e.id.starts_with("eth:")
                         && ql.selected_wifi_id.as_deref() == Some(e.id.as_str());
+                    let is_kb = ql.kb_focus_idx == Some(idx_i);
                     QuickListItemVisual {
                         title: e.title.clone(),
                         subtitle: if is_sel { "点击右侧「连接」加入网络".to_string() } else { e.subtitle.clone() },
-                        active: e.active || is_sel,
+                        active: e.active,
+                        selected: is_sel || is_kb,
                         secondary_label: if is_sel { Some("连接".to_string()) } else { e.secondary_action.clone() },
                         is_section_header: e.id.starts_with("sec:"),
                     }
@@ -5603,7 +5780,10 @@ fn run_windows_host() {
             let status_ref = status_owned.as_ref().map(|(s, err)| (s.as_str(), *err));
             let form_vis = self.quick_list_wifi_form_visual();
             let toggle_t = if master_toggle.is_some() { ql.toggle_spring.value } else { 1.0 };
-            self.gpu.render_quick_list_popup_ex(
+            self.gpu.set_active_ripple(ql.click_ripple);
+            self.gpu.set_show_back_arrow(ql.opened_from_cc);
+            let eff_scroll = ql.scroll_y + ql.scroll_overscroll.value;
+            let r = self.gpu.render_quick_list_popup_ex(
                 &ql.surface,
                 hdr,
                 foot,
@@ -5615,14 +5795,16 @@ fn run_windows_host() {
                 ql.pressed,
                 ql.cursor_dip,
                 ql.open_spring.value,
-                ql.scroll_y,
+                eff_scroll,
                 status_ref,
                 form_vis.as_ref(),
                 ql.scan_phase,
                 toggle_t,
                 ql.click_ripple,
                 ql.status_toast.as_ref().map(|(msg, err, rem)| (msg.as_str(), *err, (*rem / 0.35).clamp(0.0, 1.0))),
-            )
+            );
+            self.gpu.set_active_ripple(None);
+            r
         }
 
         fn relayout_quick_list(&mut self) {
@@ -5657,6 +5839,7 @@ fn run_windows_host() {
                             title: e.title.clone(),
                             subtitle: e.subtitle.clone(),
                             active: e.active,
+                            selected: false,
                             secondary_label: e.secondary_action.clone(),
                             is_section_header: e.id.starts_with("sec:"),
                         })
@@ -5679,10 +5862,7 @@ fn run_windows_host() {
             } else {
                 max_x
             };
-            let py = (bar.appbar_rect.bottom + 6).clamp(
-                mon.work_area.top,
-                (mon.work_area.bottom - pop_h - 8).max(mon.work_area.top),
-            );
+            let py = self.popup_y_for_bar(b_idx, pop_h);
             if let Some(ql) = &mut self.quick_list {
                 if ql.surface.width_px != pop_w as u32 || ql.surface.height_px != pop_h as u32 {
                     let _ = self.gpu.resize_surface(&mut ql.surface, pop_w as u32, pop_h as u32, dpi);
@@ -6273,6 +6453,9 @@ fn run_windows_host() {
             }
             self.close_all_popovers_except(Some("ql"));
             if let Some(ql) = &mut self.quick_list {
+                ql.opened_from_cc = false;
+                ql.kb_focus_idx = None;
+                ql.scroll_overscroll.snap(0.0);
                 if ql.mode != mode {
                     ql.items.clear();
                 }
@@ -6351,7 +6534,8 @@ fn run_windows_host() {
                 return Ok(());
             }
             if let Some(edit_vis) = self.build_cc_edit_visual() {
-                return self.gpu.render_control_center_edit(
+                self.gpu.set_active_ripple(cc.click_ripple);
+                let r = self.gpu.render_control_center_edit(
                     &cc.surface,
                     &edit_vis,
                     cc.hovered_action,
@@ -6359,6 +6543,8 @@ fn run_windows_host() {
                     cc.cursor_dip,
                     cc.open_spring.value,
                 );
+                self.gpu.set_active_ripple(None);
+                return r;
             }
             let theme_label = match self.config.theme_mode {
                 shell_protocol::ThemeMode::Dark => "深色黑曜石",
@@ -6388,7 +6574,8 @@ fn run_windows_host() {
             let _ = (theme_label, dock_label);
             let tiles = self.build_cc_tiles_visual();
             let ddc_sliders = self.cc_brightness_sliders();
-            self.gpu.render_control_center_modular(
+            self.gpu.set_active_ripple(cc.click_ripple);
+            let r = self.gpu.render_control_center_modular(
                 &cc.surface,
                 &ddc_sliders,
                 self.state.audio.volume,
@@ -6405,7 +6592,9 @@ fn run_windows_host() {
                 cc.active_tab,
                 cc.tab_spring.value,
                 cc.click_ripple,
-            )
+            );
+            self.gpu.set_active_ripple(None);
+            r
         }
 
         fn toggle_control_center(&mut self, bar_idx: usize) {
@@ -6470,7 +6659,7 @@ fn run_windows_host() {
             let dpi = bar.surface.dpi.max(96.0);
             let scale = dpi / 96.0;
             let anchor_right_x = mon.work_area.right;
-            let bar_bottom_y = bar.appbar_rect.bottom;
+            let bar_bottom_y = if self.config.topbar_bottom { bar.appbar_rect.top - 540 } else { bar.appbar_rect.bottom };
             let pop_w = (CONTROL_CENTER_WIDTH_DIP * scale).round() as i32;
             let pop_h = (compute_control_center_height_dip(live_playing) * scale).round() as i32;
             let (px, py) = compute_control_center_rect(
@@ -6560,7 +6749,8 @@ fn run_windows_host() {
             } else {
                 Vec::new()
             };
-            self.gpu.render_clock_popup(
+            self.gpu.set_active_ripple(cp.click_ripple);
+            let r = self.gpu.render_clock_popup(
                 &cp.surface,
                 &grid.header_text,
                 &clock,
@@ -6577,7 +6767,9 @@ fn run_windows_host() {
                 cp.open_spring.value,
                 cp.notif_mode,
                 cp.notif_scroll_spring.value + cp.notif_overscroll.value,
-            )
+            );
+            self.gpu.set_active_ripple(None);
+            r
         }
 
         fn toggle_notification_center(&mut self, bar_idx: usize) {
@@ -6610,7 +6802,7 @@ fn run_windows_host() {
             let margin_x = (BAR_MARGIN_X_DIP * scale).round() as i32;
             let margin_y = (BAR_MARGIN_Y_DIP * scale).round() as i32;
             let bar_right_x = mon.bounds.right - margin_x;
-            let bar_bottom_y = mon.bounds.top + margin_y + bar_h_px.round() as i32;
+            let bar_bottom_y = if self.config.topbar_bottom { mon.bounds.bottom - (62.0 * scale).round() as i32 - (CLOCK_POPUP_HEIGHT_DIP * scale).round() as i32 } else { mon.bounds.top + margin_y + bar_h_px.round() as i32 };
             let pw_dip = if notif_mode {
                 NOTIF_CENTER_WIDTH_DIP
             } else {
@@ -6729,8 +6921,12 @@ fn run_windows_host() {
             let pw = (TOAST_BANNER_WIDTH_DIP * scale).round() as i32;
             let ph = (TOAST_BANNER_HEIGHT_DIP * scale).round() as i32;
             let px = (mon.work_area.right - pw - margin_x.max(12)).max(mon.work_area.left + 8);
-            let py = (mon.bounds.top + margin_y + bar_h_px.round() as i32 + (12.0 * scale).round() as i32)
-                .max(mon.work_area.top + 8);
+            let py = if self.config.topbar_bottom {
+                mon.work_area.top + (12.0 * scale).round() as i32
+            } else {
+                (mon.bounds.top + margin_y + bar_h_px.round() as i32 + (12.0 * scale).round() as i32)
+                    .max(mon.work_area.top + 8)
+            };
             if let Some(tb) = &mut self.toast_banner {
                 if tb.surface.width_px != pw as u32 || tb.surface.height_px != ph as u32 {
                     let _ = self.gpu.resize_surface(&mut tb.surface, pw as u32, ph as u32, dpi);
@@ -9356,6 +9552,14 @@ fn run_windows_host() {
                     any_active = true;
                     mon_pop_dirty = true;
                 }
+                if let Some((_, ref mut rt)) = mp.click_ripple {
+                    *rt += dt * 3.4;
+                    any_active = true;
+                    mon_pop_dirty = true;
+                    if *rt >= 1.0 {
+                        mp.click_ripple = None;
+                    }
+                }
                 if mp.closing && (mp.open_spring.value <= 0.05 || mp.open_spring.is_settled()) {
                     mp.open_spring.snap(0.0);
                     mp.visible = false;
@@ -9377,6 +9581,9 @@ fn run_windows_host() {
                     any_active = true;
                 }
                 if ql.toggle_spring.step(dt) {
+                    any_active = true;
+                }
+                if ql.scroll_overscroll.step(dt) {
                     any_active = true;
                 }
                 if ql.loading && !ql.closing {
@@ -9412,6 +9619,14 @@ fn run_windows_host() {
                 if pp.open_spring.step(dt) {
                     any_active = true;
                     priv_pop_dirty = true;
+                }
+                if let Some((_, ref mut rt)) = pp.click_ripple {
+                    *rt += dt * 3.4;
+                    any_active = true;
+                    priv_pop_dirty = true;
+                    if *rt >= 1.0 {
+                        pp.click_ripple = None;
+                    }
                 }
                 if pp.closing && (pp.open_spring.value <= 0.05 || pp.open_spring.is_settled()) {
                     pp.open_spring.snap(0.0);
@@ -10910,8 +11125,242 @@ fn run_windows_host() {
         return;
     }
 
+    fn resolve_luma_files_exe() -> Option<std::path::PathBuf> {
+        let cur = std::env::current_exe().ok()?;
+        let dir = cur.parent()?;
+        let cand = dir.join("luma-files.exe");
+        if cand.exists() {
+            return Some(cand);
+        }
+        Some(cand)
+    }
+
+    struct OnboardingModalState {
+        gpu: *const SharedGpuEngine,
+        surface: WindowSurface,
+        takeover_taskbar: bool,
+        takeover_desktop: bool,
+        takeover_file_manager: bool,
+        hovered: OnboardingAction,
+        pressed: bool,
+        cursor_dip: Option<(f32, f32)>,
+        confirmed: bool,
+        done: bool,
+    }
+
+    thread_local! {
+        static ONBOARDING_STATE: RefCell<Option<OnboardingModalState>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn onboarding_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        ffi_guard(LRESULT(0), || unsafe {
+            let paint = || {
+                ONBOARDING_STATE.with(|cell| {
+                    if let Ok(g) = cell.try_borrow()
+                        && let Some(st) = g.as_ref()
+                    {
+                        let _ = (&*st.gpu).render_onboarding_dialog(
+                            &st.surface,
+                            st.takeover_taskbar,
+                            st.takeover_desktop,
+                            st.takeover_file_manager,
+                            st.hovered,
+                            st.pressed,
+                            st.cursor_dip,
+                        );
+                    }
+                });
+            };
+            match msg {
+                WM_PAINT => {
+                    paint();
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_MOUSEMOVE => {
+                    request_mouse_leave_tracking(hwnd);
+                    let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+                    let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                    ONBOARDING_STATE.with(|cell| {
+                        if let Ok(mut g) = cell.try_borrow_mut()
+                            && let Some(st) = g.as_mut()
+                        {
+                            let sc = 96.0 / st.surface.dpi.max(96.0);
+                            let x = x_px * sc;
+                            let y = y_px * sc;
+                            st.cursor_dip = Some((x, y));
+                            st.hovered = hit_test_onboarding_dialog(x, y, st.surface.width_px as f32 * sc, st.surface.height_px as f32 * sc);
+                        }
+                    });
+                    paint();
+                    LRESULT(0)
+                }
+                WM_MOUSELEAVE => {
+                    ONBOARDING_STATE.with(|cell| {
+                        if let Ok(mut g) = cell.try_borrow_mut()
+                            && let Some(st) = g.as_mut()
+                        {
+                            st.cursor_dip = None;
+                            st.hovered = OnboardingAction::None;
+                            st.pressed = false;
+                        }
+                    });
+                    paint();
+                    LRESULT(0)
+                }
+                WM_LBUTTONDOWN => {
+                    ONBOARDING_STATE.with(|cell| {
+                        if let Ok(mut g) = cell.try_borrow_mut()
+                            && let Some(st) = g.as_mut()
+                        {
+                            st.pressed = true;
+                        }
+                    });
+                    paint();
+                    LRESULT(0)
+                }
+                WM_LBUTTONUP => {
+                    let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
+                    let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                    let mut should_close = false;
+                    ONBOARDING_STATE.with(|cell| {
+                        if let Ok(mut g) = cell.try_borrow_mut()
+                            && let Some(st) = g.as_mut()
+                        {
+                            st.pressed = false;
+                            let sc = 96.0 / st.surface.dpi.max(96.0);
+                            let act = hit_test_onboarding_dialog(x_px * sc, y_px * sc, st.surface.width_px as f32 * sc, st.surface.height_px as f32 * sc);
+                            match act {
+                                OnboardingAction::ToggleTaskbar => st.takeover_taskbar = !st.takeover_taskbar,
+                                OnboardingAction::ToggleDesktop => st.takeover_desktop = !st.takeover_desktop,
+                                OnboardingAction::ToggleFileManager => st.takeover_file_manager = !st.takeover_file_manager,
+                                OnboardingAction::Confirm => {
+                                    st.confirmed = true;
+                                    st.done = true;
+                                    should_close = true;
+                                }
+                                OnboardingAction::Cancel => {
+                                    st.confirmed = false;
+                                    st.done = true;
+                                    should_close = true;
+                                }
+                                OnboardingAction::None => {}
+                            }
+                        }
+                    });
+                    if should_close {
+                        let _ = DestroyWindow(hwnd);
+                    } else {
+                        paint();
+                    }
+                    LRESULT(0)
+                }
+                WM_KEYDOWN if wparam.0 == 0x1B => {
+                    ONBOARDING_STATE.with(|cell| {
+                        if let Ok(mut g) = cell.try_borrow_mut()
+                            && let Some(st) = g.as_mut()
+                        {
+                            st.confirmed = false;
+                            st.done = true;
+                        }
+                    });
+                    let _ = DestroyWindow(hwnd);
+                    LRESULT(0)
+                }
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        })
+    }
+
+    /// Shows the centered Obsidian 3-way Takeover Onboarding Wizard on first run (all 3 checked by default).
+    fn run_onboarding_wizard(gpu: &SharedGpuEngine, primary: &MonitorInfo, cfg: &mut ShellConfig) -> bool {
+        let scale = (primary.dpi as f32) / 96.0;
+        let w = (ONBOARDING_WIDTH_DIP * scale).round() as i32;
+        let h = (ONBOARDING_HEIGHT_DIP * scale).round() as i32;
+        let x = primary.work_area.left + ((primary.work_area.right - primary.work_area.left - w) / 2);
+        let y = primary.work_area.top + ((primary.work_area.bottom - primary.work_area.top - h) / 2);
+        let Ok(hwnd) = create_floating_clock_popup_window(onboarding_wnd_proc, x, y, w, h) else {
+            return true;
+        };
+        disable_dwm_backdrop(hwnd);
+        let dpi = window_dpi(hwnd);
+        let Ok(surface) = gpu.create_surface(hwnd, w as u32, h as u32, dpi) else {
+            unsafe { let _ = DestroyWindow(hwnd); }
+            return true;
+        };
+        ONBOARDING_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(OnboardingModalState {
+                gpu: gpu as *const SharedGpuEngine,
+                surface,
+                takeover_taskbar: cfg.takeover_taskbar,
+                takeover_desktop: cfg.takeover_desktop,
+                takeover_file_manager: cfg.takeover_file_manager,
+                hovered: OnboardingAction::None,
+                pressed: false,
+                cursor_dip: None,
+                confirmed: false,
+                done: false,
+            });
+        });
+        set_bar_window_visible(hwnd, true);
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        let mut confirmed = false;
+        ONBOARDING_STATE.with(|cell| {
+            if let Some(st) = cell.borrow_mut().take() {
+                if st.confirmed {
+                    cfg.takeover_taskbar = st.takeover_taskbar;
+                    cfg.takeover_desktop = st.takeover_desktop;
+                    cfg.takeover_file_manager = st.takeover_file_manager;
+                    cfg.onboarding_completed = true;
+                    confirmed = true;
+                }
+            }
+        });
+        confirmed
+    }
+
     let config_store = ConfigStore::new(ConfigStore::default_path());
     let mut config = config_store.load_or_default();
+    let force_setup = FORCE_ONBOARDING_SETUP.load(std::sync::atomic::Ordering::Relaxed);
+    if !config.onboarding_completed || force_setup {
+        if let Some(primary) = monitors.first() {
+            let confirmed = run_onboarding_wizard(&gpu, primary, &mut config);
+            if !confirmed && force_setup {
+                return;
+            }
+            if confirmed {
+                let _ = config_store.save(&config);
+            }
+        }
+    }
+    // Apply or revert HKCU default file manager takeover per user preference
+    if config.takeover_file_manager {
+        if let Some(exe) = resolve_luma_files_exe() {
+            let _ = apply_default_file_manager_takeover(&exe);
+        }
+    } else if force_setup {
+        let _ = revert_default_file_manager_takeover();
+    }
+    // File-Manager-Only mode: when both Taskbar and Desktop takeover are disabled, do not touch native taskbar/desktop!
+    if !config.takeover_taskbar && !config.takeover_desktop {
+        if config.takeover_file_manager
+            && force_setup
+            && let Some(exe) = resolve_luma_files_exe()
+        {
+            launch_app_path(&exe.to_string_lossy());
+        }
+        return;
+    }
     for m in &mut config.topbar_modules {
         if m == "mic" {
             *m = "live_activity".to_string();
@@ -10927,7 +11376,8 @@ fn run_windows_host() {
     shell_core::anim::set_global_motion_level(config.motion_level.as_u8());
     shell_core::anim::set_os_reduce_motion(query_os_reduce_motion());
     gpu.set_motion_level(config.motion_level.as_u8());
-    let desktops = build_desktop_windows(&gpu, &monitors);
+    gpu.set_open_from_bottom(config.topbar_bottom);
+    let desktops = if config.takeover_desktop { build_desktop_windows(&gpu, &monitors) } else { Vec::new() };
     let primary_desktop_dip = desktops
         .iter()
         .find(|d| d.is_primary)
@@ -11209,6 +11659,8 @@ fn run_windows_host() {
             user_avatar_icon_key,
             control_center,
         topbar_fade_anim: None,
+        update_result: Arc::new(std::sync::Mutex::new(None)),
+        detected_task_manager: detected_task_manager_display_name(),
             volume_popup,
             monitor_popup,
             privacy_popup,
@@ -11279,9 +11731,12 @@ fn run_windows_host() {
         app.start_background_reconcile();
         app.refresh_qs_state_async();
         app.refresh_ddc_monitors_async();
+        if app.config.takeover_taskbar {
+            suppress_native_toast_windows();
+        }
         app.refresh_notifications_async();
         unsafe {
-            let _ = SetTimer(Some(app.msg_hwnd), TIMER_NOTIF_POLL_ID, 1500, None);
+            let _ = SetTimer(Some(app.msg_hwnd), TIMER_NOTIF_POLL_ID, 500, None);
         }
         app.refresh_bt_cache_async();
         app.refresh_desktop_async();
@@ -11293,7 +11748,12 @@ fn run_windows_host() {
         }
         app.render_desktop_internal();
         let init_actions = app.evaluate_fullscreen_and_dodge();
-        app.repaint_all_visible();
+        if app.config.topbar_bottom {
+            app.apply_topbar_position_live();
+        } else {
+            app.sync_bar_and_dock_blur();
+            app.repaint_all_visible();
+        }
         *cell.borrow_mut() = Some(app);
         for (h, vis) in init_actions {
             set_bar_window_visible(h, vis);
@@ -12999,6 +13459,9 @@ fn run_windows_host() {
                             if let Ok(guard) = cell.try_borrow()
                                 && let Some(app) = guard.as_ref()
                             {
+                                if app.config.takeover_taskbar {
+                                    suppress_native_toast_windows();
+                                }
                                 app.refresh_notifications_async();
                             }
                         });
@@ -15948,7 +16411,10 @@ fn run_windows_host() {
                                 }
                                 _ => {
                                     if let Some(vp) = &mut app.volume_popup {
+                                        let sc = 96.0 / vp.surface.dpi.max(96.0);
                                         vp.pressed = true;
+                                        vp.click_ripple = Some(((x_px * sc, y_px * sc), 0.0));
+                                        app.ensure_anim_running();
                                         let _ = app.render_volume_popup_internal();
                                     }
                                 }
@@ -16088,6 +16554,13 @@ fn run_windows_host() {
                                 )
                             }).unwrap_or(VolumePopupAction::None);
                             match act {
+                                VolumePopupAction::BackToControlCenter => {
+                                    let (from_cc, b_idx) = app.volume_popup.as_ref().map(|vp| (vp.opened_from_cc, vp.anchor_bar_idx)).unwrap_or((false, 0));
+                                    if from_cc {
+                                        app.begin_close_volume_popup();
+                                        app.toggle_control_center(b_idx);
+                                    }
+                                }
                                 VolumePopupAction::ToggleMute => {
                                     if let Some(audio) = &app.audio_monitor
                                         && let Some(m) = audio.toggle_mute()
@@ -16209,14 +16682,70 @@ fn run_windows_host() {
                     UI_APP.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut()
                             && let Some(app) = guard.as_mut()
-                            && let Some(cc) = &mut app.control_center
-                            && cc.edit_active
                         {
-                            let scale = 96.0 / cc.surface.dpi.max(96.0);
-                            let w_dip = cc.surface.width_px as f32 * scale;
-                            let max_s = compute_cc_edit_preview_max_scroll(w_dip, cc.edit_draft.len());
-                            cc.edit_preview_scroll_x = (cc.edit_preview_scroll_x - (delta / 120.0) * 64.0).clamp(0.0, max_s);
-                            let _ = app.render_control_center_internal();
+                            let is_edit = app.control_center.as_ref().is_some_and(|cc| cc.edit_active);
+                            if is_edit {
+                                if let Some(cc) = &mut app.control_center {
+                                    let scale = 96.0 / cc.surface.dpi.max(96.0);
+                                    let w_dip = cc.surface.width_px as f32 * scale;
+                                    let max_s = compute_cc_edit_preview_max_scroll(w_dip, cc.edit_draft.len());
+                                    cc.edit_preview_scroll_x = (cc.edit_preview_scroll_x - (delta / 120.0) * 64.0).clamp(0.0, max_s);
+                                }
+                                let _ = app.render_control_center_internal();
+                            } else if let Some(hov) = app.control_center.as_ref().map(|cc| cc.hovered_action) {
+                                let notches = delta / 120.0;
+                                match hov {
+                                    ControlCenterAction::VolumeSlider(_) => {
+                                        let next_v = (app.state.audio.volume + notches * 0.04).clamp(0.0, 1.0);
+                                        if let Some(audio) = &app.audio_monitor {
+                                            let _ = audio.set_volume(next_v);
+                                        }
+                                        app.state.apply_event(SystemEvent::AudioChanged { volume: next_v, muted: false });
+                                        let _ = app.render_control_center_internal();
+                                        app.repaint_all_visible();
+                                    }
+                                    ControlCenterAction::MonitorBrightnessSlider(mi, _) => {
+                                        let ddc_n = app.ddc_monitors.lock().map(|m| m.len()).unwrap_or(0);
+                                        let merged = app.config.merge_brightness || ddc_n <= 1;
+                                        let mut new_b = app.control_center.as_ref().map(|c| c.brightness).unwrap_or(0.8);
+                                        if let Ok(mut mons) = app.ddc_monitors.lock() {
+                                            if merged {
+                                                new_b = (new_b + notches * 0.05).clamp(0.0, 1.0);
+                                                for m in mons.iter_mut() { m.brightness = new_b; }
+                                            } else if let Some(m) = mons.get_mut(mi) {
+                                                m.brightness = (m.brightness + notches * 0.05).clamp(0.0, 1.0);
+                                                new_b = m.brightness;
+                                            }
+                                        } else {
+                                            new_b = (new_b + notches * 0.05).clamp(0.0, 1.0);
+                                        }
+                                        if let Some(cc) = &mut app.control_center {
+                                            cc.brightness = new_b;
+                                            cc.last_ddc_sent_pct = (new_b * 100.0).round() as i32;
+                                        }
+                                        let _ = std::thread::Builder::new().name("luma-ddc-wheel".to_string()).spawn(move || {
+                                            if merged {
+                                                let _ = set_ddc_brightness(new_b);
+                                            } else {
+                                                let _ = set_monitor_ddc_brightness(Some(mi), new_b);
+                                            }
+                                        });
+                                        let _ = app.render_control_center_internal();
+                                    }
+                                    ControlCenterAction::BrightnessSlider(_) => {
+                                        let new_b = (app.control_center.as_ref().map(|c| c.brightness).unwrap_or(0.8) + notches * 0.05).clamp(0.0, 1.0);
+                                        if let Some(cc) = &mut app.control_center {
+                                            cc.brightness = new_b;
+                                            cc.last_ddc_sent_pct = (new_b * 100.0).round() as i32;
+                                        }
+                                        let _ = std::thread::Builder::new().name("luma-ddc-wheel".to_string()).spawn(move || {
+                                            let _ = set_ddc_brightness(new_b);
+                                        });
+                                        let _ = app.render_control_center_internal();
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     });
                     LRESULT(0)
@@ -16234,7 +16763,49 @@ fn run_windows_host() {
                     LRESULT(0)
                 }
                 WM_KEYDOWN => {
-                    if wparam.0 == 0x1B {
+                    let vk = wparam.0;
+                    if vk == 0x25 || vk == 0x27 {
+                        UI_APP.with(|cell| {
+                            if let Ok(mut guard) = cell.try_borrow_mut()
+                                && let Some(app) = guard.as_mut()
+                                && app.control_center.as_ref().is_some_and(|cc| !cc.edit_active)
+                            {
+                                let step = if vk == 0x27 { 0.04 } else { -0.04 };
+                                let next_v = (app.state.audio.volume + step).clamp(0.0, 1.0);
+                                if let Some(audio) = &app.audio_monitor {
+                                    let _ = audio.set_volume(next_v);
+                                }
+                                app.state.apply_event(SystemEvent::AudioChanged { volume: next_v, muted: false });
+                                let _ = app.render_control_center_internal();
+                                app.repaint_all_visible();
+                            }
+                        });
+                        return LRESULT(0);
+                    }
+                    if vk == 0x26 || vk == 0x28 {
+                        UI_APP.with(|cell| {
+                            if let Ok(mut guard) = cell.try_borrow_mut()
+                                && let Some(app) = guard.as_mut()
+                                && app.control_center.as_ref().is_some_and(|cc| !cc.edit_active)
+                            {
+                                let step = if vk == 0x26 { 0.05 } else { -0.05 };
+                                let new_b = (app.control_center.as_ref().map(|c| c.brightness).unwrap_or(0.8) + step).clamp(0.0, 1.0);
+                                if let Some(cc) = &mut app.control_center {
+                                    cc.brightness = new_b;
+                                    cc.last_ddc_sent_pct = (new_b * 100.0).round() as i32;
+                                }
+                                if let Ok(mut mons) = app.ddc_monitors.lock() {
+                                    for m in mons.iter_mut() { m.brightness = new_b; }
+                                }
+                                let _ = std::thread::Builder::new().name("luma-ddc-kb".to_string()).spawn(move || {
+                                    let _ = set_ddc_brightness(new_b);
+                                });
+                                let _ = app.render_control_center_internal();
+                            }
+                        });
+                        return LRESULT(0);
+                    }
+                    if vk == 0x1B {
                         UI_APP.with(|cell| {
                             if let Ok(mut guard) = cell.try_borrow_mut()
                                 && let Some(app) = guard.as_mut()
@@ -16345,7 +16916,7 @@ fn run_windows_host() {
                             let show_m = app.qs_state.lock().map(|s| !s.media_title.is_empty()).unwrap_or(false);
                             let hit = app.control_center.as_ref().map(|cc| {
                                 let scale = 96.0 / cc.surface.dpi.max(96.0);
-                                hit_test_control_center_modular(
+                                hit_test_control_center_modular_ex(
                                     x_px * scale,
                                     y_px * scale,
                                     cc.surface.width_px as f32 * scale,
@@ -16354,6 +16925,7 @@ fn run_windows_host() {
                                     tc,
                                     ddc_n,
                                     show_m,
+                                    app.config.topbar_bottom,
                                 )
                             }).unwrap_or(ControlCenterAction::None);
                             if let ControlCenterAction::MonitorBrightnessSlider(mi, ratio) = hit {
@@ -16512,7 +17084,7 @@ fn run_windows_host() {
                                     let cy = y_px * scale;
                                     let ddc_n = app.ddc_monitors.lock().map(|g| if g.is_empty() { 0 } else if app.config.merge_brightness || g.len() == 1 { 1 } else { g.len() }).unwrap_or(0);
                                     let show_m = cc.media_playing || app.qs_state.lock().map(|s| !s.media_title.is_empty()).unwrap_or(false);
-                                    let next = hit_test_control_center_modular(
+                                    let next = hit_test_control_center_modular_ex(
                                         cx,
                                         cy,
                                         cc.surface.width_px as f32 * scale,
@@ -16521,6 +17093,7 @@ fn run_windows_host() {
                                         app.config.cc_tiles.len(),
                                         ddc_n,
                                         show_m,
+                                        app.config.topbar_bottom,
                                     );
                                     let moved = cc.cursor_dip.map(|(px, py)| (px - cx).abs() + (py - cy).abs() >= 3.0).unwrap_or(true);
                                     if cc.hovered_action != next || moved {
@@ -16592,7 +17165,11 @@ fn run_windows_host() {
                                         if col == 1 {
                                             // Left column: Control Center 4-col grid
                                             if let Some(fi) = from_p {
-                                                if dist < 6.0 || cy > 272.0 {
+                                                let col_w_chk = ((w_dip * 0.5 - 8.0 - 14.0f32) - 18.0) / 4.0;
+                                                let tile_l = 14.0f32 + ((fi % 4) as f32) * (col_w_chk + 6.0);
+                                                let tile_t = 74.0 + ((fi / 4) as f32) * 62.0;
+                                                let hit_minus_badge = cx >= (tile_l + col_w_chk - 20.0) && cx <= (tile_l + col_w_chk + 4.0) && cy >= (tile_t - 4.0) && cy <= (tile_t + 20.0);
+                                                if cy > 272.0 || (dist < 6.0 && hit_minus_badge) {
                                                 if fi < cc.edit_cc_draft.len() {
                                                         let rm_id = cc.edit_cc_draft.remove(fi);
                                                         let lbl = cc_tiles_catalog::meta(&rm_id).1.to_string();
@@ -16626,7 +17203,12 @@ fn run_windows_host() {
                                         } else {
                                             // Right column: Topbar status strip
                                             if let Some(fi) = from_p {
-                                                if dist < 6.0 || cy > 130.0 {
+                                                let right_l_chk = w_dip * 0.5 + 8.0;
+                                                let strip_w_chk = (w_dip - 14.0f32 - right_l_chk - 8.0).max(60.0);
+                                                let step_w_chk = (strip_w_chk / cc.edit_draft.len().max(1) as f32).min(56.0).max(36.0);
+                                                let chip_r = right_l_chk + 4.0 + ((fi + 1) as f32) * step_w_chk - cc.edit_preview_scroll_x;
+                                                let hit_minus_badge = cx >= (chip_r - 18.0) && cx <= (chip_r + 4.0) && cy >= 76.0 && cy <= 98.0;
+                                                if cy > 130.0 || (dist < 6.0 && hit_minus_badge) {
                                                 if fi < cc.edit_draft.len() && cc.edit_draft[fi] != "control_center" {
                                                         let rm_id = cc.edit_draft.remove(fi);
                                                         let lbl = topbar_modules::full_label(&rm_id).to_string();
@@ -16704,7 +17286,7 @@ fn run_windows_host() {
                             let show_m = app.qs_state.lock().map(|s| !s.media_title.is_empty()).unwrap_or(false);
                             let act = app.control_center.as_ref().map(|cc| {
                                 let scale = 96.0 / cc.surface.dpi.max(96.0);
-                                hit_test_control_center_modular(
+                                hit_test_control_center_modular_ex(
                                     x_px * scale,
                                     y_px * scale,
                                     cc.surface.width_px as f32 * scale,
@@ -16713,6 +17295,7 @@ fn run_windows_host() {
                                     tc,
                                     ddc_n,
                                     show_m,
+                                    app.config.topbar_bottom,
                                 )
                             }).unwrap_or(ControlCenterAction::None);
                             let act = match act {
@@ -16735,7 +17318,7 @@ fn run_windows_host() {
                                 }
                                 ControlCenterAction::OpenTaskManager => {
                                     app.begin_close_control_center();
-                                    return CcPostAction::OpenUri("taskmgr");
+                                    launch_registered_task_manager_async(); return CcPostAction::None;
                                 }
                                 ControlCenterAction::ToggleEditMode => {
                                     let draft = app.config.topbar_modules.clone();
@@ -16845,7 +17428,7 @@ fn run_windows_host() {
                                                 }
                                                 app.ensure_anim_running();
                                             }
-                                            "taskmgr" => { app.begin_close_control_center(); return CcPostAction::OpenUri("taskmgr"); }
+                                            "taskmgr" => { app.begin_close_control_center(); launch_registered_task_manager_async(); return CcPostAction::None; }
                                             "settings" => { app.begin_close_control_center(); return CcPostAction::OpenUri("ms-settings:"); }
                                             "show_desktop" => { app.begin_close_control_center(); toggle_show_desktop(); }
                                             _ => {}
@@ -16946,9 +17529,13 @@ fn run_windows_host() {
                                 }
                                 ControlCenterAction::OpenNetworkSettings => {
                                     app.toggle_quick_list(0, QuickListMode::Wifi, 0);
+                                    if let Some(ql) = &mut app.quick_list { ql.opened_from_cc = true; }
+                                    let _ = app.render_quick_list_internal();
                                 }
                                 ControlCenterAction::OpenBluetoothSettings => {
                                     app.toggle_quick_list(0, QuickListMode::Bluetooth, 0);
+                                    if let Some(ql) = &mut app.quick_list { ql.opened_from_cc = true; }
+                                    let _ = app.render_quick_list_internal();
                                 }
                                 ControlCenterAction::ToggleAirplaneMode => {
                                     app.begin_close_control_center();
@@ -16956,6 +17543,8 @@ fn run_windows_host() {
                                 }
                                 ControlCenterAction::OpenAccessibility => {
                                     app.toggle_quick_list(0, QuickListMode::Accessibility, 0);
+                                    if let Some(ql) = &mut app.quick_list { ql.opened_from_cc = true; }
+                                    let _ = app.render_quick_list_internal();
                                 }
                                 ControlCenterAction::ToggleEnergySaver => {
                                     let next = app.qs_state.lock().map(|mut st| {
@@ -16991,12 +17580,18 @@ fn run_windows_host() {
                                 }
                                 ControlCenterAction::OpenCast => {
                                     app.toggle_quick_list(0, QuickListMode::Cast, 0);
+                                    if let Some(ql) = &mut app.quick_list { ql.opened_from_cc = true; }
+                                    let _ = app.render_quick_list_internal();
                                 }
                                 ControlCenterAction::OpenProject => {
                                     app.toggle_quick_list(0, QuickListMode::Project, 0);
+                                    if let Some(ql) = &mut app.quick_list { ql.opened_from_cc = true; }
+                                    let _ = app.render_quick_list_internal();
                                 }
                                 ControlCenterAction::OpenVolumeMixer => {
                                     app.toggle_volume_popup(0);
+                                    if let Some(vp) = &mut app.volume_popup { vp.opened_from_cc = true; }
+                                    let _ = app.render_volume_popup_internal();
                                 }
                                 ControlCenterAction::OpenBrightnessSettings => {
                                     app.begin_close_control_center();
@@ -17129,7 +17724,10 @@ fn run_windows_host() {
                         {
                             let scale = 96.0 / mp.surface.dpi.max(96.0);
                             mp.cursor_dip = Some((x_px * scale, y_px * scale));
+                            let sc = 96.0 / mp.surface.dpi.max(96.0);
                             mp.pressed = true;
+                            mp.click_ripple = Some(((x_px * sc, y_px * sc), 0.0));
+                            app.ensure_anim_running();
                             let _ = app.render_monitor_popup_internal();
                         }
                     });
@@ -17307,7 +17905,10 @@ fn run_windows_host() {
                                 pp.surface.width_px as f32 * scale,
                                 pp.surface.height_px as f32 * scale,
                             );
+                            let sc = 96.0 / pp.surface.dpi.max(96.0);
                             pp.pressed = true;
+                            pp.click_ripple = Some(((x_px * sc, y_px * sc), 0.0));
+                            app.ensure_anim_running();
                             let _ = app.render_privacy_popup_internal();
                         }
                     });
@@ -17966,6 +18567,8 @@ fn run_windows_host() {
                                     app.config.motion_level = next;
                                     shell_core::anim::set_global_motion_level(next.as_u8());
                                     app.gpu.set_motion_level(next.as_u8());
+                                    app.sync_bar_and_dock_blur();
+                                    app.repaint_all_visible();
                                     let _ = app.config_store.save(&app.config);
                                     let ml_str = match next {
                                         shell_protocol::MotionLevel::Off => "Off",
@@ -18020,6 +18623,71 @@ fn run_windows_host() {
                                     });
                                     let _ = app.render_settings_window_internal();
                                 }
+                                SettingsWinAction::ToggleTakeoverTaskbar => {
+                                    app.config.takeover_taskbar = !app.config.takeover_taskbar;
+                                    let _ = app.config_store.save(&app.config);
+                                    if app.config.takeover_taskbar {
+                                        hide_native_taskbars();
+                                        for b in &app.bars { set_bar_window_visible(b.hwnd, true); }
+                                        for d in &app.docks { set_bar_window_visible(d.hwnd, true); }
+                                    } else {
+                                        for b in &app.bars { set_bar_window_visible(b.hwnd, false); }
+                                        for d in &app.docks { set_bar_window_visible(d.hwnd, false); }
+                                        set_taskbar_suppression_active(false); let _ = restore_original_shell_state(&shell_protocol::OriginalShellState::default());
+                                    }
+                                    let _ = app.render_settings_window_internal();
+                                }
+                                SettingsWinAction::ToggleTakeoverDesktop => {
+                                    app.config.takeover_desktop = !app.config.takeover_desktop;
+                                    let _ = app.config_store.save(&app.config);
+                                    for d in &app.desktops {
+                                        set_bar_window_visible(d.hwnd, app.config.takeover_desktop);
+                                    }
+                                    let _ = app.render_settings_window_internal();
+                                }
+                                SettingsWinAction::ToggleTakeoverFileManager => {
+                                    app.config.takeover_file_manager = !app.config.takeover_file_manager;
+                                    let _ = app.config_store.save(&app.config);
+                                    if app.config.takeover_file_manager {
+                                        if let Some(exe) = resolve_luma_files_exe() {
+                                            let _ = apply_default_file_manager_takeover(&exe);
+                                        }
+                                    } else {
+                                        let _ = revert_default_file_manager_takeover();
+                                    }
+                                    let _ = app.render_settings_window_internal();
+                                }
+                                SettingsWinAction::CheckForUpdates => {
+                                    if let Ok(mut g) = app.update_result.lock() {
+                                        *g = Some(UpdateCheckResult {
+                                            current_version: shell_protocol::LUMA_APP_VERSION.to_string(),
+                                            latest_version: String::new(),
+                                            has_update: false,
+                                            download_url: String::new(),
+                                            release_page_url: shell_protocol::LUMA_RELEASES_WEB_URL.to_string(),
+                                            status_message: "正在检查 GitHub Releases 更新...".to_string(),
+                                        });
+                                    }
+                                    let slot = Arc::clone(&app.update_result);
+                                    let msg_raw = app.msg_hwnd.0 as isize;
+                                    let _ = std::thread::Builder::new().name("luma-updater".to_string()).spawn(move || {
+                                        let res = check_github_release_update(shell_protocol::LUMA_APP_VERSION);
+                                        if let Ok(mut g) = slot.lock() {
+                                            *g = Some(res);
+                                        }
+                                        let _ = PostMessageW(Some(HWND(msg_raw as *mut c_void)), WM_SHELL_WAKE_IMMEDIATE, WPARAM(0), LPARAM(0));
+                                    });
+                                    let _ = app.render_settings_window_internal();
+                                }
+                                SettingsWinAction::OpenUpdateDownload => {
+                                    let (dl, page) = app
+                                        .update_result
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| g.as_ref().map(|r| (r.download_url.clone(), r.release_page_url.clone())))
+                                        .unwrap_or_else(|| (String::new(), shell_protocol::LUMA_RELEASES_WEB_URL.to_string()));
+                                    download_and_launch_update_async(dl, page);
+                                }
                                 SettingsWinAction::ToggleCtxMenuPref(idx) => {
                                     let key = match idx {
                                         0 => "load_shell_extensions",
@@ -18056,6 +18724,14 @@ fn run_windows_host() {
                                     let _ = app.config_store.save(&app.config);
                                     app.repaint_all_visible();
                                     let _ = app.render_control_center_internal();
+                                    let _ = app.render_settings_window_internal();
+                                }
+                                SettingsWinAction::SetTopbarPosition(bottom) => {
+                                    if app.config.topbar_bottom != bottom {
+                                        app.config.topbar_bottom = bottom;
+                                        let _ = app.config_store.save(&app.config);
+                                        app.apply_topbar_position_live();
+                                    }
                                     let _ = app.render_settings_window_internal();
                                 }
                                 SettingsWinAction::ToggleMonitorBar => {
@@ -18166,7 +18842,20 @@ fn run_windows_host() {
                             if let Some(ql) = &mut app.quick_list
                                 && ql.visible
                             {
-                                ql.scroll_y = (ql.scroll_y - (delta / 120.0) * 48.0).clamp(0.0, max_s);
+                                let next_y = ql.scroll_y - (delta / 120.0) * 48.0;
+                                if next_y < 0.0 {
+                                    ql.scroll_y = 0.0;
+                                    ql.scroll_overscroll.value = (ql.scroll_overscroll.value + next_y * 0.35).clamp(-26.0, 26.0);
+                                    ql.scroll_overscroll.set_target(0.0);
+                                    app.ensure_anim_running();
+                                } else if next_y > max_s {
+                                    ql.scroll_y = max_s;
+                                    ql.scroll_overscroll.value = (ql.scroll_overscroll.value + (next_y - max_s) * 0.35).clamp(-26.0, 26.0);
+                                    ql.scroll_overscroll.set_target(0.0);
+                                    app.ensure_anim_running();
+                                } else {
+                                    ql.scroll_y = next_y;
+                                }
                                 let _ = app.render_quick_list_internal();
                             }
                         }
@@ -18238,6 +18927,87 @@ fn run_windows_host() {
                                     let _ = app.render_quick_list_internal();
                                 } else {
                                     app.begin_close_quick_list();
+                                }
+                            } else if !has_form && (vk == 0x26 || vk == 0x28) {
+                                // VK_UP / VK_DOWN keyboard navigation across selectable rows
+                                let max_s = app.quick_list_max_scroll_dip();
+                                if let Some(ql) = &mut app.quick_list {
+                                    let selectable: Vec<usize> = ql
+                                        .items
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, e)| !e.id.starts_with("sec:"))
+                                        .map(|(i, _)| i)
+                                        .collect();
+                                    if !selectable.is_empty() {
+                                        let cur_pos = ql.kb_focus_idx.and_then(|fi| selectable.iter().position(|&x| x == fi));
+                                        let next_pos = match cur_pos {
+                                            None => if vk == 0x28 { 0 } else { selectable.len() - 1 },
+                                            Some(p) => if vk == 0x28 { (p + 1) % selectable.len() } else { (p + selectable.len() - 1) % selectable.len() },
+                                        };
+                                        let idx = selectable[next_pos];
+                                        ql.kb_focus_idx = Some(idx);
+                                        let row_y = (idx as f32) * 50.0;
+                                        if row_y < ql.scroll_y {
+                                            ql.scroll_y = row_y.clamp(0.0, max_s);
+                                        } else if row_y + 50.0 > ql.scroll_y + 260.0 {
+                                            ql.scroll_y = (row_y - 210.0).clamp(0.0, max_s);
+                                        }
+                                    }
+                                }
+                                let _ = app.render_quick_list_internal();
+                            } else if !has_form && (vk == 0x08 || vk == 0x25) {
+                                // VK_BACK / VK_LEFT: return to Control Center when opened from CC
+                                let (from_cc, b_idx) = app.quick_list.as_ref().map(|ql| (ql.opened_from_cc, ql.anchor_bar_idx)).unwrap_or((false, 0));
+                                if from_cc {
+                                    app.begin_close_quick_list();
+                                    app.toggle_control_center(b_idx);
+                                }
+                            } else if !has_form && (vk == 0x0D || vk == 0x20) {
+                                // VK_RETURN / VK_SPACE: select/activate focused item
+                                let focus_info = app.quick_list.as_ref().and_then(|ql| {
+                                    let idx = ql.kb_focus_idx?;
+                                    ql.items.get(idx).map(|it| (ql.mode, idx, it.clone(), ql.selected_wifi_id.clone()))
+                                });
+                                if let Some((mode, _idx, it, sel_id)) = focus_info {
+                                    match mode {
+                                        QuickListMode::Wifi => {
+                                            if !it.active && sel_id.as_deref() != Some(it.id.as_str()) {
+                                                if let Some(ql) = &mut app.quick_list {
+                                                    ql.selected_wifi_id = Some(it.id.clone());
+                                                }
+                                                let _ = app.render_quick_list_internal();
+                                            }
+                                        }
+                                        QuickListMode::Bluetooth => {
+                                            if let Some(ql) = &mut app.quick_list {
+                                                let verb = if it.active { "断开" } else { "连接" };
+                                                ql.status_toast = Some((format!("正在{} {}", verb, it.title), false, 0.0));
+                                            }
+                                            app.ensure_anim_running();
+                                            toggle_bluetooth_device_async(it.title.clone(), !it.active);
+                                            app.refresh_quick_list_async(QuickListMode::Bluetooth);
+                                            let _ = app.render_quick_list_internal();
+                                        }
+                                        QuickListMode::Usb => {
+                                            if let Some(letter) = it.id.strip_prefix("usb:") {
+                                                if let Some(ql) = &mut app.quick_list {
+                                                    ql.status_toast = Some((format!("正在安全弹出 {} ({}:)", it.title, letter), false, 0.0));
+                                                }
+                                                app.ensure_anim_running();
+                                                eject_usb_drive_async(letter.to_string());
+                                                app.refresh_quick_list_async(QuickListMode::Usb);
+                                            }
+                                        }
+                                        QuickListMode::Ime => {
+                                            let target = app.state.active_focus.map(|id| id.hwnd as isize).unwrap_or(0);
+                                            switch_ime_layout_for_hwnd(&it.id, target);
+                                            app.ime_zh = it.subtitle.starts_with("ZH") || it.title.contains("中文");
+                                            app.begin_close_quick_list();
+                                            app.repaint_all_visible();
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             } else if has_form && vk == VK_BACK {
                                 if let Some(ql) = &mut app.quick_list
@@ -18322,6 +19092,7 @@ fn run_windows_host() {
                                     title: e.title.clone(),
                                     subtitle: e.subtitle.clone(),
                                     active: e.active,
+                                    selected: false,
                                     secondary_label: e.secondary_action.clone(),
                                     is_section_header: e.id.starts_with("sec:"),
                                 })
@@ -18380,6 +19151,7 @@ fn run_windows_host() {
                                         title: e.title.clone(),
                                         subtitle: e.subtitle.clone(),
                                         active: e.active,
+                                        selected: false,
                                         secondary_label: e.secondary_action.clone(),
                                         is_section_header: e.id.starts_with("sec:"),
                                     })
@@ -18447,7 +19219,10 @@ fn run_windows_host() {
                                                     st.bt_enabled = !st.bt_enabled;
                                                     st.bt_enabled
                                                 }).unwrap_or(true);
-                                                if let Some(ql) = &mut app.quick_list { ql.toggle_spring.set_target(if next { 1.0 } else { 0.0 }); }
+                                                if let Some(ql) = &mut app.quick_list {
+                                                    ql.toggle_spring.set_target(if next { 1.0 } else { 0.0 });
+                                                    ql.status_toast = Some((if next { "已开启蓝牙".to_string() } else { "已关闭蓝牙".to_string() }, false, 0.0));
+                                                }
                                                 app.ensure_anim_running();
                                                 toggle_bluetooth_radio_async(next);
                                                 app.refresh_quick_list_async(QuickListMode::Bluetooth);
@@ -18629,6 +19404,10 @@ fn run_windows_host() {
                                                 }
                                                 QuickListMode::Usb => {
                                                     if let Some(letter) = it.id.strip_prefix("usb:") {
+                                                        if let Some(ql) = &mut app.quick_list {
+                                                            ql.status_toast = Some((format!("正在安全弹出 {} ({}:)", it.title, letter), false, 0.0));
+                                                        }
+                                                        app.ensure_anim_running();
                                                         eject_usb_drive_async(letter.to_string());
                                                         app.refresh_quick_list_async(QuickListMode::Usb);
                                                         app.repaint_all_visible();
@@ -18639,6 +19418,11 @@ fn run_windows_host() {
                                                         app.begin_close_quick_list();
                                                         return Some("ms-settings:bluetooth");
                                                     }
+                                                    if let Some(ql) = &mut app.quick_list {
+                                                        let verb = if it.active { "断开" } else { "连接" };
+                                                        ql.status_toast = Some((format!("正在{} {}", verb, it.title), false, 0.0));
+                                                    }
+                                                    app.ensure_anim_running();
                                                     toggle_bluetooth_device_async(it.title.clone(), !it.active);
                                                     app.refresh_quick_list_async(QuickListMode::Bluetooth);
                                                     let _ = app.render_quick_list_internal();
@@ -18687,6 +19471,13 @@ fn run_windows_host() {
                                         }
                                         let _ = app.render_quick_list_internal();
                                     }
+                                    QuickListAction::BackToControlCenter => {
+                                        let (from_cc, b_idx) = app.quick_list.as_ref().map(|ql| (ql.opened_from_cc, ql.anchor_bar_idx)).unwrap_or((false, 0));
+                                        if from_cc {
+                                            app.begin_close_quick_list();
+                                            app.toggle_control_center(b_idx);
+                                        }
+                                    }
                                     QuickListAction::OpenSettings => {
                                         app.begin_close_quick_list();
                                         return Some(match mode {
@@ -18702,6 +19493,9 @@ fn run_windows_host() {
                                         });
                                     }
                                     QuickListAction::None => {
+                                        if let Some(ql) = &mut app.quick_list {
+                                            ql.selected_wifi_id = None;
+                                        }
                                         let _ = app.render_quick_list_internal();
                                     }
                                 }
@@ -19645,7 +20439,12 @@ fn run_windows_host() {
                             && let Some(cp) = &mut app.clock_popup
                             && cp.visible
                         {
+                            let sc = 96.0 / cp.surface.dpi.max(96.0);
+                            let cx_px = (lparam.0 & 0xFFFF) as i16 as f32;
+                            let cy_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                             cp.pressed = true;
+                            cp.click_ripple = Some(((cx_px * sc, cy_px * sc), 0.0));
+                            app.ensure_anim_running();
                             let _ = app.render_clock_popup_internal();
                         }
                     });
@@ -21955,27 +22754,50 @@ fn run_windows_host() {
 /// override with `LUMA_ALT_SPACE_HOTKEY=1` / `0`.
 /// Computes physical-pixel topbar window bounds and AppBar reservation rect for a monitor.
 #[cfg_attr(not(windows), allow(dead_code))]
+fn compute_monitor_bar_geometry_ex(
+    bounds: shell_protocol::Rect,
+    dpi: u32,
+    bottom_mode: bool,
+) -> (i32, i32, i32, i32, shell_protocol::Rect) {
+    let scale = (dpi.max(96) as f32) / 96.0;
+    if bottom_mode {
+        // Bottom 3-Island mode: same height & bottom margin as Dock, zero AppBar space reserved!
+        const BOTTOM_BAR_H_DIP: f32 = 52.0;
+        const BOTTOM_MARGIN_DIP: f32 = 10.0;
+        let bar_h = (BOTTOM_BAR_H_DIP * scale).round().max(40.0) as i32;
+        let margin_b = (BOTTOM_MARGIN_DIP * scale).round() as i32;
+        let bar_w = bounds.width().max(320);
+        let bar_x = bounds.left;
+        let bar_y = bounds.bottom - bar_h - margin_b;
+        let appbar_rect = shell_protocol::Rect {
+            left: bounds.left,
+            top: bar_y,
+            right: bounds.right,
+            bottom: bar_y + bar_h,
+        };
+        (bar_x, bar_y, bar_w, bar_h, appbar_rect)
+    } else {
+        // Edge-to-Edge Flush Top bar (zero floating gap, pinned strictly to top edge)
+        const BAR_HEIGHT_DIP: f32 = 36.0;
+        let bar_h = (BAR_HEIGHT_DIP * scale).round().max(28.0) as i32;
+        let bar_w = bounds.width().max(320);
+        let bar_x = bounds.left;
+        let bar_y = bounds.top;
+        let appbar_rect = shell_protocol::Rect {
+            left: bounds.left,
+            top: bounds.top,
+            right: bounds.right,
+            bottom: bounds.top + bar_h,
+        };
+        (bar_x, bar_y, bar_w, bar_h, appbar_rect)
+    }
+}
+
 fn compute_monitor_bar_geometry(
     bounds: shell_protocol::Rect,
     dpi: u32,
 ) -> (i32, i32, i32, i32, shell_protocol::Rect) {
-    const BAR_MARGIN_X_DIP: f32 = 12.0;
-    const BAR_MARGIN_Y_DIP: f32 = 8.0;
-    const BAR_HEIGHT_DIP: f32 = 36.0;
-    let scale = (dpi.max(96) as f32) / 96.0;
-    let margin_x = (BAR_MARGIN_X_DIP * scale).round() as i32;
-    let margin_y = (BAR_MARGIN_Y_DIP * scale).round() as i32;
-    let bar_h = (BAR_HEIGHT_DIP * scale).round().max(28.0) as i32;
-    let bar_w = (bounds.width() - margin_x * 2).max(320);
-    let bar_x = bounds.left + margin_x;
-    let bar_y = bounds.top + margin_y;
-    let appbar_rect = shell_protocol::Rect {
-        left: bounds.left,
-        top: bounds.top,
-        right: bounds.right,
-        bottom: bounds.top + bar_h + margin_y * 2,
-    };
-    (bar_x, bar_y, bar_w, bar_h, appbar_rect)
+    compute_monitor_bar_geometry_ex(bounds, dpi, false)
 }
 
 /// Computes physical-pixel surface size and clamped DPI for a DIP-sized overlay window.
@@ -22231,8 +23053,39 @@ fn should_register_alt_space_hotkey(config_enabled: bool, env_override: Option<&
     config_enabled
 }
 
+static FORCE_ONBOARDING_SETUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--uninstall-cleanup") {
+        #[cfg(windows)]
+        {
+            let _ = platform_win32::revert_default_file_manager_takeover();
+            platform_win32::set_taskbar_suppression_active(false); let _ = platform_win32::restore_original_shell_state(&shell_protocol::OriginalShellState::default());
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/IM", "shell-watchdog.exe", "/IM", "tray-bridge.exe"])
+                .output();
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--revert-file-manager") {
+        #[cfg(windows)]
+        let _ = platform_win32::revert_default_file_manager_takeover();
+        return;
+    }
+    if args.iter().any(|a| a == "--apply-file-manager") {
+        #[cfg(windows)]
+        if let Ok(cur) = std::env::current_exe()
+            && let Some(dir) = cur.parent()
+        {
+            let _ = platform_win32::apply_default_file_manager_takeover(&dir.join("luma-files.exe"));
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--setup") {
+        #[cfg(windows)]
+        FORCE_ONBOARDING_SETUP.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(pos) = args.iter().position(|a| a == "--probe-p1-wifi") {
         #[cfg(windows)]
         let json = platform_win32::run_p1_wifi_probe_json();
@@ -22320,24 +23173,29 @@ mod timer_id_tests {
 
     #[test]
     fn monitor_bar_and_overlay_dpi_geometry_scales_accurately() {
-        use super::{compute_monitor_bar_geometry, compute_scaled_surface_px, needs_surface_resize};
+        use super::{compute_monitor_bar_geometry, compute_monitor_bar_geometry_ex, compute_scaled_surface_px, needs_surface_resize};
         use shell_protocol::Rect;
 
         let m_2560 = Rect { left: 0, top: 0, right: 2560, bottom: 1440 };
+        // Edge-to-Edge Flush Top (0px margin)
         let (x96, y96, w96, h96, ab96) = compute_monitor_bar_geometry(m_2560, 96);
-        assert_eq!((x96, y96, w96, h96), (12, 8, 2536, 36));
-        assert_eq!(ab96, Rect { left: 0, top: 0, right: 2560, bottom: 52 });
+        assert_eq!((x96, y96, w96, h96), (0, 0, 2560, 36));
+        assert_eq!(ab96, Rect { left: 0, top: 0, right: 2560, bottom: 36 });
 
-        // 150% DPI (144): bar height must grow from 36px -> 54px, margins 12->18, 8->12
+        // Bottom 3-Island mode (same 52 DIP height & 10 DIP bottom margin as Dock)
+        let (bx96, by96, bw96, bh96, _) = compute_monitor_bar_geometry_ex(m_2560, 96, true);
+        assert_eq!((bx96, by96, bw96, bh96), (0, 1378, 2560, 52));
+
+        // 150% DPI (144): flush top bar height grows 36px -> 54px
         let (x144, y144, w144, h144, ab144) = compute_monitor_bar_geometry(m_2560, 144);
-        assert_eq!((x144, y144, w144, h144), (18, 12, 2524, 54));
-        assert_eq!(ab144, Rect { left: 0, top: 0, right: 2560, bottom: 78 });
+        assert_eq!((x144, y144, w144, h144), (0, 0, 2560, 54));
+        assert_eq!(ab144, Rect { left: 0, top: 0, right: 2560, bottom: 54 });
 
-        // Secondary monitor offset coordinates preserve left/top origin
+        // Secondary monitor offset coordinates preserve flush left/top origin
         let m_sec = Rect { left: 2560, top: 190, right: 4480, bottom: 1270 };
         let (xs, ys, ws, hs, abs) = compute_monitor_bar_geometry(m_sec, 120);
-        assert_eq!((xs, ys, ws, hs), (2575, 200, 1890, 45));
-        assert_eq!(abs, Rect { left: 2560, top: 190, right: 4480, bottom: 255 });
+        assert_eq!((xs, ys, ws, hs), (2560, 190, 1920, 45));
+        assert_eq!(abs, Rect { left: 2560, top: 190, right: 4480, bottom: 235 });
 
         // Scaled overlay surface (StartMenu 760x528 DIP @ 150% -> 1140x792 px)
         let (lw, lh, ld) = compute_scaled_surface_px(760.0, 528.0, 144.0);

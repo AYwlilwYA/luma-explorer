@@ -411,6 +411,7 @@ pub struct QuickListItemVisual {
     pub title: String,
     pub subtitle: String,
     pub active: bool,
+    pub selected: bool,
     pub secondary_label: Option<String>,
     pub is_section_header: bool,
 }
@@ -433,6 +434,7 @@ pub struct QuickListWifiFormVisual {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickListAction {
     None,
+    BackToControlCenter,
     Refresh,
     ToggleMaster,
     SelectItem(usize),
@@ -529,6 +531,9 @@ pub fn hit_test_quick_list_ex(
     wifi_form: Option<&QuickListWifiFormVisual>,
 ) -> QuickListAction {
     let pad = QUICK_LIST_PAD_DIP;
+    if y_dip >= 8.0 && y_dip <= 38.0 && x_dip >= pad && x_dip <= pad + 28.0 {
+        return QuickListAction::BackToControlCenter;
+    }
     if y_dip >= 10.0 && y_dip <= 36.0 {
         if has_master_toggle {
             if x_dip >= width_dip - pad - 44.0 && x_dip <= width_dip - pad {
@@ -615,6 +620,7 @@ pub fn hit_test_quick_list_ex(
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VolumePopupAction {
     None,
+    BackToControlCenter,
     ToggleMute,
     VolumeSlider(f32),
     SelectDevice(usize),
@@ -732,6 +738,9 @@ pub fn hit_test_volume_popup_v2(
     scroll_offset: usize,
 ) -> VolumePopupAction {
     let pad = VOLUME_POPUP_PAD_DIP;
+    if y_dip >= 8.0 && y_dip <= 38.0 && x_dip >= pad && x_dip <= pad + 28.0 {
+        return VolumePopupAction::BackToControlCenter;
+    }
     if y_dip >= 44.0 && y_dip <= 104.0 {
         if x_dip >= pad + 4.0 && x_dip <= pad + 40.0 {
             return VolumePopupAction::ToggleMute;
@@ -899,6 +908,59 @@ pub fn compute_cc_desktop_layout_dip(
 }
 
 /// Hit-tests the Desktop 3-Column Fluent Control Center + conditional DDC brightness sliders + Volume `>` + Detached Media Card.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_control_center_modular_ex(
+    x_dip: f32,
+    y_dip: f32,
+    width_dip: f32,
+    height_dip: f32,
+    active_tab: u8,
+    tile_count: usize,
+    ddc_slider_count: usize,
+    show_media_card: bool,
+    open_from_bottom: bool,
+) -> ControlCenterAction {
+    let (main_h, _) = compute_cc_desktop_layout_dip(tile_count, ddc_slider_count, show_media_card);
+    if open_from_bottom && show_media_card && main_h + 70.0 <= height_dip + 1.0 {
+        if y_dip <= 62.0 {
+            return hit_test_control_center_modular(
+                x_dip,
+                main_h + 10.0 + y_dip,
+                width_dip,
+                height_dip,
+                active_tab,
+                tile_count,
+                ddc_slider_count,
+                show_media_card,
+            );
+        }
+        if y_dip < 70.0 {
+            return ControlCenterAction::None;
+        }
+        return hit_test_control_center_modular(
+            x_dip,
+            y_dip - 70.0,
+            width_dip,
+            height_dip,
+            active_tab,
+            tile_count,
+            ddc_slider_count,
+            show_media_card,
+        );
+    }
+    hit_test_control_center_modular(
+        x_dip,
+        y_dip,
+        width_dip,
+        height_dip,
+        active_tab,
+        tile_count,
+        ddc_slider_count,
+        show_media_card,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn hit_test_control_center_modular(
     x_dip: f32,
@@ -1224,6 +1286,7 @@ pub enum SettingsWinAction {
     ResetDockOrder,
     SetThemeMode(u8),
     SetMotionLevel(u8),
+    SetTopbarPosition(bool),
     ToggleMonitorBar,
     ToggleMonitorCpu,
     ToggleMonitorRam,
@@ -1236,6 +1299,52 @@ pub enum SettingsWinAction {
     SetFilesDefaultView(u8),
     SetFilesGroupBy(u8),
     ToggleCtxMenuPref(u8),
+    ToggleTakeoverTaskbar,
+    ToggleTakeoverDesktop,
+    ToggleTakeoverFileManager,
+    CheckForUpdates,
+    OpenUpdateDownload,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnboardingAction {
+    None,
+    ToggleTaskbar,
+    ToggleDesktop,
+    ToggleFileManager,
+    Confirm,
+    Cancel,
+}
+
+pub const ONBOARDING_WIDTH_DIP: f32 = 460.0;
+pub const ONBOARDING_HEIGHT_DIP: f32 = 416.0;
+
+pub fn hit_test_onboarding_dialog(x_dip: f32, y_dip: f32, width_dip: f32, height_dip: f32) -> OnboardingAction {
+    let pad = 22.0f32;
+    for (i, act) in [
+        OnboardingAction::ToggleTaskbar,
+        OnboardingAction::ToggleDesktop,
+        OnboardingAction::ToggleFileManager,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let top = 84.0 + (i as f32) * 76.0;
+        if x_dip >= pad && x_dip <= width_dip - pad && y_dip >= top && y_dip <= top + 66.0 {
+            return *act;
+        }
+    }
+    let btn_top = height_dip - 56.0;
+    let btn_bot = height_dip - 18.0;
+    if y_dip >= btn_top && y_dip <= btn_bot {
+        if x_dip >= pad && x_dip <= pad + 110.0 {
+            return OnboardingAction::Cancel;
+        }
+        if x_dip >= width_dip - pad - 156.0 && x_dip <= width_dip - pad {
+            return OnboardingAction::Confirm;
+        }
+    }
+    OnboardingAction::None
 }
 
 #[derive(Debug, Clone)]
@@ -1252,6 +1361,7 @@ pub struct SettingsWinState {
     pub dock_style_idx: u8,
     pub theme_mode_idx: u8,
     pub motion_level_idx: u8,
+    pub topbar_bottom: bool,
     pub show_monitor_bar: bool,
     pub show_cpu: bool,
     pub show_ram: bool,
@@ -1272,6 +1382,14 @@ pub struct SettingsWinState {
     // Unified Context Menu preferences (Tab 5)
     pub ctx_load_shell_exts: bool,
     pub ctx_show_open_with: bool,
+    // System Takeover & Online Updater (Tab 6)
+    pub takeover_taskbar: bool,
+    pub takeover_desktop: bool,
+    pub takeover_file_manager: bool,
+    pub detected_task_manager: String,
+    pub app_version: String,
+    pub update_status: String,
+    pub has_update_download: bool,
     pub ctx_show_new_tab: bool,
     pub ctx_show_copy_path: bool,
     pub ctx_show_zip: bool,
@@ -1284,11 +1402,11 @@ pub fn settings_tab_content_height(active_tab: usize, monitor_count: usize) -> f
     match active_tab {
         0 => 3.0 * 64.0 + 14.0 + 38.0 + 16.0,
         1 => 3.0 * 64.0 + 12.0 + 24.0 + 42.0 + 28.0 + 16.0,
-        2 => 4.0 * 50.0 + 12.0 + 38.0 + 16.0,
+        2 => 64.0 + 4.0 * 50.0 + 12.0 + 38.0 + 16.0,
         3 => 54.0 + (monitor_count.clamp(1, 4) as f32) * 76.0 + 10.0 + 38.0 + 16.0,
         4 => 7.0 * 48.0 + 14.0 + 24.0 + 40.0 + 14.0 + 24.0 + 40.0 + 16.0,
         5 => 50.0 + 24.0 + 6.0 * 48.0 + 16.0,
-        _ => 260.0,
+        _ => 360.0,
     }
 }
 
@@ -1369,6 +1487,13 @@ pub fn hit_test_settings_window_scrolled(
             }
         }
         2 => {
+            // Topbar position segmented control (y = content_top + 22 .. + 58)
+            let pos_top = content_top + 22.0;
+            if y >= pos_top && y <= pos_top + 38.0 {
+                let mid = (cx0 + cx1) * 0.5;
+                return SettingsWinAction::SetTopbarPosition(x_dip >= mid);
+            }
+            let base = content_top + 68.0;
             let acts = [
                 SettingsWinAction::ToggleMonitorBar,
                 SettingsWinAction::ToggleMonitorCpu,
@@ -1376,12 +1501,12 @@ pub fn hit_test_settings_window_scrolled(
                 SettingsWinAction::ToggleMonitorNet,
             ];
             for (i, act) in acts.iter().enumerate() {
-                let top = content_top + (i as f32) * 50.0;
+                let top = base + (i as f32) * 50.0;
                 if y >= top && y <= top + 42.0 {
                     return *act;
                 }
             }
-            let rst_top = content_top + 4.0 * 50.0 + 12.0;
+            let rst_top = base + 4.0 * 50.0 + 12.0;
             if y >= rst_top && y <= rst_top + 38.0 {
                 return SettingsWinAction::ResetPinnedControls;
             }
@@ -1448,7 +1573,31 @@ pub fn hit_test_settings_window_scrolled(
                 }
             }
         }
-        _ => {}
+        _ => {
+            // Tab 6: System Takeover (3 toggles) + Online Update buttons
+            for (i, act) in [
+                SettingsWinAction::ToggleTakeoverTaskbar,
+                SettingsWinAction::ToggleTakeoverDesktop,
+                SettingsWinAction::ToggleTakeoverFileManager,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let top = content_top + (i as f32) * 48.0;
+                if y >= top && y <= top + 42.0 {
+                    return *act;
+                }
+            }
+            let upd_btn_top = content_top + 3.0 * 48.0 + 96.0;
+            if y >= upd_btn_top && y <= upd_btn_top + 34.0 {
+                if x_dip >= cx0 && x_dip <= cx0 + 132.0 {
+                    return SettingsWinAction::CheckForUpdates;
+                }
+                if x_dip >= cx0 + 144.0 && x_dip <= cx0 + 296.0 {
+                    return SettingsWinAction::OpenUpdateDownload;
+                }
+            }
+        }
     }
     SettingsWinAction::None
 }
@@ -4757,6 +4906,9 @@ mod win_impl {
         backdrop_bitmap: std::cell::RefCell<Option<ID2D1Bitmap1>>,
         light_theme: std::cell::Cell<bool>,
         motion_level: std::cell::Cell<u8>,
+        active_ripple: std::cell::Cell<Option<((f32, f32), f32)>>,
+        open_from_bottom: std::cell::Cell<bool>,
+        show_back_arrow: std::cell::Cell<bool>,
     }
 
     impl SharedGpuEngine {
@@ -4772,6 +4924,9 @@ mod win_impl {
                 backdrop_bitmap: std::cell::RefCell::new(None),
                 light_theme: std::cell::Cell::new(false),
                 motion_level: std::cell::Cell::new(2),
+                active_ripple: std::cell::Cell::new(None),
+                open_from_bottom: std::cell::Cell::new(false),
+                show_back_arrow: std::cell::Cell::new(false),
             })
         }
 
@@ -5098,6 +5253,22 @@ mod win_impl {
             self.motion_level.set(level.min(2));
         }
 
+        /// Sets the active panel's click ripple `((x_dip, y_dip), progress 0..1)` so every
+        /// universal button/row primitive automatically renders its ripple clipped strictly inside itself.
+        pub fn set_active_ripple(&self, ripple: Option<((f32, f32), f32)>) {
+            self.active_ripple.set(ripple);
+        }
+
+        /// Controls whether popup reveal clips grow UPWARD from the bottom bar (`true`) or DOWNWARD from the top bar (`false`).
+        pub fn set_open_from_bottom(&self, from_bottom: bool) {
+            self.open_from_bottom.set(from_bottom);
+        }
+
+        /// Controls whether secondary popups (Wi-Fi / Bluetooth / Volume) render a top-left `←` Back-to-Control-Center button.
+        pub fn set_show_back_arrow(&self, show: bool) {
+            self.show_back_arrow.set(show);
+        }
+
         pub fn set_light_theme(&self, light: bool) {
             self.light_theme.set(light);
             unsafe {
@@ -5296,7 +5467,8 @@ mod win_impl {
         }
 
         unsafe fn draw_glass_panel(&self, panel: &D2D1_ROUNDED_RECT, alpha_mul: f32) {
-            unsafe { self.draw_obsidian_panel(panel, alpha_mul, 0.76); }
+            let base_alpha = if self.motion_level.get() == 0 { 0.88 } else { 0.52 };
+            unsafe { self.draw_obsidian_panel(panel, alpha_mul, base_alpha); }
         }
 
         #[allow(dead_code)]
@@ -5655,42 +5827,88 @@ mod win_impl {
         ) {
             let dc = &self.dev.d2d_context;
             let draw_rc = if pressed && hovered {
-                D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: rc.rect.left,
-                        top: rc.rect.top + 1.0,
-                        right: rc.rect.right,
-                        bottom: rc.rect.bottom + 1.0,
-                    },
-                    radiusX: rc.radiusX,
-                    radiusY: rc.radiusY,
+                if self.motion_level.get() > 0 {
+                    // Tactile centered press-scale (0.975) for physical button feel
+                    let w = (rc.rect.right - rc.rect.left).max(4.0);
+                    let h = (rc.rect.bottom - rc.rect.top).max(4.0);
+                    let dx = (w * 0.014).clamp(0.4, 1.8);
+                    let dy = (h * 0.018).clamp(0.4, 1.4);
+                    D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: rc.rect.left + dx,
+                            top: rc.rect.top + dy,
+                            right: rc.rect.right - dx,
+                            bottom: rc.rect.bottom - dy,
+                        },
+                        radiusX: (rc.radiusX - 0.5).max(1.0),
+                        radiusY: (rc.radiusY - 0.5).max(1.0),
+                    }
+                } else {
+                    D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: rc.rect.left,
+                            top: rc.rect.top + 1.0,
+                            right: rc.rect.right,
+                            bottom: rc.rect.bottom + 1.0,
+                        },
+                        radiusX: rc.radiusX,
+                        radiusY: rc.radiusY,
+                    }
                 }
             } else {
                 *rc
             };
             unsafe {
-                if pressed && hovered {
-                    if let Ok(pb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.18 }, None) {
-                        dc.FillRoundedRectangle(&draw_rc, &pb);
-                    }
-                    if let Ok(rim) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.30 }, None) {
-                        dc.DrawRoundedRectangle(&draw_rc, &rim, 1.0, None);
-                    }
-                } else if hovered {
-                    dc.FillRoundedRectangle(&draw_rc, &self.dev.pill_hover_brush);
-                    if let Ok(rim) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.22 }, None) {
-                        dc.DrawRoundedRectangle(&draw_rc, &rim, 0.9, None);
-                    }
-                } else if active {
-                    dc.FillRoundedRectangle(&draw_rc, &self.dev.pill_active_brush);
-                    if let Ok(rim) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.28 }, None) {
-                        dc.DrawRoundedRectangle(&draw_rc, &rim, 0.95, None);
+                let motion_off = self.motion_level.get() == 0;
+                if motion_off {
+                    // Motion = Off: crisp white highlight & clear white border feedback (no glow, no ripple)
+                    if pressed && hovered {
+                        if let Ok(pb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.28 }, None) {
+                            dc.FillRoundedRectangle(&draw_rc, &pb);
+                        }
+                        dc.DrawRoundedRectangle(&draw_rc, &self.dev.text_brush, 1.25, None);
+                    } else if hovered {
+                        if let Ok(hb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.16 }, None) {
+                            dc.FillRoundedRectangle(&draw_rc, &hb);
+                        }
+                        if let Ok(wb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.58 }, None) {
+                            dc.DrawRoundedRectangle(&draw_rc, &wb, 1.1, None);
+                        }
+                    } else if active {
+                        dc.FillRoundedRectangle(&draw_rc, &self.dev.pill_active_brush);
+                        if let Ok(wb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.44 }, None) {
+                            dc.DrawRoundedRectangle(&draw_rc, &wb, 1.0, None);
+                        }
+                    } else {
+                        dc.FillRoundedRectangle(&draw_rc, &self.dev.pill_bg_brush);
+                        dc.DrawRoundedRectangle(&draw_rc, &self.dev.border_brush, 0.8, None);
                     }
                 } else {
-                    dc.FillRoundedRectangle(&draw_rc, &self.dev.pill_bg_brush);
-                    if let Ok(rim) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.13 }, None) {
-                        dc.DrawRoundedRectangle(&draw_rc, &rim, 0.85, None);
+                    // Motion = Reduced / Full: refined Obsidian rim light + button-clipped click ripple!
+                    if pressed && hovered {
+                        if let Ok(pb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.15 }, None) {
+                            dc.FillRoundedRectangle(&draw_rc, &pb);
+                        }
+                        if let Ok(rim) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.28 }, None) {
+                            dc.DrawRoundedRectangle(&draw_rc, &rim, 0.95, None);
+                        }
+                    } else if hovered {
+                        dc.FillRoundedRectangle(&draw_rc, &self.dev.pill_hover_brush);
+                        if let Ok(rim) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.20 }, None) {
+                            dc.DrawRoundedRectangle(&draw_rc, &rim, 0.9, None);
+                        }
+                    } else if active {
+                        dc.FillRoundedRectangle(&draw_rc, &self.dev.pill_active_brush);
+                        if let Ok(rim) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.26 }, None) {
+                            dc.DrawRoundedRectangle(&draw_rc, &rim, 0.95, None);
+                        }
+                    } else {
+                        dc.FillRoundedRectangle(&draw_rc, &self.dev.pill_bg_brush);
+                        if let Ok(rim) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.13 }, None) {
+                            dc.DrawRoundedRectangle(&draw_rc, &rim, 0.85, None);
+                        }
                     }
+                    self.draw_clipped_ripple_in_rect(&draw_rc, self.active_ripple.get());
                 }
             }
         }
@@ -5705,13 +5923,23 @@ mod win_impl {
         /// Draws a high-craft Direct2D Fluent 2 capsule Toggle Switch (`40x20 DIP`) with
         /// metallic gradient track, recessed OFF glass well, floating thumb shadow, and
         /// authentic Win11 hover expansion + press pill-stretch (adapts live to Dark/Light).
-        unsafe fn draw_click_ripple(&self, ripple: Option<((f32, f32), f32)>) {
+        /// Renders an expanding click ripple strictly clipped to the clicked button's rounded rectangle!
+        unsafe fn draw_clipped_ripple_in_rect(&self, rc: &D2D1_ROUNDED_RECT, ripple: Option<((f32, f32), f32)>) {
+            if self.motion_level.get() == 0 {
+                return;
+            }
             let Some(((rx, ry), t)) = ripple else { return; };
+            if rx < rc.rect.left || rx > rc.rect.right || ry < rc.rect.top || ry > rc.rect.bottom {
+                return;
+            }
             let t = t.clamp(0.0, 1.0);
             if t >= 0.99 { return; }
+            let bw = (rc.rect.right - rc.rect.left).max(16.0);
+            let bh = (rc.rect.bottom - rc.rect.top).max(16.0);
+            let max_rad = (bw * bw + bh * bh).sqrt() * 0.72;
             let ease = 1.0 - (1.0 - t).powi(3);
-            let rad = 8.0 + ease * 64.0;
-            let alpha = (1.0 - t).powi(2) * 0.26;
+            let rad = 6.0 + ease * max_rad;
+            let alpha = (1.0 - t).powi(2) * 0.28;
             let dc = &self.dev.d2d_context;
             let el = D2D1_ELLIPSE {
                 point: { let mut pt = D2D1_ELLIPSE::default().point; pt.X = rx; pt.Y = ry; pt },
@@ -5719,12 +5947,212 @@ mod win_impl {
                 radiusY: rad,
             };
             unsafe {
-                if let Ok(fbr) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: alpha * 0.45 }, None) {
-                    dc.FillEllipse(&el, &fbr);
+                if let Ok(geom) = self.dev.d2d_factory.CreateRoundedRectangleGeometry(rc) {
+                    let params = D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: rc.rect,
+                        geometricMask: std::mem::ManuallyDrop::new(Some(geom.into())),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: { let mut mt = D2D1_LAYER_PARAMETERS1::default().maskTransform; mt.M11 = 1.0; mt.M22 = 1.0; mt },
+                        opacity: 1.0,
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    };
+                    dc.PushLayer(&params, None);
+                    if let Ok(fbr) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: alpha * 0.50 }, None) {
+                        dc.FillEllipse(&el, &fbr);
+                    }
+                    if let Ok(sbr) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: alpha }, None) {
+                        dc.DrawEllipse(&el, &sbr, 1.35, None);
+                    }
+                    dc.PopLayer();
+                    let _ = std::mem::ManuallyDrop::into_inner(params.geometricMask);
                 }
-                if let Ok(sbr) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: alpha }, None) {
-                    dc.DrawEllipse(&el, &sbr, 1.4, None);
+            }
+        }
+
+        /// Unified 1.35px Direct2D vector icon library on a 14x14 DIP grid (replaces mixed Emoji/font glyphs).
+        unsafe fn draw_luma_icon(&self, id: &str, cx: f32, cy: f32, sz: f32, brush: &ID2D1SolidColorBrush) -> bool {
+            let dc = &self.dev.d2d_context;
+            let r = sz * 0.5;
+            let sw = 1.35f32;
+            let pt = |x: f32, y: f32| {
+                let mut p = D2D1_ELLIPSE::default().point;
+                p.X = x;
+                p.Y = y;
+                p
+            };
+            unsafe {
+                match id {
+                    "wifi" => { self.draw_wifi_icon(cx, cy, sz, brush); true }
+                    "bluetooth" => { self.draw_bluetooth_icon(cx, cy, sz, brush); true }
+                    "ethernet" => { self.draw_ethernet_icon(cx, cy, sz, brush); true }
+                    "usb" => { self.draw_usb_icon(cx, cy, sz, brush); true }
+                    "back" => {
+                        dc.DrawLine(pt(cx + r * 0.55, cy), pt(cx - r * 0.55, cy), brush, sw, None);
+                        dc.DrawLine(pt(cx - r * 0.1, cy - r * 0.48), pt(cx - r * 0.58, cy), brush, sw, None);
+                        dc.DrawLine(pt(cx - r * 0.1, cy + r * 0.48), pt(cx - r * 0.58, cy), brush, sw, None);
+                        true
+                    }
+                    "search" => {
+                        let c = D2D1_ELLIPSE { point: pt(cx - r * 0.16, cy - r * 0.16), radiusX: r * 0.52, radiusY: r * 0.52 };
+                        dc.DrawEllipse(&c, brush, sw, None);
+                        dc.DrawLine(pt(cx + r * 0.22, cy + r * 0.22), pt(cx + r * 0.68, cy + r * 0.68), brush, sw + 0.15, None);
+                        true
+                    }
+                    "edit" => {
+                        dc.DrawLine(pt(cx - r * 0.55, cy + r * 0.55), pt(cx + r * 0.45, cy - r * 0.45), brush, sw + 0.2, None);
+                        dc.DrawLine(pt(cx + r * 0.25, cy - r * 0.62), pt(cx + r * 0.62, cy - r * 0.25), brush, sw, None);
+                        dc.DrawLine(pt(cx - r * 0.62, cy + r * 0.62), pt(cx - r * 0.28, cy + r * 0.55), brush, sw, None);
+                        true
+                    }
+                    "volume" | "volume_muted" => {
+                        // Crisp speaker body + wave lines (or X when muted)
+                        dc.DrawRectangle(&D2D_RECT_F { left: cx - r * 0.68, top: cy - r * 0.28, right: cx - r * 0.30, bottom: cy + r * 0.28 }, brush, sw, None);
+                        dc.DrawLine(pt(cx - r * 0.30, cy - r * 0.28), pt(cx + r * 0.12, cy - r * 0.62), brush, sw, None);
+                        dc.DrawLine(pt(cx - r * 0.30, cy + r * 0.28), pt(cx + r * 0.12, cy + r * 0.62), brush, sw, None);
+                        dc.DrawLine(pt(cx + r * 0.12, cy - r * 0.62), pt(cx + r * 0.12, cy + r * 0.62), brush, sw, None);
+                        if id == "volume_muted" {
+                            dc.DrawLine(pt(cx + r * 0.32, cy - r * 0.26), pt(cx + r * 0.72, cy + r * 0.26), brush, sw, None);
+                            dc.DrawLine(pt(cx + r * 0.72, cy - r * 0.26), pt(cx + r * 0.32, cy + r * 0.26), brush, sw, None);
+                        } else {
+                            dc.DrawLine(pt(cx + r * 0.36, cy - r * 0.24), pt(cx + r * 0.46, cy), brush, sw, None);
+                            dc.DrawLine(pt(cx + r * 0.46, cy), pt(cx + r * 0.36, cy + r * 0.24), brush, sw, None);
+                            dc.DrawLine(pt(cx + r * 0.58, cy - r * 0.46), pt(cx + r * 0.72, cy), brush, sw, None);
+                            dc.DrawLine(pt(cx + r * 0.72, cy), pt(cx + r * 0.58, cy + r * 0.46), brush, sw, None);
+                        }
+                        true
+                    }
+                    "airplane" => {
+                        dc.DrawLine(pt(cx - r * 0.70, cy), pt(cx + r * 0.72, cy), brush, sw + 0.1, None);
+                        dc.DrawLine(pt(cx + r * 0.10, cy), pt(cx - r * 0.22, cy - r * 0.68), brush, sw, None);
+                        dc.DrawLine(pt(cx + r * 0.10, cy), pt(cx - r * 0.22, cy + r * 0.68), brush, sw, None);
+                        dc.DrawLine(pt(cx - r * 0.52, cy), pt(cx - r * 0.72, cy - r * 0.34), brush, sw, None);
+                        dc.DrawLine(pt(cx - r * 0.52, cy), pt(cx - r * 0.72, cy + r * 0.34), brush, sw, None);
+                        true
+                    }
+                    "night_light" => {
+                        // Crisp geometric crescent moon
+                        let outer = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r * 0.62, radiusY: r * 0.62 };
+                        dc.DrawEllipse(&outer, brush, sw, None);
+                        let inner = D2D1_ELLIPSE { point: pt(cx + r * 0.28, cy - r * 0.18), radiusX: r * 0.46, radiusY: r * 0.46 };
+                        dc.FillEllipse(&inner, &self.dev.pill_bg_brush);
+                        true
+                    }
+                    "energy_saver" => {
+                        let body = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: cx - r * 0.72, top: cy - r * 0.42, right: cx + r * 0.52, bottom: cy + r * 0.42 }, radiusX: 2.0, radiusY: 2.0 };
+                        dc.DrawRoundedRectangle(&body, brush, sw, None);
+                        dc.FillRectangle(&D2D_RECT_F { left: cx + r * 0.56, top: cy - r * 0.18, right: cx + r * 0.74, bottom: cy + r * 0.18 }, brush);
+                        dc.FillRectangle(&D2D_RECT_F { left: cx - r * 0.46, top: cy - r * 0.18, right: cx + r * 0.18, bottom: cy + r * 0.18 }, brush);
+                        true
+                    }
+                    "hotspot" => {
+                        let c = D2D1_ELLIPSE { point: pt(cx, cy + r * 0.12), radiusX: 1.8, radiusY: 1.8 };
+                        dc.FillEllipse(&c, brush);
+                        let ring1 = D2D1_ELLIPSE { point: pt(cx, cy + r * 0.12), radiusX: r * 0.42, radiusY: r * 0.42 };
+                        let ring2 = D2D1_ELLIPSE { point: pt(cx, cy + r * 0.12), radiusX: r * 0.72, radiusY: r * 0.72 };
+                        dc.DrawEllipse(&ring1, brush, sw * 0.9, None);
+                        dc.DrawEllipse(&ring2, brush, sw * 0.85, None);
+                        true
+                    }
+                    "mic" => {
+                        let cap = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: cx - r * 0.28, top: cy - r * 0.68, right: cx + r * 0.28, bottom: cy + r * 0.12 }, radiusX: r * 0.28, radiusY: r * 0.28 };
+                        dc.DrawRoundedRectangle(&cap, brush, sw, None);
+                        dc.DrawLine(pt(cx - r * 0.48, cy - r * 0.05), pt(cx - r * 0.48, cy + r * 0.22), brush, sw, None);
+                        dc.DrawLine(pt(cx + r * 0.48, cy - r * 0.05), pt(cx + r * 0.48, cy + r * 0.22), brush, sw, None);
+                        dc.DrawLine(pt(cx - r * 0.48, cy + r * 0.22), pt(cx + r * 0.48, cy + r * 0.22), brush, sw, None);
+                        dc.DrawLine(pt(cx, cy + r * 0.22), pt(cx, cy + r * 0.64), brush, sw, None);
+                        dc.DrawLine(pt(cx - r * 0.34, cy + r * 0.64), pt(cx + r * 0.34, cy + r * 0.64), brush, sw, None);
+                        true
+                    }
+                    "screenshot" => {
+                        let box_rc = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: cx - r * 0.62, top: cy - r * 0.48, right: cx + r * 0.62, bottom: cy + r * 0.48 }, radiusX: 2.0, radiusY: 2.0 };
+                        dc.DrawRoundedRectangle(&box_rc, brush, sw, None);
+                        let dot = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r * 0.22, radiusY: r * 0.22 };
+                        dc.DrawEllipse(&dot, brush, sw, None);
+                        true
+                    }
+                    "cast" => {
+                        let scr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: cx - r * 0.68, top: cy - r * 0.52, right: cx + r * 0.68, bottom: cy + r * 0.36 }, radiusX: 2.0, radiusY: 2.0 };
+                        dc.DrawRoundedRectangle(&scr, brush, sw, None);
+                        dc.DrawLine(pt(cx - r * 0.36, cy + r * 0.60), pt(cx + r * 0.36, cy + r * 0.60), brush, sw, None);
+                        true
+                    }
+                    "settings" => {
+                        let outer = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r * 0.56, radiusY: r * 0.56 };
+                        let inner = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r * 0.22, radiusY: r * 0.22 };
+                        dc.DrawEllipse(&outer, brush, sw + 0.2, None);
+                        dc.DrawEllipse(&inner, brush, sw, None);
+                        true
+                    }
+                    "lock" => {
+                        let body = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: cx - r * 0.50, top: cy - r * 0.08, right: cx + r * 0.50, bottom: cy + r * 0.64 }, radiusX: 2.0, radiusY: 2.0 };
+                        dc.DrawRoundedRectangle(&body, brush, sw, None);
+                        let sh = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: cx - r * 0.28, top: cy - r * 0.62, right: cx + r * 0.28, bottom: cy - r * 0.06 }, radiusX: r * 0.28, radiusY: r * 0.28 };
+                        dc.DrawRoundedRectangle(&sh, brush, sw, None);
+                        true
+                    }
+                    "sun" => {
+                        let core = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r * 0.36, radiusY: r * 0.36 };
+                        dc.DrawEllipse(&core, brush, sw, None);
+                        for k in 0..8usize {
+                            let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
+                            let (si, co) = ang.sin_cos();
+                            dc.DrawLine(pt(cx + co * r * 0.54, cy + si * r * 0.54), pt(cx + co * r * 0.78, cy + si * r * 0.78), brush, sw * 0.9, None);
+                        }
+                        true
+                    }
+                    _ => false,
                 }
+            }
+        }
+
+        /// Universal overlay scrollbar (2.5 DIP idle, 4.5 DIP when hovered, auto-hidden when content fits).
+        unsafe fn draw_luma_scrollbar(&self, x_right: f32, top: f32, bottom: f32, content_h: f32, scroll_y: f32, hovered: bool) {
+            let vp_h = (bottom - top).max(1.0);
+            if content_h <= vp_h + 2.0 {
+                return;
+            }
+            let ratio = (vp_h / content_h).clamp(0.14, 1.0);
+            let thumb_h = (vp_h * ratio).max(22.0);
+            let max_s = (content_h - vp_h).max(1.0);
+            let frac = (scroll_y / max_s).clamp(0.0, 1.0);
+            let ty = top + (vp_h - thumb_h) * frac;
+            let w = if hovered { 4.5 } else { 2.5 };
+            let rc = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: x_right - w, top: ty, right: x_right, bottom: ty + thumb_h },
+                radiusX: w * 0.5,
+                radiusY: w * 0.5,
+            };
+            unsafe {
+                self.dev.d2d_context.FillRoundedRectangle(&rc, &self.dev.muted_brush);
+            }
+        }
+
+        /// Universal Luma horizontal slider primitive shared across Control Center, Volume Mixer, and Settings.
+        unsafe fn draw_luma_slider(&self, left: f32, right: f32, cy: f32, frac: f32, active: bool) {
+            let dc = &self.dev.d2d_context;
+            let f = frac.clamp(0.0, 1.0);
+            let track = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left, top: cy - 2.0, right, bottom: cy + 2.0 },
+                radiusX: 2.0,
+                radiusY: 2.0,
+            };
+            let fill_r = left + (right - left) * f;
+            let fill = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left, top: cy - 2.0, right: fill_r.max(left + 2.0), bottom: cy + 2.0 },
+                radiusX: 2.0,
+                radiusY: 2.0,
+            };
+            let kr = if active { 6.8 } else { 6.0 };
+            let knob = D2D1_ELLIPSE {
+                point: { let mut pt = D2D1_ELLIPSE::default().point; pt.X = fill_r; pt.Y = cy; pt },
+                radiusX: kr,
+                radiusY: kr,
+            };
+            unsafe {
+                dc.FillRoundedRectangle(&track, &self.dev.pill_bg_brush);
+                dc.FillRoundedRectangle(&fill, &self.dev.accent_brush);
+                dc.FillEllipse(&knob, &self.dev.text_brush);
             }
         }
 
@@ -6043,6 +6471,7 @@ mod win_impl {
             hovered_hit: TopbarControlHit,
             overflow_open: bool,
             modules_alpha: f32,
+            bottom_island_mode: bool,
         ) -> Result<(), GpuError> {
             let scale = 96.0 / surface.dpi.max(96.0);
             let w = surface.width_px as f32 * scale;
@@ -6056,18 +6485,59 @@ mod win_impl {
                 dc.BeginDraw();
                 dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
 
-                let border_rect = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F { left: 0.5, top: 0.5, right: (w - 0.5).max(1.0), bottom: (h - 0.5).max(1.0) },
-                    radiusX: 7.5,
-                    radiusY: 7.5,
-                };
-                self.draw_glass_panel(&border_rect, 1.0);
+                let _ = privacy;
+                let priv_w = 0.0f32;
+                let lay = compute_topbar_right_layout_v4(
+                    w,
+                    h,
+                    tray_items.len(),
+                    folded_tray_count,
+                    priv_w,
+                    modules,
+                );
+
+                if bottom_island_mode {
+                    // Bottom 3-Island mode (matching Dock height & corner radius, transparent center gap for Dock!)
+                    let left_island = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: 10.5, top: 0.5, right: 98.5, bottom: (h - 0.5).max(16.0) },
+                        radiusX: 14.0,
+                        radiusY: 14.0,
+                    };
+                    self.draw_glass_panel(&left_island, 1.0);
+                    let right_l = (lay.right_zone_left - 8.0).clamp(120.0, (w - 48.0).max(120.0));
+                    let right_island = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: right_l, top: 0.5, right: (w - 10.5).max(right_l + 32.0), bottom: (h - 0.5).max(16.0) },
+                        radiusX: 14.0,
+                        radiusY: 14.0,
+                    };
+                    self.draw_glass_panel(&right_island, 1.0);
+                } else {
+                    // Edge-to-Edge Flush Top bar (zero floating gap, zero rounded corners)
+                    let flush_rect = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h },
+                        radiusX: 0.0,
+                        radiusY: 0.0,
+                    };
+                    self.draw_glass_panel(&flush_rect, 1.0);
+                    dc.FillRectangle(
+                        &D2D_RECT_F { left: 0.0, top: (h - 1.0).max(0.0), right: w, bottom: h },
+                        &self.dev.border_brush,
+                    );
+                }
 
                 // 1. Far-left Start pill
-                let start_pill = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F { left: 8.0, top: 4.0, right: 88.0, bottom: (h - 4.0).max(16.0) },
-                    radiusX: 6.5,
-                    radiusY: 6.5,
+                let start_pill = if bottom_island_mode {
+                    D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: 14.0, top: 5.0, right: 94.0, bottom: (h - 5.0).max(16.0) },
+                        radiusX: 10.0,
+                        radiusY: 10.0,
+                    }
+                } else {
+                    D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: 8.0, top: 4.0, right: 88.0, bottom: (h - 4.0).max(16.0) },
+                        radiusX: 6.5,
+                        radiusY: 6.5,
+                    }
                 };
                 let start_hov = hovered_hit == TopbarControlHit::StartPill;
                 let start_prs = start_hov && super::shell_pointer_pressed();
@@ -6095,22 +6565,10 @@ mod win_impl {
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
 
-                // Live Activity is strictly governed by whether "live_activity" is enabled in topbar_modules
-                let _ = privacy;
-                let priv_w = 0.0f32;
-                let lay = compute_topbar_right_layout_v4(
-                    w,
-                    h,
-                    tray_items.len(),
-                    folded_tray_count,
-                    priv_w,
-                    modules,
-                );
-
-                // 2. Active window title
+                // 2. Active window title (only shown in Flush Top mode; Bottom mode leaves center open for Dock!)
                 let title_left = 98.0;
                 let title_right = (lay.right_zone_left - 12.0).max(title_left + 40.0);
-                if title_right > title_left + 32.0 {
+                if !bottom_island_mode && title_right > title_left + 32.0 {
                     dc.DrawText(
                         &title_utf16,
                         &self.typo.title_format,
@@ -6256,6 +6714,12 @@ mod win_impl {
                         self.draw_wifi_icon(cx + 8.5, cy, 12.0, &self.dev.text_brush);
                     } else if m.id == "usb" {
                         self.draw_usb_icon(cx, cy, 13.0, &self.dev.text_brush);
+                    } else if m.id == "volume" {
+                        let is_muted = m.label.starts_with('🔇');
+                        let _ = self.draw_luma_icon(if is_muted { "volume_muted" } else { "volume" }, l + 13.0, cy, 12.5, &self.dev.text_brush);
+                        let pct_txt = m.label.trim_start_matches(['🔊', '🔇', ' ']);
+                        let pu: Vec<u16> = pct_txt.encode_utf16().collect();
+                        dc.DrawText(&pu, &self.typo.dock_format, &D2D_RECT_F { left: l + 22.0, top: t + mdy, right: r - 4.0, bottom: b + mdy }, &self.dev.text_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                     } else if m.id == "live_activity" {
                         if m.active {
                             if let Ok(bg_y) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.98, g: 0.72, b: 0.14, a: 0.28 }, None) {
@@ -7166,15 +7630,18 @@ mod win_impl {
                 dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
 
                 if p > 0.05 {
-                    let clip_rc = D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: vis_h };
+                    let from_bot = self.open_from_bottom.get();
+                    let clip_top = if from_bot { (full_h - vis_h).max(0.0) } else { 0.0 };
+                    let clip_bot = if from_bot { full_h } else { vis_h };
+                    let clip_rc = D2D_RECT_F { left: 0.0, top: clip_top, right: w, bottom: clip_bot };
                     dc.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
                     let panel = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: 0.5,
-                            top: 0.5,
+                            top: if from_bot { (clip_top + 0.5).min((full_h - 1.5).max(0.5)) } else { 0.5 },
                             right: (w - 0.5).max(1.0),
-                            bottom: (vis_h - 0.5).max(1.5),
+                            bottom: (clip_bot - 0.5).max(1.5),
                         },
                         radiusX: 16.0,
                         radiusY: 16.0,
@@ -7183,11 +7650,22 @@ mod win_impl {
                     self.draw_panel_cursor_glow(&panel, cursor_dip);
 
                     let pad = VOLUME_POPUP_PAD_DIP;
+                    let show_back = self.show_back_arrow.get();
+                    if show_back {
+                        let back_rc = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: pad, top: 10.0, right: pad + 26.0, bottom: 36.0 },
+                            radiusX: 7.0,
+                            radiusY: 7.0,
+                        };
+                        let bhov = matches!(hovered_action, VolumePopupAction::BackToControlCenter);
+                        self.draw_fluent_button(&back_rc, bhov, false, pressed);
+                        let _ = self.draw_luma_icon("back", pad + 13.0, 23.0, 12.5, &self.dev.text_brush);
+                    }
                     let hdr: Vec<u16> = "音量与输出设备".encode_utf16().collect();
                     dc.DrawText(
                         &hdr,
                         &self.typo.title_format,
-                        &D2D_RECT_F { left: pad + 2.0, top: 12.0, right: w - 64.0, bottom: 36.0 },
+                        &D2D_RECT_F { left: if show_back { pad + 32.0 } else { pad + 2.0 }, top: 12.0, right: w - 64.0, bottom: 36.0 },
                         &self.dev.text_brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
@@ -7852,10 +8330,21 @@ mod win_impl {
                 dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
 
                 if p > 0.04 {
+                    let from_bot = self.open_from_bottom.get();
+                    let clip_top = if from_bot { (h - vis_h).max(0.0) } else { 0.0 };
+                    let clip_bot = if from_bot { h } else { vis_h };
                     dc.PushAxisAlignedClip(
-                        &D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: vis_h },
+                        &D2D_RECT_F { left: 0.0, top: clip_top, right: w, bottom: clip_bot },
                         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                     );
+                    let panel_y_off = if from_bot && show_media && main_h + 70.0 <= h + 1.0 { 70.0 } else { 0.0 };
+                    let mut base_xf = Default::default();
+                    dc.GetTransform(&mut base_xf);
+                    if panel_y_off > 0.5 {
+                        let mut m_off = base_xf;
+                        m_off.M32 += panel_y_off;
+                        dc.SetTransform(&m_off);
+                    }
 
                     // Main Luma Obsidian Control Center Panel
                     let panel = D2D1_ROUNDED_RECT {
@@ -7863,8 +8352,9 @@ mod win_impl {
                         radiusX: 16.0,
                         radiusY: 16.0,
                     };
+                    let panel_cursor = cursor_dip.map(|(cx, cy)| (cx, cy - panel_y_off));
                     self.draw_obsidian_panel(&panel, 1.0, 0.96);
-                    self.draw_panel_cursor_glow(&panel, cursor_dip);
+                    self.draw_panel_cursor_glow(&panel, panel_cursor);
 
                     // Header: [控制] [监视] on left, [🔍] [✎] on right
                     let ind_x = pad + cc_tab_t * 60.0;
@@ -7889,20 +8379,20 @@ mod win_impl {
                         let tu16: Vec<u16> = tlbl.encode_utf16().collect();
                         dc.DrawText(&tu16, &self.typo.dock_format, &trc.rect, if act { &self.dev.text_brush } else { &self.dev.muted_brush }, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                     }
-                    for (icon, x0, act) in [
-                        ("🔍", w - pad - 62.0, ControlCenterAction::OpenSearch),
-                        ("✎", w - pad - 28.0, ControlCenterAction::ToggleEditMode),
+                    for (icon_id, x0, act) in [
+                        ("search", w - pad - 62.0, ControlCenterAction::OpenSearch),
+                        ("edit", w - pad - 28.0, ControlCenterAction::ToggleEditMode),
                     ] {
                         let irc = D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F { left: x0, top: 14.0, right: x0 + 28.0, bottom: 40.0 },
                             radiusX: 7.0,
                             radiusY: 7.0,
                         };
-                        if hovered_action == act {
+                        let ihov = hovered_action == act;
+                        if ihov {
                             self.draw_fluent_button(&irc, true, false, pressed);
                         }
-                        let iu16: Vec<u16> = icon.encode_utf16().collect();
-                        dc.DrawText(&iu16, &self.typo.dock_format, &irc.rect, &self.dev.muted_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                        let _ = self.draw_luma_icon(icon_id, x0 + 14.0, 27.0, 13.0, if ihov { &self.dev.text_brush } else { &self.dev.muted_brush });
                     }
 
                     // Clipped sliding body for smooth 180Hz horizontal transition between 控制 (0) and 监视 (1)
@@ -7941,12 +8431,7 @@ mod win_impl {
                             let is_split = tile.id == "wifi" || tile.id == "bluetooth";
                             let icon_cx = if is_split { l + (col_w - 28.0) * 0.5 } else { l + col_w * 0.5 };
                             let icon_cy = t + 23.0;
-                            if tile.id == "wifi" {
-                                self.draw_wifi_icon(icon_cx, icon_cy, 14.0, &self.dev.text_brush);
-                            } else if tile.id == "bluetooth" {
-                                self.draw_bluetooth_icon(icon_cx, icon_cy, 14.0, &self.dev.text_brush);
-                            } else {
-                                // Strictly centered inside pill using dock_format (CENTER + CENTER)
+                            if !self.draw_luma_icon(&tile.id, icon_cx, icon_cy, 14.5, &self.dev.text_brush) {
                                 let gu: Vec<u16> = tile.glyph.encode_utf16().collect();
                                 dc.DrawText(&gu, &self.typo.dock_format, &pill.rect, &self.dev.text_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                             }
@@ -7974,25 +8459,7 @@ mod win_impl {
                         let sl_r = w - pad - 6.0;
 
                         let draw_hslider = |cy: f32, frac: f32| {
-                            let track = D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: sl_l, top: cy - 2.0, right: sl_r, bottom: cy + 2.0 },
-                                radiusX: 2.0,
-                                radiusY: 2.0,
-                            };
-                            dc.FillRoundedRectangle(&track, &self.dev.pill_bg_brush);
-                            let fill_r = sl_l + (sl_r - sl_l) * frac.clamp(0.0, 1.0);
-                            let fill = D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: sl_l, top: cy - 2.0, right: fill_r.max(sl_l + 2.0), bottom: cy + 2.0 },
-                                radiusX: 2.0,
-                                radiusY: 2.0,
-                            };
-                            dc.FillRoundedRectangle(&fill, &self.dev.accent_brush);
-                            let knob = D2D1_ELLIPSE {
-                                point: { let mut pt = D2D1_ELLIPSE::default().point; pt.X = fill_r; pt.Y = cy; pt },
-                                radiusX: 6.0,
-                                radiusY: 6.0,
-                            };
-                            dc.FillEllipse(&knob, &self.dev.text_brush);
+                            self.draw_luma_slider(sl_l, sl_r, cy, frac, pressed);
                         };
 
                         for (lbl, val) in brightness_sliders {
@@ -8130,12 +8597,15 @@ mod win_impl {
                     }
 
                     dc.SetTransform(&cc_ident);
-                    self.draw_click_ripple(click_ripple);
+                    let _ = click_ripple;
                     dc.PopAxisAlignedClip();
 
-                    // Detached Independent Floating Media Card below Control Center (ONLY when genuine media is playing!)
-                    if show_media && main_h + 72.0 <= h + 1.0 {
-                        let m_top = main_h + 10.0;
+                    if panel_y_off > 0.5 {
+                        dc.SetTransform(&base_xf);
+                    }
+                    // Detached Independent Floating Media Card (below CC in Top mode, ABOVE CC in Bottom mode!)
+                    if show_media && main_h + 70.0 <= h + 1.0 {
+                        let m_top = if from_bot { 0.5 } else { main_h + 10.0 };
                         let m_panel = D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F { left: 0.5, top: m_top, right: w - 0.5, bottom: m_top + 60.0 },
                             radiusX: 14.0,
@@ -8889,11 +9359,19 @@ mod win_impl {
                 dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
 
                 if p > 0.05 {
-                    let clip_rc = D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: vis_h };
+                    let from_bot = self.open_from_bottom.get();
+                    let clip_top = if from_bot { (full_h - vis_h).max(0.0) } else { 0.0 };
+                    let clip_bot = if from_bot { full_h } else { vis_h };
+                    let clip_rc = D2D_RECT_F { left: 0.0, top: clip_top, right: w, bottom: clip_bot };
                     dc.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
                     let panel = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F { left: 0.5, top: 0.5, right: (w - 0.5).max(1.0), bottom: (vis_h - 0.5).max(1.5) },
+                        rect: D2D_RECT_F {
+                            left: 0.5,
+                            top: if from_bot { (clip_top + 0.5).min((full_h - 1.5).max(0.5)) } else { 0.5 },
+                            right: (w - 0.5).max(1.0),
+                            bottom: (clip_bot - 0.5).max(1.5),
+                        },
                         radiusX: 14.0,
                         radiusY: 14.0,
                     };
@@ -9066,11 +9544,19 @@ mod win_impl {
                 dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
 
                 if p > 0.05 {
-                    let clip_rc = D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: vis_h };
+                    let from_bot = self.open_from_bottom.get();
+                    let clip_top = if from_bot { (full_h - vis_h).max(0.0) } else { 0.0 };
+                    let clip_bot = if from_bot { full_h } else { vis_h };
+                    let clip_rc = D2D_RECT_F { left: 0.0, top: clip_top, right: w, bottom: clip_bot };
                     dc.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
                     let panel = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F { left: 0.5, top: 0.5, right: (w - 0.5).max(1.0), bottom: (vis_h - 0.5).max(1.5) },
+                        rect: D2D_RECT_F {
+                            left: 0.5,
+                            top: if from_bot { (clip_top + 0.5).min((full_h - 1.5).max(0.5)) } else { 0.5 },
+                            right: (w - 0.5).max(1.0),
+                            bottom: (clip_bot - 0.5).max(1.5),
+                        },
                         radiusX: 14.0,
                         radiusY: 14.0,
                     };
@@ -9445,7 +9931,7 @@ mod win_impl {
                         (3usize, "显示器亮度"),
                         (4usize, "文件管理"),
                         (5usize, "右键菜单"),
-                        (6usize, "关于与快捷键"),
+                        (6usize, "接管与更新"),
                     ];
                     for (idx, lbl) in nav_tabs {
                         let top = SETTINGS_HEADER_H_DIP + 10.0 + (idx as f32) * 42.0;
@@ -9611,6 +10097,32 @@ mod win_impl {
                             );
                         }
                         2 => {
+                            let ph_u16: Vec<u16> = "状态栏位置".encode_utf16().collect();
+                            dc.DrawText(
+                                &ph_u16,
+                                &self.typo.title_format,
+                                &D2D_RECT_F { left: cx0 + 2.0, top: base_y, right: cx1, bottom: base_y + 18.0 },
+                                &self.dev.muted_brush,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                            let p_hov = match hovered_action {
+                                SettingsWinAction::SetTopbarPosition(false) => Some(0usize),
+                                SettingsWinAction::SetTopbarPosition(true) => Some(1usize),
+                                _ => None,
+                            };
+                            self.draw_settings_segmented_control(
+                                cx0,
+                                base_y + 22.0,
+                                cx1,
+                                38.0,
+                                &["紧贴顶部（占用顶栏空间）", "底部与 Dock 同层（不占任务栏）"],
+                                if state.topbar_bottom { 1 } else { 0 },
+                                p_hov,
+                                pressed,
+                                adj_cursor,
+                            );
+                            let tbase = base_y + 68.0;
                             let toggles = [
                                 ("顶栏显示状态监视胶囊", state.show_monitor_bar, SettingsWinAction::ToggleMonitorBar),
                                 ("显示 CPU 实时占用", state.show_cpu, SettingsWinAction::ToggleMonitorCpu),
@@ -9618,10 +10130,9 @@ mod win_impl {
                                 ("显示实时下行网速", state.show_net, SettingsWinAction::ToggleMonitorNet),
                             ];
                             for (i, (label, on, act)) in toggles.iter().enumerate() {
-                                let top = base_y + (i as f32) * 50.0;
                                 self.draw_settings_toggle_row(
                                     cx0,
-                                    top,
+                                    tbase + (i as f32) * 50.0,
                                     cx1,
                                     42.0,
                                     label,
@@ -9631,7 +10142,7 @@ mod win_impl {
                                     adj_cursor,
                                 );
                             }
-                            let rst_top = base_y + 4.0 * 50.0 + 12.0;
+                            let rst_top = tbase + 4.0 * 50.0 + 12.0;
                             self.draw_settings_action_button(
                                 cx0,
                                 rst_top,
@@ -9858,31 +10369,68 @@ mod win_impl {
                             }
                         }
                         _ => {
-                            let lines = [
-                                format!("LumaShell 180Hz 桌面壳层 · 已接入 {} 块显示器", state.monitor_count),
-                                "Win 轻按：打开双栏开始菜单 / 搜索".to_string(),
-                                "Win 长按：打开扇形辐射任务环".to_string(),
-                                "Alt + Tab：3D 透视书架窗口切换器".to_string(),
-                                "Esc / 空白点击：关闭任意浮层".to_string(),
+                            let takeovers = [
+                                ("接管任务栏（顶栏、Dock 与控制中心）", state.takeover_taskbar, SettingsWinAction::ToggleTakeoverTaskbar),
+                                ("接管桌面（桌面图标网格、文件夹与右键菜单）", state.takeover_desktop, SettingsWinAction::ToggleTakeoverDesktop),
+                                ("接管默认文件管理器（Luma Files · HKCU 无损接管）", state.takeover_file_manager, SettingsWinAction::ToggleTakeoverFileManager),
                             ];
-                            for (i, ln) in lines.iter().enumerate() {
-                                let top = base_y + (i as f32) * 40.0;
-                                let rc = D2D1_ROUNDED_RECT {
-                                    rect: D2D_RECT_F { left: cx0, top, right: cx1, bottom: top + 34.0 },
-                                    radiusX: 8.0,
-                                    radiusY: 8.0,
-                                };
-                                dc.FillRoundedRectangle(&rc, &self.dev.pill_bg_brush);
+                            for (i, (lbl, on, act)) in takeovers.iter().enumerate() {
+                                self.draw_settings_toggle_row(
+                                    cx0,
+                                    base_y + (i as f32) * 48.0,
+                                    cx1,
+                                    42.0,
+                                    lbl,
+                                    *on,
+                                    hovered_action == *act,
+                                    pressed,
+                                    adj_cursor,
+                                );
+                            }
+                            let info_y = base_y + 3.0 * 48.0 + 8.0;
+                            let info_lines = [
+                                format!("当前任务管理器：{}（按注册表 IFEO 解耦）", state.detected_task_manager),
+                                format!("版本 v{} · 更新源 github.com/AYwlilwYA/luma-explorer", state.app_version),
+                                state.update_status.clone(),
+                            ];
+                            for (i, ln) in info_lines.iter().enumerate() {
+                                let top = info_y + (i as f32) * 26.0;
                                 let lu16: Vec<u16> = ln.encode_utf16().collect();
                                 dc.DrawText(
                                     &lu16,
                                     &self.typo.title_format,
-                                    &D2D_RECT_F { left: cx0 + 12.0, top, right: cx1 - 12.0, bottom: top + 34.0 },
-                                    &self.dev.text_brush,
+                                    &D2D_RECT_F { left: cx0 + 4.0, top, right: cx1 - 4.0, bottom: top + 24.0 },
+                                    if i == 2 { &self.dev.text_brush } else { &self.dev.muted_brush },
                                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                                     DWRITE_MEASURING_MODE_NATURAL,
                                 );
                             }
+                            let btn_y = base_y + 3.0 * 48.0 + 96.0;
+                            let chk_rc = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: cx0, top: btn_y, right: cx0 + 132.0, bottom: btn_y + 34.0 },
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            };
+                            let chov = hovered_action == SettingsWinAction::CheckForUpdates;
+                            self.draw_fluent_button(&chk_rc, chov, false, pressed && chov);
+                            self.draw_reveal_highlight(&chk_rc, adj_cursor, 96.0, 0.14, 0.42);
+                            let cu16: Vec<u16> = "检查更新".encode_utf16().collect();
+                            dc.DrawText(&cu16, &self.typo.dock_format, &chk_rc.rect, &self.dev.text_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+
+                            let dl_rc = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: cx0 + 144.0, top: btn_y, right: cx0 + 296.0, bottom: btn_y + 34.0 },
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            };
+                            let dhov = hovered_action == SettingsWinAction::OpenUpdateDownload;
+                            self.draw_fluent_button(&dl_rc, dhov, state.has_update_download, pressed && dhov);
+                            self.draw_reveal_highlight(&dl_rc, adj_cursor, 96.0, 0.14, 0.42);
+                            let du16: Vec<u16> = if state.has_update_download { "下载并安装更新" } else { "打开发布页面" }.encode_utf16().collect();
+                            dc.DrawText(&du16, &self.typo.dock_format, &dl_rc.rect, &self.dev.text_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+
+                            let hint_y = btn_y + 44.0;
+                            let hu16: Vec<u16> = "紧急退出 Ctrl + Alt + Q：仅退出并还原桌面与任务栏，保留文件管理器接管状态。".encode_utf16().collect();
+                            dc.DrawText(&hu16, &self.typo.title_format, &D2D_RECT_F { left: cx0 + 4.0, top: hint_y, right: cx1 - 4.0, bottom: hint_y + 24.0 }, &self.dev.muted_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                         }
                     }
 
@@ -9912,6 +10460,97 @@ mod win_impl {
         }
 
         #[allow(clippy::too_many_arguments)]
+        /// Renders the centered Obsidian First-Run Takeover Onboarding Dialog (Taskbar / Desktop / File Manager).
+        pub fn render_onboarding_dialog(
+            &self,
+            surface: &WindowSurface,
+            takeover_taskbar: bool,
+            takeover_desktop: bool,
+            takeover_file_manager: bool,
+            hovered: OnboardingAction,
+            pressed: bool,
+            cursor_dip: Option<(f32, f32)>,
+        ) -> Result<(), GpuError> {
+            let scale = 96.0 / surface.dpi.max(96.0);
+            let w = surface.width_px as f32 * scale;
+            let h = surface.height_px as f32 * scale;
+            let pad = 22.0f32;
+            unsafe {
+                let dc = &self.dev.d2d_context;
+                dc.SetTarget(&surface.target_bitmap);
+                dc.SetDpi(surface.dpi, surface.dpi);
+                dc.BeginDraw();
+                dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+
+                let panel = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: 0.5, top: 0.5, right: w - 0.5, bottom: h - 0.5 },
+                    radiusX: 16.0,
+                    radiusY: 16.0,
+                };
+                self.draw_obsidian_panel(&panel, 1.0, 0.97);
+                self.draw_panel_cursor_glow(&panel, cursor_dip);
+
+                let t1: Vec<u16> = "欢迎使用 LumaShell".encode_utf16().collect();
+                dc.DrawText(&t1, &self.typo.radial_title_format, &D2D_RECT_F { left: pad, top: 18.0, right: w - pad, bottom: 44.0 }, &self.dev.text_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                let t2: Vec<u16> = "选择希望接管的系统组件，之后可随时在「设置 → 接管与更新」修改".encode_utf16().collect();
+                dc.DrawText(&t2, &self.typo.title_format, &D2D_RECT_F { left: pad, top: 46.0, right: w - pad, bottom: 70.0 }, &self.dev.muted_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+
+                let cards = [
+                    ("接管任务栏", "隐藏系统原生任务栏，启用 Luma 顶栏、Dock 与控制中心", takeover_taskbar, OnboardingAction::ToggleTaskbar),
+                    ("接管桌面", "启用 Luma 桌面图标网格、文件夹合并与自定义右键菜单", takeover_desktop, OnboardingAction::ToggleDesktop),
+                    ("接管默认文件管理器", "将默认文件夹打开方式与 Win+E 替换为 Luma Files（可随时还原）", takeover_file_manager, OnboardingAction::ToggleFileManager),
+                ];
+                for (i, (title, sub, on, act)) in cards.iter().enumerate() {
+                    let top = 84.0 + (i as f32) * 76.0;
+                    let rc = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: pad, top, right: w - pad, bottom: top + 66.0 },
+                        radiusX: 12.0,
+                        radiusY: 12.0,
+                    };
+                    let hov = hovered == *act;
+                    self.draw_fluent_button(&rc, hov, *on, pressed && hov);
+                    self.draw_reveal_highlight(&rc, cursor_dip, 110.0, 0.14, 0.42);
+                    let tu: Vec<u16> = title.encode_utf16().collect();
+                    dc.DrawText(&tu, &self.typo.title_format, &D2D_RECT_F { left: pad + 14.0, top: top + 10.0, right: w - pad - 62.0, bottom: top + 32.0 }, &self.dev.text_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                    let su: Vec<u16> = sub.encode_utf16().collect();
+                    dc.DrawText(&su, &self.typo.title_format, &D2D_RECT_F { left: pad + 14.0, top: top + 34.0, right: w - pad - 62.0, bottom: top + 56.0 }, &self.dev.muted_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                    self.draw_toggle_switch(w - pad - 12.0, top + 33.0, *on, hov, pressed && hov);
+                }
+
+                let hint: Vec<u16> = "按 Ctrl + Alt + Q 可紧急退出并还原桌面与任务栏（保留文件管理器接管）".encode_utf16().collect();
+                dc.DrawText(&hint, &self.typo.title_format, &D2D_RECT_F { left: pad, top: h - 86.0, right: w - pad, bottom: h - 64.0 }, &self.dev.muted_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+
+                let btn_top = h - 56.0;
+                let btn_bot = h - 18.0;
+                let can_rc = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: pad, top: btn_top, right: pad + 110.0, bottom: btn_bot },
+                    radiusX: 9.0,
+                    radiusY: 9.0,
+                };
+                let chov = hovered == OnboardingAction::Cancel;
+                self.draw_fluent_button(&can_rc, chov, false, pressed && chov);
+                self.draw_reveal_highlight(&can_rc, cursor_dip, 80.0, 0.14, 0.42);
+                let cu: Vec<u16> = "取消".encode_utf16().collect();
+                dc.DrawText(&cu, &self.typo.dock_format, &can_rc.rect, &self.dev.muted_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+
+                let ok_rc = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: w - pad - 156.0, top: btn_top, right: w - pad, bottom: btn_bot },
+                    radiusX: 9.0,
+                    radiusY: 9.0,
+                };
+                let ohov = hovered == OnboardingAction::Confirm;
+                self.draw_fluent_button(&ok_rc, ohov, true, pressed && ohov);
+                self.draw_reveal_highlight(&ok_rc, cursor_dip, 96.0, 0.16, 0.48);
+                let ou: Vec<u16> = "应用并启动".encode_utf16().collect();
+                dc.DrawText(&ou, &self.typo.dock_format, &ok_rc.rect, &self.dev.text_brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+
+                dc.EndDraw(None, None).map_err(|e| self.dev.map_present_error(e.code().0))?;
+                dc.SetTarget(None);
+                let _ = surface.swap_chain.Present(0, DXGI_PRESENT(0));
+            }
+            Ok(())
+        }
+
         pub fn render_quick_list_popup(
             &self,
             surface: &WindowSurface,
@@ -9984,15 +10623,18 @@ mod win_impl {
                 dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
 
                 if p > 0.05 {
-                    let clip_rc = D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: vis_h };
+                    let from_bot = self.open_from_bottom.get();
+                    let clip_top = if from_bot { (full_h - vis_h).max(0.0) } else { 0.0 };
+                    let clip_bot = if from_bot { full_h } else { vis_h };
+                    let clip_rc = D2D_RECT_F { left: 0.0, top: clip_top, right: w, bottom: clip_bot };
                     dc.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
                     let panel = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: 0.5,
-                            top: 0.5,
+                            top: if from_bot { (clip_top + 0.5).min((full_h - 1.5).max(0.5)) } else { 0.5 },
                             right: (w - 0.5).max(1.0),
-                            bottom: (vis_h - 0.5).max(1.5),
+                            bottom: (clip_bot - 0.5).max(1.5),
                         },
                         radiusX: 16.0,
                         radiusY: 16.0,
@@ -10001,12 +10643,28 @@ mod win_impl {
                     self.draw_panel_cursor_glow(&panel, cursor_dip);
 
                     let pad = QUICK_LIST_PAD_DIP;
+                    let show_back = self.show_back_arrow.get();
+                    let hdr_left = if show_back {
+                        let brc = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: pad, top: 10.0, right: pad + 26.0, bottom: 36.0 },
+                            radiusX: 7.0,
+                            radiusY: 7.0,
+                        };
+                        let bhov = hovered_action == QuickListAction::BackToControlCenter;
+                        if bhov {
+                            self.draw_fluent_button(&brc, true, false, pressed);
+                        }
+                        let _ = self.draw_luma_icon("back", pad + 13.0, 23.0, 12.5, &self.dev.text_brush);
+                        pad + 32.0
+                    } else {
+                        pad + 2.0
+                    };
                     let hdr_right = if master_toggle.is_some() { w - pad - 114.0 } else { w - pad - 62.0 };
                     let hdr_u16: Vec<u16> = header_title.encode_utf16().collect();
                     dc.DrawText(
                         &hdr_u16,
                         &self.typo.title_format,
-                        &D2D_RECT_F { left: pad + 2.0, top: 11.0, right: hdr_right, bottom: 35.0 },
+                        &D2D_RECT_F { left: hdr_left, top: 11.0, right: hdr_right, bottom: 35.0 },
                         &self.dev.text_brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
@@ -10322,14 +10980,46 @@ mod win_impl {
                             // Frameless Luma Obsidian design: unselected rows have zero border/box when idle;
                             // connected row has subtle elevated Obsidian surface without any blue left bar!
                             if item.active {
-                                dc.FillRoundedRectangle(&row, &self.dev.pill_bg_brush);
+                                dc.FillRoundedRectangle(&row, &self.dev.pill_active_brush);
+                                // Subtle emerald semantic dot on connected item
+                                let edot = D2D1_ELLIPSE {
+                                    point: { let mut pt = D2D1_ELLIPSE::default().point; pt.X = pad + 7.5; pt.Y = rt + 13.5; pt },
+                                    radiusX: 2.8,
+                                    radiusY: 2.8,
+                                };
+                                if let Ok(ebr) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.24, g: 0.84, b: 0.54, a: 0.95 }, None) {
+                                    dc.FillEllipse(&edot, &ebr);
+                                }
+                                if hov {
+                                    if self.motion_level.get() == 0 {
+                                        if let Ok(wb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.50 }, None) {
+                                            dc.DrawRoundedRectangle(&row, &wb, 1.0, None);
+                                        }
+                                    } else {
+                                        self.draw_reveal_highlight(&row, cursor_dip, 108.0, 0.14, 0.48);
+                                    }
+                                }
+                            } else if item.selected {
+                                if let Ok(sbg) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.065 }, None) {
+                                    dc.FillRoundedRectangle(&row, &sbg);
+                                }
                                 if hov {
                                     self.draw_reveal_highlight(&row, cursor_dip, 108.0, 0.14, 0.48);
                                 }
                             } else if hov {
-                                dc.FillRoundedRectangle(&row, &self.dev.pill_hover_brush);
-                                self.draw_reveal_highlight(&row, cursor_dip, 108.0, 0.14, 0.48);
+                                if self.motion_level.get() == 0 {
+                                    if let Ok(hb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.15 }, None) {
+                                        dc.FillRoundedRectangle(&row, &hb);
+                                    }
+                                    if let Ok(wb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.52 }, None) {
+                                        dc.DrawRoundedRectangle(&row, &wb, 1.0, None);
+                                    }
+                                } else {
+                                    dc.FillRoundedRectangle(&row, &self.dev.pill_hover_brush);
+                                    self.draw_reveal_highlight(&row, cursor_dip, 108.0, 0.14, 0.48);
+                                }
                             }
+                            self.draw_clipped_ripple_in_rect(&row, self.active_ripple.get());
 
                             let text_r = if item.secondary_label.is_some() { w - pad - 76.0 } else { w - pad - 12.0 };
                             let t_u16: Vec<u16> = item.title.encode_utf16().collect();
@@ -10388,7 +11078,7 @@ mod win_impl {
                             }
                         }
                     }
-                    self.draw_click_ripple(click_ripple);
+                    let _ = click_ripple;
                     dc.PopAxisAlignedClip();
                     if let Some((tmsg, is_err, alpha)) = top_toast
                         && alpha > 0.02
@@ -10416,24 +11106,10 @@ mod win_impl {
                         }
                     }
 
-                    // Subtle scrollbar thumb when list overflows viewport
+                    // Unified Luma overlay scrollbar (2.5 DIP idle -> 4.5 DIP hover, auto-hidden when content fits)
                     let total_list_h = quick_list_content_h_dip(items);
-                    let view_list_h = (list_bottom - list_top).max(1.0);
-                    if total_list_h > view_list_h + 2.0 {
-                        let ratio = (view_list_h / total_list_h).clamp(0.15, 1.0);
-                        let thumb_h = (view_list_h * ratio).max(22.0);
-                        let max_scroll = (total_list_h - view_list_h).max(1.0);
-                        let frac = (scroll_y_dip / max_scroll).clamp(0.0, 1.0);
-                        let thumb_y = list_top + frac * (view_list_h - thumb_h);
-                        if let Ok(sb_br) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.28 }, None) {
-                            let sb_rc = D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: w - 6.0, top: thumb_y, right: w - 2.5, bottom: thumb_y + thumb_h },
-                                radiusX: 1.75,
-                                radiusY: 1.75,
-                            };
-                            dc.FillRoundedRectangle(&sb_rc, &sb_br);
-                        }
-                    }
+                    let sb_hov = cursor_dip.is_some_and(|(cx, cy)| cx >= w - 16.0 && cy >= list_top && cy <= list_bottom);
+                    self.draw_luma_scrollbar(w - 2.5, list_top, list_bottom, total_list_h, scroll_y_dip, sb_hov);
 
                     let foot = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F { left: pad, top: foot_top, right: w - pad, bottom: foot_top + 30.0 },
@@ -14019,15 +14695,18 @@ mod win_impl {
 
                 let fold_t = open_progress.clamp(0.0, 1.0);
                 let vis_h = (h * fold_t).max(2.0);
-                let clip_rc = D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: vis_h };
+                let from_bot = self.open_from_bottom.get();
+                let clip_top = if from_bot { (h - vis_h).max(0.0) } else { 0.0 };
+                let clip_bot = if from_bot { h } else { vis_h };
+                let clip_rc = D2D_RECT_F { left: 0.0, top: clip_top, right: w, bottom: clip_bot };
                 dc.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                // Translucent obsidian dark glass container unfolding from top edge
+                // Translucent obsidian dark glass container unfolding from anchor edge
                 let outer = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: 0.5,
-                        top: 0.5,
+                        top: if from_bot { (clip_top + 0.5).min((h - 1.5).max(0.5)) } else { 0.5 },
                         right: (w - 0.5).max(1.0),
-                        bottom: (vis_h - 0.5).max(1.5),
+                        bottom: (clip_bot - 0.5).max(1.5),
                     },
                     radiusX: 12.0,
                     radiusY: 12.0,

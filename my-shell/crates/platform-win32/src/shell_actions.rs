@@ -195,7 +195,7 @@ pub fn execute_system_action(kind: SystemActionKind) {
                 let _ = LockWorkStation();
             }
             SystemActionKind::TaskManager => {
-                let _ = ShellExecuteW(None, w!("open"), w!("taskmgr.exe"), None, None, SW_SHOWNORMAL);
+                crate::quick_flyout::launch_registered_task_manager_async();
             }
             SystemActionKind::Settings => {
                 let _ = ShellExecuteW(None, w!("open"), w!("ms-settings:"), None, None, SW_SHOWNORMAL);
