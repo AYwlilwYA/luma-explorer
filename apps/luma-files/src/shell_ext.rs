@@ -1551,7 +1551,17 @@ fn same_parent(paths: &[String]) -> bool {
 }
 
 #[cfg(windows)]
-pub fn execute_for_selection(command: &str, paths: &[String], dirs: &[bool]) -> bool {
+fn print_command(command: &str) -> bool {
+    let (base, verb) = command.split_once('\u{1f}').unwrap_or((command, ""));
+    let Some(label) = base.strip_prefix("icom:0:") else { return false };
+    verb.eq_ignore_ascii_case("print") || (verb.is_empty() && matches!(
+        label.split(['(', '（']).next().unwrap_or_default().trim().trim_end_matches(['.', '…']).to_ascii_lowercase().as_str(),
+        "打印" | "print"
+    ))
+}
+
+#[cfg(windows)]
+pub fn execute_for_selection(command: &str, paths: &[String], dirs: &[bool], report: impl FnOnce(i32) + Send + 'static) -> bool {
     use std::os::windows::process::CommandExt;
     let epoch = current_live_ctx_epoch();
     if selection_key(paths, dirs, epoch).is_none() { return false; }
@@ -1561,9 +1571,10 @@ pub fn execute_for_selection(command: &str, paths: &[String], dirs: &[bool]) -> 
     if !classic && (paths.len() != 1 || !(registry || modern)) { return false; }
     let (command, paths, dirs) = (command.to_owned(), paths.to_vec(), dirs.to_vec());
     std::thread::Builder::new().name("luma-menu-invoke".into()).spawn(move || {
+        let printing = print_command(&command);
         if current_live_ctx_epoch() != epoch || paths.iter().zip(&dirs).any(|(path, dir)|
             std::fs::metadata(path).map_or(true, |meta| meta.is_dir() != *dir))
-        { return; }
+        { if printing { report(2); } return; }
         let command = if registry {
             let Some(verified) = win_reg::recheck_static(&command, menu_scope(&paths, &dirs)) else {
                 tracing::debug!(target: "luma_files::menu", "static verb changed");
@@ -1571,12 +1582,16 @@ pub fn execute_for_selection(command: &str, paths: &[String], dirs: &[bool]) -> 
             };
             verified
         } else { command };
-        if current_live_ctx_epoch() != epoch { return; }
+        if current_live_ctx_epoch() != epoch { if printing { report(2); } return; }
         if classic || registry {
-            if let Ok(exe) = std::env::current_exe() {
-                let ok = std::process::Command::new(exe).args(["--shell-helper", "selection", &command])
-                    .args(paths).creation_flags(0x0800_0000).spawn().is_ok();
-                tracing::debug!(target: "luma_files::menu", ok, "menu helper dispatch");
+            let child = std::env::current_exe().and_then(|exe| std::process::Command::new(exe)
+                .args(["--shell-helper", "selection", &command])
+                .args(paths).creation_flags(0x0800_0000).spawn());
+            tracing::debug!(target: "luma_files::menu", ok = child.is_ok(), "menu helper dispatch");
+            if printing {
+                let code = child.and_then(|mut c| c.wait()).ok().and_then(|s| s.code()).unwrap_or(3);
+                tracing::debug!(target: "luma_files::menu", code, "打印命令返回");
+                if code != 0 { report(code); }
             }
         } else {
             win_reg::execute_shell_ext(&command, &paths[0]);
@@ -2507,7 +2522,7 @@ mod win_reg {
     /// Multi-select (`paths.len() > 1`) binds all children under the shared parent folder via
     /// `IShellFolder::GetUIObjectOf` so Windows Shell returns authentic multi-selection verbs.
     pub(crate) fn query_live_context_menu_items_multi_inproc(paths: &[String]) -> Vec<ShellExtEntry> {
-        visit_selection(paths, None)
+        visit_selection(paths, None).0
     }
 
     fn collect_classic_menu(
@@ -2597,10 +2612,11 @@ mod win_reg {
         tracing::debug!(target: "luma_files::menu", count, visible=out.len(), "classic menu layout");
     }
 
-    pub(super) fn visit_selection(paths: &[String], command: Option<&str>) -> Vec<ShellExtEntry> {
-        if !same_parent(paths) { return Vec::new(); }
+    pub(super) fn visit_selection(paths: &[String], command: Option<&str>) -> (Vec<ShellExtEntry>, i32) {
+        let mut status = 2;
+        if !same_parent(paths) { return (Vec::new(), status); }
         if paths.len() == 1 && command.is_none() {
-            return query_live_context_menu_items_inproc(&paths[0]);
+            return (query_live_context_menu_items_inproc(&paths[0]), status);
         }
         use std::ffi::c_void;
         use windows::core::PCWSTR;
@@ -2620,7 +2636,7 @@ mod win_reg {
             let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let com_ok = com_hr.is_ok();
             if com_hr.is_err() && com_hr.0 != -2147417850_i32 {
-                return out;
+                return (out, status);
             }
             let mut full_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
             let mut child_pidls: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
@@ -2669,7 +2685,7 @@ mod win_reg {
                         .is_ok()
                     {
                         if let Some(cmd) = command {
-                            invoke_verified_menu(&ctx, hmenu, cmd);
+                            status = invoke_verified_menu(&ctx, hmenu, cmd);
                         }
                         if command.is_none() {
                             collect_classic_menu(&ctx, hmenu, &mut seen_labels, &mut out);
@@ -2687,7 +2703,7 @@ mod win_reg {
                 CoUninitialize();
             }
         }
-        out
+        (out, status)
     }
 
     fn set_current_thread_below_normal() {
@@ -4375,7 +4391,7 @@ mod win_reg {
         ctx: &windows::Win32::UI::Shell::IContextMenu,
         menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
         command: &str,
-    ) {
+    ) -> i32 {
         use windows::Win32::UI::WindowsAndMessaging::*;
         use windows::Win32::UI::Shell::{CMINVOKECOMMANDINFO, IContextMenu2};
         use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
@@ -4387,7 +4403,7 @@ mod win_reg {
             (parent, None, true)
         } else if let Some((parent, sub)) = base.strip_prefix("icom_sub:").and_then(|s| s.split_once('\t')) {
             (parent, Some(sub), true)
-        } else { return; };
+        } else { return 2; };
         let find = |menu: HMENU, name: &str| -> Option<(u32, u32, HMENU)> {
             let mut found = None;
             for pos in 0..unsafe { GetMenuItemCount(Some(menu)) }.max(0) as u32 {
@@ -4409,8 +4425,8 @@ mod win_reg {
             }
             found
         };
-        let Some((pos, mut id, popup)) = find(menu, parent) else { return; };
-        if wants_popup == popup.0.is_null() { return; }
+        let Some((pos, mut id, popup)) = find(menu, parent) else { return 2; };
+        if wants_popup == popup.0.is_null() { return 2; }
         unsafe {
             let owner = GetForegroundWindow();
             if wants_popup {
@@ -4418,32 +4434,33 @@ mod win_reg {
                     let _ = ctx2.HandleMenuMsg(WM_INITMENUPOPUP, WPARAM(popup.0 as usize), LPARAM(pos as isize));
                 }
                 if let Some(child) = sub {
-                    let Some((_, child_id, nested)) = find(popup, child) else { return; };
-                    if !nested.0.is_null() { return; }
+                    let Some((_, child_id, nested)) = find(popup, child) else { return 2; };
+                    if !nested.0.is_null() { return 2; }
                     id = child_id;
                 } else {
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     let popup_owner = create_same_thread_popup_owner();
-                    if popup_owner.0.is_null() { return; }
+                    if popup_owner.0.is_null() { return 2; }
                     let _ = SetForegroundWindow(popup_owner);
                     id = TrackPopupMenuEx(popup, (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD).0,
                         pt.x, pt.y, popup_owner, None).0 as u32;
                     let _ = DestroyWindow(popup_owner);
                 }
             }
-            if !(1..=0x7fff).contains(&id) { return; }
+            if !(1..=0x7fff).contains(&id) { return 2; }
             if sub.is_some() || !wants_popup {
-                if !command_with_verb(ctx, id, base.to_owned()).eq_ignore_ascii_case(command) { return; }
+                if !command_with_verb(ctx, id, base.to_owned()).eq_ignore_ascii_case(command) { return 2; }
             }
             let invoke = CMINVOKECOMMANDINFO {
                 cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
+                fMask: if super::print_command(command) { windows::Win32::UI::Shell::SEE_MASK_NOASYNC } else { 0 },
                 hwnd: owner,
                 lpVerb: PCSTR((id - 1) as usize as *const u8),
                 nShow: SW_SHOWNORMAL.0,
                 ..Default::default()
             };
-            let _ = ctx.InvokeCommand(&invoke);
+            ctx.InvokeCommand(&invoke).map_or_else(|err| err.code().0, |_| 0)
         }
     }
 
@@ -4961,8 +4978,7 @@ pub fn try_run_shell_helper_cli() -> Option<i32> {
             let Some(command) = args.next() else { return Some(2); };
             let paths = args.collect::<Vec<_>>();
             if !same_parent(&paths) { return Some(2); }
-            win_reg::visit_selection(&paths, Some(&command));
-            Some(0)
+            Some(win_reg::visit_selection(&paths, Some(&command)).1)
         }
         Some("query") => {
             let target = args.next().unwrap_or_default();
@@ -5428,4 +5444,14 @@ mod menu_placement_tests {
         assert!(packaged_owners(&both,"Pkg").is_empty());
         assert!(packaged_owners(&app.replace("My editor","ms-resource:AppName"),"Pkg").is_empty());
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_verified_print_actions_request_sync() {
+    assert!(print_command("icom:0:打印(P)"));
+    assert!(print_command("icom:0:Custom\u{1f}PrInT"));
+    assert!(!print_command("icom:0:打印\u{1f}edit"));
+    assert!(!print_command("icom:0:printto"));
+    assert!(!print_command("icom:1:打印"));
 }

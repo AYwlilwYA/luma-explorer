@@ -347,6 +347,7 @@ mod win_app {
     const TIMER_TAGS: usize = 111;
     const TIMER_MENU_AIM: usize = 0x6D41;
     const TIMER_VOLUMES: usize = 112;
+    const WM_PRINT_FAILURE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 36;
     const WM_MENU_READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 34;
 
     fn arm_loading_watchdog(hwnd: HWND) {
@@ -4446,6 +4447,20 @@ mod win_app {
                     }
                 }
                 LRESULT(HTCLIENT as isize)
+            }
+            WM_PRINT_FAILURE => {
+                APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
+                        match wparam.0 as i32 {
+                            2 => set_toast(ctx, "文件或打印命令已变化，请刷新后重新打开右键菜单"),
+                            3 => set_toast(ctx, "打印助手未正常返回，请先检查打印队列"),
+                            -2147023673 => (),
+                            code => set_toast(ctx, format!("打印调用失败（0x{code:08X}），请检查打印队列或用关联应用打开文件")),
+                        }
+                    }
+                });
+                repaint(hwnd);
+                LRESULT(0)
             }
             WM_MENU_READY => {
                 APP.with(|cell| {
@@ -9111,9 +9126,12 @@ URL=https://
             HitTarget::CtxRunShellExt(cmd) => {
                 match ctx.state.active_popup {
                     ActivePopup::ContextMenu { .. } => {
+                        let owner = ctx.hwnd.0 as isize;
                         let sent = ctx.pending_menu.as_ref().is_some_and(|req| {
                             req.valid(&ctx.state) && ctx.state.menu_has_command(&cmd)
-                                && crate::shell_ext::execute_for_selection(&cmd, &req.paths, &req.dirs)
+                                && crate::shell_ext::execute_for_selection(&cmd, &req.paths, &req.dirs, move |code| unsafe {
+                                    let _ = PostMessageW(Some(HWND(owner as _)), WM_PRINT_FAILURE, WPARAM(code as usize), LPARAM(0));
+                                })
                         });
                         close_popup_animated(ctx);
                         if !sent { set_toast(ctx, "菜单项目已失效，请刷新后重试"); }
