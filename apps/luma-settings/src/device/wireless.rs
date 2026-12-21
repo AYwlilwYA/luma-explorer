@@ -2,7 +2,6 @@ use super::Control;
 use windows::Devices::Bluetooth::{BluetoothDevice, BluetoothLEDevice};
 use windows::Devices::Enumeration::DeviceInformation;
 use windows::Foundation::IPropertyValue;
-use windows::Networking::Connectivity::NetworkInformation;
 use windows::core::{GUID, HSTRING, Interface, Result};
 use windows_collections::IIterable;
 
@@ -36,57 +35,16 @@ pub(super) fn append(rows: &mut Vec<Control>) {
     bluetooth(rows, off);
 }
 
-fn hotspot_manager() -> Option<windows::Networking::NetworkOperators::NetworkOperatorTetheringManager> {
-    use windows::Networking::NetworkOperators::NetworkOperatorTetheringManager;
-    let profile = NetworkInformation::GetInternetConnectionProfile().ok()?;
-    NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile).ok()
-}
-
 fn append_hotspot(rows: &mut Vec<Control>) {
-    use windows::Networking::NetworkOperators::TetheringOperationalState;
-    let Some(mgr) = hotspot_manager() else {
-        return;
+    let (value, detail) = match platform_win32::hotspot::details() {
+        Ok((on, detail)) => (Ok(i32::from(on)), detail),
+        Err(reason) => (Err(reason.clone()), reason),
     };
-    let state = mgr.TetheringOperationalState().unwrap_or(TetheringOperationalState::Unknown);
-    let is_on = state == TetheringOperationalState::On;
-    let ssid = mgr
-        .GetCurrentAccessPointConfiguration()
-        .ok()
-        .and_then(|c| c.Ssid().ok())
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_default();
-    let clients = mgr.ClientCount().unwrap_or(0);
-    let max_clients = mgr.MaxClientCount().unwrap_or(8);
-    let state_label = match state {
-        TetheringOperationalState::On => format!("已开启  ·  已连接 {clients}/{max_clients} 台设备"),
-        TetheringOperationalState::InTransition => "正在切换状态…".into(),
-        _ => "已关闭  ·  与附近设备共享当前网络连接".into(),
-    };
-    let detail = if ssid.is_empty() {
-        state_label
-    } else {
-        format!("{state_label}  ·  名称: {ssid}")
-    };
-    rows.push(Control::adjust(
-        "device/wifi/hotspot",
-        "移动热点",
-        &detail,
-        Ok(i32::from(is_on)),
-        1,
-        1,
-    ));
+    rows.push(Control::adjust("device/wifi/hotspot", "移动热点", &detail, value, 1, 1));
 }
 
 pub(super) fn set_hotspot(on: bool) -> std::result::Result<i32, String> {
-    let mgr = hotspot_manager().ok_or_else(|| "当前没有可用于共享的网络连接".to_string())?;
-    let op = if on {
-        mgr.StartTetheringAsync()
-    } else {
-        mgr.StopTetheringAsync()
-    }
-    .map_err(|_| "无法切换移动热点状态".to_string())?;
-    let _ = op.join();
-    Ok(i32::from(on))
+    platform_win32::hotspot::set(on).map(i32::from)
 }
 
 fn display_name(text: HSTRING, fallback: &str) -> String {

@@ -30,6 +30,8 @@ pub mod telemetry;
 pub mod audio;
 #[cfg(windows)]
 pub mod printers;
+#[cfg(windows)]
+pub mod hotspot;
 pub use audio::{AppAudioSession, AudioOutputDevice};
 #[cfg(windows)]
 pub mod drag_overlay;
@@ -58,7 +60,7 @@ pub use quick_flyout::{
     list_bluetooth_devices, list_bluetooth_devices_ex, list_ime_layouts, list_project_entries, list_ethernet_adapters, list_wifi_networks, probe_bluetooth_adapter_present, probe_network_adapters_summary, UpdateCheckResult, is_newer_semver, split_debugger_command_line, detect_registry_task_manager, detected_task_manager_display_name, launch_registered_task_manager_async, apply_default_file_manager_takeover, revert_default_file_manager_takeover, check_github_release_update, download_and_launch_update_async, eject_usb_drive_async, list_removable_usb_drives, toggle_show_desktop, list_wifi_adapters, list_wifi_networks_after_scan, list_wifi_networks_for_adapter, probe_ime_cn_mode, toggle_ime_cn_en_mode, list_windows_notifications,
     open_cast_flyout_async, probe_quick_settings_state, set_display_projection_async,
     active_ime_short_label, switch_ime_layout, switch_ime_layout_for_hwnd, toggle_airplane_mode_async, toggle_bluetooth_device_async, toggle_bluetooth_radio_async, toggle_dnd_async,
-    toggle_color_filter_async, toggle_energy_saver_async, toggle_hotspot_async,
+    toggle_color_filter_async, toggle_energy_saver_async,
     toggle_live_captions_async, toggle_magnifier_async, toggle_mono_audio_async,
     toggle_narrator_async, toggle_nearby_sharing_async, toggle_night_light_async,
     toggle_wifi_radio_async, QuickFlyoutEntry, QuickSettingsState, WindowsNotificationItem, BannerAction, NotifDedupTracker, RawWpnRow, build_notifications_from_rows,

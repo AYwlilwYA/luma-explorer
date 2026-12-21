@@ -186,6 +186,8 @@ pub struct QuickSettingsState {
     pub night_light: bool,
     pub hotspot_active: bool,
     pub hotspot_label: String,
+    pub hotspot_pending: bool,
+    pub hotspot_revision: u64,
     pub nearby_sharing: bool,
     pub magnifier_on: bool,
     pub narrator_on: bool,
@@ -3937,20 +3939,13 @@ mod win_flyout {
         .unwrap_or(0)
             != 0;
         st.night_light = detect_night_light_enabled();
-        // Query live Mobile Hotspot state via WinRT NetworkOperatorTetheringManager (no always-false branch!)
-        st.hotspot_active = {
-            let ps = "Add-Type -AssemblyName System.Runtime.WindowsRuntime;                       $p = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]::GetInternetConnectionProfile();                       if ($p) {                         $m = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]::CreateFromConnectionProfile($p);                         if ($m.TetheringOperationalState -eq 1) { 'ON' }                       }";
-            let mut cmd = std::process::Command::new("powershell.exe");
-            cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps]);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
+        match crate::hotspot::read() {
+            Ok(on) => {
+                st.hotspot_active = on;
+                st.hotspot_label = if on { "共享中" } else { "已关闭" }.into();
             }
-            cmd.output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "ON")
-                .unwrap_or(false)
-        };
+            Err(reason) => st.hotspot_label = reason,
+        }
         st.dnd_enabled = read_reg_dword(
             HKEY_CURRENT_USER,
             r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings",
@@ -3958,12 +3953,6 @@ mod win_flyout {
         )
         .map(|v| v == 0)
         .unwrap_or(false);
-        st.hotspot_label = if st.hotspot_active {
-            "移动热点 · 已开".to_string()
-        } else {
-            "移动热点".to_string()
-        };
-
         st
     }
 
@@ -4026,13 +4015,6 @@ mod win_flyout {
     pub fn toggle_night_light_async() {
         std::thread::spawn(|| {
             open_ms_settings_uri("ms-settings:nightlight");
-        });
-    }
-
-    pub fn toggle_hotspot_async() {
-        std::thread::spawn(|| {
-            let ps = "Add-Type -AssemblyName System.Runtime.WindowsRuntime;                       $null = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime];                       $null = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime];                       $p = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile();                       if ($p) {                         $m = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($p);                         if ($m.TetheringOperationalState -eq 1) { $null = $m.StopTetheringAsync() } else { $null = $m.StartTetheringAsync() }                       }";
-            run_hidden_cmd("powershell.exe", &["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps]);
         });
     }
 
@@ -4412,7 +4394,7 @@ pub use win_flyout::{
     list_ethernet_adapters, list_wifi_networks, list_wifi_adapters, list_wifi_networks_after_scan, list_wifi_networks_for_adapter, probe_bluetooth_adapter_present, probe_network_adapters_summary, detect_registry_task_manager, detected_task_manager_display_name, launch_registered_task_manager_async, apply_default_file_manager_takeover, revert_default_file_manager_takeover, check_github_release_update, download_and_launch_update_async, eject_usb_drive_async, list_removable_usb_drives, toggle_show_desktop, probe_ime_cn_mode, toggle_ime_cn_en_mode, open_cast_flyout_async, probe_quick_settings_state,
     set_display_projection_async, switch_ime_layout, toggle_airplane_mode_async,
     toggle_bluetooth_device_async, toggle_bluetooth_radio_async, toggle_dnd_async, toggle_color_filter_async, toggle_energy_saver_async,
-    toggle_hotspot_async, toggle_live_captions_async, toggle_magnifier_async,
+    toggle_live_captions_async, toggle_magnifier_async,
     toggle_mono_audio_async, toggle_narrator_async, toggle_nearby_sharing_async,
     toggle_night_light_async, toggle_wifi_radio_async,
 };
@@ -4500,8 +4482,6 @@ pub fn toggle_energy_saver_async(_enable: bool) {}
 pub fn toggle_live_captions_async(_currently_on: bool) {}
 #[cfg(not(windows))]
 pub fn toggle_night_light_async() {}
-#[cfg(not(windows))]
-pub fn toggle_hotspot_async() {}
 #[cfg(not(windows))]
 pub fn toggle_nearby_sharing_async(_enable: bool) {}
 #[cfg(not(windows))]

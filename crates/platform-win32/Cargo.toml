@@ -20,6 +20,8 @@ windows-core = "0.62"
 workspace = true
 features = [
     "ApplicationModel_Core",
+    "Networking_Connectivity",
+    "Networking_NetworkOperators",
     "Management_Deployment",
     "Win32_System_WinRT",
     "Win32_Foundation",

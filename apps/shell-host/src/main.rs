@@ -110,7 +110,7 @@ fn run_windows_host() {
     use platform_win32::{
         create_floating_alttab_window, is_test_radial_enabled, register_test_radial_hotkeys,
         capture_monitor_backdrop_bgra, is_system_light_theme, luma_debug_enabled, set_alttab_hook_active, extract_shell_file_icon_bgra, ExtractedIcon, IconExtractorWorker, IconWorkOutcome, process_exe_name_for_pid, process_exe_path_for_pid, LiveThumbSlot, WindowCaptureWorker, WindowFlyOverlay, ALTTAB_EVENT_BACKTICK,
-        ALTTAB_EVENT_CANCEL, ALTTAB_EVENT_CHAR, ALTTAB_EVENT_COMMIT, ALTTAB_EVENT_DELETE, ALTTAB_EVENT_TAB, GLOBAL_EVENT_LBUTTON_DOWN, format_net_rate_compact, is_any_modifier_or_extra_key_down, is_left_mouse_button_down, is_physical_lbutton_down, last_lbutton_down_ms, last_lbutton_up_ms, last_win_down_ms, last_win_up_ms, log_input_event, set_input_log_enabled, connect_wifi_with_options_async, disconnect_wifi_async, forget_wifi_profile_async, WifiConnectOptions, WifiConnectStatus, list_accessibility_entries, list_bluetooth_devices, list_bluetooth_devices_ex, list_ime_layouts, list_project_entries, UpdateCheckResult, detected_task_manager_display_name, apply_default_file_manager_takeover, revert_default_file_manager_takeover, check_github_release_update, download_and_launch_update_async, eject_usb_drive_async, list_ethernet_adapters, list_removable_usb_drives, list_wifi_adapters, list_wifi_networks_for_adapter, toggle_show_desktop, list_windows_notifications, probe_ime_cn_mode, toggle_ime_cn_en_mode, open_cast_flyout_async, open_pen_workspace, open_privacy_settings, open_touch_keyboard, probe_quick_settings_state, active_ime_short_label, execute_power_action, is_hibernate_available, launch_app_as_admin, load_user_avatar_bgra, set_display_projection_async, switch_ime_layout_for_hwnd, toggle_airplane_mode_async, toggle_bluetooth_radio_async, toggle_color_filter_async, toggle_energy_saver_async, toggle_hotspot_async, toggle_ime_input_method, toggle_live_captions_async, toggle_magnifier_async, toggle_mono_audio_async, toggle_narrator_async, toggle_nearby_sharing_async, create_new_item_in_dir, execute_shell_menu_command, open_native_explorer_context_menu, scan_desktop_files, scan_shell_context_menu_cache, set_native_desktop_hidden, toggle_dnd_async, toggle_wifi_radio_async, user_desktop_dir, DesktopFileItem, BannerAction, NotifDedupTracker, QuickFlyoutEntry, QuickSettingsState, ShellMenuCache, WindowsNotificationItem, SystemTelemetrySampler, SystemTelemetrySnapshot, RADIAL_EVENT_ARM_HOLD,
+        ALTTAB_EVENT_CANCEL, ALTTAB_EVENT_CHAR, ALTTAB_EVENT_COMMIT, ALTTAB_EVENT_DELETE, ALTTAB_EVENT_TAB, GLOBAL_EVENT_LBUTTON_DOWN, format_net_rate_compact, is_any_modifier_or_extra_key_down, is_left_mouse_button_down, is_physical_lbutton_down, last_lbutton_down_ms, last_lbutton_up_ms, last_win_down_ms, last_win_up_ms, log_input_event, set_input_log_enabled, connect_wifi_with_options_async, disconnect_wifi_async, forget_wifi_profile_async, WifiConnectOptions, WifiConnectStatus, list_accessibility_entries, list_bluetooth_devices, list_bluetooth_devices_ex, list_ime_layouts, list_project_entries, UpdateCheckResult, detected_task_manager_display_name, apply_default_file_manager_takeover, revert_default_file_manager_takeover, check_github_release_update, download_and_launch_update_async, eject_usb_drive_async, list_ethernet_adapters, list_removable_usb_drives, list_wifi_adapters, list_wifi_networks_for_adapter, toggle_show_desktop, list_windows_notifications, probe_ime_cn_mode, toggle_ime_cn_en_mode, open_cast_flyout_async, open_pen_workspace, open_privacy_settings, open_touch_keyboard, probe_quick_settings_state, active_ime_short_label, execute_power_action, is_hibernate_available, launch_app_as_admin, load_user_avatar_bgra, set_display_projection_async, switch_ime_layout_for_hwnd, toggle_airplane_mode_async, toggle_bluetooth_radio_async, toggle_color_filter_async, toggle_energy_saver_async, toggle_ime_input_method, toggle_live_captions_async, toggle_magnifier_async, toggle_mono_audio_async, toggle_narrator_async, toggle_nearby_sharing_async, create_new_item_in_dir, execute_shell_menu_command, open_native_explorer_context_menu, scan_desktop_files, scan_shell_context_menu_cache, set_native_desktop_hidden, toggle_dnd_async, toggle_wifi_radio_async, user_desktop_dir, DesktopFileItem, BannerAction, NotifDedupTracker, QuickFlyoutEntry, QuickSettingsState, ShellMenuCache, WindowsNotificationItem, SystemTelemetrySampler, SystemTelemetrySnapshot, RADIAL_EVENT_ARM_HOLD,
         RADIAL_EVENT_CANCEL, RADIAL_EVENT_CANCEL_HOLD, RADIAL_EVENT_COMMIT, RADIAL_EVENT_STEP,
         RADIAL_EVENT_WHEEL,
     };
@@ -4785,7 +4785,7 @@ fn run_windows_host() {
                         "night_light" => if qs.night_light { "暖色中".to_string() } else { "已关闭".to_string() },
                         "dnd" => if qs.dnd_enabled { "已开启".to_string() } else { "已关闭".to_string() },
                         "energy_saver" => if qs.energy_saver { "节电中".to_string() } else { "已关闭".to_string() },
-                        "hotspot" => if qs.hotspot_active { "共享中".to_string() } else { "已关闭".to_string() },
+                        "hotspot" => if qs.hotspot_label.is_empty() { "正在读取…".into() } else { qs.hotspot_label.clone() },
                         "nearby_share" => if qs.nearby_sharing { "已开启".to_string() } else { "已关闭".to_string() },
                         "mic" => if mic_muted { "已静音".to_string() } else { "开启中".to_string() },
                         "theme" => match self.config.theme_mode {
@@ -8079,14 +8079,54 @@ fn run_windows_host() {
             }
         }
 
+        fn request_hotspot(&self) {
+            let shared = Arc::clone(&self.qs_state);
+            let msg_raw = self.msg_hwnd.0 as isize;
+            let on = {
+                let Ok(mut qs) = shared.lock() else { return };
+                if qs.hotspot_pending { return; }
+                qs.hotspot_pending = true;
+                qs.hotspot_revision = qs.hotspot_revision.wrapping_add(1);
+                let on = !qs.hotspot_active;
+                qs.hotspot_label = if on { "正在开启…" } else { "正在关闭…" }.into();
+                on
+            };
+            let worker = std::thread::Builder::new().name("luma-hotspot".into()).spawn(move || {
+                let result = platform_win32::hotspot::set(on);
+                let observed = result.as_ref().ok().copied().or_else(|| platform_win32::hotspot::read().ok());
+                if let Ok(mut qs) = shared.lock() {
+                    qs.hotspot_pending = false;
+                    qs.hotspot_revision = qs.hotspot_revision.wrapping_add(1);
+                    if let Some(actual) = observed { qs.hotspot_active = actual; }
+                    qs.hotspot_label = match result {
+                        Ok(true) => "共享中".into(),
+                        Ok(false) => "已关闭".into(),
+                        Err(reason) => reason,
+                    };
+                }
+                unsafe { let _ = PostMessageW(Some(HWND(msg_raw as *mut c_void)), crate::control_devices::READY, WPARAM(0), LPARAM(0)); }
+            });
+            if worker.is_err() && let Ok(mut qs) = self.qs_state.lock() {
+                qs.hotspot_pending = false;
+                qs.hotspot_label = "无法启动热点任务".into();
+            }
+        }
+
         fn refresh_qs_state_async(&self) {
             let shared = Arc::clone(&self.qs_state);
             let msg_raw = self.msg_hwnd.0 as isize;
+            let revision = shared.lock().map(|qs| qs.hotspot_revision).unwrap_or_default();
             let _ = std::thread::Builder::new()
                 .name("luma-qs-probe".to_string())
                 .spawn(move || {
                     let mut st = probe_quick_settings_state();
                     if let Ok(mut g) = shared.lock() {
+                        if g.hotspot_pending || g.hotspot_revision != revision {
+                            st.hotspot_active = g.hotspot_active;
+                            st.hotspot_label = std::mem::take(&mut g.hotspot_label);
+                            st.hotspot_pending = g.hotspot_pending;
+                        }
+                        st.hotspot_revision = g.hotspot_revision;
                         st.media_title = std::mem::take(&mut g.media_title);
                         *g = st;
                     }
@@ -10492,9 +10532,7 @@ fn run_windows_host() {
                         },
                         "hotspot" => match i {
                             0 => {
-                                let _ = self.qs_state.lock().map(|mut s| { s.hotspot_active = !s.hotspot_active; s.hotspot_active });
-                                toggle_hotspot_async();
-                                self.refresh_qs_state_async();
+                                self.request_hotspot();
                                 let _ = self.render_control_center_internal();
                             }
                             1 => {
@@ -24101,9 +24139,7 @@ fn run_windows_host() {
                                             }
                                             "energy_saver" => { let next = app.qs_state.lock().map(|mut s| { s.energy_saver = !s.energy_saver; s.energy_saver }).unwrap_or(true); toggle_energy_saver_async(next); app.refresh_qs_state_async(); }
                                             "hotspot" => {
-                                                let next = app.qs_state.lock().map(|mut s| { s.hotspot_active = !s.hotspot_active; s.hotspot_active }).unwrap_or(true);
-                                                let _ = next; toggle_hotspot_async();
-                                                app.refresh_qs_state_async();
+                                                app.request_hotspot();
                                             }
                                             "nearby_share" => {
                                                 let next = app.qs_state.lock().map(|mut s| { s.nearby_sharing = !s.nearby_sharing; s.nearby_sharing }).unwrap_or(true);
@@ -24272,10 +24308,7 @@ fn run_windows_host() {
                                     let _ = app.render_control_center_internal();
                                 }
                                 ControlCenterAction::ToggleHotspot => {
-                                    if let Ok(mut st) = app.qs_state.lock() {
-                                        st.hotspot_active = !st.hotspot_active;
-                                    }
-                                    toggle_hotspot_async();
+                                    app.request_hotspot();
                                     let _ = app.render_control_center_internal();
                                 }
                                 ControlCenterAction::ToggleNearbySharing => {
