@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 use crate::config::ContextMenuConfig;
+use crate::menu_model::MenuTarget;
 use crate::shell_ext::{ShellExtCatalog, ShellExtEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1884,6 +1885,7 @@ pub struct LumaFilesState {
     pub ctx_menu_primary_is_dir: bool,
     pub ctx_menu_locked_win_pos: Option<(u64, i32, i32, bool)>,
     pub ctx_menu_target_path: Option<String>,
+    pub ctx_menu_target: Option<MenuTarget>,
     pub ctx_more_ext_page: usize,
     pub ctx_menu_scroll_y: f32,
     pub ctx_menu_screen_pos: Option<(i32, i32)>,
@@ -2066,6 +2068,7 @@ impl LumaFilesState {
             ctx_menu_primary_is_dir: false,
             ctx_menu_locked_win_pos: None,
             ctx_menu_target_path: None,
+            ctx_menu_target: None,
             ctx_more_ext_page: 0,
             ctx_menu_scroll_y: 0.0,
             ctx_menu_screen_pos: None,
@@ -2263,7 +2266,32 @@ impl LumaFilesState {
         (found && paths.len() == p.selected_paths.len()).then_some((paths, dirs))
     }
 
+    pub fn capture_menu_target(&mut self, pane: PaneId, primary_dir: bool, modifiers: u8) -> Option<MenuTarget> {
+        let target = MenuTarget::capture(self, pane, primary_dir, modifiers);
+        self.ctx_menu_target = target.clone();
+        target
+    }
+
+    pub fn menu_target_snapshot(&self) -> Option<&MenuTarget> {
+        self.ctx_menu_target.as_ref()
+    }
+
     pub fn menu_targets_match(&self, session: u64, tab: u64, pane: PaneId, request: u64, paths: &[String]) -> bool {
+        if let Some(target) = &self.ctx_menu_target {
+            if target.session != session || target.tab != tab || target.pane != pane
+                || target.request != request
+            {
+                return false;
+            }
+            if paths.is_empty() {
+                return target.items.is_empty() && target.matches_state(self);
+            }
+            if target.primary != paths[0] || target.items.len() != paths.len() {
+                return false;
+            }
+            let same_set = paths.iter().all(|path| target.items.iter().any(|item| &item.path == path));
+            return same_set && target.matches_state(self);
+        }
         let t = self.current_tab();
         let p = t.pane(pane);
         self.ctx_menu_session_id == session && t.id == tab && t.active_pane == pane
@@ -2275,25 +2303,49 @@ impl LumaFilesState {
     }
 
     pub fn menu_has_command(&self, command: &str) -> bool {
-        if command.is_empty() || self.closing_ctx_menu { return false; }
+        use shell_protocol::menu_policy::MenuOption;
+        if command.is_empty() || self.closing_ctx_menu || !self.ctx_menu_cfg.load_shell_extensions {
+            return false;
+        }
         let ActivePopup::ContextMenu { submenu, .. } = self.active_popup else { return false };
+        let scope = self.ctx_menu_target.as_ref().map_or("file", |target| target.scope);
         self.active_ext_verbs.iter().enumerate().any(|(i, entry)| {
+            if !self.ctx_menu_cfg.is_ext_enabled_for(&entry.id, &entry.label, scope) {
+                return false;
+            }
             (entry.sub_items.is_empty() && entry.command == command)
                 || (self.submenu_anim.opening && submenu == Some(FileCtxSubmenu::ExtSub(i))
-                    && entry.sub_items.iter().any(|sub| sub.command == command))
+                    && entry.sub_items.iter().any(|sub| {
+                        if sub.command != command { return false; }
+                        let child = MenuOption::new(scope, &entry.label, &entry.id).child(&sub.label);
+                        !self.ctx_menu_cfg.disabled_shell_ext_ids.iter()
+                            .any(|id| child.matches(id) || id.eq_ignore_ascii_case(sub.command.trim()))
+                    }))
         })
     }
 
-    pub fn clear_menu_extensions(&mut self) {
+    fn clear_menu_extension_items(&mut self) {
         self.active_ext_verbs.clear();
         self.menu_placement.clear();
         self.menu_group_sources.clear();
         self.menu_initial_count = 0;
     }
 
+    fn drop_stale_menu_target(&mut self) {
+        if self.ctx_menu_target.as_ref().is_some_and(|target| target.session != self.ctx_menu_session_id) {
+            self.ctx_menu_target = None;
+        }
+    }
+
+    pub fn clear_menu_extensions(&mut self) {
+        self.clear_menu_extension_items();
+        self.ctx_menu_target = None;
+    }
+
     pub fn background_supports_extensions(&self, pane: PaneId) -> bool {
         let path = &self.current_tab().pane(pane).current_path;
         self.ctx_menu_cfg.load_shell_extensions && std::path::Path::new(path).is_absolute()
+            && !crate::shell_ext::is_drive_root(path)
             && !is_archive_virtual_path(path)
             && !path.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("shell:"))
     }
@@ -2306,7 +2358,8 @@ impl LumaFilesState {
     }
 
     pub fn begin_menu_extensions(&mut self, scope: &str, items: Vec<ShellExtEntry>) -> usize {
-        self.clear_menu_extensions();
+        self.clear_menu_extension_items();
+        self.drop_stale_menu_target();
         self.menu_initial_count = self.append_menu_extensions(scope, items);
         self.menu_initial_count
     }
@@ -2531,6 +2584,7 @@ impl LumaFilesState {
         self.closing_ctx_menu = false;
         if self.active_popup.is_animated_context_menu() {
             self.active_popup = ActivePopup::None;
+            self.ctx_menu_target = None;
         }
     }
 

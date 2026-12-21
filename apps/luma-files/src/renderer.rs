@@ -4159,7 +4159,135 @@ pub mod win {
             &self.font_center
         }
 
+        // 把命令树统一映射为库内菜单行与命中目标，展示与执行共用同一份命令来源。
+        fn command_menu_model<'a>(
+            state: &'a LumaFilesState,
+            cm: &crate::menu_model::CommandMenu,
+            plain_width: Option<f32>,
+            multi_selection: bool,
+            show_tags: bool,
+        ) -> (luma_ui::file_menu::FileMenu<'a>, Vec<HitTarget>, Vec<HitTarget>) {
+            use luma_ui::file_menu::{FileMenu, FileRow};
+            use luma_ui::icons::LumaIcon;
+            fn static_hint(hint: &str) -> &'static str {
+                match hint {
+                    "Ctrl+X" => "Ctrl+X",
+                    "Ctrl+C" => "Ctrl+C",
+                    "Ctrl+V" => "Ctrl+V",
+                    "Ctrl+Z" => "Ctrl+Z",
+                    "Ctrl+A" => "Ctrl+A",
+                    "F2" => "F2",
+                    "Del" => "Del",
+                    "Shift+Del" => "Shift+Del",
+                    "Alt+Enter" => "Alt+Enter",
+                    "F5" => "F5",
+                    "▸" => "▸",
+                    "↑" => "↑",
+                    "↓" => "↓",
+                    "✓" => "✓",
+                    _ => "",
+                }
+            }
+            let mut menu = FileMenu {
+                plain_width,
+                multi_selection,
+                tags_above_items: true,
+                fixed_rows: cm.fixed_rows,
+                ..Default::default()
+            };
+            if show_tags {
+                menu.tags = FileTag::ALL.iter().map(|tag| {
+                    let (r, g, b) = tag.color_rgb();
+                    luma_ui::theme::Rgba::new(r, g, b, 1.)
+                }).collect();
+            }
+            let mut actions = Vec::with_capacity(cm.commands.len());
+            for command in &cm.commands {
+                let target = command.exec.clone();
+                let (icon, fallback) = match &target {
+                    HitTarget::CtxAction("cut") => (Some(LumaIcon::Cut), ""),
+                    HitTarget::CtxAction("copy" | "copy_path") => (Some(LumaIcon::Copy), ""),
+                    HitTarget::CtxAction("rename") => (Some(LumaIcon::Rename), ""),
+                    HitTarget::CtxAction("delete") => (Some(LumaIcon::Delete), ""),
+                    HitTarget::CtxAction("zip" | "unzip_here") => (Some(LumaIcon::Zip), ""),
+                    HitTarget::CtxAction("open_new_tab") => (Some(LumaIcon::Plus), ""),
+                    HitTarget::CtxAction("open") => (None, "↗"),
+                    HitTarget::CtxAction("open_with") => (None, "⌘"),
+                    HitTarget::CtxAction("pin_quick" | "set_alias") => (None, "★"),
+                    HitTarget::CtxAction("set_wallpaper") => (None, "▣"),
+                    HitTarget::CtxAction("properties") => (None, "ⓘ"),
+                    HitTarget::CtxAction("sendto") => (None, "➤"),
+                    HitTarget::CtxRunShellExt(_) => (None, "◆"),
+                    HitTarget::BlankAction("new_menu") => (Some(LumaIcon::Plus), ""),
+                    _ => (None, "•"),
+                };
+                let bitmap = match &target {
+                    HitTarget::BlankGroup(i) => state.active_ext_verbs.get(*i).and_then(|e| e.icon_bgra.as_ref()),
+                    HitTarget::CtxRunShellExt(cmd) => state.active_ext_verbs.iter()
+                        .find(|ext| &ext.command == cmd).and_then(|ext| ext.icon_bgra.as_ref()),
+                    _ => None,
+                }.or_else(|| {
+                    let lower = command.label.to_ascii_lowercase();
+                    if matches!(target, HitTarget::CtxAction("run_as_admin") | HitTarget::BlankAction("open_terminal"))
+                        || command.label.contains("管理员") || lower.contains("administrator")
+                    {
+                        crate::shell_ext::cached_menu_icon(true)
+                    } else if matches!(target, HitTarget::BlankAction("open_terminal"))
+                        || command.label.contains("终端") || lower.contains("terminal") || lower.contains("powershell")
+                    {
+                        crate::shell_ext::cached_menu_icon(false)
+                    } else { None }
+                });
+                let danger = command.danger
+                    || (matches!(target, HitTarget::CtxAction("delete")) && command.label.starts_with("永久删除"));
+                menu.rows.push(FileRow {
+                    label: command.label.clone(),
+                    hint: static_hint(&command.hint),
+                    separator: command.separator_before,
+                    disabled: !command.enabled,
+                    active: command.checked,
+                    danger,
+                    icon,
+                    fallback,
+                    bitmap,
+                });
+                actions.push(target);
+            }
+            let mut children = Vec::with_capacity(cm.children.len());
+            for child in &cm.children {
+                menu.children.push(child.label.clone());
+                let mark = if !child.hint.is_empty() { child.hint.as_str() } else if child.checked { "✓" } else { "" };
+                menu.child_marks.push(static_hint(mark));
+                menu.child_separators.push(child.separator_before);
+                children.push(child.exec.clone());
+            }
+            (menu, actions, children)
+        }
+
+        pub fn background_menu_model<'a>(
+            state: &'a LumaFilesState,
+            pane: PaneId,
+            submenu: Option<BlankSubmenu>,
+        ) -> (luma_ui::file_menu::FileMenu<'a>, Vec<HitTarget>, Vec<HitTarget>) {
+            let cm = crate::menu_model::build_background_menu(state, pane, submenu);
+            Self::command_menu_model(state, &cm, Some(248.), false, false)
+        }
+
         pub fn file_menu_model<'a>(
+            state: &'a LumaFilesState,
+            pane: PaneId,
+            submenu: Option<FileCtxSubmenu>,
+        ) -> (luma_ui::file_menu::FileMenu<'a>, Vec<HitTarget>, Vec<HitTarget>) {
+            let cm = crate::menu_model::build_item_menu(state, pane, submenu);
+            let p = state.current_tab().pane(pane);
+            let sel_cnt = p.selected_paths.len().max(p.primary_selected.is_some() as usize);
+            let drives = sel_cnt > 0 && p.selected_paths.iter().all(|s| crate::shell_ext::is_drive_root(s));
+            let show_tags = state.ctx_menu_cfg.show_tags_row && !drives;
+            Self::command_menu_model(state, &cm, drives.then_some(256.), sel_cnt > 1, show_tags)
+        }
+
+        #[allow(dead_code)]
+        fn legacy_file_menu_model<'a>(
             state: &'a LumaFilesState,
             pane: PaneId,
             submenu: Option<FileCtxSubmenu>,
@@ -4342,14 +4470,14 @@ pub mod win {
             match submenu {
                 Some(FileCtxSubmenu::SendTo) => {
                     for (i, item) in state.shell_ext_catalog.send_to.iter().enumerate() {
-                        menu.children.push(&item.label);
+                        menu.children.push(item.label.clone());
                         children.push(HitTarget::CtxRunSendTo(i));
                     }
                 }
                 Some(FileCtxSubmenu::ExtSub(idx)) => {
                     if let Some(ext) = state.active_ext_verbs.get(idx) {
                         for item in &ext.sub_items {
-                            menu.children.push(crate::shell_ext::display_label(&item.label));
+                            menu.children.push(crate::shell_ext::display_label(&item.label).to_owned());
                             menu.child_separators.push(item.separator_before);
                             children.push(HitTarget::CtxRunShellExt(item.command.clone()));
                         }
@@ -4401,6 +4529,9 @@ pub mod win {
         {
             use luma_ui::file_menu::{FileMenu, FileRow};
             use luma_ui::icons::LumaIcon;
+            if let ActivePopup::BlankContextMenu { pane, submenu, .. } = &state.active_popup {
+                return Self::background_menu_model(state, *pane, *submenu);
+            }
             let new_items = [("文件夹", "folder"), ("文本文档 (.txt)", "txt"), ("Markdown 文档 (.md)", "md"),
                 ("JSON 文件 (.json)", "json"), ("快捷方式 (.url)", "url"), ("ZIP 压缩包 (.zip)", "zip")];
             let mut menu = FileMenu::default();
@@ -4442,7 +4573,12 @@ pub mod win {
                 }
                 ActivePopup::BlankContextMenu { submenu, pane, .. } => {
                     let submenu = *submenu;
-                    let computer = state.current_tab().pane(*pane).current_path.eq_ignore_ascii_case("shell:ThisPc");
+                    let current = &state.current_tab().pane(*pane).current_path;
+                    let computer = current.eq_ignore_ascii_case("shell:ThisPc");
+                    let recycle = current.eq_ignore_ascii_case("shell:RecycleBinFolder");
+                    let archive = crate::state::is_archive_virtual_path(current);
+                    let shell_root = current.starts_with("shell:");
+                    let drive_root = crate::shell_ext::is_drive_root(current);
                     let has_clip = !state.clipboard_paths.is_empty();
                     let mut menu_items: Vec<(String, &'static str, bool, bool, bool, HitTarget)> = vec![
                         ("查看".into(), "▸", false, true, submenu == Some(BlankSubmenu::View), HitTarget::BlankAction("view")),
@@ -4457,8 +4593,15 @@ pub mod win {
                         }
                         menu_items.push(("添加一个网络位置".into(), "", true, true, false, HitTarget::BlankAction("add_network")));
                         menu_items.push(("属性".into(), "Alt+Enter", true, true, false, HitTarget::BlankAction("computer_properties")));
+                    } else if recycle {
+                        // 回收站空白只保留视图与刷新，不提供新建、写入或终端动作。
+                    } else if archive || shell_root {
+                        // 归档与虚拟根没有真实目录句柄，只提供视图与只读选择动作。
+                        menu_items.push(("全选".into(), "Ctrl+A", true, true, false, HitTarget::BlankAction("select_all")));
                     } else {
-                        menu_items.push(("新建".into(), "▸", true, true, submenu == Some(BlankSubmenu::New), HitTarget::BlankAction("new_menu")));
+                        if !drive_root {
+                            menu_items.push(("新建".into(), "▸", true, true, submenu == Some(BlankSubmenu::New), HitTarget::BlankAction("new_menu")));
+                        }
                         menu_items.push(("粘贴".into(), "Ctrl+V", false, has_clip, false, HitTarget::BlankAction("paste")));
                         menu_items.push(("在终端中打开".into(), "", false, true, false, HitTarget::BlankAction("open_terminal")));
                         menu_items.push(("全选".into(), "Ctrl+A", true, true, false, HitTarget::BlankAction("select_all")));
@@ -4505,7 +4648,7 @@ pub mod win {
                                     HitTarget::CtxRunShellExt(sub.command.clone()))).collect(),
                         };
                         for (label, mark, separator, action) in child_rows {
-                            menu.children.push(label);
+                            menu.children.push(label.to_owned());
                             menu.child_marks.push(mark);
                             menu.child_separators.push(separator);
                             children.push(action);
