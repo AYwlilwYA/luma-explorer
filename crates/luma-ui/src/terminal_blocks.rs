@@ -107,7 +107,7 @@ impl TerminalBlock {
     }
 }
 
-// 将星形状态符映射到全高网格中的辐条和端点。
+// 将星形状态符映射到辐条数量和端点样式。
 pub fn spinner_glyph(text: &str) -> Option<(usize, bool)> {
     let mut chars = text.chars();
     let ch = chars.next()?;
@@ -130,29 +130,35 @@ fn spinner_geometry(cell: RectF, scale: f32, spokes: usize, rounded: bool, mut p
     }
     let size = cell.w.min(cell.h);
     let pen = (size * 0.12).max(1. / scale).min(size * 0.5);
-    let radius = if rounded { pen } else { pen * 0.5 };
+    let radius = if rounded { pen * 1.15 } else { pen * 0.5 }.min(size * 0.5);
+    let reach = size * 0.5 - radius;
     for i in 0..spokes {
         let (sin, cos) = (i as f32 * std::f32::consts::TAU / spokes as f32).sin_cos();
-        let x = cell.x + cell.w * 0.5 + sin * (cell.w * 0.5 - radius);
-        let y = cell.y + cell.h * 0.5 - cos * (cell.h * 0.5 - radius);
+        let x = cell.x + cell.w * 0.5 + sin * reach;
+        let y = cell.y + cell.h * 0.5 - cos * reach;
         paint(x, y, pen, radius);
     }
 }
 
 #[test]
-fn spinner_reaches_cell_height_at_fractional_dpi() {
+fn spinner_is_round_and_centered_at_fractional_dpi() {
     for scale in [1., 1.25, 1.5, 2.] {
         for ch in ['✢','✳','✶','✻','✽'] {
             for suffix in ["", "\u{fe0e}", "\u{fe0f}"] {
                 let (count, rounded) = spinner_glyph(&format!("{ch}{suffix}")).unwrap();
-                let cell = RectF::new(3., 7., 9., 19.);
-                let (mut top, mut bottom) = (f32::MAX, f32::MIN);
-                spinner_geometry(cell, scale, count, rounded, |x,y,_,r| {
-                    assert!(x-r >= cell.x-0.001 && x+r <= cell.right()+0.001);
-                    top = top.min(y-r);
-                    bottom = bottom.max(y+r);
-                });
-                assert!((top-cell.y).abs() < 0.001 && (bottom-cell.bottom()).abs() < 0.001);
+                for (w, h) in [(9., 19.), (10.5, 24.), (20., 18.), (16., 16.)] {
+                    let cell = RectF::new(3.25, 7.5, w, h);
+                    let mut points = 0;
+                    spinner_geometry(cell, scale, count, rounded, |x, y, _, r| {
+                        let dx = x - (cell.x + w * 0.5);
+                        let dy = y - (cell.y + h * 0.5);
+                        assert!((dx.hypot(dy) + r - w.min(h) * 0.5).abs() < 0.001);
+                        assert!(dx.abs() + r <= w * 0.5 + 0.001);
+                        assert!(dy.abs() + r <= h * 0.5 + 0.001);
+                        points += 1;
+                    });
+                    assert_eq!(points, count);
+                }
             }
         }
     }
