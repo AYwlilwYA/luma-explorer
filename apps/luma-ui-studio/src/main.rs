@@ -3341,7 +3341,7 @@ mod win_app {
                         ..Default::default()
                     };
                     if gw >= 568. {
-                        menu.children = vec!["添加到压缩文件…", "压缩并发送", "校验文件"];
+                        menu.children = vec!["添加到压缩文件…".to_string(), "压缩并发送".to_string(), "校验文件".to_string()];
                         menu.child_separators = vec![false, false, true];
                     }
                     let size = menu.measure(320.);

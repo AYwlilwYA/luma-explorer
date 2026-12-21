@@ -1,5 +1,8 @@
 //! 独立文件菜单的快捷栏、滚动列表、标记和级联菜单。
-use crate::{RectF, ScrollBar, ScrollMetrics, scrollbar::SCROLLBAR_HIT, icons::LumaIcon, menu::LumaMenuVisualTokens, theme::Rgba};
+use crate::{
+    ClickEffectStyle, RectF, RippleLayer, ScrollBar, ScrollMetrics, icons::LumaIcon,
+    menu::LumaMenuVisualTokens, scrollbar::SCROLLBAR_HIT, theme::Rgba,
+};
 pub use shell_core::anim::PopupOriginAnim;
 
 pub const GAP: f32 = 6.;
@@ -33,17 +36,43 @@ pub struct FileRow<'a> {
     pub bitmap: Option<&'a (u32, u32, Vec<u8>)>,
 }
 
+// 按下晕染的扩散进度与衰减倍率，默认完整显示供旧调用方保持按下反馈。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FileMenuPress {
+    pub progress: f32,
+    pub fade: f32,
+}
+
+impl Default for FileMenuPress {
+    fn default() -> Self {
+        Self { progress: 1., fade: 1. }
+    }
+}
+
+impl FileMenuPress {
+    // 按下期间按动画进度扩散，保持不透明。
+    pub fn held(progress: f32) -> Self {
+        Self { progress: if progress.is_finite() { progress.clamp(0., 1.) } else { 0. }, fade: 1. }
+    }
+
+    // 松手或关闭时固定扩散终点，仅衰减可见度。
+    pub fn released(fade: f32) -> Self {
+        Self { progress: 1., fade: if fade.is_finite() { fade.clamp(0., 1.) } else { 0. } }
+    }
+}
+
 #[derive(Default)]
 pub struct FileMenu<'a> {
     pub rows: Vec<FileRow<'a>>,
     pub plain_width: Option<f32>,
-    pub children: Vec<&'a str>,
+    pub children: Vec<String>,
     pub child_marks: Vec<&'static str>,
     pub child_separators: Vec<bool>,
     pub tags: Vec<Rgba>,
     pub multi_selection: bool,
     pub tags_above_items: bool,
     pub fixed_rows: usize,
+    pub press_anim: FileMenuPress,
 }
 
 pub struct ScreenMenu {
@@ -98,6 +127,75 @@ impl FileMenuSize {
             (root, false)
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FileRowColumns {
+    pub icon: RectF,
+    pub title: RectF,
+    pub hint: RectF,
+}
+
+const ROW_ICON_X: f32 = 6.;
+const ROW_ICON_SIZE: f32 = 16.;
+const ROW_TITLE_X: f32 = 28.;
+const ROW_TITLE_GAP: f32 = 8.;
+const ROW_RIGHT_PAD: f32 = 10.;
+
+// 根据 hint 文本估算快捷键列宽，字形标记保持与旧版一致的窄列。
+pub fn hint_column_width(hint: &str) -> f32 {
+    let mut chars = hint.chars();
+    let first = chars.next();
+    if first.is_none() {
+        return 0.;
+    }
+    if first.is_some_and(|c| !c.is_ascii()) && chars.next().is_none() {
+        return 18.;
+    }
+    let units: f32 = hint.chars().map(|c| match c {
+        ' ' => 3.2,
+        'i' | 'l' | 'I' | '!' | '.' | ',' | ':' | ';' | '\'' => 3.6,
+        'm' | 'w' | 'M' | 'W' => 7.8,
+        c if c.is_ascii_uppercase() => 6.8,
+        c if c.is_ascii() => 6.0,
+        _ => 9.0,
+    }).sum();
+    (units + 10.).clamp(30., 96.)
+}
+
+// 计算统一行槽内图标列、标题列和右对齐快捷键列，窄宽度下优先收缩快捷键列避免重叠。
+pub fn file_row_columns(rect: RectF, hint: &str) -> FileRowColumns {
+    let cy = rect.y + rect.h * 0.5;
+    let icon = RectF::new(rect.x + ROW_ICON_X, cy - ROW_ICON_SIZE * 0.5, ROW_ICON_SIZE, ROW_ICON_SIZE);
+    let title_x = rect.x + ROW_TITLE_X;
+    let content_right = (rect.right() - ROW_RIGHT_PAD).max(title_x);
+    let gap = if hint.is_empty() { 0. } else { ROW_TITLE_GAP };
+    let max_hint = (content_right - title_x - gap).max(0.);
+    let hint_w = hint_column_width(hint).min(max_hint);
+    let hint_rect = if hint.is_empty() || hint_w <= 0. {
+        RectF::new(content_right, rect.y, 0., rect.h)
+    } else {
+        RectF::new(content_right - hint_w, rect.y, hint_w, rect.h)
+    };
+    let title_right = if hint.is_empty() {
+        content_right
+    } else if hint_w <= 0. {
+        content_right
+    } else {
+        (hint_rect.x - gap).max(title_x)
+    };
+    let title = RectF::new(title_x, rect.y, (title_right - title_x).max(0.), rect.h);
+    FileRowColumns { icon, title, hint: hint_rect }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FileMenuRipple {
+    pub slot: FileSlot,
+    pub origin: (f32, f32),
+    pub rect: RectF,
+    pub clip: RectF,
+    pub progress: f32,
+    pub fade: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -302,6 +400,41 @@ impl FileMenu<'_> {
         }
     }
 
+    // 将按下点解析到唯一可见槽位，关闭中仍保留槽位供晕染随层透明度衰减。
+    pub fn press_ripple(
+        &self, layout: &FileMenuLayout, pressed: Option<(f32, f32)>,
+        press: FileMenuPress, motion: u8,
+    ) -> Option<FileMenuRipple> {
+        if motion == 0 || !press.progress.is_finite() || !press.fade.is_finite()
+            || press.fade <= 0.002
+        {
+            return None;
+        }
+        let (x, y) = pressed?;
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let slot = layout.slots.iter().rev().find(|s| s.clip.contains(x, y))?;
+        let available = match slot.id {
+            FileSlot::Quick(i) => i < QUICK.len() && !(i == 2 && self.multi_selection),
+            FileSlot::Row(i) => self.rows.get(i).is_some_and(|row| !row.disabled),
+            FileSlot::Tag(i) => i < self.tags.len(),
+            FileSlot::Clear => true,
+            FileSlot::Child(i) => i < self.children.len(),
+        };
+        if !available {
+            return None;
+        }
+        Some(FileMenuRipple {
+            slot: slot.id,
+            origin: (x, y),
+            rect: slot.rect,
+            clip: slot.clip,
+            progress: press.progress.clamp(0., 1.),
+            fade: press.fade.clamp(0., 1.),
+        })
+    }
+
     // 屏幕坐标使用物理像素，面板和命中使用同一局部 DIP 坐标。
     #[allow(clippy::too_many_arguments)]
     pub fn on_screen(
@@ -492,8 +625,47 @@ impl FileMenu<'_> {
 #[cfg(windows)]
 mod draw {
     use super::*;
+    use crate::motion::ClickRipple;
     use crate::{LumaCanvas, LumaPalette, TextStyle};
-    use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
+    use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP};
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+        D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1RadialGradientBrush,
+        ID2D1RenderTarget,
+    };
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    };
+
+    // 为按下晕染创建柔和径向画刷，供菜单叠加画布复用。
+    fn menu_ripple_brush(target: &ID2D1RenderTarget, dark: bool) -> Option<ID2D1RadialGradientBrush> {
+        let stops: &[D2D1_GRADIENT_STOP] = if dark {
+            &[
+                D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 0.94, g: 0.97, b: 1.0, a: 0.55 } },
+                D2D1_GRADIENT_STOP { position: 0.52, color: D2D1_COLOR_F { r: 0.88, g: 0.94, b: 1.0, a: 0.28 } },
+                D2D1_GRADIENT_STOP { position: 0.82, color: D2D1_COLOR_F { r: 0.90, g: 0.95, b: 1.0, a: 0.08 } },
+                D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.0 } },
+            ]
+        } else {
+            &[
+                D2D1_GRADIENT_STOP { position: 0.0, color: D2D1_COLOR_F { r: 0.16, g: 0.22, b: 0.34, a: 0.30 } },
+                D2D1_GRADIENT_STOP { position: 0.52, color: D2D1_COLOR_F { r: 0.16, g: 0.22, b: 0.34, a: 0.16 } },
+                D2D1_GRADIENT_STOP { position: 0.82, color: D2D1_COLOR_F { r: 0.16, g: 0.22, b: 0.34, a: 0.05 } },
+                D2D1_GRADIENT_STOP { position: 1.0, color: D2D1_COLOR_F { r: 0.16, g: 0.22, b: 0.34, a: 0.0 } },
+            ]
+        };
+        unsafe {
+            let zero = D2D1_ELLIPSE::default().point;
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: zero,
+                gradientOriginOffset: zero,
+                radiusX: 160.0,
+                radiusY: 160.0,
+            };
+            let collection = target.CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+            target.CreateRadialGradientBrush(&props, None, &collection).ok()
+        }
+    }
 
     impl LumaCanvas {
         // 复用字体并仅在指针有效时为当前菜单目标创建一对径向画刷。
@@ -531,6 +703,8 @@ mod draw {
                 icon_cache: Default::default(),
                 pending_icons: Default::default(),
             };
+            overlay.ripple_dark = menu_ripple_brush(&overlay.target, true);
+            overlay.ripple_light = menu_ripple_brush(&overlay.target, false);
             overlay.set_file_reveal(cursor, interactive);
             if overlay.cursor_pos.is_some() {
                 let pair = Self::reveal_brushes(&overlay.target, p.is_dark);
@@ -554,7 +728,30 @@ mod draw {
         ) {
             let mut bars = FileMenuBars::default();
             bars.sync(layout);
-            self.draw_file_menu_with_bars(menu, layout, &bars, palette, hover, pressed, hover_amount);
+            self.draw_file_menu_with_bars_press(
+                menu, layout, &bars, palette, hover, pressed, menu.press_anim,
+                crate::effective_motion_level(), hover_amount,
+            );
+        }
+
+        // 带显式按下进度和动效等级的入口，供需要动画衰减的调用方驱动晕染。
+        #[allow(clippy::too_many_arguments)]
+        pub fn draw_file_menu_press(
+            &self,
+            menu: &FileMenu<'_>,
+            layout: &FileMenuLayout,
+            palette: &LumaPalette,
+            hover: (f32, f32),
+            pressed: Option<(f32, f32)>,
+            press: FileMenuPress,
+            motion: u8,
+            hover_amount: impl Fn(RectF, bool) -> f32,
+        ) {
+            let mut bars = FileMenuBars::default();
+            bars.sync(layout);
+            self.draw_file_menu_with_bars_press(
+                menu, layout, &bars, palette, hover, pressed, press, motion, hover_amount,
+            );
         }
 
         pub fn draw_file_menu_with_bars(
@@ -567,8 +764,29 @@ mod draw {
             pressed: Option<(f32, f32)>,
             hover_amount: impl Fn(RectF, bool) -> f32,
         ) {
+            self.draw_file_menu_with_bars_press(
+                menu, layout, bars, palette, hover, pressed, menu.press_anim,
+                crate::effective_motion_level(), hover_amount,
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn draw_file_menu_with_bars_press(
+            &self,
+            menu: &FileMenu<'_>,
+            layout: &FileMenuLayout,
+            bars: &FileMenuBars,
+            palette: &LumaPalette,
+            hover: (f32, f32),
+            pressed: Option<(f32, f32)>,
+            press: FileMenuPress,
+            motion: u8,
+            hover_amount: impl Fn(RectF, bool) -> f32,
+        ) {
             let t = LumaMenuVisualTokens::from_palette(palette);
             let interactive = layout.slots.iter().any(|s| s.enabled);
+            let press_ripple = menu.press_ripple(layout, pressed, press, motion)
+                .filter(|_| !bars.dragging());
             for child in [false, true] {
                 let (panel, alpha, list, scroll, max_scroll) = if child {
                     (
@@ -618,7 +836,9 @@ mod draw {
                     .filter(|s| matches!(s.id, FileSlot::Child(_)) == child)
                 {
                     let inside = slot.enabled && !bars.dragging() && slot.clip.contains(hover.0, hover.1);
-                    let down = inside && pressed.is_some_and(|(x, y)| slot.clip.contains(x, y));
+                    let down = inside
+                        && press.fade >= 0.999
+                        && pressed.is_some_and(|(x, y)| slot.clip.contains(x, y));
                     let hot = if slot.enabled {
                         hover_amount(slot.clip, inside).clamp(0., 1.)
                     } else {
@@ -638,6 +858,9 @@ mod draw {
                             .mul_alpha(if quick { 0.45 + 0.55 * hot } else { hot })
                     };
                     self.fill_rounded(r, 6., fill.mul_alpha(alpha));
+                    if let Some(ripple) = press_ripple.filter(|ripple| ripple.slot == slot.id) {
+                        self.draw_file_menu_ripple(r, ripple, palette, alpha, motion);
+                    }
                     if slot.enabled {
                         self.draw_file_reveal(r, 6., palette, hot, alpha);
                     }
@@ -665,7 +888,8 @@ mod draw {
                             } else {
                                 fg
                             };
-                            let icon_rect = RectF::new(r.x + 6., cy - 8., 16., 16.);
+                            let columns = file_row_columns(r, row.hint);
+                            let icon_rect = columns.icon;
                             if let Some(bmp) = row.bitmap.and_then(|(w, h, bytes)| {
                                 if *w > 1024 || *h > 1024 {
                                     None
@@ -675,7 +899,7 @@ mod draw {
                             }) {
                                 self.draw_bitmap(&bmp, icon_rect, alpha);
                             } else if let Some(icon) = row.icon {
-                                self.draw_luma_icon(icon, r.x + 14., cy, 15., fg);
+                                self.draw_luma_icon(icon, icon_rect.x + 8., cy, 15., fg);
                                 if row.danger {
                                     self.draw_text_centered("×", icon_rect, TextStyle::Badge, fg);
                                 }
@@ -684,26 +908,22 @@ mod draw {
                                     row.fallback,
                                     icon_rect,
                                     TextStyle::Caption,
-                                    muted,
+                                    if row.danger { fg } else { muted },
                                 );
                             }
-                            let hint_w = match row.hint {
-                                "" => 0.,
-                                "▸" => 18.,
-                                _ => 62.,
-                            };
                             self.draw_text_vcenter(
                                 &row.label,
-                                RectF::new(r.x + 28., r.y, r.w - 34. - hint_w, r.h),
+                                columns.title,
                                 TextStyle::Body,
                                 fg,
                             );
-                            self.draw_text_vcenter(
-                                row.hint,
-                                RectF::new(r.right() - hint_w, r.y, hint_w, r.h),
-                                TextStyle::Caption,
-                                muted,
-                            );
+                            if !row.hint.is_empty() {
+                                self.draw_caption_right(
+                                    row.hint,
+                                    columns.hint,
+                                    if row.danger { t.danger.mul_alpha(alpha * 0.85) } else { muted },
+                                );
+                            }
                         }
                         FileSlot::Tag(i) => {
                             self.fill_rounded(r.inset(2., 3.), 7., menu.tags[i].mul_alpha(alpha))
@@ -715,12 +935,12 @@ mod draw {
                             accent,
                         ),
                         FileSlot::Child(i) => {
-                            let mut label = r.inset(6., 0.);
-                            if let Some(mark) = menu.child_marks.get(i).filter(|s| !s.is_empty()) {
-                                label.w = (label.w - 20.).max(0.);
-                                self.draw_text_centered(mark, RectF::new(label.right(), r.y, 20., r.h), TextStyle::BodyBold, accent);
+                            let mark = menu.child_marks.get(i).copied().filter(|s| !s.is_empty());
+                            let columns = file_row_columns(r, mark.unwrap_or(""));
+                            self.draw_text_vcenter(&menu.children[i], columns.title, TextStyle::Body, fg);
+                            if let Some(mark) = mark {
+                                self.draw_text_centered(mark, columns.hint, TextStyle::BodyBold, accent);
                             }
-                            self.draw_text_vcenter(menu.children[i], label, TextStyle::Body, fg);
                         }
                     }
                     self.pop_clip();
@@ -746,6 +966,73 @@ mod draw {
                 self.pop_clip();
             }
         }
+
+        // 把纯色画刷换成右对齐标题格式，绘制后恢复默认左对齐。
+        fn draw_caption_right(&self, text: &str, rect: RectF, color: Rgba) {
+            if color.a <= 0.002 || text.is_empty() {
+                return;
+            }
+            unsafe { let _ = self.fmt_caption.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING); }
+            self.draw_text_vcenter(text, rect, TextStyle::Caption, color);
+            unsafe { let _ = self.fmt_caption.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING); }
+        }
+
+        // 在行槽圆角内从按下点扩散径向晕染，缺少径向画刷时退回 ClickRipple。
+        fn draw_file_menu_ripple(
+            &self, rect: RectF, ripple: FileMenuRipple, palette: &LumaPalette,
+            alpha: f32, motion: u8,
+        ) {
+            if motion == 0 || ripple.fade <= 0.002 || alpha <= 0.002 || rect.w <= 1. || rect.h <= 1. {
+                return;
+            }
+            let p = ripple.progress.clamp(0., 1.);
+            let ease = 1. - (1. - p).powf(2.2);
+            let reach = (rect.w * 0.85).max(rect.h * 1.2).max(24.);
+            let radius = (12. + ease * reach).max(12.);
+            let strength = if palette.is_dark { 0.52 } else { 0.32 };
+            let opacity = (strength * ripple.fade.clamp(0., 1.) * alpha).clamp(0., 0.65);
+            if opacity <= 0.002 {
+                return;
+            }
+            let brush = if palette.is_dark { self.ripple_dark.as_ref() } else { self.ripple_light.as_ref() };
+            if let Some(brush) = brush {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: rect.to_d2d(),
+                    radiusX: 6.,
+                    radiusY: 6.,
+                };
+                unsafe {
+                    let mut center = D2D1_ELLIPSE::default().point;
+                    center.X = ripple.origin.0;
+                    center.Y = ripple.origin.1;
+                    brush.SetCenter(center);
+                    brush.SetRadiusX(radius.min(160.));
+                    brush.SetRadiusY(radius.min(160.));
+                    brush.SetOpacity(opacity);
+                    self.target.FillRoundedRectangle(&rr, brush);
+                }
+                return;
+            }
+            let elapsed = (0.08 + p * 0.2).clamp(0., 2.0);
+            let wave = ClickRipple {
+                origin_x: ripple.origin.0,
+                origin_y: ripple.origin.1,
+                max_radius: radius.min(120.),
+                elapsed_sec: elapsed,
+                progress: p,
+                held: true,
+                release_elapsed: 0.,
+                active: true,
+                layer: RippleLayer::Overlay,
+                clip_x: rect.x,
+                clip_y: rect.y,
+                clip_w: rect.w,
+                clip_h: rect.h,
+                clip_radius: 6.,
+                style: ClickEffectStyle::LocalPool,
+            };
+            self.draw_ripple(&wave, Rgba::new(1., 1., 1., opacity));
+        }
     }
 }
 
@@ -767,7 +1054,7 @@ mod tests {
             fixed_rows: 6,
             tags_above_items: true,
             tags: vec![Rgba::new(1., 0., 0., 1.)],
-            children: vec!["示例"; 42],
+            children: vec!["示例".to_string(); 42],
             ..Default::default()
         }
     }
@@ -1030,7 +1317,7 @@ mod tests {
         let menu = FileMenu {
             rows: vec![FileRow { active: true, ..Default::default() }],
             tags: vec![Rgba::new(1., 0., 0., 1.)], tags_above_items: true,
-            children: vec!["子项"], ..Default::default()
+            children: vec!["子项".to_string()], ..Default::default()
         };
         let size = menu.measure(500.);
         let mut child = opened();
@@ -1054,7 +1341,7 @@ mod tests {
                 active: true,
                 ..Default::default()
             }],
-            children: vec!["编辑"; 40],
+            children: vec!["编辑".to_string(); 40],
             ..Default::default()
         };
         let size = menu.measure(500.);
