@@ -278,11 +278,22 @@ pub fn update_config_field_atomic(mutate: impl FnOnce(&mut LumaFilesConfig)) -> 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FolderViewsStore {
     #[serde(default)]
+    device_grid_version: u8,
+    #[serde(default)]
     pub templates: std::collections::HashMap<String, crate::state::FolderTemplate>,
     #[serde(default)]
     pub views: std::collections::HashMap<String, ViewStyle>,
     #[serde(default)]
     pub aliases: std::collections::HashMap<String, String>,
+}
+
+impl FolderViewsStore {
+    fn migrate_device_view(&mut self) {
+        if self.device_grid_version != 0 { return; }
+        self.views.remove(&crate::state::normalize_path_key("shell:ThisPc"));
+        self.device_grid_version = 1;
+        tracing::debug!(target: "luma_files::template", "使用设备分栏模板");
+    }
 }
 
 pub fn folder_views_path() -> PathBuf {
@@ -292,10 +303,12 @@ pub fn folder_views_path() -> PathBuf {
 
 pub fn load_folder_views() -> FolderViewsStore {
     let path = folder_views_path();
-    std::fs::read_to_string(path)
+    let mut store = std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str::<FolderViewsStore>(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    store.migrate_device_view();
+    store
 }
 
 static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -402,6 +415,7 @@ fn update_views(mutate: impl FnOnce(&mut FolderViewsStore)) -> bool {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => FolderViewsStore::default(),
             Err(_) => return false,
         };
+        merged.migrate_device_view();
         mutate(&mut merged);
         serde_json::to_string_pretty(&merged).is_ok_and(|json| write_json_atomic(&path, &json))
     }).unwrap_or(false)
@@ -439,6 +453,21 @@ pub fn update_folder_alias_atomic(key: &str, alias: Option<String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_this_pc_override_resets_once_without_changing_other_views() {
+        let mut store: FolderViewsStore = serde_json::from_str(
+            r#"{"views":{"shell:thispc":"Details","dir":"List"},"aliases":{"dir":"foo"}}"#,
+        ).unwrap();
+        store.migrate_device_view();
+        assert!(!store.views.contains_key("shell:thispc"));
+        assert_eq!(store.views["dir"], ViewStyle::List);
+        assert_eq!(store.aliases["dir"], "foo");
+        store.views.insert("shell:thispc".into(), ViewStyle::Details);
+        let mut reopened: FolderViewsStore = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        reopened.migrate_device_view();
+        assert_eq!(reopened.views["shell:thispc"], ViewStyle::Details);
+    }
 
     #[test]
     fn templates_are_optional_and_round_trip_alongside_view_memory() {

@@ -208,6 +208,11 @@ pub mod win {
             owner_hwnd: isize,
             page: Option<String>,
         },
+        LoadPropertySummary {
+            summary: crate::property_summary::PropertySummary,
+            recursive: bool,
+            cached_folders: HashMap<PathBuf, u64>,
+        },
         LoadPropertiesAcl {
             path: PathBuf,
         },
@@ -278,6 +283,7 @@ pub mod win {
             entries: Vec<FileRow>,
             done: bool,
         },
+        PropertySummaryReady(crate::property_summary::PropertySummary),
         PropertiesAclLoaded {
             path: PathBuf,
             acl_lines: Vec<String>,
@@ -5233,14 +5239,32 @@ pub mod win {
                                 );
                             }
                             "add_network" => {
-                                let _ = ShellExecuteW(
+                                let Some(root) = std::env::var_os("SystemRoot") else {
+                                    emit(&events, hwnd_raw, WorkerEvent::Toast("无法定位 Windows 系统目录".into()));
+                                    continue;
+                                };
+                                let system = std::path::PathBuf::from(root).join("System32");
+                                let exe = HSTRING::from(system.join("rundll32.exe").as_os_str());
+                                let dll = system.join("shwebsvc.dll");
+                                let args = HSTRING::from(format!("\"{}\",AddNetPlaceRunDll", dll.display()));
+                                if !dll.is_file() || ShellExecuteW(
                                     None,
                                     w!("open"),
-                                    w!("rundll32.exe"),
-                                    w!("shell32.dll,SHHelpShortcuts_RunDLL AddNetPlace"),
+                                    &exe,
+                                    &args,
                                     None,
                                     SW_SHOWNORMAL,
-                                );
+                                ).0 as isize <= 32 {
+                                    emit(&events, hwnd_raw, WorkerEvent::Toast("无法启动添加网络位置向导".into()));
+                                }
+                            }
+                            "computer_properties" => {
+                                let page = shell_protocol::settings_page::ABOUT.to_string();
+                                if shell_core::suite_apps::SuiteApp::Settings.launch(&["--tab", &page]).is_err()
+                                    && ShellExecuteW(None, w!("open"), w!("ms-settings:about"), None, None, SW_SHOWNORMAL).0 as isize <= 32
+                                {
+                                    emit(&events, hwnd_raw, WorkerEvent::Toast("无法打开关于本机".into()));
+                                }
                             }
                             "media_server" => {
                                 let arg = HSTRING::from("ms-settings:network");
@@ -5292,6 +5316,68 @@ pub mod win {
                             NativeVerb::Properties,
                             owner,
                         );
+                    }
+                }
+                Ok(WorkerCmd::LoadPropertySummary { summary, recursive, cached_folders }) => {
+                    let ev = Arc::clone(&events);
+                    let hw = hwnd_raw;
+                    let mut fallback = summary.clone();
+                    if std::thread::Builder::new().name("luma-prop-summary".into()).spawn(move || {
+                        use crate::property_summary::{Item, Volume};
+                        use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumeInformationW};
+                        let started = std::time::Instant::now();
+                        let paths = Arc::downgrade(&summary.paths);
+                        let mut local_drives = HashMap::new();
+                        let stop = || paths.strong_count() <= 1 || started.elapsed() > Duration::from_secs(4);
+                        let result = summary.resolve(|path| {
+                            if let Some(root) = crate::state::drive_root(path) {
+                                let w = windows::core::HSTRING::from(root);
+                                let mut label = [0u16; 261];
+                                let mut fs = [0u16; 64];
+                                let mut total = 0u64;
+                                let mut avail = 0u64;
+                                let mut volume = Volume::default();
+                                if paths.upgrade().is_some_and(|items| items.len() > 1) {
+                                    volume.identity = crate::property_summary::volume_identity(path);
+                                }
+                                unsafe {
+                                    if GetVolumeInformationW(&w, Some(&mut label), None, None, None, Some(&mut fs)).is_ok() {
+                                        volume.label = String::from_utf16_lossy(&label).trim_end_matches('\0').to_owned();
+                                        volume.fs = String::from_utf16_lossy(&fs).trim_end_matches('\0').to_owned();
+                                    }
+                                    if GetDiskFreeSpaceExW(&w, Some(&mut avail), Some(&mut total), None).is_ok()
+                                        && total > 0 && avail <= total
+                                    {
+                                        volume.space = Some((total, avail));
+                                    }
+                                }
+                                return Item::Drive(volume);
+                            }
+                            match std::fs::symlink_metadata(path) {
+                                Ok(md) if md.is_dir() => {
+                                    if let Some(&size) = cached_folders.get(path) {
+                                        return Item::CachedFolder(size);
+                                    }
+                                    let size = if recursive && !stop() && path.parent().is_some()
+                                        && super::extract_drive_letter(path).is_some_and(|ch| {
+                                            *local_drives.entry(ch).or_insert_with(|| is_local_fixed_non_cloud_drive(ch))
+                                        })
+                                    {
+                                        walk_size(path, stop).map(|(bytes, _)| bytes)
+                                    } else { None };
+                                    Item::Folder(size)
+                                }
+                                Ok(md) => Item::File(md.len()),
+                                Err(_) => Item::Unknown,
+                            }
+                        });
+                        if let Some(done) = result {
+                            tracing::trace!(target: "luma_files::menu", count = done.paths.len(), "属性摘要读取完成");
+                            emit(&ev, hw, WorkerEvent::PropertySummaryReady(done));
+                        }
+                    }).is_err() {
+                        fallback.detail = "无法启动属性读取任务".into();
+                        emit(&events, hw, WorkerEvent::PropertySummaryReady(fallback));
                     }
                 }
                 Ok(WorkerCmd::LoadPropertiesAcl { path }) => {

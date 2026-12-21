@@ -12,7 +12,7 @@ pub enum Source {
     Thumbnail(i32),
     File,
     Folder,
-    Drive,
+    Drive(i32),
     GenericFile,
     GenericFolder,
 }
@@ -153,7 +153,7 @@ mod tests {
     use super::*;
 
     fn job() -> Job {
-        Job { path: PathBuf::new(), large: true, source: Source::Drive }
+        Job { path: PathBuf::new(), large: true, source: Source::Drive(64) }
     }
 
     #[test]

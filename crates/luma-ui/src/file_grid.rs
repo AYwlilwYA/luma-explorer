@@ -166,7 +166,7 @@ fn fit_bitmap(bounds: RectF, w: u32, h: u32, icon_scale: Option<f32>) -> Option<
 #[cfg(windows)]
 pub struct FileTile<'a> {
     pub label: &'a str,
-    pub folder: bool,
+    pub fallback: crate::icons::LumaIcon,
     pub icon_scale: Option<f32>,
     pub bitmap: Option<(&'a windows::Win32::Graphics::Direct2D::ID2D1Bitmap, f32)>,
     pub selected: bool,
@@ -183,8 +183,8 @@ impl FileGrid {
         p: &crate::LumaPalette,
         cell: RectF,
         tile: FileTile<'_>,
-    ) {
-        use crate::icons::{LumaIcon, d2d::draw_icon};
+    ) -> [RectF; 2] {
+        use crate::icons::d2d::draw_icon;
         use windows::Win32::Graphics::{
             Direct2D::{D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE},
             DirectWrite::{DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_WRAP},
@@ -210,20 +210,21 @@ impl FileGrid {
         if crate::current_motion_budget().allows_physics_transform {
             picture.y += if tile.pressed { 1. } else { -tile.hover * 1.5 };
         }
+        let mut image_hit = picture;
         if let Some((bmp, alpha)) = tile.bitmap {
             let sz = unsafe { bmp.GetPixelSize() };
             if let Some(dst) = fit_bitmap(picture, sz.width, sz.height, tile.icon_scale) {
+                image_hit = dst;
                 c.draw_bitmap(bmp, dst, alpha);
             }
         } else {
+            let size = picture.w.min(88.);
+            image_hit = RectF::new(picture.x + (picture.w - size) / 2.,
+                picture.y + (picture.h - size) / 2., size, size);
             draw_icon(
                 &c.target,
                 &c.brush,
-                if tile.folder {
-                    LumaIcon::Folder
-                } else {
-                    LumaIcon::File
-                },
+                tile.fallback,
                 picture.x + picture.w * 0.5,
                 picture.y + picture.h * 0.5,
                 picture.w.min(88.),
@@ -238,7 +239,9 @@ impl FileGrid {
                 crate::TextStyle::Caption,
                 p.text_primary,
             );
-            return;
+            let width = c.measure_text_width(tile.label, crate::TextStyle::Caption)
+                .min((cell.right() - start - 8.).max(1.));
+            return [image_hit, RectF::new(start, cell.y, width, cell.h)];
         }
         let label = RectF::new(
             cell.x + 5.,
@@ -260,8 +263,14 @@ impl FileGrid {
                 c.brush.SetColor(&p.text_primary.to_d2d());
                 c.target
                     .DrawTextLayout(origin, &layout, &c.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut m).is_ok() {
+                    return [image_hit, RectF::new(label.x + m.left, label.y + m.top,
+                        m.width.min(label.w), m.height.min(label.h))];
+                }
             }
         }
+        [image_hit, label]
     }
 }
 

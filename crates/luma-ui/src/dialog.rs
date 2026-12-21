@@ -408,6 +408,56 @@ impl LumaDialog {
 
 #[cfg(windows)]
 impl crate::widgets::d2d::LumaCanvas {
+    // 绘制只读属性摘要并返回面板、复制和关闭区域。
+    pub fn draw_property_summary(
+        &self, viewport: RectF, title: &str, detail: &str, rows: &[(&str, String)],
+        progress: Option<f32>, copy_label: Option<&str>, pointer: (f32, f32), palette: &LumaPalette,
+    ) -> (RectF, Option<RectF>, RectF) {
+        let w = (viewport.w - 24.).clamp(260., 466.);
+        let h = (viewport.h - 20.).clamp(244., 308.);
+        let panel = RectF::new(viewport.x + (viewport.w - w) / 2., viewport.y + (viewport.h - h) / 2., w, h);
+        self.fill_rect(viewport, Rgba::new(0., 0., 0., 0.46));
+        self.fill_rounded(panel, 14., palette.card_bg);
+        self.stroke_rounded(panel, 14., 1., palette.card_border);
+        let x = panel.x + 20.;
+        self.draw_text(title, RectF::new(x, panel.y + 12., w - 40., 28.), TextStyle::Heading, palette.text_primary);
+        self.draw_text(detail, RectF::new(x, panel.y + 41., w - 40., 24.), TextStyle::Body, palette.text_secondary);
+        if let Some(value) = progress {
+            self.draw_progress(RectF::new(x, panel.y + 75., w - 40., 6.), value, palette, 1.);
+        }
+        let dy = (h - 148.) / 4.;
+        for (i, (key, value)) in rows.iter().enumerate() {
+            let y = panel.y + 90. + i as f32 * dy;
+            self.draw_text(key, RectF::new(x, y, 84., dy), TextStyle::Caption, palette.text_secondary);
+            let available = w - 130.;
+            let mut display = std::borrow::Cow::Borrowed(value.as_str());
+            if self.measure_text_width(value, TextStyle::BodyBold) > available {
+                let chars: Vec<char> = value.chars().collect();
+                let mut keep = chars.len().min(90);
+                loop {
+                    let left = keep / 3;
+                    let short = chars[..left].iter().copied().chain(['…'])
+                        .chain(chars[chars.len() - (keep - left)..].iter().copied()).collect::<String>();
+                    if keep == 0 || self.measure_text_width(&short, TextStyle::BodyBold) <= available {
+                        display = std::borrow::Cow::Owned(short);
+                        break;
+                    }
+                    keep = keep * 4 / 5;
+                }
+            }
+            self.draw_text(&display, RectF::new(x + 90., y, available, dy), TextStyle::BodyBold, palette.text_primary);
+        }
+        let button = |rect: RectF, label: &str, tone| {
+            let hover = if rect.contains(pointer.0, pointer.1) { 1. } else { 0. };
+            self.draw_button(rect, label, tone, palette, hover, 0., 1.);
+            rect
+        };
+        let y = panel.bottom() - 46.;
+        let copy = copy_label.map(|label| button(RectF::new(x, y, 124., 30.), label, ButtonTone::Secondary));
+        let close = button(RectF::new(panel.right() - 100., y, 80., 30.), "关闭", ButtonTone::Primary);
+        (panel, copy, close)
+    }
+
     /// Draws a centered modal `LumaDialog` with dimmed backdrop scrim, tone accent badge,
     /// optional input field, and Cancel / Confirm buttons.
     pub fn draw_dialog(

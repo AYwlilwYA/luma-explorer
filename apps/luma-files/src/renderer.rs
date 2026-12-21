@@ -275,9 +275,34 @@ pub mod win {
         }
     }
 
+    impl HitTarget {
+        pub fn context_target(self, selected: impl FnOnce(PaneId, usize) -> bool) -> Self {
+            match self {
+                Self::FileRow { pane, idx } | Self::FileCheckbox { pane, idx } => {
+                    if selected(pane, idx) { Self::FileRow { pane, idx } }
+                    else { Self::PaneBlank(pane) }
+                }
+                target => target,
+            }
+        }
+    }
+
     #[cfg(test)]
     mod layout_tests {
         use super::*;
+
+        #[test]
+        fn context_target_expands_only_for_selected_rows() {
+            let pane = PaneId::Left;
+            let row = HitTarget::FileRow { pane, idx: 2 };
+            let name = HitTarget::FileNameZone { pane, idx: 2 };
+            let check = HitTarget::FileCheckbox { pane, idx: 2 };
+            for hit in [row.clone(), check] {
+                assert_eq!(hit.clone().context_target(|_, _| false), HitTarget::PaneBlank(pane));
+                assert_eq!(hit.context_target(|p, i| p == pane && i == 2), row);
+            }
+            assert_eq!(name.clone().context_target(|_, _| false), name);
+        }
 
         #[test]
         fn text_layout_uses_format_and_bounds_and_expires() {
@@ -734,6 +759,16 @@ pub mod win {
             max_w.ceil()
         }
 
+        fn item_zones(&mut self, pane: PaneId, idx: usize, bounds: luma_ui::RectF, zones: [luma_ui::RectF; 2]) {
+            for z in zones {
+                let (l,t) = (bounds.x.max(z.x), bounds.y.max(z.y));
+                let (r,b) = (bounds.right().min(z.right()), bounds.bottom().min(z.bottom()));
+                if l < r && t < b {
+                    self.push_hit(l,t,r,b,HitTarget::FileNameZone { pane, idx });
+                }
+            }
+        }
+
         fn push_hit(&mut self, l: f32, t: f32, r: f32, b: f32, target: HitTarget) {
             self.hits.push(HitRegion {
                 rect: rect_f(l, t, r, b),
@@ -1093,11 +1128,15 @@ pub mod win {
         }
 
         fn get_drive_native_icon_bitmap(&mut self, drive_root: &str, large: bool) -> Option<ID2D1Bitmap> {
-            let key = format!("drive_icon:{}:{}", if large { "L" } else { "S" }, drive_root);
+            self.drive_bitmap(drive_root, if large { 64 } else { 16 })
+        }
+
+        fn drive_bitmap(&mut self, drive_root: &str, px: i32) -> Option<ID2D1Bitmap> {
+            let key = format!("drive_icon:{px}:{drive_root}");
             if let Some(cached) = self.icon_cache.get(&key) {
                 return cached.clone();
             }
-            self.icon_jobs.request(key, Job { path: drive_root.into(), large, source: Source::Drive });
+            self.icon_jobs.request(key, Job { path: drive_root.into(), large: px > 16, source: Source::Drive(px) });
             None
         }
 
@@ -1139,14 +1178,19 @@ pub mod win {
         fn extract_image(job: Job) -> Option<Pixels> {
             let mut flags = SHGFI_ICON | if job.large { SHGFI_LARGEICON } else { SHGFI_SMALLICON };
             let attrs = match job.source {
-                Source::Thumbnail(px) => return Self::extract_shell_thumbnail_bgra(&job.path, px),
+                Source::Thumbnail(px) => return Self::extract_shell_image_bgra(&job.path, px, false),
                 Source::Folder => {
                     if !job.path.join("desktop.ini").exists() {
                         return None;
                     }
                     FILE_ATTRIBUTE_DIRECTORY
                 }
-                Source::Drive => windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+                Source::Drive(px) => {
+                    if px > 16 && let Some(icon) = Self::extract_shell_image_bgra(&job.path, px, true) {
+                        return Some(icon);
+                    }
+                    windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0)
+                }
                 Source::File => FILE_ATTRIBUTE_NORMAL,
                 Source::GenericFile => {
                     flags |= SHGFI_USEFILEATTRIBUTES;
@@ -1254,12 +1298,12 @@ pub mod win {
             }
         }
 
-        fn extract_shell_thumbnail_bgra(full_path: &std::path::Path, size_px: i32) -> Option<(u32, u32, Vec<u8>)> {
+        fn extract_shell_image_bgra(full_path: &std::path::Path, size_px: i32, icon: bool) -> Option<(u32, u32, Vec<u8>)> {
             use windows::Win32::Foundation::SIZE;
             use windows::Win32::Graphics::Gdi::DeleteObject;
             use windows::Win32::UI::Shell::{
                 IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_RESIZETOFIT,
-                SIIGBF_THUMBNAILONLY,
+                SIIGBF_THUMBNAILONLY, SIIGBF_ICONONLY,
             };
             let path_s = full_path.to_string_lossy();
             if path_s.is_empty() || path_s.contains('\0') {
@@ -1273,7 +1317,7 @@ pub mod win {
                 let hbm = factory
                     .GetImage(
                         SIZE { cx: clamped_px, cy: clamped_px },
-                        SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT,
+                        (if icon { SIIGBF_ICONONLY } else { SIIGBF_THUMBNAILONLY }) | SIIGBF_RESIZETOFIT,
                     )
                     .ok()?;
                 if hbm.is_invalid() {
@@ -1346,6 +1390,10 @@ pub mod win {
         }
 
         fn load_grid_bitmap(&mut self, row: &crate::state::FileRow, large: bool, thumb_px: i32) -> Option<(ID2D1Bitmap, f32, bool)> {
+            if let Some(root) = row.drive_root() {
+                return self.drive_bitmap(root, if large { thumb_px.max(64) } else { 16 })
+                    .map(|icon| (icon, 1., false));
+            }
             let full_path = &row.full_path;
             let is_dir = row.is_dir;
             let ext = if is_dir {
@@ -3470,7 +3518,10 @@ pub mod win {
                     if let Some(canvas) = &self.menu_canvas {
                         self.ink.get_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(cell.rect, 6.));
                         cell.draw(canvas, &palette, name, size, ratio, bitmap.as_ref(), selected, hover, pressed);
+                        let zones = cell.context_zones(canvas.measure_text_width(name, luma_ui::TextStyle::Body));
+                        let drive = if let HitTarget::FileRow { idx, .. } = &target { Some(*idx) } else { None };
                         self.push_hit(hit.x, hit.y, hit.right(), hit.bottom(), target);
+                        if let Some(idx) = drive { self.item_zones(pane_id, idx, hit, zones); }
                     }
                 }
             } else {
@@ -3585,10 +3636,7 @@ pub mod win {
                             };
                             let (checkbox, name) = luma_ui::details_header::row_zones(
                                 row_rect,l-row_x_off,name_r,text_end,state.show_checkboxes);
-                            let restrict = !sel && render_vs == ViewStyle::Details;
-                            let row_hovered = row_hit_b > row_hit_t && row_rect.contains(hx,hy)
-                                && (!restrict || name.is_some_and(|zone|zone.contains(hx,hy))
-                                    || checkbox.is_some_and(|zone|zone.contains(hx,hy)));
+                            let row_hovered = row_hit_b > row_hit_t && row_rect.contains(hx,hy);
                             let row_pressed = row_hovered && state.pressed_pos.is_some();
                             let row_dy = if row_pressed { 1.0 } else { 0.0 };
                             let is_primary = pane.primary_selected.as_deref() == Some(path_str.as_ref());
@@ -3610,8 +3658,7 @@ pub mod win {
                                 self.primary_icon_center = Some((text_x + 8.0, y + row_h * 0.5));
                             }
                             let fp_str = row.full_path.to_string_lossy();
-                            let is_drive_row = fp_str.len() == 3 && fp_str.ends_with(":\\");
-                            if is_drive_row {
+                            if row.drive_root().is_some() {
                                 let iy = y + (row_h - 16.0) * 0.5;
                                 if let Some(dbmp) = self.get_drive_native_icon_bitmap(&fp_str, false) {
                                     let dst = rect_f(text_x, iy, text_x + 16.0, iy + 16.0);
@@ -3707,10 +3754,6 @@ pub mod win {
                             } else {
                                 self.push_hit(row_rect.x, row_hit_t, row_rect.right(), row_hit_b,
                                     HitTarget::FileRow { pane: pane_id, idx: orig_idx });
-                                if restrict {
-                                    self.push_hit(row_rect.x, row_hit_t, row_rect.right(), row_hit_b,
-                                        HitTarget::PaneBlank(pane_id));
-                                }
                                 if let Some(zone) = name {
                                     self.push_hit(zone.x,row_hit_t,zone.right(),row_hit_b,
                                         HitTarget::FileNameZone { pane:pane_id,idx:orig_idx });
@@ -3764,16 +3807,22 @@ pub mod win {
                             let (hover, pressed) = self.btn_hover_t(state, x, y.max(list_top), cell.right(), cell.bottom().min(b));
                             let large = grid.image > 0. || render_vs == ViewStyle::Tiles;
                             let image = self.load_grid_bitmap(row, large, requested);
-                            if let Some(canvas) = &self.menu_canvas {
+                            let zones = if let Some(canvas) = &self.menu_canvas {
                                 self.ink.get_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(cell, 7.));
-                                grid.draw(canvas, &palette, cell, luma_ui::file_grid::FileTile {
+                                Some(grid.draw(canvas, &palette, cell, luma_ui::file_grid::FileTile {
                                     label: state.format_display_name(row),
-                                    folder: row.is_dir,
+                                    fallback: if row.drive_root().is_some() {
+                                        luma_ui::icons::LumaIcon::Drive
+                                    } else if row.is_dir {
+                                        luma_ui::icons::LumaIcon::Folder
+                                    } else {
+                                        luma_ui::icons::LumaIcon::File
+                                    },
                                     icon_scale: image.as_ref().and_then(|(_, _, thumbnail)| (!*thumbnail).then_some(scale)),
                                     bitmap: image.as_ref().map(|(bmp, alpha, _)| (bmp, *alpha)),
                                     selected: sel, primary, hover, pressed,
-                                });
-                            }
+                                }))
+                            } else { None };
                             if let Some(tg) = state.tag_for_row(row) {
                                 let (tr, tg_c, tb) = tg.color_rgb();
                                 self.fill_rr(x + cell_w - 16.0, y + 6.0, x + cell_w - 10.0, y + 12.0, 3.0, rgba(tr, tg_c, tb, 1.0));
@@ -3791,6 +3840,10 @@ pub mod win {
                                     card_hit_b,
                                     HitTarget::FileRow { pane: pane_id, idx: orig_idx },
                                 );
+                                if let Some(zones) = zones {
+                                    self.item_zones(pane_id, orig_idx, luma_ui::RectF::new(x, card_hit_t,
+                                        cell.right().min(r - sb_gutter) - x, card_hit_b - card_hit_t), zones);
+                                }
                                 if state.show_checkboxes {
                                     let cb_hit_b = (y + 23.0).min(b);
                                     if cb_hit_b > card_hit_t {
@@ -4125,7 +4178,16 @@ pub mod win {
             let cfg = &state.ctx_menu_cfg;
             let has_sendto = cfg.show_sendto && !state.shell_ext_catalog.send_to.is_empty();
             let mut items: Vec<(String, &'static str, Option<FileCtxSubmenu>)> = Vec::new();
-            for key in &cfg.item_order {
+            let drives = sel_cnt > 0 && p.selected_paths.iter().all(|s| crate::shell_ext::is_drive_root(s));
+            if drives {
+                items.push(("打开".into(), if sel_cnt > 1 { "open_drives" } else { "open" }, None));
+                items.push(("在新窗口中打开".into(), "open_drive_windows", None));
+                if sel_cnt == 1 && cfg.show_new_tab {
+                    items.push(("在新标签页中打开".into(), "open_new_tab", None));
+                }
+                items.push(("属性".into(), "properties", None));
+            }
+            for key in cfg.item_order.iter().filter(|_| !drives) {
                 match key.as_str() {
                     "open" if sel_cnt <= 1 => items.push(("打开".into(), "open", None)),
                     "open_with" if sel_cnt <= 1 && !primary_is_dir && cfg.show_open_with => {
@@ -4171,7 +4233,7 @@ pub mod win {
                 items.insert(0, (if sel_cnt > 1 { format!("还原 ({sel_cnt} 项)") } else { "还原".into() }, "restore_recycle", None));
                 items.insert(1, ("清空回收站…".into(), "empty_recycle_here", None));
             }
-            if !in_recycle_menu && sel_cnt == 1 {
+            if !drives && !in_recycle_menu && sel_cnt == 1 {
                 if primary_is_dir {
                     items.insert(1.min(items.len()), ("在终端中打开".into(), "open_in_terminal", None));
                 } else if matches!(primary_ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp") {
@@ -4230,6 +4292,7 @@ pub mod win {
                 ));
             }
             let mut menu = FileMenu {
+                plain_width: drives.then_some(256.),
                 multi_selection: sel_cnt > 1,
                 tags_above_items: true,
                 fixed_rows,
@@ -4269,7 +4332,7 @@ pub mod win {
                 menu.rows.push(FileRow { label, hint, separator, disabled: !enabled, active, danger, icon, fallback, bitmap });
                 actions.push(target);
             }
-            if cfg.show_tags_row {
+            if cfg.show_tags_row && !drives {
                 menu.tags = FileTag::ALL.iter().map(|tag| {
                     let (r, g, b) = tag.color_rgb();
                     luma_ui::theme::Rgba::new(r, g, b, 1.)
@@ -4377,21 +4440,31 @@ pub mod win {
                             (label.to_string(), hint, false, true, false, HitTarget::EditCtxAction(key))).collect();
                     (192., rows)
                 }
-                ActivePopup::BlankContextMenu { submenu, .. } => {
+                ActivePopup::BlankContextMenu { submenu, pane, .. } => {
                     let submenu = *submenu;
+                    let computer = state.current_tab().pane(*pane).current_path.eq_ignore_ascii_case("shell:ThisPc");
                     let has_clip = !state.clipboard_paths.is_empty();
                     let mut menu_items: Vec<(String, &'static str, bool, bool, bool, HitTarget)> = vec![
                         ("查看".into(), "▸", false, true, submenu == Some(BlankSubmenu::View), HitTarget::BlankAction("view")),
                         ("排序方式".into(), "▸", false, true, submenu == Some(BlankSubmenu::Sort), HitTarget::BlankAction("sort")),
                         ("分组依据".into(), "▸", false, true, submenu == Some(BlankSubmenu::GroupBy), HitTarget::BlankAction("group_by")),
                         ("刷新".into(), "F5", false, true, false, HitTarget::BlankAction("refresh")),
-                        ("新建".into(), "▸", true, true, submenu == Some(BlankSubmenu::New), HitTarget::BlankAction("new_menu")),
-                        ("粘贴".into(), "Ctrl+V", false, has_clip, false, HitTarget::BlankAction("paste")),
-                        ("在终端中打开".into(), "", false, true, false, HitTarget::BlankAction("open_terminal")),
                     ];
-                    menu_items.push(("全选".into(), "Ctrl+A", true, true, false, HitTarget::BlankAction("select_all")));
-                    menu_items.push(("反选".into(), "", false, true, false, HitTarget::BlankAction("invert_sel")));
-                    menu_items.push(("属性".into(), "Alt+Enter", true, true, false, HitTarget::BlankAction("properties")));
+                    if computer {
+                        menu_items.push(("粘贴".into(), "Ctrl+V", true, false, false, HitTarget::BlankAction("paste")));
+                        if let Some(label) = &state.last_undo_label {
+                            menu_items.push((format!("撤销 {label}"), "Ctrl+Z", false, true, false, HitTarget::BlankAction("undo")));
+                        }
+                        menu_items.push(("添加一个网络位置".into(), "", true, true, false, HitTarget::BlankAction("add_network")));
+                        menu_items.push(("属性".into(), "Alt+Enter", true, true, false, HitTarget::BlankAction("computer_properties")));
+                    } else {
+                        menu_items.push(("新建".into(), "▸", true, true, submenu == Some(BlankSubmenu::New), HitTarget::BlankAction("new_menu")));
+                        menu_items.push(("粘贴".into(), "Ctrl+V", false, has_clip, false, HitTarget::BlankAction("paste")));
+                        menu_items.push(("在终端中打开".into(), "", false, true, false, HitTarget::BlankAction("open_terminal")));
+                        menu_items.push(("全选".into(), "Ctrl+A", true, true, false, HitTarget::BlankAction("select_all")));
+                        menu_items.push(("反选".into(), "", false, true, false, HitTarget::BlankAction("invert_sel")));
+                        menu_items.push(("属性".into(), "Alt+Enter", true, true, false, HitTarget::BlankAction("properties")));
+                    }
 
                     let keys: Vec<_> = menu_items.iter().map(|row| {
                         let HitTarget::BlankAction(key) = row.5 else { unreachable!() };
@@ -5278,7 +5351,23 @@ pub mod win {
                     }
                 }
                 ActivePopup::PropertiesModal => {
-                    if let Some(pm) = &state.properties_modal {
+                    if let Some(summary) = &state.property_summary {
+                        self.push_hit(0., 0., width, height, HitTarget::ModalBackdrop);
+                        if let Some(canvas) = &self.menu_canvas {
+                            let copy_label = match summary.paths.len() {
+                                0 => None, 1 => Some("复制完整路径"), _ => Some("复制所有路径"),
+                            };
+                            let (panel, copy, close) = canvas.draw_property_summary(
+                                luma_ui::RectF::new(0., 0., width, height), &summary.title, &summary.detail,
+                                &summary.rows, summary.progress, copy_label, state.hover_pos, &luma_ui::LumaPalette::dark(),
+                            );
+                            self.push_hit(panel.x, panel.y, panel.right(), panel.bottom(), HitTarget::ModalBody);
+                            if let Some(r) = copy {
+                                self.push_hit(r.x, r.y, r.right(), r.bottom(), HitTarget::PropertiesCopyPath);
+                            }
+                            self.push_hit(close.x, close.y, close.right(), close.bottom(), HitTarget::PropertiesClose);
+                        }
+                    } else if let Some(pm) = &state.properties_modal {
                         let mw = 524.0;
                         let mh = 526.0;
                         let mx = (width - mw) * 0.5;

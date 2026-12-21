@@ -989,6 +989,20 @@ pub struct FileRow {
     pub drive_used_ratio: Option<f32>,
 }
 
+impl FileRow {
+    pub fn drive_root(&self) -> Option<&str> {
+        drive_root(&self.full_path)
+    }
+}
+
+pub fn drive_root(path: &std::path::Path) -> Option<&str> {
+    let path = path.to_str()?;
+    match path.as_bytes() {
+        [letter, b':', b'\\' | b'/'] if letter.is_ascii_alphabetic() => Some(path),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SidebarPlace {
     pub label: String,
@@ -1839,6 +1853,7 @@ pub struct LumaFilesState {
     pub open_with: Option<OpenWithModalState>,
     pub open_with_grid: bool,
     pub properties_modal: Option<PropertiesModalState>,
+    pub property_summary: Option<crate::property_summary::PropertySummary>,
     pub cross_vol_backups: Vec<CrossVolumeBackupUi>,
     pub cross_vol_confirm_discard_id: Option<i64>,
     pub cross_vol_page: usize,
@@ -2020,6 +2035,7 @@ impl LumaFilesState {
             open_with: None,
             open_with_grid: false,
             properties_modal: None,
+            property_summary: None,
             cross_vol_backups: Vec::new(),
             cross_vol_confirm_discard_id: None,
             cross_vol_page: 0,
@@ -2272,6 +2288,20 @@ impl LumaFilesState {
         self.menu_placement.clear();
         self.menu_group_sources.clear();
         self.menu_initial_count = 0;
+    }
+
+    pub fn background_supports_extensions(&self, pane: PaneId) -> bool {
+        let path = &self.current_tab().pane(pane).current_path;
+        self.ctx_menu_cfg.load_shell_extensions && std::path::Path::new(path).is_absolute()
+            && !is_archive_virtual_path(path)
+            && !path.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("shell:"))
+    }
+
+    pub fn begin_background_menu(&mut self, pane: PaneId) {
+        let eligible = self.background_supports_extensions(pane);
+        let items = if eligible { self.shell_ext_catalog.background.clone() } else { vec![] };
+        let count = self.begin_menu_extensions("bg", items);
+        tracing::debug!(target: "luma_files::menu", eligible, count, "background menu");
     }
 
     pub fn begin_menu_extensions(&mut self, scope: &str, items: Vec<ShellExtEntry>) -> usize {
@@ -2984,7 +3014,8 @@ impl LumaFilesState {
 
     // 普通目录直接按下标访问，筛选或分组时缓存行索引。
     pub fn row_layout(&self, pane: &PaneState, style: ViewStyle) -> std::rc::Rc<RowLayout> {
-        let devices = !pane.search_active && pane.active_template == FolderTemplate::Devices && style == ViewStyle::Columns;
+        let devices = !pane.search_active && pane.active_template == FolderTemplate::Devices
+            && matches!(style, ViewStyle::Columns | ViewStyle::Tiles);
         let group = if style == ViewStyle::Details && pane.active_template != FolderTemplate::Devices {
             self.effective_group_by(pane)
         } else {
@@ -4045,6 +4076,42 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn this_pc_and_multi_drive_menu_use_shell_specific_actions() {
+        use crate::renderer::win::{FilesRenderer, HitTarget};
+        let mut st = LumaFilesState::new("shell:ThisPc".into());
+        st.ctx_menu_cfg.load_shell_extensions = true;
+        st.shell_ext_catalog.background.push(ShellExtEntry {
+            id: "ext:bg:editor".into(), command: "editor.exe".into(), label: "Editor".into(),
+            scope: crate::shell_ext::ShellExtScope::Background, icon_bgra: None, sub_items: vec![],
+            placement: Default::default(),
+        });
+        st.current_tab_mut().left.current_path = r"C:\docs".into();
+        st.begin_background_menu(PaneId::Left);
+        assert_eq!(st.active_ext_verbs.len(), 1);
+        for path in ["archive://C:/x.zip!/", "shell:RecycleBinFolder", "shell:ThisPc"] {
+            st.current_tab_mut().left.current_path = path.into();
+            st.begin_background_menu(PaneId::Left);
+            assert!(st.active_ext_verbs.is_empty());
+        }
+        st.active_popup = ActivePopup::BlankContextMenu { x: 0, y: 0, pane: PaneId::Left, submenu: None };
+        st.last_undo_label = Some("删除".into());
+        let (m, actions, _) = FilesRenderer::floating_model(&st);
+        assert!(m.rows.iter().any(|r| r.label == "粘贴" && r.disabled));
+        for id in ["add_network", "undo", "computer_properties"] {
+            assert!(actions.iter().any(|a| matches!(a, HitTarget::BlankAction(act) if *act == id)));
+        }
+        assert!(!actions.iter().any(|a| matches!(a, HitTarget::BlankAction("new_menu" | "open_terminal") | HitTarget::CtxRunShellExt(_))));
+        let pane = &mut st.current_tab_mut().left;
+        pane.selected_paths = [r"C:\".to_owned(), r"D:\".to_owned()].into_iter().collect();
+        let (menu, actions, _) = FilesRenderer::file_menu_model(&st, PaneId::Left, None);
+        assert!(menu.plain_width.is_some() && menu.tags.is_empty());
+        assert!(actions.iter().any(|a| matches!(a, HitTarget::CtxAction("open_drives"))));
+        assert!(actions.iter().any(|a| matches!(a, HitTarget::CtxAction("properties"))));
+        assert!(!actions.iter().any(|a| matches!(a, HitTarget::CtxAction("cut" | "rename" | "delete" | "zip"))));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn row_model_maps_custom_and_grouped_targets_after_async_append() {
         use crate::renderer::win::{FilesRenderer, HitTarget};
         let mut st = LumaFilesState::new(r"F:\fixtures".into());
@@ -4253,6 +4320,17 @@ mod tests {
     }
 
     #[test]
+    fn drive_icon_source_is_independent_of_capacity_and_display_label() {
+        let mut row = mk_row("Google Drive (H:)", true, 0, 0, None);
+        row.full_path = PathBuf::from("H:\\");
+        assert_eq!(row.drive_root(), Some("H:\\"));
+        row.full_path = PathBuf::from("H:\\Photos");
+        assert!(row.drive_root().is_none());
+        row.full_path = PathBuf::from("H:");
+        assert!(row.drive_root().is_none());
+    }
+
+    #[test]
     fn device_sections_keep_original_indices_when_filtered_and_collapsed() {
         let mut st = LumaFilesState::new("shell:ThisPc".into());
         let mut network = mk_row("remote", true, 0, 0, None);
@@ -4260,6 +4338,9 @@ mod tests {
         st.current_tab_mut().left.entries = vec![network, mk_row("local", true, 0, 0, None)];
         let layout = st.row_layout(&st.current_tab().left, st.active_view());
         assert_eq!((layout.original(0), layout.position(0)), (1, Some(1)));
+        let tiles = st.row_layout(&st.current_tab().left, ViewStyle::Tiles);
+        assert_eq!(tiles.device_sections.as_ref().unwrap().len(), 2);
+        assert!(st.row_layout(&st.current_tab().left, ViewStyle::LargeIcons).device_sections.is_none());
         st.collapsed_groups.insert("网络位置".into());
         st.invalidate_layouts();
         let layout = st.row_layout(&st.current_tab().left, ViewStyle::Columns);

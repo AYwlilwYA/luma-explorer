@@ -267,8 +267,16 @@ pub fn apply_options(
     items: &mut Vec<ShellExtEntry>,
 ) {
     retain_entries(items, |item| {
-        if scope == "bg" { return cfg.is_ext_enabled_for(&item.id, &item.label, scope); }
         if item.command.starts_with("shellex:") || !cfg.is_ext_enabled_for(&item.id, &item.label, scope) { return false; }
+        if scope == "bg" { return true; }
+        if scope == "drive" {
+            let label = display_label(&item.label).split(['(', '（']).next().unwrap_or_default().trim();
+            if item.command.ends_with("\u{1f}opennewwindow")
+                || label.eq_ignore_ascii_case("open in new window") || label == "在新窗口中打开"
+            {
+                return false;
+            }
+        }
         if item.id.starts_with("ext:") && item.sub_items.is_empty()
             && !item.command.starts_with("registry:") && !item.command.starts_with("icom:")
         {
@@ -1149,7 +1157,7 @@ fn cached_selection(paths: &[String], dirs: &[bool], template: bool) -> (Option<
         }
         guard.remove(&key);
     }
-    if !template || paths.len() != 1 || paths[0].to_ascii_lowercase().ends_with(".lnk") {
+    if !template || paths.len() != 1 || is_drive_root(&paths[0]) || paths[0].to_ascii_lowercase().ends_with(".lnk") {
         return (None, false);
     }
     let bucket = type_bucket_key_for_path_at_epoch(&paths[0], dirs[0], epoch);
@@ -1410,8 +1418,12 @@ pub fn fire_hover_prewarm_if_ready() {
     }
 }
 
+pub fn is_drive_root(path: &str) -> bool {
+    crate::state::drive_root(Path::new(path)).is_some()
+}
+
 pub fn menu_scope(paths: &[String], dirs: &[bool]) -> &'static str {
-    if paths.len() == 1 && Path::new(&paths[0]).parent().is_none() && paths[0].contains(':') {
+    if !paths.is_empty() && paths.iter().all(|p| is_drive_root(p)) {
         "drive"
     } else if dirs.iter().all(|&d| d) {
         "dir"
@@ -1525,6 +1537,11 @@ fn enqueue_selection(paths: Vec<String>, dirs: Vec<bool>, priority: u8, notify: 
 fn same_parent(paths: &[String]) -> bool {
     if paths.is_empty() || paths.len() > 64 { return false; }
     if paths.len() == 1 { return true; }
+    // 所有卷根的 Shell 父项均为此电脑。
+    if paths.iter().any(|p| is_drive_root(p)) {
+        let mut drives = HashSet::new();
+        return paths.iter().all(|p| is_drive_root(p) && drives.insert(p.as_bytes()[0].to_ascii_uppercase()));
+    }
     fn parent(path: &str) -> Option<&str> {
         path.rsplit_once(['\\', '/']).map(|(p, _)| p)
     }
@@ -1852,7 +1869,7 @@ mod win_reg {
             std::sync::Mutex::new(StaticRegistryCache {
                 epoch: 0,
                 signature: 0,
-                last_checked: std::time::Instant::now() - std::time::Duration::from_secs(60),
+                last_checked: std::time::Instant::now(),
                 catalog: None,
                 ext_verbs: std::collections::HashMap::new(),
             })
@@ -2336,7 +2353,9 @@ mod win_reg {
         }
         let cat = scan_catalog();
         let all_dirs = is_dir_flags.iter().all(|&d| d);
-        let mut out = if all_dirs {
+        let mut out = if menu_scope(paths, is_dir_flags) == "drive" {
+            return Vec::new();
+        } else if all_dirs {
             cat.directory
         } else {
             cat.file
@@ -5354,7 +5373,18 @@ mod menu_placement_tests {
         let mut bg = vec![reg, ShellExtEntry { command:"shellex:test".into(), ..entry() }];
         apply_options(&cfg,"bg",&mut bg);
         assert_eq!(bg[0].command, "editor.exe");
-        assert_eq!(bg[1].command, "shellex:test");
+        assert_eq!(bg.len(), 1);
+    }
+
+    #[test]
+    fn drive_roots_share_computer_but_not_directory_parent() {
+        let drives = vec![r"C:\".to_string(), "F:/".to_string()];
+        assert_eq!(menu_scope(&drives, &[true, true]), "drive");
+        assert!(selection_key(&drives, &[true, true], 1).is_some());
+        assert!(!same_parent(&[r"C:\".into(), "c:/".into()]));
+        assert!(!same_parent(&[r"C:\".into(), r"C:\child".into()]));
+        assert!(!same_parent(&[r"C:\a".into(), r"F:\b".into()]));
+        assert_eq!(menu_scope(&[r"C:\child".into()], &[true]), "dir");
     }
 
     #[test]

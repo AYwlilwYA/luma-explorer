@@ -2,6 +2,7 @@
 
 mod config;
 mod property_columns;
+mod property_summary;
 mod shell_ext;
 mod engine_worker;
 mod index_daemon;
@@ -1849,7 +1850,7 @@ mod win_app {
             if paths.len() != 1 { return vec![]; }
             let cat = &ctx.state.shell_ext_catalog;
             match scope {
-                "drive" => cat.drive.clone(),
+                "drive" => vec![],
                 "dir" => cat.directory.clone(),
                 _ => cat.file.clone(),
             }
@@ -2417,7 +2418,56 @@ mod win_app {
         }
     }
 
+    fn open_summary(ctx: &mut AppContext, paths: Vec<PathBuf>) {
+        let summary = crate::property_summary::PropertySummary::loading(paths);
+        tracing::trace!(target: "luma_files::menu", count = summary.paths.len(), "打开属性摘要");
+        let pane = ctx.state.current_tab().active();
+        let mut cached_folders = std::collections::HashMap::new();
+        if summary.paths.len() > 1 && summary.paths.iter().any(|p| crate::state::drive_root(p).is_none()) {
+            for row in &pane.entries {
+                if row.is_dir && !row.size_display.starts_with('>')
+                    && let Some(bytes) = row.size_bytes
+                    && pane.selected_paths.contains(row.full_path.to_string_lossy().as_ref())
+                {
+                    cached_folders.insert(row.full_path.clone(), bytes);
+                }
+            }
+        }
+        ctx.engine.send(WorkerCmd::LoadPropertySummary {
+            summary: summary.clone(),
+            recursive: ctx.state.recursive_folder_sizes,
+            cached_folders,
+        });
+        ctx.state.properties_modal = None;
+        ctx.state.property_summary = Some(summary);
+        ctx.state.open_popup(ActivePopup::PropertiesModal);
+        sync_floating_ctx_menu(ctx);
+    }
+
+    fn open_selection_properties(ctx: &mut AppContext) {
+        let pane = ctx.state.current_tab().active();
+        let paths = ctx.state.selection_for_action(pane);
+        match paths.len() {
+            0 if !pane.selected_paths.is_empty() => set_toast(ctx, "选中项已不在当前视图中"),
+            0 => {
+                let current = PathBuf::from(&pane.current_path);
+                open_custom_properties(ctx, current);
+            }
+            1 => open_custom_properties(ctx, paths.into_iter().next().unwrap()),
+            _ => open_summary(ctx, paths),
+        }
+    }
+
     fn open_custom_properties(ctx: &mut AppContext, path: PathBuf) {
+        if crate::state::drive_root(&path).is_some() {
+            return open_summary(ctx, vec![path]);
+        }
+        if detect_folder_template(&path.to_string_lossy(), &[]) == FolderTemplate::Devices {
+            let drives = ctx.state.sidebar_drives.iter().filter(|d| d.is_drive)
+                .map(|d| PathBuf::from(&d.path)).collect();
+            return open_summary(ctx, drives);
+        }
+        ctx.state.property_summary = None;
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -2994,6 +3044,14 @@ mod win_app {
             ctx.state.preview = PreviewContentUi::Loading;
             ctx.state.preview_pdf_page = 0;
             ctx.state.reset_preview_view();
+            if crate::state::drive_root(std::path::Path::new(&sel)).is_some() {
+                let text = ctx.state.current_tab().active().entries.iter()
+                    .find(|row| row.drive_root() == Some(sel.as_str()))
+                    .map(|row| format!("{}\n{}\n{}", row.name, row.file_type, row.size_display))
+                    .unwrap_or_else(|| format!("驱动器 {sel}"));
+                ctx.state.preview = PreviewContentUi::Text { text, truncated: false };
+                return;
+            }
             ctx.engine.send(WorkerCmd::PreviewFile {
                 req_gen,
                 path: PathBuf::from(sel),
@@ -4747,6 +4805,13 @@ mod win_app {
                                                 };
                                             }
                                         }
+                                    }
+                                }
+                                WorkerEvent::PropertySummaryReady(summary) => {
+                                    if let Some(current) = &mut ctx.state.property_summary
+                                        && std::sync::Arc::ptr_eq(&current.paths, &summary.paths)
+                                    {
+                                        *current = summary;
                                     }
                                 }
                                 WorkerEvent::PropertiesAclLoaded { path, acl_lines, owner_name, child_summary } => {
@@ -6513,7 +6578,13 @@ mod win_app {
                         ctx.renderer.embedded_menus = Default::default();
                         ctx.state.reset_submenu();
                         cancel_menu_request(ctx);
-                        let hit = ctx.renderer.hit_test(x as f32, y as f32);
+                        let hit = ctx.renderer.hit_test(x as f32, y as f32).map(|target| {
+                            target.context_target(|pane, idx| {
+                                let p = ctx.state.current_tab().pane(pane);
+                                p.entries.get(idx).is_some_and(|row|
+                                    p.selected_paths.contains(row.full_path.to_string_lossy().as_ref()))
+                            })
+                        });
                         match hit {
                             Some(HitTarget::Tab(ti)) => {
                                 reset_overlay(ctx);
@@ -6576,7 +6647,7 @@ mod win_app {
                                 trigger_preview_for_primary(ctx);
                                 cancel_menu_request(ctx);
                                 reset_overlay(ctx);
-                                ctx.state.begin_menu_extensions("bg", ctx.state.shell_ext_catalog.background.clone());
+                                ctx.state.begin_background_menu(pane);
                                 ctx.state.active_popup = ActivePopup::BlankContextMenu { x, y, pane, submenu: None };
                                 ctx.state.closing_ctx_menu = false;
                                 ctx.state.ctx_menu_anim.open_from(x as f32, y as f32);
@@ -6624,10 +6695,8 @@ mod win_app {
                             if vk == VK_RETURN.0 && ctx.state.active_popup == ActivePopup::None
                                 && ctx.state.input_focus == InputFocus::None
                             {
-                                let p = ctx.state.current_tab().active();
-                                let path = p.primary_selected.as_ref().unwrap_or(&p.current_path).clone();
                                 if lparam.0 & (1 << 30) == 0 {
-                                    open_custom_properties(ctx, PathBuf::from(path));
+                                    open_selection_properties(ctx);
                                 }
                                 handled = true;
                             } else if vk == VK_LEFT.0 {
@@ -7704,6 +7773,9 @@ mod win_app {
     }
 
     fn close_popup_animated(ctx: &mut AppContext) {
+        if ctx.state.active_popup == ActivePopup::PropertiesModal {
+            ctx.state.property_summary = None;
+        }
         cancel_menu_request(ctx);
         ctx.renderer.discard_popup_hits();
         if ctx.state.active_popup == ActivePopup::OpenWithModal {
@@ -8457,7 +8529,12 @@ mod win_app {
                 close_popup_animated(ctx);
             }
             HitTarget::PropertiesCopyPath => {
-                if let Some(pm) = &ctx.state.properties_modal {
+                if let Some(summary) = &ctx.state.property_summary {
+                    let text = summary.paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\r\n");
+                    if copy_text_to_clipboard(ctx.hwnd, &text) {
+                        set_toast(ctx, "已复制完整路径");
+                    }
+                } else if let Some(pm) = &ctx.state.properties_modal {
                     let s = pm.path.to_string_lossy().into_owned();
                     if copy_text_to_clipboard(ctx.hwnd, &s) {
                         set_toast(ctx, "已复制完整路径");
@@ -8779,14 +8856,7 @@ URL=https://
                         }
                     }
                     "properties" => {
-                        let p = ctx
-                            .state
-                            .current_tab()
-                            .active()
-                            .primary_selected
-                            .clone()
-                            .unwrap_or_else(|| ctx.state.current_tab().active().current_path.clone());
-                        open_custom_properties(ctx, PathBuf::from(p));
+                        open_selection_properties(ctx);
                     }
                     "media_server" | "add_network" | "map_drive" | "disconnect_drive" => {
                         ctx.engine.send(WorkerCmd::OpenSystemTool { tool: act });
@@ -8890,6 +8960,9 @@ URL=https://
                 }
                 close_popup_animated(ctx);
                 match act {
+                    "undo" if ctx.state.last_undo_label.is_some() => ctx.engine.send(WorkerCmd::UndoLast),
+                    "add_network" => ctx.engine.send(WorkerCmd::OpenSystemTool { tool: "add_network" }),
+                    "computer_properties" => ctx.engine.send(WorkerCmd::OpenSystemTool { tool: "computer_properties" }),
                     "refresh" => {
                         let cur = ctx.state.current_tab().active().current_path.clone();
                         send_navigate(ctx, pane, cur, None );
@@ -9056,7 +9129,9 @@ URL=https://
                         });
                         let target = ctx.state.current_tab().pane(pane).current_path.clone();
                         close_popup_animated(ctx);
-                        if allowed { crate::shell_ext::execute_shell_ext(&cmd, &target); }
+                        if allowed && ctx.state.background_supports_extensions(pane) && !cmd.starts_with("shellex:") {
+                            crate::shell_ext::execute_shell_ext(&cmd, &target);
+                        }
                     }
                     _ => {}
                 }
@@ -9129,6 +9204,28 @@ URL=https://
                 let paths = selected_path_list(ctx);
                 let sel_opt = ctx.state.current_tab().active().primary_selected.clone();
                 match act {
+                    "open_drives" | "open_drive_windows" => {
+                        if paths.is_empty() || !paths.iter().all(|path| path.to_str().is_some_and(crate::shell_ext::is_drive_root)) {
+                            set_toast(ctx, "所选驱动器已变化，请重新选择");
+                            return;
+                        }
+                        if act == "open_drive_windows" {
+                            let result = std::env::current_exe().and_then(|exe| {
+                                for path in paths {
+                                    std::process::Command::new(&exe).arg(path).spawn()?;
+                                }
+                                Ok(())
+                            });
+                            if let Err(err) = result { set_toast(ctx, format!("无法打开新窗口 · {err}")); }
+                        } else {
+                            for path in paths {
+                                let dir = path.to_string_lossy().into_owned();
+                                ctx.state.add_tab(dir.clone());
+                                send_navigate(ctx, PaneId::Left, dir, None);
+                            }
+                            ensure_active_tab_visible(ctx);
+                        }
+                    }
                     "open" => {
                         if let Some(sel) = sel_opt {
                             let pb = PathBuf::from(&sel);
@@ -9290,9 +9387,7 @@ URL=https://
                         }
                     }
                     "properties" => {
-                        if let Some(sel) = sel_opt {
-                            open_custom_properties(ctx, PathBuf::from(sel));
-                        }
+                        open_selection_properties(ctx);
                     }
                     _ => {}
                 }

@@ -24,6 +24,18 @@ pub struct Cell {
 }
 
 impl Cell {
+    pub fn context_zones(self, text_width: f32) -> [RectF; 2] {
+        let r = self.rect;
+        let folder = matches!(self.item, Item::Folder(_));
+        let sz = if folder { 30. } else { 40. };
+        let image = RectF::new(r.x + 10., r.y + (r.h - sz) * 0.5, sz, sz);
+        let x = image.right() + 10.;
+        let w = text_width.min((r.right() - x - 8.).max(0.));
+        let label = if folder { RectF::new(x, r.y, w, r.h) }
+            else { RectF::new(x, r.y + 5., w, 24.) };
+        [image, label]
+    }
+
     pub fn place(mut self, x: f32, y: f32, entrance: f32) -> Self {
         self.rect.x += x;
         self.rect.y += y;
@@ -122,8 +134,8 @@ impl Cell {
             return;
         }
         let folder = matches!(self.item, Item::Folder(_));
-        let sz = if folder { 30. } else { 40. };
-        let image = RectF::new(r.x + 10., r.y + (r.h - sz) * 0.5, sz, sz);
+        let [image, label] = self.context_zones(f32::MAX);
+        let sz = image.w;
         if let Some(icon) = icon {
             c.draw_bitmap(icon, image, 1.);
         } else {
@@ -134,15 +146,15 @@ impl Cell {
         let w = r.right() - x - 8.;
         if w < 1. { return; }
         if folder {
-            c.draw_text_vcenter(name, RectF::new(x, r.y, w, r.h), Body, p.text_primary);
+            c.draw_text_vcenter(name, label, Body, p.text_primary);
             return;
         }
-        c.draw_text_vcenter(name, RectF::new(x, r.y + 5., w, 24.), Body, p.text_primary);
+        c.draw_text_vcenter(name, label, Body, p.text_primary);
         if let Some(f) = ratio {
             let f = f.clamp(0., 1.);
             c.fill_rounded(RectF::new(x, r.y + 33., w, 9.), 3., p.text_secondary.with_alpha(0.24));
             if f > 0. {
-                let color = if f >= 0.9 { crate::Rgba::new(0.92, 0.28, 0.28, 1.) } else { p.accent };
+                let color = if f > 0.9 { crate::Rgba::new(0.92, 0.28, 0.28, 1.) } else { p.accent };
                 c.fill_rounded(RectF::new(x, r.y + 33., w * f, 9.), 3., color);
             }
         }
