@@ -299,6 +299,207 @@ pub fn apply_options(
     });
 }
 
+const CLASSIC_SUB_ITEM_LIMIT: usize = 128;
+const CLASSIC_SUB_MAX_DEPTH: u32 = 4;
+const MODERN_SUB_ITEM_LIMIT: usize = 64;
+const MODERN_SUB_MAX_DEPTH: u32 = 3;
+const SUB_LABEL_SEP: &str = " › ";
+
+fn classic_command_verb(command: &str) -> &str {
+    command.split_once('\u{1f}').map(|(_, verb)| verb).unwrap_or("")
+}
+
+// 经典菜单优先按规范动词去重，缺动词时退回展示名与菜单 ID。
+fn classic_dedup_key(label: &str, verb: &str, id: u32) -> String {
+    let verb = verb.trim();
+    if !verb.is_empty() && !verb.chars().all(|c| c.is_ascii_digit()) {
+        format!("verb:{}", verb.to_ascii_lowercase())
+    } else {
+        format!("label:{}\u{1f}id:{id}", label.trim().to_ascii_lowercase())
+    }
+}
+
+fn submenu_flat_label(path: &[String]) -> String {
+    path.join(SUB_LABEL_SEP)
+}
+
+fn parse_classic_sub_command(command: &str) -> Option<(String, Vec<String>, String)> {
+    let rest = command.strip_prefix("icom_sub:")?;
+    let (base, verb) = match rest.split_once('\u{1f}') {
+        Some((base, verb)) => (base, verb.to_owned()),
+        None => (rest, String::new()),
+    };
+    let mut parts = base.split('\t');
+    let parent = parts.next()?.to_owned();
+    let path: Vec<String> = parts.map(str::to_owned).collect();
+    if parent.is_empty() || path.is_empty() || path.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    Some((parent, path, verb))
+}
+
+fn parse_ecmd_sub_index_path(raw: &str) -> Option<Vec<usize>> {
+    if raw.is_empty() {
+        return None;
+    }
+    raw.split('.')
+        .map(|part| {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                None
+            } else {
+                part.parse::<usize>().ok()
+            }
+        })
+        .collect()
+}
+
+fn ecmd_sub_index_path_string(path: &[usize]) -> String {
+    path.iter().map(usize::to_string).collect::<Vec<_>>().join(".")
+}
+
+fn encode_ecmd_sub_command(clsid: &str, path: &[usize], label: &str) -> String {
+    format!("ecmd_sub:{clsid}:{}\u{1f}{label}", ecmd_sub_index_path_string(path))
+}
+
+fn parse_ecmd_sub_command(command: &str) -> Option<(String, Vec<usize>, String)> {
+    let rest = command.strip_prefix("ecmd_sub:")?;
+    let (key, label) = rest.split_once('\u{1f}')?;
+    let (clsid, raw_path) = key.rsplit_once(':')?;
+    if clsid.is_empty() {
+        return None;
+    }
+    Some((clsid.to_owned(), parse_ecmd_sub_index_path(raw_path)?, label.to_owned()))
+}
+
+fn builtin_label_key(clean_label: &str) -> String {
+    clean_label
+        .split(['(', '（'])
+        .next()
+        .unwrap_or(clean_label)
+        .trim()
+        .trim_end_matches(['.', '…'])
+        .to_ascii_lowercase()
+}
+
+fn is_known_builtin_verb(verb: &str) -> bool {
+    matches!(
+        verb,
+        "open"
+            | "openas"
+            | "openwith"
+            | "opennewprocess"
+            | "opennewtab"
+            | "opennewwindow"
+            | "opencontaining"
+            | "openinterminal"
+            | "cut"
+            | "copy"
+            | "paste"
+            | "delete"
+            | "rename"
+            | "properties"
+            | "sendto"
+            | "print"
+            | "printto"
+            | "runas"
+            | "runasuser"
+            | "copyaspath"
+            | "compresstozip"
+            | "pintohome"
+            | "pintostartscreen"
+            | "share"
+            | "windows.share"
+            | "windows.modernshare"
+            | "explore"
+            | "find"
+    )
+}
+
+fn builtin_label_verbs(label: &str) -> Option<&'static [&'static str]> {
+    Some(match label {
+        "打开" | "open" => &["open"],
+        "在新标签页中打开" | "open in new tab" => &["opennewtab"],
+        "剪切" | "cut" => &["cut"],
+        "复制" | "copy" => &["copy"],
+        "粘贴" | "paste" => &["paste"],
+        "删除" | "delete" => &["delete"],
+        "重命名" | "rename" => &["rename"],
+        "属性" | "properties" => &["properties"],
+        "发送到" | "send to" => &["sendto"],
+        "在终端中打开" | "open in terminal" => &["openinterminal"],
+        "复制文件地址" | "复制路径" | "copy as path" => &["copyaspath"],
+        "以管理员身份运行" | "run as administrator" => &["runas", "runasuser"],
+        "打开方式" | "open with" | "openas" => &["openas", "openwith"],
+        "打印" | "print" => &["print", "printto"],
+        "压缩为 zip 文件" | "compress to zip file" => &["compresstozip"],
+        _ => return None,
+    })
+}
+
+// 只过滤标签确为系统内置且动词为空、内置或属于该内置的动作。
+fn is_duplicate_builtin_live_label(clean_label: &str, verb: &str) -> bool {
+    let label = builtin_label_key(clean_label);
+    let Some(owners) = builtin_label_verbs(&label) else {
+        return false;
+    };
+    let verb = verb.trim().to_ascii_lowercase();
+    verb.is_empty()
+        || is_known_builtin_verb(&verb)
+        || owners.iter().any(|owner| *owner == verb)
+}
+
+fn fingerprint_value_matches(
+    is_dir: bool,
+    actual_is_dir: bool,
+    size: u64,
+    modified_secs: Option<i64>,
+    fingerprint: Option<(u64, i64)>,
+) -> bool {
+    if is_dir != actual_is_dir {
+        return false;
+    }
+    if is_dir {
+        return true;
+    }
+    let Some((expected_size, expected_mtime)) = fingerprint else {
+        return true;
+    };
+    size == expected_size && modified_secs == Some(expected_mtime)
+}
+
+fn verify_selection_fingerprints(
+    paths: &[String],
+    dirs: &[bool],
+    fingerprints: &[(u64, i64)],
+) -> bool {
+    if paths.len() != dirs.len() {
+        return false;
+    }
+    if !fingerprints.is_empty() && fingerprints.len() != paths.len() {
+        return false;
+    }
+    for (index, (path, is_dir)) in paths.iter().zip(dirs).enumerate() {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let modified_secs = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs() as i64);
+        if !fingerprint_value_matches(
+            *is_dir,
+            meta.is_dir(),
+            meta.len(),
+            modified_secs,
+            fingerprints.get(index).copied(),
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Expands Windows Shell command placeholders (`%1`, `%V`, `%L`, `%W`) cleanly.
 pub fn expand_shell_command(template: &str, target_path: &str) -> String {
     let mut out = template.trim().to_string();
@@ -633,7 +834,24 @@ pub fn parse_appx_com_class_dlls(xml: &str) -> std::collections::HashMap<String,
 }
 
 static LIVE_CTX_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static LAST_MENU_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MENU_MODIFIERS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 const LIVE_CTX_MAX_QUEUE: usize = 32;
+
+// 记录本次菜单打开时的修饰键，使 Shell 缓存按修饰键隔离。
+pub fn set_menu_modifiers(modifiers: u8) {
+    MENU_MODIFIERS.store(modifiers, std::sync::atomic::Ordering::Release);
+}
+
+fn note_menu_session(session: u64) {
+    if session != 0 {
+        LAST_MENU_SESSION.store(session, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn last_menu_session() -> u64 {
+    LAST_MENU_SESSION.load(std::sync::atomic::Ordering::Acquire)
+}
 
 struct CtxScheduler {
     epoch: u64,
@@ -1110,7 +1328,8 @@ pub fn get_cached_live_context_menu_items(target_path: &str) -> Option<Vec<Shell
 // 精确键保留原始路径、顺序、主项和类型，避免短哈希、多选顺序和大小写碰撞。
 fn selection_key(paths: &[String], dirs: &[bool], epoch: u64) -> Option<String> {
     if paths.len() != dirs.len() || !same_parent(paths) { return None; }
-    let mut key = format!("g{epoch}:selection:");
+    let modifiers = MENU_MODIFIERS.load(std::sync::atomic::Ordering::Acquire);
+    let mut key = format!("g{epoch}:m{modifiers}:selection:");
     for (path, dir) in paths.iter().zip(dirs) {
         if path.is_empty() || path.contains('\0') || path.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("shell:")) {
             return None;
@@ -1601,6 +1820,8 @@ pub fn execute_for_selection(command: &str, paths: &[String], dirs: &[bool], rep
 
 #[cfg(windows)]
 pub fn request_menu(paths: Vec<String>, dirs: Vec<bool>, hwnd: isize, msg: u32, session: u64) {
+    note_menu_session(session);
+    tracing::debug!(target: "luma_files::menu", session, count = paths.len(), "files menu request");
     enqueue_selection(paths, dirs, 2, Some((hwnd, msg, session)));
 }
 
@@ -2456,45 +2677,6 @@ mod win_reg {
         }
     }
 
-    fn is_duplicate_builtin_live_label(clean_label: &str) -> bool {
-        let stripped = clean_label
-            .split('(')
-            .next()
-            .unwrap_or(clean_label)
-            .trim()
-            .to_ascii_lowercase();
-        matches!(
-            stripped.as_str(),
-            "打开"
-                | "open"
-                | "在新标签页中打开"
-                | "open in new tab"
-                | "剪切"
-                | "cut"
-                | "复制"
-                | "copy"
-                | "粘贴"
-                | "paste"
-                | "删除"
-                | "delete"
-                | "重命名"
-                | "rename"
-                | "属性"
-                | "properties"
-                | "发送到"
-                | "send to"
-                | "在终端中打开"
-                | "open in terminal"
-                | "复制文件地址"
-                | "复制路径"
-                | "copy as path"
-                | "以管理员身份运行"
-                | "run as administrator"
-                | "打开方式"
-                | "open with"
-        )
-    }
-
     /// Queries Windows Shell's real `IContextMenu::QueryContextMenu` for `target_path`
     /// and returns EVERY third-party / Shell extension entry with its true localized title
     /// (e.g. `使用 OPPO 互联分享`, `查看文件占用`, `火绒安全软件`, `Open project in ChatGPT`,
@@ -2525,6 +2707,138 @@ mod win_reg {
         visit_selection(paths, None).0
     }
 
+    unsafe fn read_menu_item(
+        menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+        pos: u32,
+        bitmap: bool,
+    ) -> Option<(windows::Win32::UI::WindowsAndMessaging::MENUITEMINFOW, String)> {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let mut buf = [0u16; 512];
+        let mut info = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_STRING | MIIM_ID | MIIM_SUBMENU | MIIM_FTYPE | MIIM_STATE,
+            dwTypeData: PWSTR(buf.as_mut_ptr()),
+            cch: (buf.len() - 1) as u32,
+            ..Default::default()
+        };
+        if bitmap {
+            info.fMask |= MIIM_BITMAP;
+        }
+        unsafe { GetMenuItemInfoW(menu, pos, true, &mut info) }.ok()?;
+        let mut len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        if len == 0 && info.fType.0 & MFT_SEPARATOR.0 == 0 {
+            let copied = unsafe { GetMenuStringW(menu, pos, Some(&mut buf), MF_BYPOSITION) };
+            len = (copied as usize).min(buf.len());
+        }
+        info.dwTypeData = PWSTR::null();
+        Some((info, clean_menu_label(&String::from_utf16_lossy(&buf[..len]))))
+    }
+
+    unsafe fn init_context_submenu(
+        ctx: &windows::Win32::UI::Shell::IContextMenu,
+        submenu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+        pos: u32,
+    ) {
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::Shell::{IContextMenu2, IContextMenu3};
+        use windows::Win32::UI::WindowsAndMessaging::WM_INITMENUPOPUP;
+        if let Ok(ctx3) = ctx.cast::<IContextMenu3>() {
+            let mut result = LRESULT(0);
+            if unsafe {
+                ctx3.HandleMenuMsg2(
+                    WM_INITMENUPOPUP,
+                    WPARAM(submenu.0 as usize),
+                    LPARAM(pos as isize),
+                    Some(&mut result),
+                )
+            }
+            .is_ok()
+            {
+                return;
+            }
+        }
+        if let Ok(ctx2) = ctx.cast::<IContextMenu2>() {
+            let _ = unsafe {
+                ctx2.HandleMenuMsg(
+                    WM_INITMENUPOPUP,
+                    WPARAM(submenu.0 as usize),
+                    LPARAM(pos as isize),
+                )
+            };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn collect_classic_submenu(
+        ctx: &windows::Win32::UI::Shell::IContextMenu,
+        menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+        top_label: &str,
+        path: &mut Vec<String>,
+        depth: u32,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<ShellExtSubItem>,
+        pending: &mut bool,
+        truncated: &mut usize,
+        depth_limited: &mut usize,
+        disabled_dropped: &mut usize,
+    ) {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let count = unsafe { GetMenuItemCount(Some(menu)) }.max(0) as u32;
+        for pos in 0..count {
+            let Some((sub, label)) = (unsafe { read_menu_item(menu, pos, false) }) else { continue };
+            if sub.fType.0 & MFT_SEPARATOR.0 != 0 {
+                *pending = true;
+                continue;
+            }
+            if sub.fState.0 & MFS_DISABLED.0 != 0 || label.is_empty() {
+                if sub.fState.0 & MFS_DISABLED.0 != 0 {
+                    *disabled_dropped += 1;
+                }
+                continue;
+            }
+            let suffix = command_with_verb(ctx, sub.wID, String::new());
+            let verb = suffix.trim_start_matches('\u{1f}');
+            if !seen.insert(classic_dedup_key(&label, verb, sub.wID)) {
+                continue;
+            }
+            if !sub.hSubMenu.0.is_null() {
+                if depth >= CLASSIC_SUB_MAX_DEPTH {
+                    *depth_limited += 1;
+                    continue;
+                }
+                path.push(label);
+                unsafe { init_context_submenu(ctx, sub.hSubMenu, pos) };
+                let mut child_seen = HashSet::new();
+                unsafe {
+                    collect_classic_submenu(
+                        ctx,
+                        sub.hSubMenu,
+                        top_label,
+                        path,
+                        depth + 1,
+                        &mut child_seen,
+                        out,
+                        pending,
+                        truncated,
+                        depth_limited,
+                        disabled_dropped,
+                    )
+                };
+                path.pop();
+                continue;
+            }
+            path.push(label);
+            let flat_label = submenu_flat_label(path);
+            let command = format!("icom_sub:{top_label}\t{}{suffix}", path.join("\t"));
+            if out.len() >= CLASSIC_SUB_ITEM_LIMIT {
+                *truncated += 1;
+            } else {
+                push_child(out, pending, 0, flat_label, command);
+            }
+            path.pop();
+        }
+    }
+
     fn collect_classic_menu(
         ctx: &windows::Win32::UI::Shell::IContextMenu,
         menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
@@ -2532,33 +2846,16 @@ mod win_reg {
         out: &mut Vec<ShellExtEntry>,
     ) {
         use windows::Win32::UI::WindowsAndMessaging::*;
-        use windows::Win32::Foundation::{LPARAM, WPARAM};
-        use windows::Win32::UI::Shell::IContextMenu2;
-
-        let read = |menu, pos, bitmap| {
-            let mut buf = [0u16; 512];
-            let mut info = MENUITEMINFOW {
-                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_STRING | MIIM_ID | MIIM_SUBMENU | MIIM_FTYPE | MIIM_STATE,
-                dwTypeData: PWSTR(buf.as_mut_ptr()),
-                cch: (buf.len() - 1) as u32,
-                ..Default::default()
-            };
-            if bitmap { info.fMask |= MIIM_BITMAP; }
-            unsafe { GetMenuItemInfoW(menu, pos, true, &mut info) }.ok()?;
-            let mut len = buf.iter().position(|&c| c == 0).unwrap_or(0);
-            if len == 0 && info.fType.0 & MFT_SEPARATOR.0 == 0 {
-                let copied = unsafe { GetMenuStringW(menu, pos, Some(&mut buf), MF_BYPOSITION) };
-                len = (copied as usize).min(buf.len());
-            }
-            info.dwTypeData = PWSTR::null();
-            Some((info, clean_menu_label(&String::from_utf16_lossy(&buf[..len]))))
-        };
-
+        let started = std::time::Instant::now();
         let mut order = ClassicOrder::default();
+        let mut duplicate_dropped = 0usize;
+        let mut disabled_dropped = 0usize;
+        let mut sub_truncated = 0usize;
+        let mut sub_depth_limited = 0usize;
+        let mut sub_total = 0usize;
         let count = unsafe { GetMenuItemCount(Some(menu)) }.max(0) as u32;
         for pos in 0..count {
-            let Some((info, clean)) = read(menu, pos, true) else { continue };
+            let Some((info, clean)) = (unsafe { read_menu_item(menu, pos, true) }) else { continue };
             if info.fType.0 & MFT_SEPARATOR.0 != 0 {
                 order.pending = true;
                 continue;
@@ -2569,31 +2866,44 @@ mod win_reg {
                 order.anchor(out, anchor);
                 continue;
             }
-            if info.fState.0 & MFS_DISABLED.0 != 0 || clean.is_empty() || is_duplicate_builtin_live_label(&clean) {
+            if info.fState.0 & MFS_DISABLED.0 != 0 || clean.is_empty() {
+                if info.fState.0 & MFS_DISABLED.0 != 0 {
+                    disabled_dropped += 1;
+                }
+                continue;
+            }
+            if is_duplicate_builtin_live_label(&clean, verb) {
+                duplicate_dropped += 1;
+                continue;
+            }
+            if !seen.insert(classic_dedup_key(&clean, verb, info.wID)) {
+                duplicate_dropped += 1;
                 continue;
             }
             let norm = clean.to_ascii_lowercase();
-            if !seen.insert(norm.clone()) { continue; }
             let has_sub = !info.hSubMenu.0.is_null();
             let mut sub_items = Vec::new();
             if has_sub {
-                if let Ok(ctx2) = ctx.cast::<IContextMenu2>() {
-                    let _ = unsafe { ctx2.HandleMenuMsg(WM_INITMENUPOPUP,
-                        WPARAM(info.hSubMenu.0 as usize), LPARAM(pos as isize)) };
-                }
-                let n = unsafe { GetMenuItemCount(Some(info.hSubMenu)) }.max(0) as u32;
+                unsafe { init_context_submenu(ctx, info.hSubMenu, pos) };
                 let mut pending = false;
-                for i in 0..n {
-                    if sub_items.len() >= 32 { break; }
-                    let Some((sub, label)) = read(info.hSubMenu, i, false) else { continue };
-                    if sub.fType.0 & MFT_SEPARATOR.0 != 0 {
-                        pending = true;
-                        continue;
-                    }
-                    if !sub.hSubMenu.0.is_null() || sub.fState.0 & MFS_DISABLED.0 != 0 || label.is_empty() { continue; }
-                    let command = command_with_verb(ctx, sub.wID, format!("icom_sub:{clean}\t{label}"));
-                    push_child(&mut sub_items, &mut pending, 0, label, command);
+                let mut path = Vec::new();
+                let mut level_seen = HashSet::new();
+                unsafe {
+                    collect_classic_submenu(
+                        ctx,
+                        info.hSubMenu,
+                        &clean,
+                        &mut path,
+                        1,
+                        &mut level_seen,
+                        &mut sub_items,
+                        &mut pending,
+                        &mut sub_truncated,
+                        &mut sub_depth_limited,
+                        &mut disabled_dropped,
+                    );
                 }
+                sub_total += sub_items.len();
             }
             let icon_bgra = if is_valid_menu_hbitmap_raw(info.hbmpItem.0 as isize) {
                 unsafe { hbitmap_to_premul_bgra(info.hbmpItem) }
@@ -2609,7 +2919,21 @@ mod win_reg {
             });
         }
         order.finish(out);
-        tracing::debug!(target: "luma_files::menu", count, visible=out.len(), "classic menu layout");
+        tracing::debug!(
+            target: "luma_files::menu",
+            source = "shell-classic",
+            session = last_menu_session(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            count,
+            visible = out.len(),
+            sub_items = sub_total,
+            truncated = sub_truncated,
+            depth_limited = sub_depth_limited,
+            duplicate_dropped,
+            disabled_dropped,
+            cached = false,
+            "classic menu layout"
+        );
     }
 
     pub(super) fn visit_selection(paths: &[String], command: Option<&str>) -> (Vec<ShellExtEntry>, i32) {
@@ -4048,6 +4372,92 @@ mod win_reg {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn collect_ecmd_subcommands(
+        enum_cmds: &windows::Win32::UI::Shell::IEnumExplorerCommand,
+        clsid: &str,
+        item_array: &windows::Win32::UI::Shell::IShellItemArray,
+        labels: &mut Vec<String>,
+        indices: &mut Vec<usize>,
+        depth: u32,
+        out: &mut Vec<ShellExtSubItem>,
+        pending: &mut bool,
+        truncated: &mut usize,
+        depth_limited: &mut usize,
+        disabled_dropped: &mut usize,
+    ) {
+        use std::ffi::c_void;
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{
+            ECF_HASSUBCOMMANDS, ECS_DISABLED, ECS_HIDDEN, IExplorerCommand,
+        };
+        let mut ordinal = 0usize;
+        loop {
+            let mut fetched = 0u32;
+            let mut slot: [Option<IExplorerCommand>; 1] = [None];
+            if (unsafe { enum_cmds.Next(&mut slot, Some(&mut fetched)) }).is_err() || fetched == 0 {
+                break;
+            }
+            let Some(sub_cmd) = slot[0].take() else { break; };
+            let this = ordinal;
+            ordinal += 1;
+            let sf = unsafe { sub_cmd.GetFlags().unwrap_or(0) };
+            if sf & FLAG_SEPARATOR != 0 {
+                *pending = true;
+                continue;
+            }
+            let Ok(st) = (unsafe { sub_cmd.GetState(item_array, true) }) else { continue };
+            if (st & (ECS_HIDDEN.0 as u32 | ECS_DISABLED.0 as u32)) != 0 {
+                *disabled_dropped += 1;
+                *pending |= sf & (FLAG_BEFORE | FLAG_AFTER) != 0;
+                continue;
+            }
+            let title = match unsafe { sub_cmd.GetTitle(item_array) } {
+                Ok(p) if !p.0.is_null() => p,
+                _ => match unsafe { sub_cmd.GetTitle(None) } {
+                    Ok(p) if !p.0.is_null() => p,
+                    _ => continue,
+                },
+            };
+            let raw = unsafe { title.to_string().unwrap_or_default() };
+            unsafe { CoTaskMemFree(Some(title.0 as *const c_void)) };
+            let clean = clean_menu_label(&raw);
+            if clean.is_empty() { continue; }
+            labels.push(clean.clone());
+            indices.push(this);
+            let has_sub = (sf & ECF_HASSUBCOMMANDS.0 as u32) != 0;
+            let mut descend = false;
+            if has_sub {
+                if depth >= MODERN_SUB_MAX_DEPTH {
+                    *depth_limited += 1;
+                    descend = true;
+                } else if let Ok(child_enum) = unsafe { sub_cmd.EnumSubCommands() } {
+                    descend = true;
+                    unsafe {
+                        collect_ecmd_subcommands(
+                            &child_enum, clsid, item_array, labels, indices, depth + 1, out, pending,
+                            truncated, depth_limited, disabled_dropped,
+                        )
+                    };
+                }
+            }
+            if !descend {
+                if out.len() >= MODERN_SUB_ITEM_LIMIT {
+                    *truncated += 1;
+                } else {
+                    let label = submenu_flat_label(labels);
+                    let command = encode_ecmd_sub_command(clsid, indices, &clean);
+                    push_child(out, pending, sf, label, command);
+                }
+            }
+            labels.pop();
+            indices.pop();
+            if descend {
+                *pending = sf & FLAG_AFTER != 0;
+            }
+        }
+    }
+
     unsafe fn query_packaged_explorer_commands_in_com(
         target_path: &str,
         seen_labels: &mut HashSet<String>,
@@ -4060,6 +4470,11 @@ mod win_reg {
             IShellItem, IShellItemArray, SHCreateItemFromParsingName, SHCreateShellItemArrayFromShellItem,
             ECF_HASSUBCOMMANDS, ECS_DISABLED, ECS_HIDDEN,
         };
+        let started = std::time::Instant::now();
+        let mut modern_truncated = 0usize;
+        let mut modern_depth_limited = 0usize;
+        let mut modern_disabled = 0usize;
+        let mut modern_duplicates = 0usize;
 
         let path_obj = Path::new(target_path);
         let is_dir = path_obj.is_dir();
@@ -4107,6 +4522,7 @@ mod win_reg {
         };
 
         let mut pending = false;
+        let candidate_count = candidates.len();
         for info in candidates {
             let clsid_str = info.clsid.as_str();
             let Some(cmd) = (unsafe { create_explorer_command(clsid_str, info.dll_path.as_deref()) }) else {
@@ -4135,16 +4551,16 @@ mod win_reg {
             let raw = unsafe { title_pwstr.to_string().unwrap_or_default() };
             unsafe { CoTaskMemFree(Some(title_pwstr.0 as *const c_void)) };
             let clean = clean_menu_label(&raw);
-            if clean.is_empty() || is_duplicate_builtin_live_label(&clean) {
+            if clean.is_empty() || is_duplicate_builtin_live_label(&clean, "") {
                 continue;
             }
             let norm_lbl = clean.to_ascii_lowercase();
-            let already_present = !seen_labels.insert(norm_lbl.clone());
+            // 现代命令按 CLSID 身份去重，同名但不同处理程序的动作各自保留。
+            let already_present = !seen_labels.insert(format!("ecmd:{clsid_str}"));
             if already_present {
-                // Backfill missing icon on existing classic IContextMenu entry from modern IExplorerCommand::GetIcon
+                modern_duplicates += 1;
                 if let Some(existing) = out.iter_mut().find(|e| {
-                    e.label.trim_end_matches(" ▸").to_ascii_lowercase() == norm_lbl
-                        && e.icon_bgra.is_none()
+                    e.id == format!("ecmd:{clsid_str}") && e.icon_bgra.is_none()
                 }) {
                     if let Ok(icon_p) = unsafe { cmd.GetIcon(&item_array) }.or_else(|_| unsafe { cmd.GetIcon(None) })
                         && !icon_p.0.is_null()
@@ -4156,6 +4572,7 @@ mod win_reg {
                 }
                 continue;
             }
+            let _ = norm_lbl;
             let icon_bgra = match unsafe { cmd.GetIcon(&item_array) }.or_else(|_| unsafe { cmd.GetIcon(None) }) {
                 Ok(icon_p) if !icon_p.0.is_null() => {
                     let spec = unsafe { icon_p.to_string().unwrap_or_default() };
@@ -4168,48 +4585,19 @@ mod win_reg {
             placement.before |= std::mem::take(&mut pending);
             placement.app = info.app.clone();
             let mut sub_items = Vec::new();
-            let has_sub = if let Ok(sub_enum) = unsafe { cmd.EnumSubCommands() } {
-                let mut idx = 0usize;
-                let mut sub_pending = false;
-                loop {
-                    let mut fetched = 0u32;
-                    let mut one: [Option<windows::Win32::UI::Shell::IExplorerCommand>; 1] = [None];
-                    if unsafe { sub_enum.Next(&mut one, Some(&mut fetched)) }.is_err() || fetched == 0 {
-                        break;
-                    }
-                    let Some(sub_cmd) = one[0].take() else {
-                        break;
-                    };
-                    let sf = unsafe { sub_cmd.GetFlags().unwrap_or(0) };
-                    if sf & FLAG_SEPARATOR != 0 {
-                        sub_pending = true;
-                        continue;
-                    }
-                    let Ok(st) = (unsafe { sub_cmd.GetState(&item_array, true) }) else { continue };
-                    if (st & (ECS_HIDDEN.0 as u32 | ECS_DISABLED.0 as u32)) != 0 {
-                        sub_pending |= sf & (FLAG_BEFORE | FLAG_AFTER) != 0;
-                        continue;
-                    }
-                    if let Ok(tp) = unsafe { sub_cmd.GetTitle(&item_array) }
-                        && !tp.0.is_null()
-                    {
-                        let raw_t = unsafe { tp.to_string().unwrap_or_default() };
-                        unsafe { CoTaskMemFree(Some(tp.0 as *const c_void)) };
-                        let sclean = clean_menu_label(&raw_t);
-                        if !sclean.is_empty() {
-                            let command = format!("ecmd_sub:{clsid_str}:{idx}\u{1f}{sclean}");
-                            push_child(&mut sub_items, &mut sub_pending, sf, sclean, command);
-                            idx += 1;
-                        }
-                    }
-                    if idx >= 24 {
-                        break;
-                    }
-                }
-                !sub_items.is_empty() || (flags & ECF_HASSUBCOMMANDS.0 as u32) != 0
-            } else {
-                (flags & ECF_HASSUBCOMMANDS.0 as u32) != 0
-            };
+            let mut sub_pending = false;
+            if let Ok(sub_enum) = unsafe { cmd.EnumSubCommands() } {
+                let mut labels = Vec::new();
+                let mut indices = Vec::new();
+                unsafe {
+                    collect_ecmd_subcommands(
+                        &sub_enum, clsid_str, &item_array, &mut labels, &mut indices, 1,
+                        &mut sub_items, &mut sub_pending, &mut modern_truncated,
+                        &mut modern_depth_limited, &mut modern_disabled,
+                    )
+                };
+            }
+            let has_sub = !sub_items.is_empty() || (flags & ECF_HASSUBCOMMANDS.0 as u32) != 0;
             let display_lbl = if has_sub {
                 format!("{clean} ▸")
             } else {
@@ -4225,6 +4613,20 @@ mod win_reg {
                 sub_items,
             });
         }
+        tracing::debug!(
+            target: "luma_files::menu",
+            source = "shell-modern",
+            session = last_menu_session(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            candidates = candidate_count,
+            visible = out.len(),
+            truncated = modern_truncated,
+            depth_limited = modern_depth_limited,
+            disabled_dropped = modern_disabled,
+            duplicate_dropped = modern_duplicates,
+            cached = false,
+            "modern menu layout"
+        );
     }
 
     unsafe fn populate_ecmd_submenu(
@@ -4468,16 +4870,21 @@ mod win_reg {
         photos: impl FnOnce() -> Option<windows::core::Result<()>>,
     ) -> i32 {
         use windows::Win32::UI::WindowsAndMessaging::*;
-        use windows::Win32::UI::Shell::{CMINVOKECOMMANDINFO, IContextMenu2};
-        use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+        use windows::Win32::UI::Shell::CMINVOKECOMMANDINFO;
+        use windows::Win32::Foundation::POINT;
         use windows::core::PCSTR;
         let base = command.split('\u{1f}').next().unwrap_or_default();
-        let (parent, sub, wants_popup) = if let Some(parent) = base.strip_prefix("icom:0:") {
-            (parent, None, false)
+        let mut sub_path: Vec<&str> = Vec::new();
+        let (parent, wants_popup) = if let Some(parent) = base.strip_prefix("icom:0:") {
+            (parent, false)
         } else if let Some(parent) = base.strip_prefix("icom:1:") {
-            (parent, None, true)
-        } else if let Some((parent, sub)) = base.strip_prefix("icom_sub:").and_then(|s| s.split_once('\t')) {
-            (parent, Some(sub), true)
+            (parent, true)
+        } else if let Some(rest) = base.strip_prefix("icom_sub:") {
+            let mut parts = rest.split('\t');
+            let Some(parent) = parts.next().filter(|s| !s.is_empty()) else { return 2; };
+            sub_path.extend(parts.filter(|s| !s.is_empty()));
+            if sub_path.is_empty() { return 2; }
+            (parent, true)
         } else { return 2; };
         let find = |menu: HMENU, name: &str| -> Option<(u32, u32, HMENU)> {
             let mut found = None;
@@ -4500,18 +4907,25 @@ mod win_reg {
             }
             found
         };
-        let Some((pos, mut id, popup)) = find(menu, parent) else { return 2; };
+        let Some((mut pos, mut id, mut popup)) = find(menu, parent) else { return 2; };
         if wants_popup == popup.0.is_null() { return 2; }
         unsafe {
             let owner = GetForegroundWindow();
             if wants_popup {
-                if let Ok(ctx2) = ctx.cast::<IContextMenu2>() {
-                    let _ = ctx2.HandleMenuMsg(WM_INITMENUPOPUP, WPARAM(popup.0 as usize), LPARAM(pos as isize));
-                }
-                if let Some(child) = sub {
-                    let Some((_, child_id, nested)) = find(popup, child) else { return 2; };
-                    if !nested.0.is_null() { return 2; }
-                    id = child_id;
+                init_context_submenu(ctx, popup, pos);
+                if !sub_path.is_empty() {
+                    for (depth_index, child) in sub_path.iter().enumerate() {
+                        let Some((child_pos, child_id, nested)) = find(popup, child) else { return 2; };
+                        if depth_index + 1 == sub_path.len() {
+                            if !nested.0.is_null() { return 2; }
+                            id = child_id;
+                        } else {
+                            if nested.0.is_null() { return 2; }
+                            pos = child_pos;
+                            popup = nested;
+                            init_context_submenu(ctx, popup, pos);
+                        }
+                    }
                 } else {
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
@@ -4524,7 +4938,7 @@ mod win_reg {
                 }
             }
             if !(1..=0x7fff).contains(&id) { return 2; }
-            if sub.is_some() || !wants_popup {
+            if !sub_path.is_empty() || !wants_popup {
                 if !command_with_verb(ctx, id, base.to_owned()).eq_ignore_ascii_case(command) { return 2; }
             }
             if super::print_command(command) && let Some(result) = photos() {
@@ -4564,15 +4978,57 @@ mod win_reg {
         .unwrap_or_default()
     }
 
-    fn invoke_packaged_sub_by_index(target_path: &str, clsid_str: &str, target_idx: usize, title: &str) {
+    // 沿索引路径逐层重新核对可用状态与标题，再调用叶子现代命令。
+    unsafe fn resolve_ecmd_sub_path(
+        enum_cmds: &windows::Win32::UI::Shell::IEnumExplorerCommand,
+        item_array: &windows::Win32::UI::Shell::IShellItemArray,
+        path: &[usize],
+        title: &str,
+    ) -> Option<windows::Win32::UI::Shell::IExplorerCommand> {
         use std::ffi::c_void;
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{IExplorerCommand, ECF_ISSEPARATOR, ECS_DISABLED, ECS_HIDDEN};
+        let Some((&want, rest)) = path.split_first() else { return None };
+        let mut ordinal = 0usize;
+        loop {
+            let mut fetched = 0u32;
+            let mut one: [Option<IExplorerCommand>; 1] = [None];
+            if unsafe { enum_cmds.Next(&mut one, Some(&mut fetched)) }.is_err() || fetched == 0 {
+                return None;
+            }
+            let Some(sub_cmd) = one[0].take() else { return None };
+            let this = ordinal;
+            ordinal += 1;
+            if this != want { continue; }
+            let sf = unsafe { sub_cmd.GetFlags().unwrap_or(0) };
+            if (sf & ECF_ISSEPARATOR.0 as u32) != 0 { return None; }
+            let st = unsafe { sub_cmd.GetState(item_array, true) }.ok()?;
+            if (st & (ECS_HIDDEN.0 as u32 | ECS_DISABLED.0 as u32)) != 0 { return None; }
+            let tp = unsafe { sub_cmd.GetTitle(item_array) }
+                .or_else(|_| unsafe { sub_cmd.GetTitle(None) })
+                .ok()?;
+            if tp.0.is_null() { return None; }
+            let raw = unsafe { tp.to_string().unwrap_or_default() };
+            unsafe { CoTaskMemFree(Some(tp.0 as *const c_void)) };
+            let clean = clean_menu_label(&raw);
+            if clean.is_empty() { return None; }
+            if rest.is_empty() {
+                return (clean == title).then_some(sub_cmd);
+            }
+            let child_enum = unsafe { sub_cmd.EnumSubCommands() }.ok()?;
+            return unsafe { resolve_ecmd_sub_path(&child_enum, item_array, rest, title) };
+        }
+    }
+
+    fn invoke_packaged_sub_path(target_path: &str, clsid_str: &str, path: &[usize], title: &str) -> i32 {
         use windows::core::PCWSTR;
-        use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
         use windows::Win32::UI::Shell::{
-            IExplorerCommand, IShellItem, IShellItemArray, SHCreateItemFromParsingName,
-            SHCreateShellItemArrayFromShellItem, ECF_ISSEPARATOR, ECS_DISABLED, ECS_HIDDEN,
+            IShellItem, IShellItemArray, SHCreateItemFromParsingName,
+            SHCreateShellItemArrayFromShellItem, ECS_DISABLED, ECS_HIDDEN,
         };
         let wide: Vec<u16> = target_path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut code = 2;
         unsafe {
             let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
             if let Ok(shell_item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None)
@@ -4580,44 +5036,15 @@ mod win_reg {
                 && let Some(cmd) = create_explorer_command(clsid_str, None)
                 && cmd.GetState(&item_array, true).is_ok_and(|s| s & (ECS_HIDDEN.0 as u32 | ECS_DISABLED.0 as u32) == 0)
                 && let Ok(sub_enum) = cmd.EnumSubCommands()
+                && let Some(leaf) = resolve_ecmd_sub_path(&sub_enum, &item_array, path, title)
             {
-                let mut idx = 0usize;
-                loop {
-                    let mut fetched = 0u32;
-                    let mut one: [Option<IExplorerCommand>; 1] = [None];
-                    if sub_enum.Next(&mut one, Some(&mut fetched)).is_err() || fetched == 0 {
-                        break;
-                    }
-                    let Some(sub_cmd) = one[0].take() else {
-                        break;
-                    };
-                    let sf = sub_cmd.GetFlags().unwrap_or(0);
-                    if (sf & ECF_ISSEPARATOR.0 as u32) != 0 {
-                        continue;
-                    }
-                    let Ok(st) = sub_cmd.GetState(&item_array, true) else { continue };
-                    if (st & (ECS_HIDDEN.0 as u32 | ECS_DISABLED.0 as u32)) != 0 {
-                        continue;
-                    }
-                    if let Ok(tp) = sub_cmd.GetTitle(&item_array)
-                        && !tp.0.is_null()
-                    {
-                        let raw_t = tp.to_string().unwrap_or_default();
-                        CoTaskMemFree(Some(tp.0 as *const c_void));
-                        if !clean_menu_label(&raw_t).is_empty() {
-                            if idx == target_idx && clean_menu_label(&raw_t) == title {
-                                let _ = sub_cmd.Invoke(&item_array, None);
-                                break;
-                            }
-                            idx += 1;
-                        }
-                    }
-                }
+                code = leaf.Invoke(&item_array, None).map_or_else(|err| err.code().0, |_| 0);
             }
             if com_ok {
                 CoUninitialize();
             }
         }
+        code
     }
 
     fn is_isolated_com_command(command_template: &str) -> bool {
@@ -4661,12 +5088,12 @@ mod win_reg {
                 let _ = std::thread::Builder::new().name(name.into()).spawn(f);
             }
         };
-        if let Some(rest) = command_template.strip_prefix("ecmd_sub:") {
-            let Some((key, label)) = rest.split_once('\u{1f}') else { return; };
-            let Some((clsid, index)) = key.rsplit_once(':') else { return; };
-            let Ok(idx) = index.parse::<usize>() else { return; };
-            let (target, clsid, title) = (target_path.to_owned(), clsid.to_owned(), label.to_owned());
-            run_or_spawn("luma-ecmd-sub-invoke", Box::new(move || invoke_packaged_sub_by_index(&target, &clsid, idx, &title)));
+        if let Some((clsid, path, label)) = parse_ecmd_sub_command(command_template) {
+            let (target, title) = (target_path.to_owned(), label);
+            run_or_spawn("luma-ecmd-sub-invoke", Box::new(move || {
+                let code = invoke_packaged_sub_path(&target, &clsid, &path, &title);
+                tracing::debug!(target: "luma_files::menu", source = "shell-modern", code, session = last_menu_session(), "modern sub invoke");
+            }));
             return;
         }
         if command_template.starts_with("icom_sub:") || command_template.starts_with("icom:") {
