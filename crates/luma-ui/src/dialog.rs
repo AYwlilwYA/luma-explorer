@@ -1,0 +1,777 @@
+//! Modal Confirmation & Input Dialog (`luma-ui::dialog`) —
+//! Standard OS modal dialog for delete confirmations, rename/new-folder prompts,
+//! and overwrite conflicts (distinct from Hero-Morph Sheets).
+
+use crate::motion::{HoverDeck, SpringValue, effective_motion_level};
+#[cfg(windows)]
+use crate::theme::{LumaPalette, Rgba};
+use crate::widgets::RectF;
+#[cfg(windows)]
+use crate::widgets::{ButtonTone, TextStyle};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogTone {
+    Info,
+    Warning,
+    Danger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DialogHit {
+    Confirm,
+    Skip,
+    Replace,
+    Cancel,
+    Input,
+    Panel,
+    Backdrop,
+}
+
+#[derive(Default)]
+struct Interaction {
+    held: Option<DialogHit>,
+    focus: Option<DialogHit>,
+    hot: HoverDeck<DialogHit>,
+    pointer: Option<(RectF, f32, f32)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConflictAction { Replace, Merge, Cleanup }
+
+pub struct LumaDialog {
+    pub open: bool,
+    pub title: String,
+    pub message: String,
+    pub tone: DialogTone,
+    pub confirm_label: String,
+    pub cancel_label: String,
+    pub show_input: bool,
+    pub input_placeholder: String,
+    pub input_value: String,
+    pub prompt_input: Option<crate::TextFieldState>,
+    pub anim: SpringValue,
+    interaction: Option<Interaction>,
+    conflict: Option<bool>,
+    conflict_action: ConflictAction,
+}
+
+impl Default for LumaDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            title: String::new(),
+            message: String::new(),
+            tone: DialogTone::Info,
+            confirm_label: "确认".to_string(),
+            cancel_label: "取消".to_string(),
+            show_input: false,
+            input_placeholder: String::new(),
+            input_value: String::new(),
+            prompt_input: None,
+            anim: SpringValue::snappy(0.0),
+            interaction: None,
+            conflict: None,
+            conflict_action: ConflictAction::Replace,
+        }
+    }
+}
+
+impl LumaDialog {
+    pub fn open_danger(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        confirm: impl Into<String>,
+    ) {
+        self.interaction = None;
+        self.conflict = None;
+        self.open = true;
+        self.title = title.into();
+        self.message = message.into();
+        self.tone = DialogTone::Danger;
+        self.confirm_label = confirm.into();
+        self.cancel_label = "取消".to_string();
+        self.show_input = false;
+        self.prompt_input = None;
+        self.animate_to(1.0);
+    }
+
+    pub fn open_guarded(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        confirm: impl Into<String>,
+    ) {
+        self.open_danger(title, message, confirm);
+        self.interaction = Some(Interaction {
+            focus: Some(DialogHit::Cancel),
+            ..Default::default()
+        });
+    }
+
+    pub fn open_prompt(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        placeholder: impl Into<String>,
+        initial_value: impl Into<String>,
+        confirm: impl Into<String>,
+    ) {
+        self.interaction = None;
+        self.conflict = None;
+        self.open = true;
+        self.title = title.into();
+        self.message = message.into();
+        self.tone = DialogTone::Info;
+        self.confirm_label = confirm.into();
+        self.cancel_label = "取消".to_string();
+        self.show_input = true;
+        self.prompt_input = None;
+        self.input_placeholder = placeholder.into();
+        self.input_value = initial_value.into();
+        self.animate_to(1.0);
+    }
+
+    pub fn enable_prompt_editing(&mut self) {
+        if !self.open || !self.show_input { return; }
+        let mut field = crate::TextFieldState::default();
+        field.text.clone_from(&self.input_value);
+        field.set_focused(true);
+        field.focus_spring.snap(1.);
+        field.select_all();
+        self.prompt_input = Some(field);
+    }
+
+    pub fn prompt_click(&mut self, vp: RectF, x: f32, y: f32, extend: bool, locate: impl FnOnce(&str, f32) -> usize) {
+        if !self.open || self.hit_test(vp, x, y) != DialogHit::Input { return; }
+        let start = self.input_rect(self.panel_rect(vp)).x + 12.;
+        if let Some(field) = &mut self.prompt_input {
+            field.caret = locate(&field.text, x - start).min(field.char_len());
+            if !extend { field.anchor = field.caret; }
+            field.blink_phase = 0.;
+        }
+    }
+
+    // 打开以取消为安全选项的警告框。
+    pub fn open_warning(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        confirm: impl Into<String>,
+    ) {
+        self.conflict = None;
+        self.open = true;
+        self.title = title.into();
+        self.message = message.into();
+        self.tone = DialogTone::Warning;
+        self.confirm_label = confirm.into();
+        self.cancel_label = "取消".into();
+        self.show_input = false;
+        self.prompt_input = None;
+        self.input_placeholder.clear();
+        self.input_value.clear();
+        self.interaction = Some(Interaction::default());
+        self.animate_to(1.);
+    }
+
+    pub fn open_conflict(&mut self, title: &str, message: &str, can_replace: bool) {
+        self.open_warning(title, message, "保留两者");
+        self.cancel_label = "取消任务".into();
+        self.conflict = Some(can_replace);
+        self.conflict_action = ConflictAction::Replace;
+        self.interaction = Some(Interaction {
+            focus: Some(DialogHit::Confirm),
+            ..Default::default()
+        });
+    }
+
+    pub fn open_directory_conflict(&mut self, message: &str) {
+        self.open_conflict("同名文件夹 · 合并时逐项询问", message, true);
+        self.conflict_action = ConflictAction::Merge;
+    }
+
+    pub fn open_backup_review(&mut self, message: &str, can_clean: bool) {
+        self.open_conflict("旧版备份 · 恢复时保留现有文件", message, can_clean);
+        self.confirm_label = "恢复旧版".into();
+        self.cancel_label = "结束查看".into();
+        self.conflict_action = ConflictAction::Cleanup;
+        if let Some(i) = &mut self.interaction { i.focus = Some(DialogHit::Skip); }
+    }
+
+    fn conflict_buttons(&self, panel: RectF) -> [(DialogHit, RectF); 4] {
+        let w = (panel.w - 48.) * 0.5;
+        let x = panel.x + 18.;
+        let y = panel.bottom() - 92.;
+        [
+            (DialogHit::Confirm, RectF::new(x, y, w, 32.)),
+            (DialogHit::Skip, RectF::new(x + w + 12., y, w, 32.)),
+            (DialogHit::Replace, RectF::new(x, y + 42., w, 32.)),
+            (DialogHit::Cancel, RectF::new(x + w + 12., y + 42., w, 32.)),
+        ]
+    }
+
+    fn animate_to(&mut self, target: f32) {
+        if effective_motion_level() == 0 {
+            self.anim.snap(target)
+        } else {
+            self.anim.set_target(target)
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.interaction = None;
+        self.animate_to(0.);
+    }
+
+    pub fn is_animating(&self) -> bool {
+        !self.anim.is_settled()
+            || self
+                .interaction
+                .as_ref()
+                .is_some_and(|s| s.hot.is_animating())
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        let active = self.is_animating();
+        let moving = !self.anim.is_settled();
+        let changed = self.anim.step_with_level(dt, effective_motion_level());
+        if moving && let Some((vp, x, y)) = self.interaction.as_ref().and_then(|s| s.pointer) {
+            self.pointer_move(vp, x, y);
+        }
+        let controls = self.interaction.as_mut().is_some_and(|s| s.hot.tick(dt));
+        active || changed || controls
+    }
+
+    pub fn pointer_move(&mut self, vp: RectF, x: f32, y: f32) {
+        if !self.open {
+            return;
+        }
+        let hit = self.hit_test(vp, x, y);
+        let s = self.interaction.get_or_insert_with(Interaction::default);
+        s.pointer = Some((vp, x, y));
+        let over = matches!(hit, DialogHit::Confirm | DialogHit::Skip | DialogHit::Replace | DialogHit::Cancel).then_some(hit);
+        s.hot.set_hovered(over);
+        s.hot.set_pressed(over.filter(|h| Some(*h) == s.held));
+    }
+
+    pub fn press(&mut self, vp: RectF, x: f32, y: f32) -> bool {
+        if !self.open {
+            return false;
+        }
+        let hit = self.hit_test(vp, x, y);
+        let held = matches!(
+            hit,
+            DialogHit::Confirm | DialogHit::Skip | DialogHit::Replace | DialogHit::Cancel | DialogHit::Backdrop
+        )
+        .then_some(hit);
+        self.interaction
+            .get_or_insert_with(Interaction::default)
+            .held = held;
+        self.pointer_move(vp, x, y);
+        held.is_some()
+    }
+
+    // 只有在同一按钮或遮罩内按下并松开时才提交动作。
+    pub fn release(&mut self, vp: RectF, x: f32, y: f32) -> Option<DialogHit> {
+        let held = self.interaction.as_mut()?.held.take();
+        self.pointer_move(vp, x, y);
+        let hit = self.hit_test(vp, x, y);
+        if !self.open || held != Some(hit) {
+            return None;
+        }
+        match hit {
+            DialogHit::Confirm | DialogHit::Skip | DialogHit::Replace => Some(hit),
+            DialogHit::Cancel | DialogHit::Backdrop => Some(DialogHit::Cancel),
+            _ => None,
+        }
+    }
+
+    pub fn leave(&mut self) {
+        if let Some(s) = &mut self.interaction {
+            s.pointer = None;
+            s.hot.set_hovered(None);
+            s.hot.set_pressed(None);
+        }
+    }
+
+    pub fn cancel_pointer(&mut self) {
+        if let Some(s) = &mut self.interaction {
+            s.held = None;
+        }
+        self.leave();
+    }
+
+    pub fn key(&mut self, vk: u32, repeated: bool) -> Option<DialogHit> {
+        if !self.open || repeated {
+            return None;
+        }
+        if vk == 27 {
+            return Some(DialogHit::Cancel);
+        }
+        if let Some(state) = &mut self.interaction
+            && let Some(focus) = state.focus
+        {
+            if state.held.is_some() {
+                return None;
+            }
+            if let Some(replace) = self.conflict {
+                let order: &[DialogHit] = if replace {
+                    &[DialogHit::Confirm, DialogHit::Skip, DialogHit::Replace, DialogHit::Cancel]
+                } else {
+                    &[DialogHit::Confirm, DialogHit::Skip, DialogHit::Cancel]
+                };
+                let i = order.iter().position(|h| *h == focus).unwrap_or(0);
+                state.focus = Some(match vk {
+                    9 | 0x27 | 0x28 => order[(i + 1) % order.len()],
+                    0x25 | 0x26 => order[(i + order.len() - 1) % order.len()],
+                    13 | 32 => return Some(focus),
+                    _ => return None,
+                });
+                return None;
+            }
+            state.focus = Some(match vk {
+                9 if focus == DialogHit::Cancel => DialogHit::Confirm,
+                9 | 0x25 => DialogHit::Cancel,
+                0x27 => DialogHit::Confirm,
+                13 | 32 => return Some(focus),
+                _ => return None,
+            });
+            return None;
+        }
+        match vk {
+            13 if !self.interaction.as_ref().is_some_and(|s| s.held.is_some()) => {
+                Some(DialogHit::Confirm)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.open || self.anim.value > 0.01
+    }
+
+    pub fn panel_rect(&self, viewport: RectF) -> RectF {
+        let w = 400.0_f32.min((viewport.w - 32.0).max(260.0));
+        let h = if self.conflict.is_some() { 224. } else if self.show_input { 210.0 } else { 172.0 };
+        let t = self.anim.value.clamp(0.0, 1.0);
+        let scale = 0.92 + 0.08 * t;
+        let sw = w * scale;
+        let sh = h * scale;
+        RectF::new(
+            viewport.x + (viewport.w - sw) * 0.5,
+            viewport.y + (viewport.h - sh) * 0.5 - (1.0 - t) * 10.0,
+            sw,
+            sh,
+        )
+    }
+
+    pub fn button_rects(&self, panel: RectF) -> (RectF, RectF) {
+        let btn_w = 88.0;
+        let btn_h = 32.0;
+        let by = panel.bottom() - btn_h - 16.0;
+        let confirm = RectF::new(panel.right() - btn_w - 18.0, by, btn_w, btn_h);
+        let cancel = RectF::new(confirm.x - btn_w - 10.0, by, btn_w, btn_h);
+        (cancel, confirm)
+    }
+
+    pub fn input_rect(&self, panel: RectF) -> RectF {
+        RectF::new(panel.x + 20.0, panel.y + 104.0, panel.w - 40.0, 34.0)
+    }
+
+    pub fn hit_test(&self, viewport: RectF, px: f32, py: f32) -> DialogHit {
+        let panel = self.panel_rect(viewport);
+        if !panel.contains(px, py) {
+            return DialogHit::Backdrop;
+        }
+        if let Some(replace) = self.conflict {
+            for (hit, rect) in self.conflict_buttons(panel) {
+                if (hit != DialogHit::Replace || replace) && rect.contains(px, py) {
+                    return hit;
+                }
+            }
+            return DialogHit::Panel;
+        }
+        let (cancel, confirm) = self.button_rects(panel);
+        if confirm.contains(px, py) {
+            return DialogHit::Confirm;
+        }
+        if cancel.contains(px, py) {
+            return DialogHit::Cancel;
+        }
+        if self.show_input && self.input_rect(panel).contains(px, py) {
+            return DialogHit::Input;
+        }
+        DialogHit::Panel
+    }
+}
+
+#[cfg(windows)]
+impl crate::widgets::d2d::LumaCanvas {
+    /// Draws a centered modal `LumaDialog` with dimmed backdrop scrim, tone accent badge,
+    /// optional input field, and Cancel / Confirm buttons.
+    pub fn draw_dialog(
+        &self,
+        viewport: RectF,
+        dialog: &LumaDialog,
+        cursor: Option<(f32, f32)>,
+        palette: &LumaPalette,
+    ) {
+        if !dialog.is_visible() {
+            return;
+        }
+        let t = dialog.anim.value.clamp(0.0, 1.0);
+        // Dimmed scrim
+        self.fill_rect(viewport, Rgba::new(0.0, 0.0, 0.0, 0.46 * t));
+
+        let panel = dialog.panel_rect(viewport);
+        // Soft drop shadow
+        self.fill_rounded(
+            RectF::new(panel.x + 4.0, panel.y + 10.0, panel.w, panel.h),
+            14.0,
+            Rgba::new(0.0, 0.0, 0.0, 0.34 * t),
+        );
+        self.fill_rounded(panel, 14.0, palette.card_bg.mul_alpha(0.98 * t));
+        self.stroke_rounded(panel, 14.0, 1.0, palette.card_border.mul_alpha(0.95 * t));
+
+        // Top specular rim
+        self.draw_line(
+            panel.x + 14.0,
+            panel.y + 1.0,
+            panel.right() - 14.0,
+            panel.y + 1.0,
+            1.0,
+            Rgba::new(1.0, 1.0, 1.0, 0.14 * t),
+        );
+
+        let accent = match dialog.tone {
+            DialogTone::Info => palette.accent,
+            DialogTone::Warning => palette.warning,
+            DialogTone::Danger => palette.danger,
+        };
+        // Icon badge
+        let badge = RectF::new(panel.x + 20.0, panel.y + 20.0, 28.0, 28.0);
+        self.fill_rounded(badge, 8.0, accent.mul_alpha(0.18 * t));
+        self.stroke_rounded(badge, 8.0, 1.0, accent.mul_alpha(0.45 * t));
+        let glyph = match dialog.tone {
+            DialogTone::Info => "i",
+            DialogTone::Warning | DialogTone::Danger => "!",
+        };
+        self.draw_text_centered(glyph, badge, TextStyle::BodyBold, accent.mul_alpha(t));
+
+        // Title & body
+        self.draw_text(
+            &dialog.title,
+            RectF::new(panel.x + 58.0, panel.y + 22.0, panel.w - 78.0, 24.0),
+            TextStyle::Heading,
+            palette.text_primary.mul_alpha(t),
+        );
+        for (i, line) in dialog.message.lines().take(2).enumerate() {
+            self.draw_text(
+                line,
+                RectF::new(
+                    panel.x + 20.,
+                    panel.y + 56. + i as f32 * 22.,
+                    panel.w - 40.,
+                    22.,
+                ),
+                TextStyle::Body,
+                palette.text_secondary.mul_alpha(t),
+            );
+        }
+
+        if let Some(field) = dialog.prompt_input.as_ref() {
+            self.draw_text_field_state(dialog.input_rect(panel), 8., field, &dialog.input_placeholder, false, palette, t);
+        } else if dialog.show_input {
+            let ir = dialog.input_rect(panel);
+            self.fill_rounded(ir, 8.0, palette.sidebar_bg.mul_alpha(0.92 * t));
+            self.stroke_rounded(ir, 8.0, 1.2, palette.accent.mul_alpha(0.75 * t));
+            let display = if dialog.input_value.is_empty() {
+                dialog.input_placeholder.as_str()
+            } else {
+                dialog.input_value.as_str()
+            };
+            let fg = if dialog.input_value.is_empty() {
+                palette.text_muted.mul_alpha(t)
+            } else {
+                palette.text_primary.mul_alpha(t)
+            };
+            self.draw_text(
+                display,
+                RectF::new(ir.x + 10.0, ir.y + 7.0, ir.w - 20.0, ir.h - 14.0),
+                TextStyle::Body,
+                fg,
+            );
+        }
+
+        // Action buttons
+        let (cancel_r, confirm_r) = dialog.button_rects(panel);
+        let feedback = |hit, rect: RectF| {
+            if let Some(s) = &dialog.interaction {
+                (s.hot.hover_amount(hit), s.hot.press_amount(hit))
+            } else {
+                (
+                    if dialog.open && cursor.is_some_and(|(x, y)| rect.contains(x, y)) {
+                        1.
+                    } else {
+                        0.
+                    },
+                    0.,
+                )
+            }
+        };
+        if let Some(replace) = dialog.conflict {
+            for (hit, rect) in dialog.conflict_buttons(panel) {
+                let (label, tone) = match hit {
+                    DialogHit::Confirm => (dialog.confirm_label.as_str(), ButtonTone::Primary),
+                    DialogHit::Skip => ("跳过此项", ButtonTone::Secondary),
+                    DialogHit::Replace if dialog.conflict_action == ConflictAction::Merge => ("合并文件夹", ButtonTone::Secondary),
+                    DialogHit::Replace if replace && dialog.conflict_action == ConflictAction::Cleanup => ("清理备份…", ButtonTone::Danger),
+                    DialogHit::Replace if replace => ("备份并替换", ButtonTone::Danger),
+                    DialogHit::Replace if dialog.conflict_action == ConflictAction::Cleanup => ("不可清理", ButtonTone::Secondary),
+                    DialogHit::Replace => ("不可替换", ButtonTone::Secondary),
+                    _ => (dialog.cancel_label.as_str(), ButtonTone::Secondary),
+                };
+                let (hover, press) = feedback(hit, rect);
+                let alpha = if hit == DialogHit::Replace && !replace { 0.42 * t } else { t };
+                self.draw_button_rounded(rect, 8., label, tone, palette, hover, press, alpha);
+                if dialog.interaction.as_ref().and_then(|s| s.focus) == Some(hit) {
+                    self.stroke_rounded(rect.inset(-2., -2.), 10., 1.5, palette.accent.with_alpha(t));
+                }
+            }
+            return;
+        }
+        let (cancel_hov, cancel_press) = feedback(DialogHit::Cancel, cancel_r);
+        let (confirm_hov, confirm_press) = feedback(DialogHit::Confirm, confirm_r);
+        let warning = dialog.tone == DialogTone::Warning;
+        self.draw_button_rounded(
+            cancel_r,
+            8.0,
+            &dialog.cancel_label,
+            if warning {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Secondary
+            },
+            palette,
+            cancel_hov,
+            cancel_press,
+            t,
+        );
+        let confirm_tone = match dialog.tone {
+            DialogTone::Danger => ButtonTone::Danger,
+            DialogTone::Warning => ButtonTone::Secondary,
+            DialogTone::Info => ButtonTone::Primary,
+        };
+        self.draw_button_rounded(
+            confirm_r,
+            8.0,
+            &dialog.confirm_label,
+            confirm_tone,
+            palette,
+            confirm_hov,
+            confirm_press,
+            t,
+        );
+        if let Some(focus) = dialog.interaction.as_ref().and_then(|s| s.focus) {
+            let r = if focus == DialogHit::Confirm {
+                confirm_r
+            } else {
+                cancel_r
+            };
+            self.stroke_rounded(r.inset(-2., -2.), 10., 1.5, palette.accent.with_alpha(t));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_and_recovery_default_to_non_destructive_choices() {
+        let mut d = LumaDialog::default();
+        d.open_directory_conflict("a");
+        assert_eq!(d.key(13, false), Some(DialogHit::Confirm));
+        d.key(9, false);
+        d.key(9, false);
+        assert_eq!(d.key(13, false), Some(DialogHit::Replace));
+        d.open_backup_review("b", false);
+        assert_eq!(d.key(13, false), Some(DialogHit::Skip));
+        d.key(9, false);
+        assert_eq!(d.key(13, false), Some(DialogHit::Cancel));
+        d.open_guarded("清理", "c", "确认");
+        assert_eq!(d.key(13, false), Some(DialogHit::Cancel));
+    }
+
+    #[test]
+    fn conflict_skips_unavailable_replace_and_needs_matching_release() {
+        let mut d = LumaDialog::default();
+        let vp = RectF::new(0., 0., 340., 260.);
+        d.open_conflict("同名", "样本", false);
+        d.anim.snap(1.);
+        let rect = d.conflict_buttons(d.panel_rect(vp))[2].1;
+        assert_eq!(d.hit_test(vp, rect.x + 8., rect.y + 8.), DialogHit::Panel);
+        assert_eq!(d.key(13, false), Some(DialogHit::Confirm));
+        d.key(9, false);
+        assert_eq!(d.key(13, false), Some(DialogHit::Skip));
+        d.key(9, false);
+        assert_eq!(d.key(13, false), Some(DialogHit::Cancel));
+        d.open_conflict("同名", "样本", true);
+        d.press(vp, rect.x + 8., rect.y + 8.);
+        assert_eq!(d.release(vp, 0., 0.), None);
+        d.press(vp, rect.x + 8., rect.y + 8.);
+        assert_eq!(d.release(vp, rect.x + 8., rect.y + 8.), Some(DialogHit::Replace));
+        assert_eq!(d.key(27, false), Some(DialogHit::Cancel));
+    }
+
+    #[test]
+    fn tag_prompt_editing_is_isolated_from_guarded_dialogs() {
+        let mut d = LumaDialog::default();
+        d.open_prompt("编辑", "", "", "旧名称", "确定");
+        d.enable_prompt_editing();
+        let field = d.prompt_input.as_mut().unwrap();
+        assert_eq!(field.selected_text(), "旧名称");
+        field.insert_str("新名称");
+        assert_eq!(field.text, "新名称");
+        assert_eq!(d.key(13, false), Some(DialogHit::Confirm));
+        d.open_guarded("删除", "", "确定");
+        assert!(d.prompt_input.is_none());
+        assert_eq!(d.key(13, false), Some(DialogHit::Cancel));
+    }
+
+    #[test]
+    fn guarded_dialog_defaults_to_cancel() {
+        let mut d = LumaDialog::default();
+        d.open_guarded("关闭", "结束会话", "关闭");
+        assert_eq!(d.key(13, false), Some(DialogHit::Cancel));
+        assert_eq!(d.key(9, false), None);
+        assert_eq!(d.key(13, true), None);
+        assert_eq!(d.key(13, false), Some(DialogHit::Confirm));
+        assert_eq!(d.key(27, false), Some(DialogHit::Cancel));
+        d.close();
+        assert_eq!(d.key(13, false), None);
+    }
+
+    #[test]
+    fn dialog_hit_test_identifies_buttons_and_backdrop() {
+        let mut dlg = LumaDialog::default();
+        dlg.open_danger(
+            "删除文件",
+            "确定要将选中的 3 个项目移至回收站吗？",
+            "移至回收站",
+        );
+        dlg.anim.snap(1.0);
+        let vp = RectF::new(0.0, 0.0, 1280.0, 800.0);
+        let panel = dlg.panel_rect(vp);
+        let (cancel, confirm) = dlg.button_rects(panel);
+        assert_eq!(
+            dlg.hit_test(vp, confirm.x + 10.0, confirm.y + 10.0),
+            DialogHit::Confirm
+        );
+        assert_eq!(
+            dlg.hit_test(vp, cancel.x + 10.0, cancel.y + 10.0),
+            DialogHit::Cancel
+        );
+        assert_eq!(dlg.hit_test(vp, 10.0, 10.0), DialogHit::Backdrop);
+    }
+
+    fn warning() -> LumaDialog {
+        let mut d = LumaDialog::default();
+        d.open_warning("确认操作", "先检查内容", "继续");
+        d.anim.snap(1.);
+        d
+    }
+
+    #[test]
+    fn warning_requires_matching_press_and_release() {
+        for vp in [
+            RectF::new(23., 17., 280., 184.),
+            RectF::new(0., 0., 630., 320.),
+            RectF::new(0., 0., 1100., 700.),
+        ] {
+            let mut d = warning();
+            let panel = d.panel_rect(vp);
+            let (a, b) = d.button_rects(panel);
+            assert!(a.x >= panel.x && a.right() < b.x && b.right() <= panel.right());
+            for scale in [1.0f32, 1.25, 1.5, 2.] {
+                let snap = |v: f32| (v * scale).round() / scale;
+                let (x, y) = (snap(b.x + 44.), snap(b.y + 16.));
+                let other = snap(a.x + 44.);
+                assert_eq!(d.release(vp, x, y), None);
+                assert!(d.press(vp, x, y));
+                assert_eq!(d.key(13, false), None);
+                assert_eq!(d.release(vp, other, y), None);
+                assert!(d.press(vp, x, y));
+                d.leave();
+                assert_eq!(d.release(vp, -25., -30.), None);
+                assert!(d.press(vp, x, y));
+                d.cancel_pointer();
+                assert_eq!(d.release(vp, x, y), None);
+                assert!(d.press(vp, other, y));
+                assert_eq!(d.release(vp, other, y), Some(DialogHit::Cancel));
+                assert!(d.press(vp, x, y));
+                assert_eq!(d.release(vp, x, y), Some(DialogHit::Confirm));
+                assert_eq!(d.release(vp, x, y), None);
+            }
+        }
+    }
+
+    #[test]
+    fn warning_backdrop_and_keyboard_cannot_repeat_submission() {
+        let vp = RectF::new(0., 0., 630., 320.);
+        let mut d = warning();
+        assert!(d.press(vp, 10., 10.));
+        assert_eq!(d.release(vp, 10., 10.), Some(DialogHit::Cancel));
+        assert!(!d.press(vp, 315., 160.));
+        assert_eq!(d.release(vp, 315., 160.), None);
+        assert_eq!(d.key(32, false), None);
+        assert_eq!(d.key(13, true), None);
+        assert_eq!(d.key(27, false), Some(DialogHit::Cancel));
+        assert_eq!(d.key(13, false), Some(DialogHit::Confirm));
+        d.close();
+        assert_eq!(d.key(13, false), None);
+        assert!(!d.press(vp, 315., 160.));
+    }
+
+    #[test]
+    fn warning_hover_press_and_exit_settle() {
+        let vp = RectF::new(0., 0., 630., 320.);
+        let mut d = warning();
+        let (_, r) = d.button_rects(d.panel_rect(vp));
+        d.pointer_move(vp, r.x + 20., r.y + 12.);
+        d.step(0.016);
+        let hot = |d: &LumaDialog| {
+            d.interaction
+                .as_ref()
+                .unwrap()
+                .hot
+                .hover_amount(DialogHit::Confirm)
+        };
+        assert!(hot(&d) > 0.);
+        if effective_motion_level() > 0 {
+            assert!(hot(&d) < 1.);
+        }
+        assert!(d.press(vp, r.x + 20., r.y + 12.));
+        d.step(0.016);
+        assert!(
+            d.interaction
+                .as_ref()
+                .unwrap()
+                .hot
+                .press_amount(DialogHit::Confirm)
+                > 0.
+        );
+        d.pointer_move(vp, 5., 5.);
+        for _ in 0..180 {
+            d.step(0.016);
+        }
+        assert_eq!(hot(&d), 0.);
+        assert!(!d.is_animating());
+        d.close();
+        for _ in 0..180 {
+            d.step(0.016);
+        }
+        assert!(!d.is_visible() && !d.step(0.016));
+    }
+}

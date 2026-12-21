@@ -1,0 +1,919 @@
+#[derive(Debug, Clone)]
+pub struct ControlCenterTelemetry {
+    pub cpu_available: bool,
+    pub cpu_pct: u8,
+    pub ram_pct: u8,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub net_down_label: String,
+    pub net_up_label: String,
+    pub cpu_history: [u8; 10],
+    pub bar_visible: bool,
+    pub show_cpu: bool,
+    pub show_ram: bool,
+    pub show_net: bool,
+}
+
+impl Default for ControlCenterTelemetry {
+    fn default() -> Self {
+        Self {
+            cpu_available: false,
+            cpu_pct: 0,
+            ram_pct: 0,
+            ram_used_gb: 0.0,
+            ram_total_gb: 0.0,
+            net_down_label: "—".to_string(),
+            net_up_label: "—".to_string(),
+            cpu_history: [0; 10],
+            bar_visible: true,
+            show_cpu: true,
+            show_ram: true,
+            show_net: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WifiRowInfo {
+    pub signal: Option<u32>,
+    pub secured: bool,
+    pub saved: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuickListItemVisual {
+    pub wifi: Option<WifiRowInfo>,
+    pub title: String,
+    pub subtitle: String,
+    pub active: bool,
+    pub selected: bool,
+    pub secondary_label: Option<String>,
+    pub is_section_header: bool,
+    pub expand_progress: f32,
+    pub action_primary: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuickListWifiFormVisual {
+    pub header: String,
+    pub is_hidden: bool,
+    pub ssid: String,
+    pub password: String,
+
+    pub focus_field: u8,
+    pub show_password: bool,
+    pub auto_connect: bool,
+    pub connecting: bool,
+
+    pub anchor_item_idx: Option<usize>,
+
+    pub expand_progress: f32,
+
+    pub protocol_label: String,
+
+    pub needs_password: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickListAction {
+    None,
+    BackToControlCenter,
+    Refresh,
+    ToggleMaster,
+    SelectItem(usize),
+    PrimaryAction(usize),
+    SecondaryItem(usize),
+    OpenSettings,
+    WifiFocusSsid,
+    WifiFocusPassword,
+    WifiToggleShowPassword,
+    WifiToggleAutoConnect,
+    WifiCycleProtocol,
+    WifiSubmitConnect,
+    WifiCancelForm,
+    ToggleAdapterDropdown,
+    SelectAdapter(usize),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QuickListAdapterDropdownVisual {
+    pub adapters: Vec<String>,
+    pub selected_idx: usize,
+
+    pub open_progress: f32,
+}
+
+pub fn quick_list_adapter_bar_h_dip(adapter_dd: Option<&QuickListAdapterDropdownVisual>) -> f32 {
+    if adapter_dd.is_some_and(|d| d.adapters.len() >= 2) {
+        38.0
+    } else {
+        0.0
+    }
+}
+
+pub const QUICK_LIST_WIDTH_DIP: f32 = 332.0;
+pub const QUICK_LIST_PAD_DIP: f32 = 14.0;
+pub const QUICK_LIST_ROW_H_DIP: f32 = 50.0;
+pub const QUICK_LIST_SECTION_H_DIP: f32 = 26.0;
+pub const QUICK_LIST_MAX_ROWS: usize = 8;
+
+pub const QUICK_LIST_EXPAND_EXTRA_H_DIP: f32 = 38.0;
+
+pub fn quick_list_item_h_dip(item: &QuickListItemVisual) -> f32 {
+    if item.is_section_header {
+        QUICK_LIST_SECTION_H_DIP
+    } else {
+        QUICK_LIST_ROW_H_DIP + item.expand_progress.clamp(0.0, 1.0) * QUICK_LIST_EXPAND_EXTRA_H_DIP
+    }
+}
+
+pub fn quick_list_inplace_form_target_h(form: &QuickListWifiFormVisual) -> f32 {
+    let mut h = 34.0;
+    if form.is_hidden {
+        h += 34.0;
+    }
+    h += 32.0; // protocol selector
+    if form.needs_password {
+        h += 34.0;
+    }
+    h += 28.0; // auto-connect
+    h += 36.0; // connect button + bottom pad
+    h + 10.0
+}
+
+pub fn quick_list_item_h_dip_ex(
+    idx: usize,
+    item: &QuickListItemVisual,
+    wifi_form: Option<&QuickListWifiFormVisual>,
+) -> f32 {
+    if let Some(form) = wifi_form
+        && form.anchor_item_idx == Some(idx)
+    {
+        let ep = form.expand_progress.clamp(0.0, 1.0);
+        if ep > 0.005 {
+            let target = quick_list_inplace_form_target_h(form);
+            return QUICK_LIST_ROW_H_DIP + (target - QUICK_LIST_ROW_H_DIP) * ep;
+        }
+    }
+    quick_list_item_h_dip(item)
+}
+
+pub fn quick_list_content_h_dip(items: &[QuickListItemVisual]) -> f32 {
+    items.iter().map(quick_list_item_h_dip).sum()
+}
+
+pub fn quick_list_content_h_dip_ex(
+    items: &[QuickListItemVisual],
+    wifi_form: Option<&QuickListWifiFormVisual>,
+) -> f32 {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| quick_list_item_h_dip_ex(i, it, wifi_form))
+        .sum()
+}
+
+pub fn compute_quick_list_height_dip_items(
+    items: &[QuickListItemVisual],
+    has_status: bool,
+    wifi_form: Option<&QuickListWifiFormVisual>,
+) -> f32 {
+    let max_rows = if wifi_form.is_some() {
+        5
+    } else {
+        QUICK_LIST_MAX_ROWS
+    } as f32;
+    let max_list_h = max_rows * QUICK_LIST_ROW_H_DIP;
+    let list_h = quick_list_content_h_dip(items).clamp(QUICK_LIST_ROW_H_DIP, max_list_h);
+    104.0
+        + quick_list_status_banner_h_dip(has_status)
+        + quick_list_wifi_form_h_dip(wifi_form)
+        + list_h
+}
+
+pub fn quick_list_status_banner_h_dip(has_status: bool) -> f32 {
+    if has_status { 32.0 } else { 0.0 }
+}
+
+pub fn quick_list_wifi_form_h_dip(form: Option<&QuickListWifiFormVisual>) -> f32 {
+    match form {
+        Some(f) if f.anchor_item_idx.is_some() => 0.0,
+        Some(f) if f.is_hidden => 166.0,
+        Some(_) => 132.0,
+        None => 0.0,
+    }
+}
+
+pub fn compute_quick_list_height_dip(item_count: usize) -> f32 {
+    compute_quick_list_height_dip_ex(item_count, false, None)
+}
+
+pub fn compute_quick_list_height_dip_ex(
+    item_count: usize,
+    has_status: bool,
+    wifi_form: Option<&QuickListWifiFormVisual>,
+) -> f32 {
+    let max_rows = if wifi_form.is_some() {
+        5
+    } else {
+        QUICK_LIST_MAX_ROWS
+    };
+    let rows = item_count.clamp(1, max_rows) as f32;
+    104.0
+        + quick_list_status_banner_h_dip(has_status)
+        + quick_list_wifi_form_h_dip(wifi_form)
+        + rows * QUICK_LIST_ROW_H_DIP
+}
+
+pub fn hit_test_quick_list(
+    x_dip: f32,
+    y_dip: f32,
+    width_dip: f32,
+    height_dip: f32,
+    items: &[QuickListItemVisual],
+    has_master_toggle: bool,
+) -> QuickListAction {
+    hit_test_quick_list_ex(
+        x_dip,
+        y_dip,
+        width_dip,
+        height_dip,
+        items,
+        has_master_toggle,
+        0.0,
+        false,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_quick_list_ex(
+    x_dip: f32,
+    y_dip: f32,
+    width_dip: f32,
+    height_dip: f32,
+    items: &[QuickListItemVisual],
+    has_master_toggle: bool,
+    scroll_y_dip: f32,
+    has_status: bool,
+    wifi_form: Option<&QuickListWifiFormVisual>,
+    adapter_dd: Option<&QuickListAdapterDropdownVisual>,
+) -> QuickListAction {
+    popup_ink::quick_target(
+        x_dip, y_dip, width_dip, height_dip, items, has_master_toggle,
+        scroll_y_dip, has_status, wifi_form, adapter_dd, true,
+    ).0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn quick_list_hit_surface_dip(
+    x_dip: f32,
+    y_dip: f32,
+    width_dip: f32,
+    height_dip: f32,
+    items: &[QuickListItemVisual],
+    has_master_toggle: bool,
+    scroll_y_dip: f32,
+    has_status: bool,
+    wifi_form: Option<&QuickListWifiFormVisual>,
+    adapter_dd: Option<&QuickListAdapterDropdownVisual>,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    popup_ink::quick_target(
+        x_dip, y_dip, width_dip, height_dip, items, has_master_toggle,
+        scroll_y_dip, has_status, wifi_form, adapter_dd, true,
+    ).1.map(|target| {
+        let r = target.0.rect;
+        (r.x, r.y, r.w, r.h, target.0.radius)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ControlCenterAction {
+    None,
+    OpenNetworkSettings,
+    OpenBluetoothSettings,
+    BrightnessSlider(f32),
+    ToggleVolumeMute,
+    VolumeSlider(f32),
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
+    ToggleMicMute,
+    CycleTheme,
+    CycleDockStyle,
+    QuickSnip,
+    OpenNightLight,
+    OpenDisplaySettings,
+    OpenSystemSettings,
+    OpenSoundSettings,
+    LockScreen,
+    ToggleMonitorOnBar,
+    ToggleMonitorCpu,
+    ToggleMonitorRam,
+    ToggleMonitorNet,
+    ToggleAirplaneMode,
+    OpenAccessibility,
+    ToggleEnergySaver,
+    ToggleLiveCaptions,
+    ToggleHotspot,
+    ToggleNearbySharing,
+    OpenCast,
+    OpenProject,
+    OpenVolumeMixer,
+    OpenBrightnessSettings,
+    SelectTab(u8),
+    OpenTaskManager,
+    OpenLumaSettings,
+    OpenSearch,
+    ToggleEditMode,
+    CcGridTile(usize),
+    CcTileArrow(usize),
+    MonitorBrightnessSlider(usize, f32),
+    EditCcGridItem(usize),
+    EditCcPoolItem(usize),
+    EditPreviewItem(usize),
+    EditPoolItem(usize),
+    EditApply,
+    EditCancel,
+    EditOpenBarSettings,
+}
+
+pub const CONTROL_CENTER_EDIT_WIDTH_DIP: f32 = 680.0;
+pub const CONTROL_CENTER_EDIT_HEIGHT_DIP: f32 = 540.0;
+
+#[derive(Debug, Clone)]
+pub struct CcTileVisual {
+    pub id: String,
+    pub glyph: String,
+    pub label: String,
+    pub subtitle: String,
+    pub active: bool,
+}
+
+pub struct ControlCenterSubpageVisual<'a> {
+    pub progress: f32,
+    pub source_tile_idx: usize,
+    pub source_title_x: f32,
+    pub source_title_y: f32,
+    pub header_title: &'a str,
+    pub footer_label: &'a str,
+    pub master_toggle: Option<bool>,
+    pub loading: bool,
+    pub empty_label: &'a str,
+    pub items: &'a [QuickListItemVisual],
+    pub hovered_action: QuickListAction,
+    pub pressed: bool,
+    pub scroll_y_dip: f32,
+    pub status_banner: Option<(&'a str, bool)>,
+    pub wifi_form: Option<&'a QuickListWifiFormVisual>,
+    pub adapter_dd: Option<&'a QuickListAdapterDropdownVisual>,
+    pub scan_phase: f32,
+    pub toggle_anim_t: f32,
+    pub ripples: &'a crate::RipplePool,
+    pub scrollbar_alpha: f32,
+    pub top_toast: Option<(&'a str, bool, f32)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ControlCenterEditVisual {
+    pub nav: CenterNav,
+    pub active: bool,
+
+    pub cc_grid_items: Vec<(String, String, String)>, // (id, glyph, label)
+    pub cc_pool_items: Vec<(String, String, String)>, // (id, glyph, label)
+    pub cc_insert_slot: Option<usize>,
+
+    pub preview_items: Vec<(String, String)>,
+    pub available_items: Vec<(String, String)>,
+    pub insert_slot: Option<usize>,
+
+    pub dragging_id: Option<String>,
+    pub dragging_label: String,
+    pub drag_pos_dip: Option<(f32, f32)>,
+    pub fly_ghost: Option<(String, f32, f32, f32, f32)>,
+    pub preview_scroll_x: f32,
+    pub expand_t: f32,
+}
+
+pub fn control_center_vertical_brightness_rect(width_dip: f32) -> (f32, f32, f32, f32) {
+    let pad = CONTROL_CENTER_PAD_DIP;
+    let gap = 8.0f32;
+    let col_w = (width_dip - pad * 2.0 - gap * 3.0) / 4.0;
+    let l = pad + 2.0 * (col_w + gap);
+    (l, 120.0, l + col_w, 232.0)
+}
+
+pub fn control_center_vertical_volume_rect(width_dip: f32) -> (f32, f32, f32, f32) {
+    let pad = CONTROL_CENTER_PAD_DIP;
+    let gap = 8.0f32;
+    let col_w = (width_dip - pad * 2.0 - gap * 3.0) / 4.0;
+    let l = pad + 3.0 * (col_w + gap);
+    (l, 120.0, l + col_w, 232.0)
+}
+
+pub fn compute_cc_desktop_layout_dip(
+    tile_count: usize,
+    ddc_slider_count: usize,
+    show_media_card: bool,
+) -> (f32, f32) {
+    let tile_rows = ((tile_count.clamp(1, 12) + 1) / 2) as f32;
+    let grid_h = tile_rows * 60.0;
+
+    let sliders_h = (ddc_slider_count as f32) * 44.0 + 44.0;
+    let main_h = 54.0 + grid_h + 10.0 + sliders_h + 50.0;
+    let total_h = if show_media_card {
+        main_h + 10.0 + 62.0
+    } else {
+        main_h
+    };
+    (main_h, total_h)
+}
+
+use crate::RectF;
+mod navigation;
+pub mod popup_ink;
+#[cfg(windows)]
+pub mod volume;
+pub use navigation::{CenterNav, CenterPage, EditLayout, KeyAction};
+
+#[derive(Clone, Copy)]
+pub struct ControlLayout {
+    pub width: f32,
+    pub height: f32,
+    pub tiles: usize,
+    pub monitors: usize,
+    pub bottom: bool,
+    pub main_h: f32,
+    pub main_y: f32,
+    pub media_y: Option<f32>,
+    pub scroll: f32,
+    pub max_scroll: f32,
+    pub columns: usize,
+    pub audio_unavailable: bool,
+    pub media_disabled: [bool; 3],
+}
+
+pub fn tile_has_subpage(id: &str) -> bool {
+    matches!(
+        id,
+        "wifi" | "bluetooth" | "ethernet" | "usb" | "project" | "cast" | "accessibility"
+    )
+}
+
+impl ControlLayout {
+    pub fn new(
+        width: f32,
+        height: f32,
+        tiles: usize,
+        monitors: usize,
+        media: bool,
+        bottom: bool,
+    ) -> Self {
+        let columns = Self::columns_for(width);
+        let wanted = Self::full_height(width, tiles, monitors, false);
+        let pin_media = media && height >= 210.0 && width >= 170.0;
+        let main_h = wanted.min(if pin_media { height - 72.0 } else { height });
+        let main_y = if bottom { height - main_h } else { 0.0 };
+        let media_y = pin_media.then_some(if bottom { main_y - 72.0 } else { main_h + 10.0 });
+        Self {
+            width,
+            height,
+            tiles: tiles.min(12),
+            monitors,
+            bottom,
+            main_h,
+            main_y,
+            media_y,
+            scroll: 0.0,
+            columns,
+            max_scroll: (wanted - main_h).max(0.0),
+            audio_unavailable: false,
+            media_disabled: [false; 3],
+        }
+    }
+    fn columns_for(width: f32) -> usize {
+        if width < 330.0 { 1 } else { 2 }
+    }
+    pub fn full_height(width: f32, tiles: usize, monitors: usize, media: bool) -> f32 {
+        let rows = tiles.clamp(1, 12).div_ceil(Self::columns_for(width));
+        compute_cc_desktop_layout_dip(0, monitors, media).1 + 60.0 * (rows - 1) as f32
+    }
+    pub fn with_nav(mut self, nav: &CenterNav) -> Self {
+        self.scroll = nav.offset(self.max_scroll);
+        self.audio_unavailable = nav.audio_unavailable;
+        self.media_disabled = nav.media_disabled;
+        self
+    }
+    pub fn viewport(self) -> RectF {
+        RectF::new(
+            0.0,
+            self.main_y + if self.bottom { 0.0 } else { 46.0 },
+            self.width,
+            (self.main_h - 46.0).max(0.0),
+        )
+    }
+    pub fn header(self) -> f32 {
+        if self.bottom {
+            self.height - 42.0
+        } else {
+            12.0
+        }
+    }
+    pub fn shift(self) -> f32 {
+        (if self.bottom { self.main_y - 42.0 } else { 0.0 }) - self.scroll
+    }
+    pub fn tile(self, i: usize) -> RectF {
+        let w = ((self.width - 2.0 * CONTROL_CENTER_PAD_DIP + 10.0) / self.columns as f32 - 10.0)
+            .max(1.0);
+        RectF::new(
+            CONTROL_CENTER_PAD_DIP + (i % self.columns) as f32 * (w + 10.0),
+            self.shift() + 54.0 + (i / self.columns) as f32 * 60.0,
+            w,
+            52.0,
+        )
+    }
+    pub fn slider(self, i: usize) -> RectF {
+        let y = self.shift()
+            + 82.0
+            + self.tiles.max(1).div_ceil(self.columns) as f32 * 60.0
+            + i as f32 * 44.0;
+        RectF::new(20.0, y, (self.width - 40.0).max(40.0), 22.0)
+    }
+    pub fn footer_y(self) -> f32 {
+        self.shift() + Self::full_height(self.width, self.tiles, self.monitors, false) - 42.0
+    }
+    pub fn media_button(self, i: usize) -> RectF {
+        RectF::new(
+            self.width - CONTROL_CENTER_PAD_DIP - 92.0 + i as f32 * 32.0,
+            self.media_y.unwrap_or(0.0) + 16.0,
+            28.0,
+            30.0,
+        )
+    }
+    pub fn ratio(self, x: f32) -> f32 {
+        let s = self.slider(0);
+        ((x - s.x) / s.w).clamp(0.0, 1.0)
+    }
+    fn all_controls(self) -> Vec<(ControlCenterAction, RectF, f32)> {
+        use ControlCenterAction as A;
+        let end = self.width - CONTROL_CENTER_PAD_DIP;
+        let mut v = Vec::with_capacity(self.tiles * 2 + self.monitors + 10);
+        v.push((
+            A::OpenSearch,
+            RectF::new(end - 64.0, self.header(), 30.0, 30.0),
+            9.0,
+        ));
+        v.push((
+            A::ToggleEditMode,
+            RectF::new(end - 30.0, self.header(), 30.0, 30.0),
+            9.0,
+        ));
+        for i in 0..self.tiles {
+            v.push((A::CcGridTile(i), self.tile(i), 12.0));
+        }
+        for i in 0..self.monitors {
+            v.push((A::MonitorBrightnessSlider(i, 0.0), self.slider(i), 10.0));
+        }
+        let vol = self.slider(self.monitors);
+        v.push((
+            A::ToggleVolumeMute,
+            RectF::new(CONTROL_CENTER_PAD_DIP, vol.y - 18.0, 90.0, 18.0),
+            8.0,
+        ));
+        v.push((
+            A::OpenVolumeMixer,
+            RectF::new(end - 72.0, vol.y - 18.0, 72.0, 18.0),
+            8.0,
+        ));
+        v.push((A::VolumeSlider(0.0), vol, 10.0));
+        let fy = self.footer_y();
+        let fw = ((self.width - 40.0) * 0.5).clamp(1.0, 130.0);
+        v.push((
+            A::OpenSystemSettings,
+            RectF::new(CONTROL_CENTER_PAD_DIP, fy, fw, 32.0),
+            10.0,
+        ));
+        v.push((
+            A::LockScreen,
+            RectF::new(end - fw.min(116.0), fy, fw.min(116.0), 32.0),
+            10.0,
+        ));
+        if self.audio_unavailable {
+            v.retain(|(a, _, _)| !matches!(a, A::VolumeSlider(_) | A::ToggleVolumeMute));
+        }
+        if self.media_y.is_some() {
+            for (i, act) in [A::MediaPrev, A::MediaPlayPause, A::MediaNext]
+                .into_iter()
+                .enumerate()
+            {
+                if !self.media_disabled[i] {
+                    v.push((act, self.media_button(i), 8.0));
+                }
+            }
+        }
+        v
+    }
+    pub fn controls(self) -> Vec<(ControlCenterAction, RectF, f32)> {
+        self.page(&[]).visible()
+    }
+    pub fn hit(self, x: f32, y: f32) -> Option<(ControlCenterAction, RectF, f32)> {
+        use ControlCenterAction as A;
+        if !(0.0..self.width).contains(&x) || !(0.0..self.height).contains(&y) {
+            return None;
+        }
+        let (action, r, radius) = self
+            .controls()
+            .into_iter()
+            .find(|(_, r, _)| r.contains(x, y))?;
+        let action = match action {
+            A::CcGridTile(i) if x >= r.right() - 29.0 => A::CcTileArrow(i),
+            A::VolumeSlider(_) => A::VolumeSlider(self.ratio(x)),
+            A::MonitorBrightnessSlider(i, _) => A::MonitorBrightnessSlider(i, self.ratio(x)),
+            other => other,
+        };
+        Some((action, r, radius))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cc_tile_title_pos_dip(
+    idx: usize,
+    w: f32,
+    h: f32,
+    tiles: usize,
+    monitors: usize,
+    media: bool,
+    bottom: bool,
+) -> (f32, f32) {
+    let r = ControlLayout::new(w, h, tiles, monitors, media, bottom).tile(idx);
+    (r.x + 42.0, r.y + 8.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_control_center_modular_ex(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    _tab: u8,
+    tiles: usize,
+    monitors: usize,
+    media: bool,
+    bottom: bool,
+) -> ControlCenterAction {
+    ControlLayout::new(w, h, tiles, monitors, media, bottom)
+        .hit(x, y)
+        .map(|v| v.0)
+        .unwrap_or(ControlCenterAction::None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_control_center_modular(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    tab: u8,
+    tiles: usize,
+    monitors: usize,
+    media: bool,
+) -> ControlCenterAction {
+    hit_test_control_center_modular_ex(x, y, w, h, tab, tiles, monitors, media, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cc_hit_surface_dip(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    _tab: u8,
+    tiles: usize,
+    monitors: usize,
+    media: bool,
+    bottom: bool,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    ControlLayout::new(w, h, tiles, monitors, media, bottom)
+        .hit(x, y)
+        .map(|(_, r, b)| (r.x, r.y, r.w, r.h, b))
+}
+
+pub fn brightness_commit(
+    dragging: bool,
+    monitor: Option<usize>,
+    merge: bool,
+    ratio: f32,
+) -> Option<(Option<usize>, f32)> {
+    if !dragging {
+        return None;
+    }
+    Some((
+        if merge { None } else { Some(monitor?) },
+        ratio.clamp(0.0, 1.0),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn volume_and_individual_drag_never_broadcast_brightness() {
+        assert_eq!(brightness_commit(false, Some(0), true, 0.6), None);
+        assert_eq!(
+            brightness_commit(true, Some(1), false, 0.7),
+            Some((Some(1), 0.7))
+        );
+        assert_eq!(brightness_commit(true, None, false, 0.3), None);
+        assert_eq!(brightness_commit(true, None, true, 0.8), Some((None, 0.8)));
+    }
+    #[test]
+    fn independent_media_targets_and_slider_geometry() {
+        use ControlCenterAction::*;
+        for bottom in [true, false] {
+            let height = compute_cc_desktop_layout_dip(8, 2, true).1;
+            let layout = ControlLayout::new(372.0, height, 8, 2, true, bottom);
+            for (i, a) in [MediaPrev, MediaPlayPause, MediaNext].iter().enumerate() {
+                let r = layout.media_button(i);
+                assert_eq!(layout.hit(r.x + 12.0, r.y + 15.0).unwrap().0, *a);
+                assert!(layout.hit(r.x + 12.0, r.y - 4.0).is_none());
+            }
+            let r = layout.slider(2);
+            assert_eq!(
+                layout.hit(r.x + r.w * 0.5, r.y + 8.0).unwrap().0,
+                VolumeSlider(0.5)
+            );
+            assert!(layout.hit(-1.0, layout.footer_y() + 3.0).is_none());
+            assert!(layout.hit(370.0, layout.footer_y() + 3.0).is_none());
+        }
+    }
+    #[test]
+    fn narrow_viewport_clips_body_and_keeps_media() {
+        let layout = ControlLayout::new(300.0, 300.0, 12, 2, true, true);
+        assert!(layout.media_y.is_some());
+        assert!(
+            layout
+                .controls()
+                .iter()
+                .all(|(_, r, _)| r.bottom() <= 300.0)
+        );
+    }
+}
+pub fn compute_cc_edit_preview_max_scroll(width_dip: f32, count: usize) -> f32 {
+    let pad = CONTROL_CENTER_PAD_DIP;
+    let right_l = width_dip * 0.5 + 8.0;
+    let avail_w = (width_dip - pad - 6.0 - (right_l + 6.0)).max(80.0);
+    if count == 0 {
+        return 0.0;
+    }
+    let pill_w = 52.0f32;
+    let gap = 5.0f32;
+    let total_w = pill_w * (count as f32) + gap * (count.saturating_sub(1) as f32);
+    (total_w - avail_w).max(0.0)
+}
+
+pub fn compute_cc_edit_preview_rects(
+    width_dip: f32,
+    count: usize,
+    scroll_x: f32,
+) -> Vec<(f32, f32, f32, f32)> {
+    let pad = CONTROL_CENTER_PAD_DIP;
+    let right_l = width_dip * 0.5 + 8.0;
+    let strip_l = right_l + 6.0;
+    let strip_r = width_dip - pad - 6.0;
+    let avail_w = (strip_r - strip_l).max(80.0);
+    if count == 0 {
+        return Vec::new();
+    }
+    let pill_w = 52.0f32;
+    let gap = 5.0f32;
+    let total_w = pill_w * (count as f32) + gap * (count.saturating_sub(1) as f32);
+    let max_s = (total_w - avail_w).max(0.0);
+    let sx = scroll_x.clamp(0.0, max_s);
+    let start_x = if total_w <= avail_w {
+        strip_r - total_w
+    } else {
+        strip_l - sx
+    };
+    let mut rects = Vec::with_capacity(count);
+    for i in 0..count {
+        let l = start_x + (i as f32) * (pill_w + gap);
+        rects.push((l, 77.0, l + pill_w, 105.0));
+    }
+    rects
+}
+
+pub fn compute_cc_edit_insert_slot(
+    x_dip: f32,
+    y_dip: f32,
+    width_dip: f32,
+    preview_count: usize,
+    scroll_x: f32,
+) -> Option<usize> {
+    let right_l = width_dip * 0.5 + 4.0;
+    if y_dip < 62.0
+        || y_dip > 124.0
+        || x_dip < right_l
+        || x_dip > width_dip - CONTROL_CENTER_PAD_DIP
+    {
+        return None;
+    }
+    let rects = compute_cc_edit_preview_rects(width_dip, preview_count, scroll_x);
+    if rects.is_empty() {
+        return Some(0);
+    }
+    for (i, &(l, _, r, _)) in rects.iter().enumerate() {
+        let mid = (l + r) * 0.5;
+        if x_dip < mid {
+            return Some(i);
+        }
+    }
+    Some(preview_count)
+}
+
+pub fn compute_cc_edit_grid_slot(
+    x_dip: f32,
+    y_dip: f32,
+    width_dip: f32,
+    cc_count: usize,
+) -> Option<usize> {
+    EditLayout::new(width_dip, CONTROL_CENTER_EDIT_HEIGHT_DIP, cc_count, 0, 0.0).slot(x_dip, y_dip)
+}
+
+pub fn hit_test_control_center_edit(
+    x_dip: f32,
+    y_dip: f32,
+    width_dip: f32,
+    height_dip: f32,
+    edit: &ControlCenterEditVisual,
+) -> ControlCenterAction {
+    EditLayout::new(
+        width_dip,
+        height_dip,
+        edit.cc_grid_items.len(),
+        edit.cc_pool_items.len(),
+        edit.preview_scroll_x,
+    )
+    .hit(x_dip, y_dip)
+    .map_or(ControlCenterAction::None, |v| v.0)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ControlCenterExtras {
+    pub nav: CenterNav,
+    pub wifi_ssid: String,
+    pub bt_device: String,
+    pub airplane_mode: bool,
+    pub energy_saver: bool,
+    pub live_captions: bool,
+    pub night_light: bool,
+    pub hotspot_active: bool,
+    pub nearby_sharing: bool,
+    pub media_label: String,
+}
+
+impl ControlCenterAction {
+    pub const fn pin_id(self) -> Option<&'static str> {
+        match self {
+            Self::OpenNetworkSettings => Some("wifi"),
+            Self::OpenBluetoothSettings => Some("bluetooth"),
+            Self::ToggleMicMute => Some("mic"),
+            Self::CycleTheme => Some("theme"),
+            Self::CycleDockStyle => Some("dock"),
+            Self::QuickSnip => Some("snip"),
+            Self::OpenNightLight => Some("night"),
+            Self::OpenDisplaySettings => Some("display"),
+            Self::OpenSystemSettings => Some("settings"),
+            _ => None,
+        }
+    }
+}
+
+pub const CONTROL_CENTER_WIDTH_DIP: f32 = 372.0;
+pub const CONTROL_CENTER_TIER2_DY: f32 = 0.0;
+pub const CONTROL_CENTER_HEIGHT_DIP: f32 = 544.0;
+pub const CONTROL_CENTER_MEDIA_EXTRA_H_DIP: f32 = 0.0;
+pub const CONTROL_CENTER_PAD_DIP: f32 = 14.0;
+
+pub fn cc_edit_hit_surface_dip(
+    x_dip: f32,
+    y_dip: f32,
+    width_dip: f32,
+    height_dip: f32,
+    cc_grid_len: usize,
+    cc_pool_len: usize,
+    scroll_y_dip: f32,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    EditLayout::new(
+        width_dip,
+        height_dip,
+        cc_grid_len,
+        cc_pool_len,
+        scroll_y_dip,
+    )
+    .hit(x_dip, y_dip)
+    .map(|(_, r, rad)| (r.x, r.y, r.w, r.h, rad))
+}
+
+#[cfg(windows)]
+pub mod view;

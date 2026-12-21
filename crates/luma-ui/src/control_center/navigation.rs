@@ -1,0 +1,510 @@
+use super::{ControlCenterAction as A, ControlLayout, RectF};
+use crate::{LumaScrollBar, ScrollMetrics, SpringValue};
+
+type Target = (A, RectF, f32);
+
+#[derive(Debug, Clone)]
+pub struct CenterNav {
+    pub focus: Option<A>,
+    pub bar: LumaScrollBar,
+    pub audio_unavailable: bool,
+    pub media_disabled: [bool; 3],
+    position: SpringValue,
+    rubber: SpringValue,
+}
+
+impl Default for CenterNav {
+    fn default() -> Self {
+        Self {
+            focus: None,
+            bar: Default::default(),
+            audio_unavailable: false,
+            media_disabled: [false; 3],
+            position: SpringValue::snappy(0.0),
+            rubber: SpringValue::snappy(0.0),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum KeyAction {
+    Activate(A),
+    Adjust(A, f32),
+    Reorder(usize, usize),
+    Handled,
+}
+
+pub struct CenterPage {
+    pub view: RectF,
+    pub max: f32,
+    pub offset: f32,
+    targets: Vec<Target>,
+}
+
+fn in_body(a: A) -> bool {
+    matches!(
+        a,
+        A::CcGridTile(_)
+            | A::CcTileArrow(_)
+            | A::VolumeSlider(_)
+            | A::MonitorBrightnessSlider(_, _)
+            | A::ToggleVolumeMute
+            | A::OpenVolumeMixer
+            | A::OpenSystemSettings
+            | A::LockScreen
+            | A::EditCcGridItem(_)
+            | A::EditCcPoolItem(_)
+    )
+}
+
+impl CenterPage {
+    pub fn metrics(&self) -> ScrollMetrics {
+        ScrollMetrics::vertical(self.view, self.max, self.offset.clamp(0.0, self.max))
+    }
+    pub(super) fn visible(&self) -> Vec<Target> {
+        self.targets
+            .iter()
+            .copied()
+            .filter_map(|(a, mut r, b)| {
+                if in_body(a) {
+                    let end = r.bottom().min(self.view.bottom());
+                    r.y = r.y.max(self.view.y);
+                    r.h = end - r.y;
+                }
+                (r.h > 0.0 && r.w > 0.0).then_some((a, r, b))
+            })
+            .collect()
+    }
+    pub fn focus_rect(&self, focus: Option<A>) -> Option<(RectF, f32)> {
+        let a = focus?;
+        self.visible()
+            .into_iter()
+            .find(|t| t.0 == a)
+            .map(|(_, r, b)| (r, b))
+    }
+}
+
+impl CenterNav {
+    pub fn offset(&self, max: f32) -> f32 {
+        if max <= 0.0 {
+            return 0.0;
+        }
+        self.position.value.clamp(0.0, max) + self.rubber.value
+    }
+    pub fn reveal(&mut self, p: &CenterPage) {
+        if let Some(&t) = p.targets.iter().find(|t| Some(t.0) == self.focus) {
+            self.select(p, t);
+        } else {
+            self.focus = None;
+            self.jump(p.offset.clamp(0.0, p.max));
+        }
+    }
+    pub fn step(&mut self, dt: f32) -> bool {
+        self.position.step(dt) | self.rubber.step(dt) | self.bar.tick(dt)
+    }
+    pub fn wheel(&mut self, p: &CenterPage, delta: f32) -> bool {
+        if p.max <= 0.0 {
+            return false;
+        }
+        self.focus = None;
+        let raw = self.position.target.clamp(0.0, p.max) - delta * 56.0;
+        let next = raw.clamp(0.0, p.max);
+        if crate::motion::effective_motion_level() == 0 {
+            self.jump(next);
+        } else {
+            self.position.set_target(next);
+            self.rubber.value = (self.rubber.value + (raw - next) * 0.24).clamp(-24.0, 24.0);
+            self.rubber.set_target(0.0);
+        }
+        true
+    }
+    fn jump(&mut self, offset: f32) {
+        self.position.snap(offset);
+        self.rubber.snap(0.0);
+    }
+    pub fn pointer(&mut self, page: &CenterPage, x: f32, y: f32, press: bool) -> bool {
+        if press {
+            self.focus = None;
+            self.jump(page.offset.clamp(0.0, page.max));
+        }
+        let m = page.metrics();
+        let offset = if press {
+            self.bar.press(m, x, y)
+        } else {
+            self.bar.move_to(m, x, y)
+        };
+        if let Some(offset) = offset {
+            self.focus = None;
+            self.jump(offset);
+        }
+        self.bar.dragging()
+    }
+    fn select(&mut self, p: &CenterPage, t: Target) {
+        let (a, r, _) = t;
+        self.focus = Some(a);
+        if !in_body(a) {
+            return;
+        }
+        let margin = if matches!(a, A::VolumeSlider(_) | A::MonitorBrightnessSlider(_, _)) {
+            21.0
+        } else {
+            4.0
+        };
+        let delta = if r.y < p.view.y + margin {
+            r.y - p.view.y - margin
+        } else {
+            (r.bottom() + 4.0 - p.view.bottom()).max(0.0)
+        };
+        self.jump((p.offset + delta).clamp(0.0, p.max));
+    }
+    pub fn key(
+        &mut self,
+        p: &CenterPage,
+        vk: usize,
+        shift: bool,
+        ctrl: bool,
+        repeat: bool,
+    ) -> KeyAction {
+        use KeyAction::*;
+        let items = &p.targets;
+        if items.is_empty() {
+            return Handled;
+        }
+        let current = items.iter().position(|t| Some(t.0) == self.focus);
+        if let Some(i) = current {
+            let a = items[i].0;
+            if matches!(a, A::VolumeSlider(_) | A::MonitorBrightnessSlider(_, _)) {
+                return match vk {
+                    0x25 | 0x28 => Adjust(a, -1.0),
+                    0x27 | 0x26 => Adjust(a, 1.0),
+                    0x0D | 0x20 => Handled,
+                    _ => self.navigate(p, vk, shift, current),
+                };
+            }
+            if ctrl
+                && matches!(vk, 0x25 | 0x27)
+                && let A::EditCcGridItem(src) = a
+            {
+                let dst = if vk == 0x25 {
+                    src.saturating_sub(1)
+                } else {
+                    src + 1
+                };
+                if dst != src
+                    && let Some(t) = items.iter().find(|t| t.0 == A::EditCcGridItem(dst))
+                {
+                    self.select(p, *t);
+                    return Reorder(src, dst);
+                }
+                return Handled;
+            }
+            if matches!(vk, 0x0D | 0x20) && !repeat {
+                return Activate(a);
+            }
+        }
+        self.navigate(p, vk, shift, current)
+    }
+    fn navigate(
+        &mut self,
+        p: &CenterPage,
+        vk: usize,
+        shift: bool,
+        current: Option<usize>,
+    ) -> KeyAction {
+        let n = p.targets.len();
+        let i = match vk {
+            0x21 | 0x22 => {
+                self.focus = None;
+                self.jump(
+                    (p.offset + if vk == 0x21 { -p.view.h } else { p.view.h }).clamp(0.0, p.max),
+                );
+                return KeyAction::Handled;
+            }
+            0x24 => {
+                self.jump(0.0);
+                0
+            }
+            0x23 => {
+                self.jump(p.max);
+                n - 1
+            }
+            0x09 | 0x25..=0x28 => {
+                if (shift && vk == 9) || matches!(vk, 0x25 | 0x26) {
+                    (current.unwrap_or(0) + n - 1) % n
+                } else {
+                    current.map_or(0, |i| (i + 1) % n)
+                }
+            }
+            _ => return KeyAction::Handled,
+        };
+        self.select(p, p.targets[i]);
+        KeyAction::Handled
+    }
+}
+
+impl ControlLayout {
+    pub fn page(self, split: &[usize]) -> CenterPage {
+        let mut targets = self.all_controls();
+        for &i in split {
+            if let Some(k) = targets.iter().position(|t| t.0 == A::CcGridTile(i)) {
+                let r = &mut targets[k].1;
+                r.w = (r.w - 29.0).max(1.0);
+                let arrow = RectF::new(r.right(), r.y, 29.0, r.h);
+                targets.insert(k + 1, (A::CcTileArrow(i), arrow, 9.0));
+            }
+        }
+        CenterPage {
+            view: self.viewport(),
+            max: self.max_scroll,
+            offset: self.scroll,
+            targets,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct EditLayout {
+    pub view: RectF,
+    pub max: f32,
+    pub offset: f32,
+    pub cols: usize,
+    pub grid: usize,
+    pub pool: usize,
+    pub buttons: [RectF; 3],
+    pub close: RectF,
+}
+
+impl EditLayout {
+    pub fn new(w: f32, h: f32, grid: usize, pool: usize, offset: f32) -> Self {
+        let cols = if w < 340.0 {
+            2
+        } else if w < 440.0 {
+            3
+        } else {
+            4
+        };
+        let grid = grid.min(12);
+        let view = RectF::new(0.0, 68.0, w, (h - 116.0).max(0.0));
+        let mut layout = Self {
+            view,
+            grid,
+            pool,
+            cols,
+            max: 0.0,
+            offset: 0.0,
+            close: RectF::new(w - 44.0, 12.0, 28.0, 28.0),
+            buttons: Default::default(),
+        };
+        let end = layout.pool_top() + pool.div_ceil(cols) as f32 * 52.0;
+        layout.max = (end - view.bottom()).max(0.0);
+        if layout.max > 0.0 {
+            layout.offset = offset.clamp(-24.0, layout.max + 24.0);
+        }
+        let row = (w - 44.0).max(3.0);
+        let settings = (row * 0.42).min(220.0);
+        let btn = (row - settings) * 0.5;
+        layout.buttons = [
+            RectF::new(14.0, h - 44.0, settings, 32.0),
+            RectF::new(22.0 + settings, h - 44.0, btn, 32.0),
+            RectF::new(w - 14.0 - btn, h - 44.0, btn, 32.0),
+        ];
+        layout
+    }
+    pub fn pool_top(self) -> f32 {
+        72.0 - self.offset + self.grid.max(1).div_ceil(self.cols) as f32 * 64.0 + 28.0
+    }
+    pub fn cell(self, i: usize, pool: bool) -> RectF {
+        let col_w = ((self.view.w - 20.0) / self.cols as f32 - 8.0).max(1.0);
+        let h = if pool { 44.0 } else { 56.0 };
+        let top = if pool {
+            self.pool_top()
+        } else {
+            72.0 - self.offset
+        };
+        RectF::new(
+            14.0 + (i % self.cols) as f32 * (col_w + 8.0),
+            top + (i / self.cols) as f32 * (h + 8.0),
+            col_w,
+            h,
+        )
+    }
+    pub fn slot(self, x: f32, y: f32) -> Option<usize> {
+        if !self.view.contains(x, y)
+            || x < 14.0
+            || x > self.view.w - 14.0
+            || y > self.pool_top() - 26.0
+        {
+            return None;
+        }
+        let col = (((x - 14.0) / (self.cell(0, false).w + 8.0)) as usize).min(self.cols - 1);
+        let row = ((y - 72.0 + self.offset) / 64.0) as usize;
+        Some((row * self.cols + col).min(self.grid))
+    }
+    pub fn page(self) -> CenterPage {
+        let mut targets = Vec::new();
+        for i in 0..self.grid {
+            targets.push((A::EditCcGridItem(i), self.cell(i, false), 11.0));
+        }
+        if self.grid < 12 {
+            for i in 0..self.pool {
+                targets.push((A::EditCcPoolItem(i), self.cell(i, true), 10.0));
+            }
+        }
+        for (a, r) in [A::EditOpenBarSettings, A::EditApply, A::EditCancel]
+            .into_iter()
+            .zip(self.buttons)
+        {
+            targets.push((a, r, 10.0));
+        }
+        CenterPage {
+            view: self.view,
+            max: self.max,
+            offset: self.offset,
+            targets,
+        }
+    }
+    pub fn hit(self, x: f32, y: f32) -> Option<Target> {
+        if self.close.contains(x, y) {
+            return Some((A::EditCancel, self.close, 8.0));
+        }
+        self.page()
+            .visible()
+            .into_iter()
+            .find(|t| t.1.contains(x, y))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_never_changes_devices_outside_focused_slider() {
+        let mut nav = CenterNav::default();
+        let page = ControlLayout::new(372.0, 540.0, 4, 2, true, false).page(&[0, 1]);
+        assert_eq!(
+            nav.key(&page, 0x27, false, false, false),
+            KeyAction::Handled
+        );
+        assert_eq!(nav.focus, Some(A::OpenSearch));
+        for _ in 0..3 {
+            nav.key(&page, 9, false, false, false);
+        }
+        assert_eq!(
+            nav.key(&page, 0x0D, false, false, false),
+            KeyAction::Activate(A::CcTileArrow(0))
+        );
+        assert_eq!(nav.key(&page, 0x0D, false, false, true), KeyAction::Handled);
+        nav.focus = Some(A::MonitorBrightnessSlider(1, 0.0));
+        assert_eq!(
+            nav.key(&page, 0x26, false, false, false),
+            KeyAction::Adjust(A::MonitorBrightnessSlider(1, 0.0), 1.0)
+        );
+        nav.key(&page, 9, true, false, false);
+        assert_eq!(nav.focus, Some(A::MonitorBrightnessSlider(0, 0.0)));
+    }
+
+    #[test]
+    fn compact_keyboard_reveals_all_controls_and_keeps_header_fixed() {
+        for bottom in [false, true] {
+            for (w, h) in [(204.0, 170.0), (240.0, 276.0), (372.0, 284.0)] {
+                let mut nav = CenterNav::default();
+                let layout = ControlLayout::new(w, h, 12, 3, true, bottom);
+                let initial = layout.page(&[0, 1]);
+                for &(a, _, _) in &initial.targets {
+                    let page = layout.with_nav(&nav).page(&[0, 1]);
+                    nav.key(&page, 9, false, false, false);
+                    let after = layout.with_nav(&nav);
+                    assert_eq!(nav.focus, Some(a));
+                    let (r, _) = after.page(&[0, 1]).focus_rect(nav.focus).unwrap();
+                    assert!(r.x >= 0.0 && r.right() <= w && r.y >= 0.0 && r.bottom() <= h);
+                    assert_eq!(after.header(), layout.header());
+                    if in_body(a) {
+                        assert!(
+                            r.y >= after.viewport().y && r.bottom() <= after.viewport().bottom()
+                        );
+                    }
+                }
+                assert!(nav.offset(layout.max_scroll) > 0.0);
+                nav.key(&layout.with_nav(&nav).page(&[]), 0x24, false, false, false);
+                assert_eq!(nav.offset(layout.max_scroll), 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_devices_skip_pointer_and_keyboard() {
+        let mut nav = CenterNav::default();
+        nav.audio_unavailable = true;
+        nav.media_disabled = [true, false, true];
+        let layout = ControlLayout::new(372.0, 540.0, 4, 0, true, false).with_nav(&nav);
+        let slider = layout.slider(0);
+        assert!(layout.hit(slider.x + 10.0, slider.y + 10.0).is_none());
+        for i in [0, 2] {
+            let r = layout.media_button(i);
+            assert!(layout.hit(r.x + 8.0, r.y + 8.0).is_none());
+        }
+        let page = layout.page(&[]);
+        for a in [
+            A::ToggleVolumeMute,
+            A::VolumeSlider(0.0),
+            A::MediaNext,
+            A::MediaPrev,
+        ] {
+            assert!(page.focus_rect(Some(a)).is_none());
+        }
+        assert!(page.focus_rect(Some(A::OpenVolumeMixer)).is_some());
+        assert!(page.focus_rect(Some(A::MediaPlayPause)).is_some());
+    }
+
+    #[test]
+    fn edit_pool_exposes_every_catalog_entry_after_unpinning() {
+        for grid in 0..=3 {
+            for width in [240.0, 372.0, 680.0] {
+                let pool = 20 - grid;
+                let layout = EditLayout::new(width, 260.0, grid, pool, 0.0);
+                assert_eq!(layout.pool, pool);
+                let end = EditLayout::new(width, 260.0, grid, pool, layout.max);
+                let r = end.cell(pool - 1, true);
+                assert!(r.y >= end.view.y && r.bottom() <= end.view.bottom());
+                assert_eq!(end.hit(r.x + 4.0, r.y + 4.0).unwrap().0, A::EditCcPoolItem(pool - 1));
+                assert!(end.page().focus_rect(Some(A::EditCcPoolItem(pool - 1))).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn edit_hit_scroll_drop_and_keyboard_share_geometry() {
+        for w in [210.0, 332.0, 400.0, 680.0] {
+            let mut nav = CenterNav::default();
+            let layout = EditLayout::new(w, 228.0, 8, 10, 0.0);
+            let page = layout.page();
+            nav.key(&page, 9, false, false, false);
+            assert_eq!(
+                nav.key(&page, 0x27, false, true, false),
+                KeyAction::Reorder(0, 1)
+            );
+            for i in 0..8 {
+                nav.focus = Some(A::EditCcGridItem(i));
+                nav.reveal(&page);
+                let current = EditLayout::new(w, 228.0, 8, 10, nav.offset(page.max));
+                let r = current.cell(i, false);
+                assert_eq!(current.slot(r.x + 5.0, r.y + 5.0), Some(i));
+                assert_eq!(
+                    current.hit(r.x + 5.0, r.y + 5.0).unwrap().0,
+                    A::EditCcGridItem(i)
+                );
+            }
+            let end = EditLayout::new(w, 228.0, 8, 10, layout.max);
+            let r = end.cell(9, true);
+            assert_eq!(
+                end.hit(r.x + 6.0, r.y + 6.0).unwrap().0,
+                A::EditCcPoolItem(9)
+            );
+            for r in end.buttons {
+                assert!(r.x >= 0.0 && r.right() <= w && r.y > layout.view.bottom());
+            }
+            assert!(end.slot(r.x + 6.0, r.y + 6.0).is_none());
+        }
+    }
+}

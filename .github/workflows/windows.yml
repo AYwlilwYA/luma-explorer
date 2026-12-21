@@ -1,0 +1,73 @@
+name: Windows x64
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check release version
+        shell: pwsh
+        run: |
+          $version = (Select-String '^AppVersion=(.+)$' installer/Luma.iss).Matches.Groups[1].Value
+          if (!$version -or ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version")) {
+            throw 'Installer version and release tag must match'
+          }
+      - name: Install verified Inno Setup compiler
+        shell: pwsh
+        run: |
+          $file = "$env:RUNNER_TEMP\inno.exe"
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe' -OutFile $file
+          if ((Get-FileHash $file).Hash -ne '9C73C3BAE7ED48D44112A0F48E66742C00090BDB5BEF71D9D3C056C66E97B732') { throw 'Inno Setup hash mismatch' }
+          $proc = Start-Process $file -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /ALLUSERS /DIR=C:\Inno6' -PassThru -Wait -WindowStyle Hidden
+          if ($proc.ExitCode -ne 0 -or !(Test-Path C:\Inno6\ISCC.exe)) { throw 'Compiler missing' }
+      - name: Build installer and compile tests
+        shell: pwsh
+        run: |
+          ./installer/build.ps1 -Compiler C:\Inno6\ISCC.exe
+          cargo test --workspace --locked --release --no-run -j 4
+          if ($LASTEXITCODE) { throw 'Test build failed' }
+          cargo test --locked --release -p shell-core --lib
+          if ($LASTEXITCODE) { throw 'Core tests failed' }
+          cargo test --locked --release -p shell-host --bin shell-host dock_window_menu
+          if ($LASTEXITCODE) { throw 'Dock tests failed' }
+          cargo test --locked --release -p shell-host --bin shell-host pure_shortcuts
+          if ($LASTEXITCODE) { throw 'Shortcut tests failed' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Luma-Windows-x64
+          if-no-files-found: error
+          path: |
+            dist/Luma-Setup-x64.exe
+            dist/SHA256SUMS.txt
+            dist/payload.sha256
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: Luma-Windows-x64
+          path: dist
+      - name: Publish verified installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Luma $GITHUB_REF_NAME" --generate-notes Luma-Setup-x64.exe SHA256SUMS.txt payload.sha256

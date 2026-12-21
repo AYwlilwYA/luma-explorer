@@ -1,0 +1,476 @@
+//! 显式启动时记住指针所在屏，只跟踪本次请求的目标窗口。
+use platform_win32::{log_input_event, read_window_pid_tid};
+use shell_core::{SystemActionKind, suite_apps::SuiteApp};
+use std::{
+    os::windows::io::AsRawHandle,
+    path::Path,
+    process::{Child, Command},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT},
+        Graphics::Gdi::*,
+        System::{
+            Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, STGM_READ},
+            SystemInformation::GetSystemTimeAsFileTime,
+            Threading::{GetProcessId, GetProcessTimes},
+        },
+        UI::{
+            Shell::{IShellLinkW, SEE_MASK_HMONITOR, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+                SHELLEXECUTEINFOW, SHELLEXECUTEINFOW_0, ShellExecuteExW, ShellLink},
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{BOOL, HSTRING, Interface, PCWSTR, w},
+};
+
+static LATEST: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static ACTION_POINT: std::cell::Cell<Option<POINT>> = const { std::cell::Cell::new(None) };
+}
+
+// 保留输入消息产生时的位置，避免渲染和启动分派期间指针跨屏。
+pub(crate) fn dispatch_input(msg: &MSG, dispatch: impl FnOnce()) {
+    let point = matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK |
+        WM_RBUTTONUP | WM_MBUTTONUP | WM_KEYDOWN | WM_SYSKEYDOWN).then_some(msg.pt);
+    let old = ACTION_POINT.replace(point);
+    dispatch();
+    ACTION_POINT.set(old);
+}
+
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool().then_some(info)
+}
+
+// 保持原尺寸与工作区内相对位置，只在目标屏容不下时缩小。
+fn project(rect: RECT, source: RECT, dest: RECT) -> Option<RECT> {
+    fn axis(start: i32, end: i32, a: i32, b: i32, c: i32, d: i32) -> Option<(i32, i32)> {
+        let size = end.checked_sub(start)?;
+        let src = b.checked_sub(a)?;
+        let dst = d.checked_sub(c)?;
+        if size <= 0 || src <= 0 || dst <= 0 { return None; }
+        let span = size.min(dst);
+        let range = src - size;
+        let offset = if range <= 0 { (dst - span) / 2 } else {
+            ((i64::from(start.saturating_sub(a).clamp(0, range)) * i64::from(dst - span)
+                + i64::from(range / 2)) / i64::from(range)) as i32
+        };
+        Some((c + offset, c + offset + span))
+    }
+    let (left, right) = axis(rect.left, rect.right, source.left, source.right, dest.left, dest.right)?;
+    let (top, bottom) = axis(rect.top, rect.bottom, source.top, source.bottom, dest.top, dest.bottom)?;
+    Some(RECT { left, top, right, bottom })
+}
+
+fn workspace(info: &MONITORINFO) -> RECT {
+    let r = info.rcMonitor;
+    let w = info.rcWork;
+    RECT { left: r.left, top: r.top, right: r.left + (w.right - w.left), bottom: r.top + (w.bottom - w.top) }
+}
+
+// 移动时保留窗口显示状态，不主动前置或还原窗口。
+pub(crate) fn move_to_monitor(hwnd: HWND, monitor: isize) -> bool {
+    let dest = HMONITOR(monitor as *mut _);
+    let src = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if src.0.is_null() || dest.0.is_null() { return false; }
+    if src == dest { return true; }
+    let (Some(a), Some(b)) = (monitor_info(src), monitor_info(dest)) else { return false; };
+    let (a, b) = (a.monitorInfo, b.monitorInfo);
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() { return false; }
+        let max = IsZoomed(hwnd).as_bool();
+        let min = IsIconic(hwnd).as_bool();
+        if max || min {
+            let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(hwnd, &mut wp).is_err() { return false; }
+            let Some(normal) = project(wp.rcNormalPosition, workspace(&a), workspace(&b)) else { return false; };
+            wp.rcNormalPosition = normal;
+            wp.ptMaxPosition = POINT { x: -1, y: -1 };
+            wp.flags |= WPF_ASYNCWINDOWPLACEMENT;
+            if max {
+                // 最大化窗口的边框通常略超出工作区，跨屏时保留此边距。
+                let left = (a.rcWork.left - r.left).clamp(0, 48);
+                let right = (r.right - a.rcWork.right).clamp(0, 48);
+                let top = (a.rcWork.top - r.top).clamp(0, 48);
+                let bottom = (r.bottom - a.rcWork.bottom).clamp(0, 48);
+                let w = b.rcWork;
+                if SetWindowPos(hwnd, None, w.left - left, w.top - top, w.right - w.left + left + right,
+                    w.bottom - w.top + top + bottom, SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER).is_err() {
+                    return false;
+                }
+            }
+            return SetWindowPlacement(hwnd, &wp).is_ok();
+        }
+        let Some(to) = project(r, a.rcWork, b.rcWork) else { return false; };
+        SetWindowPos(hwnd, None, to.left, to.top, to.right - to.left, to.bottom - to.top,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS).is_ok()
+    }
+}
+
+struct Origin {
+    monitor: isize,
+    device: [u16; 32],
+    previous: isize,
+    click: u32,
+    generation: u64,
+    start: Instant,
+    created_after: u64,
+}
+
+fn ticks(time: FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
+impl Origin {
+    fn capture() -> Option<Self> {
+        let generation = LATEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let mut pt = POINT::default();
+        unsafe {
+            if GetSystemMetrics(SM_CMONITORS) < 2 { return None; }
+            if let Some(point) = ACTION_POINT.get() {
+                pt = point;
+            } else {
+                GetCursorPos(&mut pt).ok()?;
+            }
+            let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
+            Some(Self {
+                monitor: monitor.0 as isize,
+                device: monitor_info(monitor)?.szDevice,
+                previous: GetForegroundWindow().0 as isize,
+                click: platform_win32::last_lbutton_down_ms(),
+                generation,
+                start: Instant::now(),
+                created_after: ticks(GetSystemTimeAsFileTime()),
+            })
+        }
+    }
+
+    fn valid(&self) -> bool {
+        self.start.elapsed() < Duration::from_secs(5)
+            && self.generation == LATEST.load(Ordering::Relaxed)
+            && self.click == platform_win32::last_lbutton_down_ms()
+    }
+
+    fn monitor(&self) -> Option<HMONITOR> {
+        let mon = HMONITOR(self.monitor as *mut _);
+        (monitor_info(mon)?.szDevice == self.device).then_some(mon)
+    }
+
+    fn started_process(&self, handle: HANDLE) -> bool {
+        let mut creation = FILETIME::default();
+        unsafe { GetProcessTimes(handle, &mut creation, &mut FILETIME::default(),
+            &mut FILETIME::default(), &mut FILETIME::default()) }.is_ok()
+            && ticks(creation) >= self.created_after
+    }
+}
+
+fn eligible(hwnd: HWND) -> bool {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT).0) == 0
+            && (style & (WS_CHILD | WS_DISABLED).0) == 0
+            && GetWindow(hwnd, GW_OWNER).is_err()
+            && !platform_win32::is_desktop_or_shell_window(hwnd)
+            && platform_win32::is_taskbar_eligible_window(hwnd)
+            && !IsHungAppWindow(hwnd).as_bool()
+    }
+}
+
+// 仅由临时 Dock 的显式窗口点击调用。
+pub(crate) fn bring_here(hwnd: HWND, expected: (u32, u32)) {
+    if expected.0 == 0 || read_window_pid_tid(hwnd) != expected { return; }
+    if let Some(origin) = Origin::capture() && eligible(hwnd) && read_window_pid_tid(hwnd) == expected {
+        let sent = move_to_monitor(hwnd, origin.monitor);
+        log_input_event("launch", &format!("source=dwell sent={sent}"));
+    }
+    if read_window_pid_tid(hwnd) == expected {
+        crate::window_actions::focus_or_toggle_window(hwnd, false);
+    }
+}
+
+fn class_is(hwnd: HWND, name: &str) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    n > 0 && buf[..n as usize].iter().copied().eq(name.encode_utf16())
+}
+
+fn has_content(hwnd: HWND, pid: u32) -> bool {
+    if !class_is(hwnd, "ApplicationFrameWindow") { return false; }
+    unsafe extern "system" fn check(child: HWND, data: LPARAM) -> BOOL {
+        let found = unsafe { &mut *(data.0 as *mut (u32, bool)) };
+        if read_window_pid_tid(child).0 == found.0 && class_is(child, "Windows.UI.Core.CoreWindow") {
+            found.1 = true;
+        }
+        (!found.1).into()
+    }
+    let mut state = (pid, false);
+    unsafe { let _ = EnumChildWindows(Some(hwnd), Some(check), LPARAM((&mut state as *mut (u32, bool)) as isize)); }
+    state.1
+}
+
+fn local_exe(path: &str) -> bool {
+    path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && path.get(1..3) == Some(":\\")
+        && !path[3..].contains([':', '"', '\0'])
+        && path.to_ascii_lowercase().ends_with(".exe")
+}
+
+// 后台只读快捷方式的可执行目标，启动仍交给原始快捷方式。
+fn expected_image(path: &str) -> Option<String> {
+    if local_exe(path) { return Some(path.to_owned()); }
+    if path.get(1..3) != Some(":\\") || !path.to_ascii_lowercase().ends_with(".lnk") { return None; }
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        file.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        let mut buf = vec![0u16; 32768];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let image = String::from_utf16(&buf[..buf.iter().position(|&v| v == 0)?]).ok()?;
+        local_exe(&image).then_some(image)
+    }
+}
+
+fn identity(pid: u32, requested: u32, expected: Option<&str>, actual: Option<&str>) -> bool {
+    if pid == 0 { return false; }
+    if requested != 0 && pid == requested { return true; }
+    expected.zip(actual).is_some_and(|(a, b)| {
+        local_exe(a) && a.eq_ignore_ascii_case(b) && Path::new(a).file_name().is_some_and(|name|
+            !["explorer.exe", "applicationframehost.exe", "rundll32.exe", "dllhost.exe", "svchost.exe"]
+                .iter().any(|s| name.eq_ignore_ascii_case(s)))
+    })
+}
+
+// 未获得前台的新进程只能有一个可见主窗口，匹配既有进程时不走此分支。
+fn sole_new_window(pid: u32) -> Option<HWND> {
+    struct Search { pid: u32, windows: Vec<HWND> }
+    unsafe extern "system" fn find(hwnd: HWND, data: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(data.0 as *mut Search) };
+        if read_window_pid_tid(hwnd).0 == search.pid && eligible(hwnd) {
+            search.windows.push(hwnd);
+        }
+        (search.windows.len() < 2).into()
+    }
+    let mut search = Search { pid, windows: Vec::new() };
+    unsafe { EnumWindows(Some(find), LPARAM((&mut search as *mut Search) as isize)) }.ok()?;
+    if let [hwnd] = search.windows.as_slice() { Some(*hwnd) } else { None }
+}
+
+// 已有单实例必须主动成为前台，后台窗口仅接受本次返回的新进程。
+fn track(origin: Origin, requested: u32, expected: Option<String>, packaged: bool, fresh: bool) {
+    if requested == 0 && expected.is_none() { return; }
+    let settings = expected.as_deref().is_some_and(|path|
+        Path::new(path).file_name().is_some_and(|name| name.eq_ignore_ascii_case(SuiteApp::Settings.filename())));
+    let mut previous = 0;
+    let mut pending = None;
+    let mut candidate = None;
+    let mut next_check = Duration::from_millis(450);
+    while origin.valid() {
+        let hwnd = unsafe { GetForegroundWindow() };
+        let raw = hwnd.0 as isize;
+        if raw != previous { pending = None; }
+        if raw != 0 && (raw != origin.previous || (settings && class_is(hwnd, "LumaSettingsWindowClassV2"))) {
+            let owner = read_window_pid_tid(hwnd);
+            if owner.0 != 0 && owner.0 != std::process::id() {
+                let by_pid = requested == owner.0 || (packaged && has_content(hwnd, requested));
+                let image = if !by_pid && expected.is_some() && previous != raw && origin.start.elapsed() < Duration::from_secs(2) {
+                    platform_win32::process_exe_path_for_pid(owner.0)
+                } else { None };
+                let matched = by_pid || identity(owner.0, requested, expected.as_deref(), image.as_deref());
+                if pending == Some((raw, owner)) && (!packaged || by_pid)
+                    && eligible(hwnd) && !platform_win32::is_window_minimized(hwnd) {
+                    if origin.valid() && origin.monitor().is_some() && read_window_pid_tid(hwnd) == owner
+                        && unsafe { GetForegroundWindow() } == hwnd {
+                        let sent = move_to_monitor(hwnd, origin.monitor);
+                        log_input_event("launch", &format!("source=foreground sent={sent} pid_match={by_pid} monitor={:x}", origin.monitor));
+                    }
+                    return;
+                }
+                if matched { pending = Some((raw, owner)); }
+            }
+        }
+        previous = raw;
+        if fresh && requested != 0 && origin.start.elapsed() >= next_check {
+            next_check += Duration::from_millis(320);
+            let found = sole_new_window(requested);
+            if let Some(window) = found && found == candidate && origin.valid()
+                && origin.monitor().is_some() && read_window_pid_tid(window).0 == requested
+                && !platform_win32::is_window_minimized(window) && !platform_win32::is_window_maximized(window) {
+                let sent = move_to_monitor(window, origin.monitor);
+                log_input_event("launch", &format!("source=new_process sent={sent}"));
+                return;
+            }
+            candidate = found;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
+
+fn follow(origin: Option<Origin>, child: Child, image: Option<String>) {
+    if let Some(origin) = origin {
+        let _ = std::thread::Builder::new().name("luma-launch-follow".into())
+            .spawn(move || {
+                let fresh = origin.started_process(HANDLE(child.as_raw_handle()));
+                track(origin, child.id(), image, false, fresh);
+            });
+    }
+}
+
+pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<()> {
+    let origin = Origin::capture();
+    let child = cmd.spawn()?;
+    let image = cmd.get_program().to_str().filter(|s| local_exe(s)).map(str::to_owned);
+    follow(origin, child, image);
+    Ok(())
+}
+
+// 保留原参数、Shell 默认操作和打包应用的系统激活路径。
+pub(crate) fn open(path: &str) {
+    let Some(origin) = Origin::capture() else {
+        platform_win32::launch_app_path(path);
+        return;
+    };
+    let target = path.to_owned();
+    let result = std::thread::Builder::new().name("luma-launch-screen".into()).spawn(move || {
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            if platform_win32::apps_index::packaged_id(&target).is_some() {
+                if com.is_err() {
+                    log_input_event("app_activate", &format!("stage=com hr=0x{:08X}", com.0));
+                    return;
+                }
+                let pid = platform_win32::apps_index::activate_packaged_app(&target).ok().flatten();
+                CoUninitialize();
+                if let Some(pid) = pid { track(origin, pid, None, true, false); }
+                return;
+            }
+            let file = HSTRING::from(target.as_str());
+            let mut request = SHELLEXECUTEINFOW {
+                cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+                lpVerb: w!("open"),
+                lpFile: PCWSTR(file.as_ptr()),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            if let Some(monitor) = origin.monitor() {
+                request.fMask |= SEE_MASK_HMONITOR;
+                request.Anonymous = SHELLEXECUTEINFOW_0 { hMonitor: HANDLE(monitor.0) };
+            }
+            let result = ShellExecuteExW(&mut request);
+            let handle = request.hProcess;
+            let pid = if handle.is_invalid() { 0 } else { GetProcessId(handle) };
+            let image = if result.is_ok() { expected_image(&target) } else { None };
+            if com.is_ok() { CoUninitialize(); }
+            if result.is_ok() {
+                let fresh = pid != 0 && origin.started_process(handle);
+                track(origin, pid, image, false, fresh);
+            } else {
+                log_input_event("launch", "stage=shell failed");
+            }
+            if !handle.is_invalid() { let _ = CloseHandle(handle); }
+        }
+    });
+    if result.is_err() { platform_win32::launch_app_path(path); }
+}
+
+pub(crate) fn open_url_or_path(path: &str) {
+    if path == "ms-screenclip:" && crate::pure_shortcuts::capture_region() { return; }
+    if let Some(page) = shell_core::suite_apps::settings_page(path) {
+        if let Some(exe) = SuiteApp::Settings.installed_path()
+            && spawn(Command::new(exe).arg("--tab").arg(page.to_string())).is_ok() { return; }
+    }
+    open(path);
+}
+
+pub(crate) fn open_project_terminal(dir: &str) {
+    let origin = Origin::capture();
+    let dir = std::path::PathBuf::from(dir);
+    let _ = std::thread::Builder::new().name("luma-launch-terminal".into()).spawn(move || {
+        if dir.is_absolute() && let Some(exe) = SuiteApp::Terminal.installed_path()
+            && let Ok(child) = Command::new(&exe).arg("--cwd").arg(&dir).spawn() {
+            follow(origin, child, exe.to_str().map(str::to_owned));
+            return;
+        }
+        let _ = shell_core::suite_apps::open_terminal(&dir);
+    });
+}
+
+pub(crate) fn open_project_folder(dir: &str) {
+    let origin = Origin::capture();
+    let dir = dir.to_owned();
+    let _ = std::thread::Builder::new().name("luma-launch-folder".into()).spawn(move || {
+        if let Ok(host) = std::env::current_exe() {
+            let exe = host.with_file_name("luma-files.exe");
+            let mut cmd = Command::new(&exe);
+            if !dir.is_empty() { cmd.arg("--open").arg(&dir); }
+            if let Ok(child) = cmd.spawn() {
+                follow(origin, child, exe.to_str().map(str::to_owned));
+                return;
+            }
+        }
+        platform_win32::open_project_folder(&dir);
+    });
+}
+
+pub(crate) fn launch_registered_task_manager_async() {
+    let origin = Origin::capture();
+    platform_win32::launch_registered_task_manager_async();
+    if let Some(origin) = origin {
+        let _ = std::thread::Builder::new().name("luma-taskmgr-screen".into()).spawn(move || {
+            let (_, exe) = platform_win32::task_takeover::presentation();
+            track(origin, 0, exe.and_then(|p| p.into_os_string().into_string().ok()), false, false);
+        });
+    }
+}
+
+pub(crate) fn execute_system_action(kind: SystemActionKind) {
+    match kind {
+        SystemActionKind::TaskManager => launch_registered_task_manager_async(),
+        SystemActionKind::Terminal => open_project_terminal(&std::env::var("USERPROFILE").unwrap_or_default()),
+        SystemActionKind::Settings => open_url_or_path("ms-settings:"),
+        other => platform_win32::execute_system_action(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn rect(l: i32, t: i32, w: i32, h: i32) -> RECT {
+        RECT { left: l, top: t, right: l + w, bottom: t + h }
+    }
+
+    #[test]
+    fn target_is_the_requested_work_area_even_left_of_primary() {
+        let src = rect(0, 30, 1920, 1020);
+        let dst = rect(-1600, -300, 1600, 880);
+        assert_eq!(project(rect(460, 240, 1000, 600), src, dst), Some(rect(-1300, -160, 1000, 600)));
+        assert_eq!(project(rect(40, 40, 2200, 1300), src, dst), Some(dst));
+        assert_eq!(project(rect(1900, 1020, 200, 120), src, dst), Some(rect(-200, 460, 200, 120)));
+        assert!(project(rect(0, 0, 0, 100), src, dst).is_none());
+    }
+
+    #[test]
+    fn placement_coordinates_do_not_add_the_taskbar_twice() {
+        let area = MONITORINFO { rcMonitor: rect(-1200, 100, 1200, 900),
+            rcWork: rect(-1180, 135, 1180, 865), ..Default::default() };
+        assert_eq!(workspace(&area), rect(-1200, 100, 1180, 865));
+    }
+
+    #[test]
+    fn explicit_launch_matches_only_pid_or_full_program_path() {
+        assert!(identity(12, 12, None, None));
+        assert!(!identity(0, 0, None, None));
+        assert!(identity(7, 12, Some(r"D:\App\A.exe"), Some(r"d:\app\a.EXE")));
+        assert!(!identity(7, 12, Some(r"D:\App\A.exe"), Some(r"C:\Other\A.exe")));
+        for s in ["a.exe", r"C:\Windows\explorer.exe", r"\\share\app.exe", "https://host/one.exe"] {
+            assert!(!identity(7, 0, Some(s), Some(s)));
+        }
+    }
+}

@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.dll binary
+*.exe binary
+*.ttf binary
+*.ico binary
+*.png binary
+/runtime/** -text
+/vendor/** -text
+/docs/LICENSE-Windows-Terminal.txt -text

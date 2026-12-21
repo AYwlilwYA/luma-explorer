@@ -1,0 +1,6490 @@
+#![allow(dead_code)]
+
+pub(crate) fn volume_relative_scope(path: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let p = path?;
+    extract_drive_letter(p)?;
+    let mut components = p.components();
+    if !matches!(components.next(), Some(std::path::Component::Prefix(_)))
+        || !matches!(components.next(), Some(std::path::Component::RootDir)) {
+        return None;
+    }
+    let rel = components.as_path();
+    (!rel.as_os_str().is_empty()).then(|| rel.to_owned())
+}
+
+/// Case-insensitive component-wise prefix check for Windows directory scoping.
+pub(crate) fn path_starts_with_ci(path: &std::path::Path, prefix: &std::path::Path) -> bool {
+    let mut pc = path.components();
+    let mut rc = prefix.components();
+    loop {
+        match (rc.next(), pc.next()) {
+            (None, _) => return true,
+            (Some(_), None) => return false,
+            (Some(r), Some(p)) => {
+                if r.as_os_str().to_string_lossy().to_lowercase()
+                    != p.as_os_str().to_string_lossy().to_lowercase()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn r250_path_starts_with_ci_matches_subfolders_case_insensitively() {
+    use std::path::Path;
+    assert!(path_starts_with_ci(
+        Path::new("D:/Projects/Sub/File.txt"),
+        Path::new("d:/projects"),
+    ));
+    assert!(!path_starts_with_ci(
+        Path::new("D:/Projects2/File.txt"),
+        Path::new("D:/Projects"),
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn indexed_scope_is_relative_before_paging() {
+    use std::path::Path;
+    assert_eq!(volume_relative_scope(Some(Path::new(r"C:\demo\sub"))).as_deref(), Some(Path::new(r"demo\sub")));
+    assert_eq!(volume_relative_scope(Some(Path::new(r"C:\"))), None);
+    assert_eq!(volume_relative_scope(Some(Path::new(r"\\host\share"))), None);
+}
+
+pub(crate) fn extract_drive_letter(path: &std::path::Path) -> Option<char> {
+    let s = path.to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        Some((b[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Select the newest Available undo record ID from `undo_history` results (ordered newest-first).
+/// Skips already-Completed or NeedsInspection records so repeated Ctrl+Z never stalls on a finished row.
+pub(crate) fn select_latest_available_undo_id(history: &[(i64, bool)]) -> Option<i64> {
+    history.iter().find(|(_, available)| *available).map(|(id, _)| *id)
+}
+
+/// Format backup path display for Contract v1.2.0 cross-volume recovery records.
+/// `NeedsInspection` exposes BOTH source-volume and destination-volume backup paths for manual audit.
+pub(crate) fn format_cross_volume_backup_path(
+    is_restored: bool,
+    needs_inspection: bool,
+    source_backup: &std::path::Path,
+    destination_backup: &std::path::Path,
+) -> String {
+    if needs_inspection {
+        format!(
+            "源卷：{} | 目标卷：{}",
+            source_backup.display(),
+            destination_backup.display()
+        )
+    } else if is_restored {
+        destination_backup.to_string_lossy().into_owned()
+    } else {
+        source_backup.to_string_lossy().into_owned()
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use win::{is_local_fixed_non_cloud_drive, mft_db_path};
+
+#[cfg(windows)]
+pub mod win {
+    use crate::transfer_sources::TransferSources;
+    use crate::state::{
+        BatchProgressUi, CrossVolumeBackupStateUi, CrossVolumeBackupUi, FileRow,
+        OpenWithModalState, OpenWithRowUi, PaneId, PreviewContentUi, SidebarPlace,
+    };
+    use file_engine::open::OpenWithToken;
+    use file_engine::operations::{Collision, CrossVolumeState, FileAction, ItemResult, UndoAction};
+    use file_engine::preview::{Preview, PreviewOptions};
+    use file_engine::shell::{NativeVerb, ShellLocation};
+    use file_engine::{
+        Browser, DirectoryChange, DirectorySort, Engine, Error, IndexState, KnownFolder,
+        ListOptions, LocationRef, Locator, Match, Place, Query, WatchSubscription,
+    };
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    mod conflicts {
+        include!("transfer_conflicts.rs");
+    }
+
+    pub const WM_LUMA_FILES_UPDATE: u32 = 0x8000 + 0x41;
+
+    #[derive(Debug, Clone)]
+    pub enum WorkerCmd {
+        InitPlaces,
+        Navigate {
+            tab_id: u64,
+            req_gen: u64,
+            pane: PaneId,
+            path: String,
+            select_file: Option<String>,
+        },
+        Search {
+            tab_id: u64,
+            req_gen: u64,
+            pane: PaneId,
+            query: String,
+            within_dir: Option<PathBuf>,
+        },
+        OpenDefault {
+            path: PathBuf,
+        },
+        ListOpenWith {
+            path: PathBuf,
+            no_association: bool,
+        },
+        OpenWithChoice { row_id: u64, remember: bool },
+        MoreOpenWith { path: PathBuf },
+        PickOpenWith { owner: isize, path: PathBuf },
+        OpenDefaultAppsSettings {
+            owner_hwnd: isize,
+        },
+        PreviewFile {
+            req_gen: u64,
+            path: PathBuf,
+            pdf_page: u16,
+            max_edge: u32,
+        },
+        NewFolder {
+            pane: PaneId,
+            parent_dir: PathBuf,
+            name: String,
+        },
+        NewFile {
+            pane: PaneId,
+            parent_dir: PathBuf,
+            base_name: String,
+            ext: String,
+            initial_content: Vec<u8>,
+        },
+        CopyOrMove {
+            sources: TransferSources,
+            dest_dir: PathBuf,
+            is_move: bool,
+            collision: Collision,
+        },
+        SetListFilters {
+            include_hidden: bool,
+            include_system: bool,
+        },
+        Recycle {
+            targets: Vec<PathBuf>,
+        },
+        DeletePermanent {
+            targets: Vec<PathBuf>,
+        },
+        ZipCreate {
+            sources: Vec<PathBuf>,
+            dest_zip: PathBuf,
+        },
+        ZipExtract {
+            archive: PathBuf,
+            dest_dir: PathBuf,
+        },
+        CopyClipboard {
+            paths: Vec<PathBuf>,
+        },
+        Rename {
+            path: PathBuf,
+            new_name: String,
+            pane: PaneId,
+        },
+        ShowProperties {
+            path: PathBuf,
+            owner_hwnd: isize,
+            page: Option<String>,
+        },
+        LoadPropertiesAcl {
+            path: PathBuf,
+        },
+        OpenSystemTool {
+            tool: &'static str,
+        },
+        UndoLast,
+        UndoById {
+            id: i64,
+        },
+        ListCrossVolumeBackups,
+        ReviewReplacements,
+        DiscardCrossVolumeBackup {
+            id: i64,
+            confirmed_state: CrossVolumeBackupStateUi,
+        },
+        CloseTab {
+            tab_id: u64,
+        },
+        EmptyRecycleBin {
+            owner_hwnd: isize,
+            root: Option<String>,
+        },
+        RestoreRecycleItems {
+            targets: Vec<PathBuf>,
+        },
+        ComputeDirSizes {
+            tab_id: u64,
+            req_gen: u64,
+            pane: PaneId,
+            dirs: Vec<PathBuf>,
+        },
+        QueryColumnCatalog { generation: u64, dir: String },
+        QueryExtraProperties {
+            tab_id: u64,
+            req_gen: u64,
+            pane: PaneId,
+            dir_path: PathBuf,
+            files: Vec<PathBuf>,
+            columns: Vec<String>,
+        },
+        Shutdown,
+    }
+
+    #[derive(Debug, Clone)]
+    pub enum WorkerEvent {
+        Conflict(crate::state::ConflictPromptUi),
+        DropConflict(u64),
+        PlacesLoaded {
+            places: Vec<SidebarPlace>,
+            drives: Vec<SidebarPlace>,
+        },
+        PaneLoaded {
+            done: bool,
+            tab_id: u64,
+            req_gen: u64,
+            pane: PaneId,
+            path: String,
+            entries: Vec<FileRow>,
+            select_file: Option<String>,
+            error: Option<String>,
+        },
+        PanePageAppended {
+            tab_id: u64,
+            req_gen: u64,
+            pane: PaneId,
+            path: String,
+            entries: Vec<FileRow>,
+            done: bool,
+        },
+        PropertiesAclLoaded {
+            path: PathBuf,
+            acl_lines: Vec<String>,
+            owner_name: Option<String>,
+            child_summary: Option<String>,
+        },
+        SearchResults {
+            tab_id: u64,
+            req_gen: u64,
+            pane: PaneId,
+            entries: Vec<FileRow>,
+            warming_hint: bool,
+            append: bool,
+        },
+        OpenWithReady(OpenWithModalState),
+        OpenWithIcon { row_id: u64, icon: (u32, u32, Vec<u8>) },
+        OpenWithMore { path: PathBuf, rows: Vec<OpenWithRowUi>, done: bool },
+        OpenWithPicked { path: PathBuf, row: OpenWithRowUi },
+        OpenWithCancelled,
+        OpenWithStale,
+        LocalExeFeedback(String),
+        RegisteredPreview {
+            req_gen: u64,
+            preview: PreviewContentUi,
+        },
+        PreviewReady {
+            req_gen: u64,
+            preview: PreviewContentUi,
+        },
+        BatchProgress(BatchProgressUi),
+        Toast(String),
+        RefreshPane(PaneId),
+        UndoSummary(Option<String>),
+        CrossVolumeBackupsLoaded(Vec<CrossVolumeBackupUi>),
+        DirSizeResolved {
+            tab_id: u64,
+            req_gen: u64,
+            pane: PaneId,
+            path: PathBuf,
+            bytes: u64,
+            partial: bool,
+        },
+        ColumnCatalogLoaded { generation: u64, columns: Vec<(String,String)> },
+        ExtraPropertiesLoaded {
+            tab_id: u64,
+            req_gen: u64,
+            pane: PaneId,
+            values: HashMap<PathBuf, HashMap<String, String>>,
+        },
+    }
+
+    type TransferAggMap = Arc<Mutex<HashMap<u64, (u64, u64, Vec<char>)>>>;
+
+    type Flag = Arc<std::sync::atomic::AtomicBool>;
+
+    #[derive(Default, Clone)]
+    struct TransferFlags {
+        cancel: Flag,
+        pause: Flag,
+    }
+
+    impl TransferFlags {
+        fn next_job(&mut self, active: usize) -> Self {
+            if active == 0 || self.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                *self = Self::default();
+            }
+            self.clone()
+        }
+
+        fn cancel_all(&self) {
+            self.cancel.store(true, std::sync::atomic::Ordering::Release);
+            self.pause.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[derive(Default)]
+    struct UndoStack {
+        entries: Vec<(i64, String)>,
+        blocked: bool,
+    }
+
+    impl UndoStack {
+        fn latest(&self) -> Option<&(i64, String)> {
+            self.entries.last().filter(|_| !self.blocked)
+        }
+
+        fn record(&mut self, entry: Option<(i64, String)>) {
+            self.blocked = entry.is_none();
+            self.entries.extend(entry);
+        }
+
+        fn publish(&self, events: &Arc<Mutex<Vec<WorkerEvent>>>, hwnd: isize) {
+            emit(events, hwnd, WorkerEvent::UndoSummary(self.latest().map(|e| e.1.clone())));
+        }
+    }
+
+    type UndoLog = Arc<Mutex<UndoStack>>;
+
+    fn record_undo(log: &UndoLog, entry: Option<(i64, String)>, events: &Arc<Mutex<Vec<WorkerEvent>>>, hwnd: isize) {
+        let mut stack = log.lock().unwrap_or_else(|e| e.into_inner());
+        stack.record(entry);
+        stack.publish(events, hwnd);
+    }
+
+    fn wait_result<T>(req: file_engine::Request<T>) -> Result<T, Error> {
+        loop {
+            if let Some(value) = req.wait(Duration::from_secs(1))? {
+                return Ok(value);
+            }
+        }
+    }
+
+    fn persist_undo(browser: &Browser, undo: Option<UndoAction>, recovery: Option<i64>) -> Result<i64, Error> {
+        if let Some(id) = recovery {
+            return Ok(id);
+        }
+        wait_result(browser.save_undo(undo_journal_path(), undo.ok_or(Error::OutcomeUnknown)?)?)
+    }
+
+    struct DirSizeJob {
+        epoch: u64,
+        req_gen: u64,
+        dirs: Vec<PathBuf>,
+    }
+
+    pub struct EngineController {
+        pub registered: crate::registered_preview::Controller,
+        tx: Sender<WorkerCmd>,
+        dir_size_tx: mpsc::SyncSender<()>,
+        pending_sizes: SizeJobs,
+        size_epoch: SizeEpoch,
+        events: Arc<Mutex<Vec<WorkerEvent>>>,
+        latest_gens: Arc<Mutex<HashMap<(u64, PaneId), u64>>>,
+        active_transfers: Arc<std::sync::atomic::AtomicUsize>,
+        transfer_flags: Arc<Mutex<TransferFlags>>,
+        transfer_agg: TransferAggMap,
+    }
+
+    impl EngineController {
+        pub fn start(notify_hwnd: HWND) -> Self {
+            let (tx, rx) = mpsc::channel::<WorkerCmd>();
+            let events = Arc::new(Mutex::new(Vec::<WorkerEvent>::new()));
+            let ev_bg = Arc::clone(&events);
+            let latest_gens = Arc::new(Mutex::new(HashMap::<(u64, PaneId), u64>::new()));
+            let lg_bg = Arc::clone(&latest_gens);
+            let active_transfers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let at_bg = Arc::clone(&active_transfers);
+            let transfer_flags = Arc::new(Mutex::new(TransferFlags::default()));
+            let flags_bg = Arc::clone(&transfer_flags);
+            let transfer_agg: TransferAggMap = Arc::new(Mutex::new(HashMap::new()));
+            let ta_bg = Arc::clone(&transfer_agg);
+            let hwnd_raw = notify_hwnd.0 as isize;
+
+            let (dir_size_tx, dir_size_rx) = mpsc::sync_channel(1);
+            let size_epoch = SizeEpoch::default();
+            let epoch = size_epoch.clone();
+            let pending_sizes = SizeJobs::default();
+            let pending = pending_sizes.clone();
+            let ev_ds = Arc::clone(&events);
+            let lg_ds = Arc::clone(&latest_gens);
+            let _ = std::thread::Builder::new()
+                .name("luma-files-dirsize".to_string())
+                .spawn(move || dir_size_worker_loop(dir_size_rx, pending, epoch, ev_ds, hwnd_raw, lg_ds));
+
+            let _ = std::thread::Builder::new()
+                .name("luma-files-engine".to_string())
+                .spawn(move || worker_loop(rx, ev_bg, hwnd_raw, lg_bg, at_bg, flags_bg, ta_bg));
+
+            let preview_events = events.clone();
+            let registered = crate::registered_preview::Controller::new(move |req_gen, preview| {
+                emit(&preview_events, hwnd_raw, WorkerEvent::RegisteredPreview { req_gen, preview });
+            });
+            let ctrl = Self {
+                registered,
+                tx,
+                dir_size_tx, pending_sizes, size_epoch,
+                events,
+                latest_gens,
+                active_transfers,
+                transfer_flags,
+                transfer_agg,
+            };
+            ctrl.send(WorkerCmd::InitPlaces);
+            ctrl
+        }
+
+        pub fn has_active_transfer(&self) -> bool {
+            self.active_transfers.load(std::sync::atomic::Ordering::Acquire) > 0
+        }
+
+        pub fn cancel_active_transfer(&self) {
+            self.transfer_flags.lock().unwrap_or_else(|e| e.into_inner()).cancel_all();
+        }
+
+        pub fn toggle_pause_transfer(&self) -> bool {
+            let flags = self.transfer_flags.lock().unwrap_or_else(|e| e.into_inner());
+            !flags.pause.fetch_xor(true, std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub fn cancel_dir_sizes(&self) {
+            self.size_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.pending_sizes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+
+        pub fn send(&self, cmd: WorkerCmd) {
+            match &cmd {
+                WorkerCmd::Navigate { tab_id, pane, req_gen, .. }
+                | WorkerCmd::Search { tab_id, pane, req_gen, .. } => {
+                    if *req_gen > 0
+                        && let Ok(mut g) = self.latest_gens.lock()
+                    {
+                        g.insert((*tab_id, *pane), *req_gen);
+                    }
+                }
+                WorkerCmd::Shutdown => self.cancel_dir_sizes(),
+                WorkerCmd::ComputeDirSizes { .. } => {
+                    if let WorkerCmd::ComputeDirSizes { tab_id, req_gen, pane, dirs } = cmd {
+                        self.pending_sizes.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                            (tab_id, pane), DirSizeJob {
+                                epoch: self.size_epoch.load(std::sync::atomic::Ordering::Acquire),
+                                req_gen, dirs,
+                            });
+                        let _ = self.dir_size_tx.try_send(());
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            let _ = self.tx.send(cmd);
+        }
+
+        pub fn drain_events(&self) -> Vec<WorkerEvent> {
+            self.events
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default()
+        }
+    }
+
+    fn emit(events: &Arc<Mutex<Vec<WorkerEvent>>>, hwnd_raw: isize, ev: WorkerEvent) {
+        if let Ok(mut g) = events.lock() {
+            g.push(ev);
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut std::ffi::c_void)),
+                WM_LUMA_FILES_UPDATE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+
+    fn size_index() -> Option<file_engine::FolderSizes> {
+        file_engine::FolderSizes::open(&data_dir().join("folder-sizes.db"))
+            .map_err(|error| tracing::warn!(%error, "暂时无法读取文件夹大小索引")).ok()
+    }
+
+    const SIZE_SKIP: u32 = 0x400 | 0x1000 | 0x40000 | 0x400000;
+
+    // 仅对本地目录计算完整大小，超出预算时保留未知状态。
+    fn walk_size(path: &Path, cancelled: impl Fn() -> bool) -> Option<(u64, std::time::SystemTime)> {
+        use std::os::windows::fs::MetadataExt;
+        let started = std::time::Instant::now();
+        let stop = || cancelled() || started.elapsed() > Duration::from_millis(180);
+        let mut bytes = 0u64;
+        let mut count = 0;
+        let mut stack = vec![path.to_owned()];
+        let mut before = None;
+        while let Some(dir) = stack.pop() {
+            if stop() { return None; }
+            let info = std::fs::symlink_metadata(&dir).ok()?;
+            if !info.is_dir() || info.file_attributes() & SIZE_SKIP != 0 { return None; }
+            if before.is_none() { before = Some(info.modified().ok()?); }
+            for item in std::fs::read_dir(dir).ok()? {
+                count += 1;
+                if count > 16_000 || stop() { return None; }
+                let item = item.ok()?;
+                let meta = item.metadata().ok()?;
+                if meta.file_attributes() & SIZE_SKIP != 0 { return None; }
+                if meta.is_dir() {
+                    if stack.len() >= 1024 { return None; }
+                    stack.push(item.path());
+                } else {
+                    bytes = bytes.checked_add(meta.len())?;
+                }
+            }
+        }
+        let before = before?;
+        if stop() || std::fs::symlink_metadata(path).ok()?.modified().ok()? != before { return None; }
+        Some((bytes, before))
+    }
+
+    type SizeJobs = Arc<Mutex<HashMap<(u64, PaneId), DirSizeJob>>>;
+    type SizeEpoch = Arc<std::sync::atomic::AtomicU64>;
+
+    fn dir_size_worker_loop(
+        rx: Receiver<()>,
+        pending: SizeJobs,
+        epoch: SizeEpoch,
+        events: Arc<Mutex<Vec<WorkerEvent>>>,
+        hwnd_raw: isize,
+        latest_gens: Arc<Mutex<HashMap<(u64, PaneId), u64>>>,
+    ) {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+        let mut index = None;
+        while rx.recv().is_ok() {
+            std::thread::sleep(Duration::from_millis(450));
+            let jobs = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
+            for (key, job) in jobs {
+                let (tab_id, pane) = key;
+                let req_gen = job.req_gen;
+                let stale = || epoch.load(std::sync::atomic::Ordering::Acquire) != job.epoch
+                    || latest_gens.lock().is_ok_and(|g| g.get(&key).is_some_and(|&v| v != req_gen))
+                    || pending.lock().is_ok_and(|p| p.contains_key(&key));
+                let mut fixed = None;
+                for path in job.dirs {
+                    if stale() { break; }
+                    let Some(std::path::Component::Prefix(prefix)) = path.components().next() else { continue };
+                    let std::path::Prefix::Disk(drive) = prefix.kind() else { continue };
+                    if path.parent().is_none() || !path.is_absolute() { continue; }
+                    if fixed != Some(drive) {
+                        if !is_local_fixed_non_cloud_drive(drive as char) { break; }
+                        fixed = Some(drive);
+                    }
+                    if let Some((bytes, before)) = walk_size(&path, stale) && !stale() {
+                        if index.is_none() { index = size_index(); }
+                        if let Some(db) = &index { db.remember(&path, bytes, before); }
+                        emit(&events, hwnd_raw, WorkerEvent::DirSizeResolved {
+                            tab_id, req_gen, pane, path, bytes, partial: false,
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(35));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recursive_size_cancels_without_returning_partial_values() {
+        let dir = std::env::temp_dir().join(format!("size-walk-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("a"), b"abc").unwrap();
+        std::fs::write(dir.join("nested/b"), b"abcd").unwrap();
+        assert_eq!(walk_size(&dir, || false).unwrap().0, 7);
+        let checks = std::cell::Cell::new(0);
+        assert!(walk_size(&dir, || {checks.set(checks.get()+1); checks.get() > 1}).is_none());
+    }
+
+    fn data_dir() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join("LumaShell").join("file-engine");
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn undo_journal_path() -> PathBuf {
+        data_dir().join("undo-journal.db")
+    }
+
+    pub(crate) fn mft_db_path(drive: char) -> PathBuf {
+        data_dir().join(format!("mft-{}.db", drive.to_ascii_lowercase()))
+    }
+
+    fn format_size(size: Option<u64>, is_dir: bool) -> String {
+        if is_dir {
+            return size.map_or_else(|| "—".to_owned(), |n| format!("≈{}", format_size(Some(n), false)));
+        }
+        let Some(b) = size else {
+            return "—".to_string();
+        };
+        if b >= 1024 * 1024 * 1024 {
+            format!("{:.1} GB", b as f64 / (1024.0 * 1024.0 * 1024.0))
+        } else if b >= 1024 * 1024 {
+            format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
+        } else if b >= 1024 {
+            format!("{} KB", (b / 1024).max(1))
+        } else {
+            format!("{b} B")
+        }
+    }
+
+
+    fn strret_to_string(
+        strret: &mut windows::Win32::UI::Shell::Common::STRRET,
+        pidl: *const windows::Win32::UI::Shell::Common::ITEMIDLIST,
+    ) -> String {
+        use windows::Win32::UI::Shell::StrRetToBufW;
+        let mut buf = [0u16; 520];
+        unsafe {
+            if StrRetToBufW(strret, Some(pidl), &mut buf).is_ok() {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                return String::from_utf16_lossy(&buf[..end]).trim().to_string();
+            }
+        }
+        String::new()
+    }
+
+    fn filetime_to_sys_time(ft: u64) -> Option<std::time::SystemTime> {
+        const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+        let secs_since_1601 = ft / 10_000_000;
+        if secs_since_1601 < EPOCH_DIFF_SECS {
+            return None;
+        }
+        let unix_secs = secs_since_1601 - EPOCH_DIFF_SECS;
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(unix_secs))
+    }
+
+    fn scan_direct_recycle_bin_entries(
+        seen_paths: &mut std::collections::HashSet<String>,
+        out: &mut Vec<crate::state::FileRow>,
+    ) {
+        use windows::Win32::Storage::FileSystem::GetLogicalDrives;
+        let mask = unsafe { GetLogicalDrives() };
+        for bit in 0..26u32 {
+            if (mask & (1u32 << bit)) == 0 {
+                continue;
+            }
+            let drive = (b'A' + bit as u8) as char;
+            let rb_root = PathBuf::from(format!("{drive}:\\$Recycle.Bin"));
+            let Ok(sid_dirs) = std::fs::read_dir(&rb_root) else {
+                continue;
+            };
+            for sid_ent in sid_dirs.flatten() {
+                let sid_path = sid_ent.path();
+                if !sid_path.is_dir() {
+                    continue;
+                }
+                let Ok(entries) = std::fs::read_dir(&sid_path) else {
+                    continue;
+                };
+                for ent in entries.flatten() {
+                    let i_path = ent.path();
+                    let Some(fname) = i_path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if !(fname.starts_with("$I") || fname.starts_with("$i")) || fname.len() <= 2 {
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(&i_path) else {
+                        continue;
+                    };
+                    let Some((orig_full, orig_size, del_ft)) =
+                        crate::engine_worker::parse_recycle_bin_i_file(&bytes)
+                    else {
+                        continue;
+                    };
+                    let r_name = format!("$R{}", &fname[2..]);
+                    let r_path = sid_path.join(&r_name);
+                    if !r_path.exists() {
+                        continue;
+                    }
+                    let r_str = r_path.to_string_lossy().into_owned();
+                    let key = r_str.to_ascii_lowercase();
+                    if !seen_paths.insert(key) {
+                        continue;
+                    }
+                    let meta = std::fs::metadata(&r_path).ok();
+                    let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                    let sz = if is_dir {
+                        None
+                    } else if orig_size > 0 {
+                        Some(orig_size)
+                    } else {
+                        meta.as_ref().map(|m| m.len())
+                    };
+                    let (disp_name, orig_dir) =
+                        crate::engine_worker::split_recycle_display_name(&orig_full, &r_name);
+                    let (mod_ep, mod_disp) = format_sys_time(
+                        filetime_to_sys_time(del_ft)
+                            .or_else(|| meta.as_ref().and_then(|m| m.modified().ok())),
+                    );
+                    let ftype = if orig_dir.is_empty() {
+                        if is_dir { "已删除文件夹".to_string() } else { file_type_label(&disp_name, false) }
+                    } else {
+                        format!("原位置: {orig_dir}")
+                    };
+                    out.push(FileRow {
+                        id: r_str,
+                        name: disp_name,
+                        full_path: r_path,
+                        is_dir,
+                        file_type: ftype,
+                        size_bytes: sz,
+                        size_display: format_size(sz, is_dir),
+                        modified_epoch: mod_ep,
+                        modified_display: mod_disp,
+                        created_display: "—".to_string(),
+                        cloud_placeholder: false,
+                        tag: None,
+                        drive_used_ratio: None,
+                    });
+                }
+            }
+        }
+    }
+
+    fn enumerate_known_shell_folder_items(is_recycle_bin: bool) -> Vec<crate::state::FileRow> {
+        use std::ffi::c_void;
+        use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
+        use windows::Win32::UI::Shell::{
+            FOLDERID_NetworkFolder, FOLDERID_RecycleBinFolder, IShellFolder, SHBindToObject,
+            SHGetDesktopFolder, SHGetKnownFolderIDList, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN,
+            SHCONTF_INCLUDESUPERHIDDEN, SHCONTF_NONFOLDERS, SHGDN_FORPARSING, SHGDN_INFOLDER,
+            SHGDN_NORMAL,
+        };
+        let mut out = Vec::new();
+        let mut seen_paths = std::collections::HashSet::new();
+
+        // Layer 1 (Recycle Bin): Direct $Recycle.Bin $I/$R scan guarantees all drives' deleted items
+        // appear with exact original filenames, original locations, sizes, and deletion dates.
+        // Return immediately when non-empty so Layer 2 IShellFolder (which uses different PIDL/parsing
+        // path formats) never produces duplicate rows for the same Recycle Bin item.
+        if is_recycle_bin {
+            scan_direct_recycle_bin_entries(&mut seen_paths, &mut out);
+            if !out.is_empty() {
+                return out;
+            }
+        }
+
+        // Layer 2: Shell IShellFolder enumeration (merges any shell-only Recycle Bin items & Network)
+        let folder_id = if is_recycle_bin {
+            &FOLDERID_RecycleBinFolder
+        } else {
+            &FOLDERID_NetworkFolder
+        };
+        unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            if let Ok(root_pidl) = SHGetKnownFolderIDList(folder_id, 0, None)
+                && !root_pidl.is_null()
+            {
+                let bound_folder: Option<IShellFolder> = SHGetDesktopFolder()
+                    .ok()
+                    .and_then(|desk| desk.BindToObject::<_, IShellFolder>(root_pidl, None).ok())
+                    .or_else(|| SHBindToObject::<_, _, IShellFolder>(None, root_pidl, None).ok());
+                if let Some(folder) = bound_folder {
+                    let flags = (SHCONTF_FOLDERS.0
+                        | SHCONTF_NONFOLDERS.0
+                        | SHCONTF_INCLUDEHIDDEN.0
+                        | SHCONTF_INCLUDESUPERHIDDEN.0) as u32;
+                    let mut enum_obj = None;
+                    if folder.EnumObjects(windows::Win32::Foundation::HWND::default(), flags, &mut enum_obj).is_ok()
+                        && let Some(enumerator) = enum_obj
+                    {
+                        let mut item_pidl: [*mut ITEMIDLIST; 1] = [std::ptr::null_mut()];
+                        let mut fetched = 0u32;
+                        let mut count = 0usize;
+                        while count < 2000
+                            && enumerator.Next(&mut item_pidl, Some(&mut fetched)).is_ok()
+                            && fetched > 0
+                            && !item_pidl[0].is_null()
+                        {
+                            count += 1;
+                            let pidl = item_pidl[0];
+                            let mut sr_infolder = STRRET::default();
+                            let short_disp = if folder.GetDisplayNameOf(pidl, SHGDN_INFOLDER, &mut sr_infolder).is_ok() {
+                                strret_to_string(&mut sr_infolder, pidl)
+                            } else {
+                                String::new()
+                            };
+                            let mut sr_name = STRRET::default();
+                            let full_disp = if folder.GetDisplayNameOf(pidl, SHGDN_NORMAL, &mut sr_name).is_ok() {
+                                strret_to_string(&mut sr_name, pidl)
+                            } else {
+                                short_disp.clone()
+                            };
+                            let mut sr_parse = STRRET::default();
+                            let parse = if folder.GetDisplayNameOf(pidl, SHGDN_FORPARSING, &mut sr_parse).is_ok() {
+                                strret_to_string(&mut sr_parse, pidl)
+                            } else {
+                                full_disp.clone()
+                            };
+                            let key = parse.to_ascii_lowercase();
+                            if !parse.is_empty() && seen_paths.insert(key) {
+                                let pbuf = PathBuf::from(&parse);
+                                let meta = std::fs::metadata(&pbuf).ok();
+                                let is_dir = !is_recycle_bin || meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                                let sz = meta.as_ref().and_then(|m| if m.is_file() { Some(m.len()) } else { None });
+                                let (mod_ep, mod_disp) = format_sys_time(meta.as_ref().and_then(|m| m.modified().ok()));
+                                let (clean_name, orig_dir) = if is_recycle_bin {
+                                    let raw = if !full_disp.is_empty() { &full_disp } else { &short_disp };
+                                    let (n, d) = crate::engine_worker::split_recycle_display_name(raw, &short_disp);
+                                    (if !short_disp.is_empty() && !short_disp.contains('\\') && !short_disp.contains('/') {
+                                        short_disp
+                                    } else {
+                                        n
+                                    }, d)
+                                } else {
+                                    let n = if !short_disp.is_empty() { short_disp } else { full_disp };
+                                    (n, String::new())
+                                };
+                                if !clean_name.is_empty() {
+                                    out.push(FileRow {
+                                        id: parse.clone(),
+                                        name: clean_name.clone(),
+                                        full_path: pbuf,
+                                        is_dir,
+                                        file_type: if is_recycle_bin {
+                                            if !orig_dir.is_empty() {
+                                                format!("原位置: {orig_dir}")
+                                            } else if is_dir {
+                                                "已删除文件夹".to_string()
+                                            } else {
+                                                file_type_label(&clean_name, false)
+                                            }
+                                        } else {
+                                            "网络计算机 / 共享".to_string()
+                                        },
+                                        size_bytes: sz,
+                                        size_display: format_size(sz, is_dir),
+                                        modified_epoch: mod_ep,
+                                        modified_display: mod_disp,
+                                        created_display: "—".to_string(),
+                                        cloud_placeholder: false,
+                                        tag: None,
+                                        drive_used_ratio: None,
+                                    });
+                                }
+                            }
+                            CoTaskMemFree(Some(pidl as *const c_void));
+                            item_pidl[0] = std::ptr::null_mut();
+                        }
+                    }
+                }
+                CoTaskMemFree(Some(root_pidl as *const c_void));
+            }
+            if com_ok {
+                CoUninitialize();
+            }
+        }
+        if is_recycle_bin {
+            out.sort_by(|a, b| b.modified_epoch.cmp(&a.modified_epoch).then_with(|| a.name.cmp(&b.name)));
+        }
+        out
+    }
+
+    fn enumerate_wsl_distros() -> Vec<FileRow> {
+        use windows::core::{HSTRING, PWSTR};
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+            KEY_READ, REG_SZ, REG_VALUE_TYPE,
+        };
+        let mut out = Vec::new();
+        let sub = HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\Lxss");
+        let mut hroot = HKEY::default();
+        unsafe {
+            if RegOpenKeyExW(HKEY_CURRENT_USER, &sub, Some(0), KEY_READ, &mut hroot).is_ok() {
+                let mut idx = 0u32;
+                let mut name_buf = [0u16; 128];
+                loop {
+                    let mut nlen = name_buf.len() as u32;
+                    if RegEnumKeyExW(hroot, idx, Some(PWSTR(name_buf.as_mut_ptr())), &mut nlen, None, None, None, None).is_err() {
+                        break;
+                    }
+                    idx += 1;
+                    let guid = String::from_utf16_lossy(&name_buf[..nlen as usize]);
+                    let kpath = HSTRING::from(format!(r"Software\Microsoft\Windows\CurrentVersion\Lxss\{guid}"));
+                    let mut hsub = HKEY::default();
+                    if RegOpenKeyExW(HKEY_CURRENT_USER, &kpath, Some(0), KEY_READ, &mut hsub).is_ok() {
+                        let val_name = HSTRING::from("DistributionName");
+                        let mut vtype = REG_VALUE_TYPE(0);
+                        let mut sz = 0u32;
+                        if RegQueryValueExW(hsub, &val_name, None, Some(&mut vtype), None, Some(&mut sz)).is_ok()
+                            && vtype == REG_SZ
+                            && sz >= 2
+                        {
+                            let mut buf = vec![0u16; (sz as usize / 2) + 1];
+                            if RegQueryValueExW(
+                                hsub,
+                                &val_name,
+                                None,
+                                Some(&mut vtype),
+                                Some(buf.as_mut_ptr() as *mut u8),
+                                Some(&mut sz),
+                            )
+                            .is_ok()
+                            {
+                                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                                let distro = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+                                if !distro.is_empty() {
+                                    let unc = format!("\\\\wsl.localhost\\{distro}\\");
+                                    out.push(FileRow {
+                                        id: unc.clone(),
+                                        name: distro,
+                                        full_path: PathBuf::from(&unc),
+                                        is_dir: true,
+                                        file_type: "WSL Linux 发行版".to_string(),
+                                        size_bytes: None,
+                                        size_display: "WSL2".to_string(),
+                                        modified_epoch: 0,
+                                        modified_display: "—".to_string(),
+                                        created_display: "—".to_string(),
+                                        cloud_placeholder: false,
+                                        tag: None,
+                                        drive_used_ratio: None,
+                                    });
+                                }
+                            }
+                        }
+                        let _ = RegCloseKey(hsub);
+                    }
+                }
+                let _ = RegCloseKey(hroot);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn is_local_fixed_non_cloud_drive(ch: char) -> bool {
+        let (_, ftype, _, _) = resolve_drive_info(ch);
+        let low = ftype.to_ascii_lowercase();
+        if low.contains("云盘") || low.contains("网络") || low.contains("可移动") || low.contains("cd") {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            use windows::core::HSTRING;
+            use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+            let root = HSTRING::from(format!("{}:\\", ch.to_ascii_uppercase()));
+            let dtype = unsafe { GetDriveTypeW(&root) };
+            dtype == 3 // DRIVE_FIXED
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = ch;
+            false
+        }
+    }
+
+    fn resolve_drive_info(ch: char) -> (String, String, String, f32) {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW};
+        use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_TYPENAME};
+
+        let root = format!("{ch}:\\");
+        let root_w = HSTRING::from(root.as_str());
+
+        let mut display = String::new();
+        let mut ftype = String::new();
+        unsafe {
+            let mut sfi = SHFILEINFOW::default();
+            if SHGetFileInfoW(
+                &root_w,
+                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut sfi),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_DISPLAYNAME | SHGFI_TYPENAME,
+            ) != 0
+            {
+                let d_end = sfi.szDisplayName.iter().position(|&c| c == 0).unwrap_or(sfi.szDisplayName.len());
+                display = String::from_utf16_lossy(&sfi.szDisplayName[..d_end]).trim().to_string();
+                let t_end = sfi.szTypeName.iter().position(|&c| c == 0).unwrap_or(sfi.szTypeName.len());
+                ftype = String::from_utf16_lossy(&sfi.szTypeName[..t_end]).trim().to_string();
+            }
+        }
+        if display.is_empty() {
+            let mut vol_buf = [0u16; 261];
+            unsafe {
+                if GetVolumeInformationW(&root_w, Some(&mut vol_buf), None, None, None, None).is_ok() {
+                    let end = vol_buf.iter().position(|&c| c == 0).unwrap_or(vol_buf.len());
+                    let vname = String::from_utf16_lossy(&vol_buf[..end]).trim().to_string();
+                    if !vname.is_empty() {
+                        display = format!("{vname} ({ch}:)");
+                    }
+                }
+            }
+        }
+        if display.is_empty() {
+            let dtype = unsafe { GetDriveTypeW(&root_w) };
+            let prefix = match dtype {
+                2 => "可移动磁盘",
+                4 => "网络驱动器",
+                5 => "CD 驱动器",
+                _ => "本地磁盘",
+            };
+            display = format!("{prefix} ({ch}:)");
+        }
+        if ftype.is_empty() {
+            let dtype = unsafe { GetDriveTypeW(&root_w) };
+            ftype = match dtype {
+                2 => "可移动磁盘".to_string(),
+                4 => "网络驱动器".to_string(),
+                5 => "CD 驱动器".to_string(),
+                _ => "本地磁盘".to_string(),
+            };
+        }
+        let low = display.to_ascii_lowercase();
+        if low.contains("google drive") || low.contains("onedrive") || low.contains("dropbox") || low.contains("云盘") {
+            ftype = "云端驱动器".to_string();
+        }
+
+        let mut free_avail = 0u64;
+        let mut total_bytes = 0u64;
+        let mut total_free = 0u64;
+        let (free_hint, used_ratio) = unsafe {
+            if GetDiskFreeSpaceExW(&root_w, Some(&mut free_avail), Some(&mut total_bytes), Some(&mut total_free)).is_ok()
+                && total_bytes > 0
+            {
+                let used = total_bytes.saturating_sub(free_avail);
+                let ratio = (used as f64 / total_bytes as f64).clamp(0.0, 1.0) as f32;
+                let hint = format!(
+                    "{} 可用 / {}",
+                    crate::state::format_bytes_adaptive(free_avail),
+                    crate::state::format_bytes_adaptive(total_bytes)
+                );
+                (hint, ratio)
+            } else {
+                ("—".to_string(), 0.0)
+            }
+        };
+
+        (display, ftype, free_hint, used_ratio)
+    }
+
+    fn format_sys_time(st: Option<SystemTime>) -> (i64, String) {
+        use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+        let Some(t) = st else {
+            return (0, "—".to_string());
+        };
+        let secs = t
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let ticks = (secs as u64).saturating_add(11_644_473_600).saturating_mul(10_000_000);
+        let ft_utc = FILETIME {
+            dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut sys_utc = SYSTEMTIME::default();
+        let mut sys = SYSTEMTIME::default();
+        unsafe {
+            if FileTimeToSystemTime(&ft_utc, &mut sys_utc).is_ok()
+                && SystemTimeToTzSpecificLocalTime(None, &sys_utc, &mut sys).is_ok()
+            {
+                return (
+                    secs,
+                    format!(
+                        "{:04}-{:02}-{:02} {:02}:{:02}",
+                        sys.wYear, sys.wMonth, sys.wDay, sys.wHour, sys.wMinute
+                    ),
+                );
+            }
+        }
+        (secs, "—".to_string())
+    }
+
+    fn expand_short_path(raw: &str) -> String {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::GetLongPathNameW;
+        if raw.starts_with("shell:") || !raw.contains('~') {
+            return raw.to_string();
+        }
+        let wide = HSTRING::from(raw);
+        let mut buf = vec![0u16; 1024];
+        let n = unsafe { GetLongPathNameW(&wide, Some(&mut buf)) } as usize;
+        if n > 0 && n < buf.len() {
+            String::from_utf16_lossy(&buf[..n])
+        } else {
+            raw.to_string()
+        }
+    }
+
+    fn file_type_label(name: &str, is_dir: bool) -> String {
+        if is_dir {
+            return "文件夹".to_string();
+        }
+        let ext = Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "pdf" => "PDF 文档".to_string(),
+            "xlsx" | "xls" | "csv" => "电子表格".to_string(),
+            "docx" | "doc" => "Word 文档".to_string(),
+            "pptx" | "ppt" => "演示文稿".to_string(),
+            "zip" | "7z" | "rar" => "压缩文件夹".to_string(),
+            "png" | "jpg" | "jpeg" | "svg" | "webp" => "图像文件".to_string(),
+            "wav" | "mp3" | "flac" => "音频文件".to_string(),
+            "mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm" | "flv" | "m4v" | "ts" | "mts" | "3gp" | "mpeg" | "mpg" => "视频文件".to_string(),
+            "rs" => "Rust 源码".to_string(),
+            "md" => "Markdown 文档".to_string(),
+            "txt" | "log" => "文本文档".to_string(),
+            "exe" => "应用程序".to_string(),
+            "" => "文件".to_string(),
+            other => format!("{} 文件", other.to_ascii_uppercase()),
+        }
+    }
+
+    fn known_folder_label(kf: KnownFolder) -> &'static str {
+        match kf {
+            KnownFolder::Desktop => "桌面",
+            KnownFolder::Downloads => "下载",
+            KnownFolder::Documents => "文档",
+            KnownFolder::Pictures => "图片",
+            KnownFolder::Music => "音乐",
+            KnownFolder::Videos => "视频",
+            KnownFolder::Profile => "用户主目录",
+        }
+    }
+
+    /// Detects whether a drive letter uses NTFS (supports MFT+USN) vs FAT32/exFAT/USB/network.
+    fn is_ntfs_volume(drive: char) -> bool {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::GetVolumeInformationW;
+        let root = HSTRING::from(format!("{}:\\", drive.to_ascii_uppercase()));
+        let mut fs_buf = [0u16; 32];
+        unsafe {
+            if GetVolumeInformationW(
+                &root,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut fs_buf),
+            )
+            .is_ok()
+            {
+                let end = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+                let fs_name = String::from_utf16_lossy(&fs_buf[..end]);
+                return fs_name.eq_ignore_ascii_case("NTFS");
+            }
+        }
+        false
+    }
+
+    /// Queries the resident `luma-files --daemon` index over Named Pipe IPC so GUI windows
+    /// share one in-memory MFT+USN index without duplicate RAM or DB file-lock contention.
+    fn search_via_daemon_ipc(
+        q_trimmed: &str,
+        within_dir: Option<&Path>,
+        limit: usize,
+    ) -> Option<(Vec<FileRow>, bool)> {
+        let within_str = within_dir
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.trim().is_empty() && !s.to_ascii_lowercase().starts_with("shell:"));
+        let req = crate::index_daemon::DaemonRequest::Search {
+            query: q_trimmed.to_string(),
+            within_dir: within_str,
+            limit: Some(limit),
+        };
+        let Ok(crate::index_daemon::DaemonResponse::SearchResult { warming, items, .. }) =
+            crate::index_daemon::send_request(&req, 950)
+        else {
+            return None;
+        };
+        let mut rows = Vec::with_capacity(items.len());
+        for it in items {
+            let full_path = PathBuf::from(&it.path);
+            let ftype = file_type_label(&it.name, it.is_dir);
+            let mod_disp = if it.modified_epoch > 0 {
+                format_sys_time(Some(
+                    std::time::UNIX_EPOCH + Duration::from_secs(it.modified_epoch as u64),
+                ))
+                .1
+            } else {
+                "—".to_string()
+            };
+            rows.push(FileRow {
+                id: it.path,
+                name: it.name,
+                full_path,
+                is_dir: it.is_dir,
+                file_type: ftype,
+                size_bytes: it.size_bytes,
+                size_display: format_size(it.size_bytes, it.is_dir),
+                modified_epoch: it.modified_epoch,
+                modified_display: mod_disp,
+                created_display: "—".to_string(),
+                cloud_placeholder: false,
+                tag: None,
+                drive_used_ratio: None,
+            });
+        }
+        Some((rows, warming))
+    }
+
+    /// Non-blocking bounded BFS fallback search for FAT32/exFAT/USB/network drives (never freezes UI).
+    fn run_mft_and_walk_search(
+        mft_engines: &HashMap<char, Engine>,
+        pending_index_drives: &std::collections::VecDeque<char>,
+        q_trimmed: &str,
+        within_dir: Option<&Path>,
+        target_drive: Option<char>,
+        next_req_id: &mut u64,
+    ) -> (Vec<FileRow>, bool) {
+        let mut rows = Vec::new();
+        let mut warming_hint = target_drive.is_none() && !pending_index_drives.is_empty();
+        let mut covered = false;
+        for (&drv, eng) in mft_engines {
+            if let Some(td) = target_drive
+                && td != drv
+            {
+                continue;
+            }
+            let st = eng.index_status();
+            if matches!(st.state, IndexState::Building | IndexState::Rebuilding) {
+                warming_hint = true;
+                continue;
+            }
+            if matches!(st.state, IndexState::CatchingUp) {
+                warming_hint = true;
+            }
+            let rid = *next_req_id;
+            *next_req_id += 1;
+            let mut q = Query::by_name(rid, q_trimmed.to_string(), Match::Contains, 250);
+            q.filter.within = crate::engine_worker::volume_relative_scope(within_dir);
+            if let Ok(task) = eng.search(q)
+                && let Ok(Some(out)) = task.wait(Duration::from_millis(700))
+                && let Some(page) = out.page
+            {
+                let root = PathBuf::from(format!("{drv}:\\"));
+                covered = true;
+                for it in page.items {
+                    let full_path = root.join(&it.relative_path);
+                    if let Some(within) = within_dir
+                        && !within.to_string_lossy().to_ascii_lowercase().starts_with("shell:")
+                        && !crate::engine_worker::path_starts_with_ci(&full_path, within)
+                    {
+                        continue;
+                    }
+                    let ftype = file_type_label(&it.display_name, it.is_directory);
+                    let meta = std::fs::metadata(&full_path).ok();
+                    let sz = if it.is_directory { None } else { meta.as_ref().map(|m| m.len()) };
+                    let (mod_ep, mod_disp) = format_sys_time(meta.as_ref().and_then(|m| m.modified().ok()));
+                    rows.push(FileRow {
+                        id: full_path.to_string_lossy().into_owned(),
+                        name: it.display_name,
+                        full_path,
+                        is_dir: it.is_directory,
+                        file_type: ftype,
+                        size_bytes: sz,
+                        size_display: format_size(sz, it.is_directory),
+                        modified_epoch: mod_ep,
+                        modified_display: mod_disp,
+                        created_display: format_sys_time(meta.as_ref().and_then(|m| m.created().ok())).1,
+                        cloud_placeholder: false,
+                        tag: None,
+                        drive_used_ratio: None,
+                    });
+                }
+            }
+        }
+        if !covered && let Some(within) = within_dir {
+            let within_s = within.to_string_lossy();
+            if !within_s.to_ascii_lowercase().starts_with("shell:") && within.is_dir() {
+                let walk_rows = fallback_walk_search(within, q_trimmed, 250, 8000);
+                let mut seen: std::collections::HashSet<String> = rows
+                    .iter()
+                    .map(|r| r.full_path.to_string_lossy().to_ascii_lowercase())
+                    .collect();
+                for wr in walk_rows {
+                    let k = wr.full_path.to_string_lossy().to_ascii_lowercase();
+                    if seen.insert(k) {
+                        rows.push(wr);
+                    }
+                }
+                warming_hint = false;
+            }
+        }
+        (rows, warming_hint)
+    }
+
+    fn is_reparse(meta: &std::fs::Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+    }
+
+    fn choose_destination(
+        dest_dir: &Path,
+        file_name: &std::ffi::OsStr,
+        collision: Collision,
+        mut occupied: impl FnMut(&Path) -> std::io::Result<bool>,
+    ) -> Result<Option<PathBuf>, String> {
+        let candidate = dest_dir.join(file_name);
+        if !occupied(&candidate).map_err(|e| e.to_string())? {
+            return Ok(Some(candidate));
+        }
+        match collision {
+            Collision::Fail => Err("目标已存在，未覆盖".to_string()),
+            Collision::Skip => Ok(None),
+            Collision::KeepBoth => {
+                let path = Path::new(file_name);
+                for n in 2..=9999u32 {
+                    let mut name = path.file_stem().unwrap_or(file_name).to_os_string();
+                    name.push(format!(" ({n})"));
+                    if let Some(ext) = path.extension() {
+                        name.push(".");
+                        name.push(ext);
+                    }
+                    let alt = dest_dir.join(name);
+                    if !occupied(&alt).map_err(|e| e.to_string())? {
+                        return Ok(Some(alt));
+                    }
+                }
+                Err("没有可用的同名副本编号，未覆盖目标".to_string())
+            }
+        }
+    }
+
+    fn resolve_dest_collision(dest_dir: &Path, file_name: &std::ffi::OsStr, collision: Collision) -> Result<Option<PathBuf>, String> {
+        choose_destination(dest_dir, file_name, collision, |path| match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        })
+    }
+
+    fn check_transfer(source: &Path, destination: &Path, directory: bool, move_item: bool, device: bool) -> Result<(), String> {
+        if device && (directory || move_item) {
+            return Err("此设备仅支持复制单个文件，无法保证目录层级和移动恢复，已保留源项目".into());
+        }
+        if directory && destination.starts_with(source) {
+            return Err("不能将文件夹复制或移动到自身或子文件夹".into());
+        }
+        Ok(())
+    }
+
+    fn wait_transfer(cancel: &Flag, pause: &Flag) -> Result<(), String> {
+        use std::sync::atomic::Ordering::Acquire;
+        while pause.load(Acquire) && !cancel.load(Acquire) {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        if cancel.load(Acquire) { Err("操作已取消".into()) } else { Ok(()) }
+    }
+
+    fn journaled_move(
+        browser: &Browser,
+        src: &Path,
+        dest: &Path,
+        collision: Collision,
+        control: &TransferFlags,
+        base: &mut u64,
+        bytes_done: &std::sync::atomic::AtomicU64,
+    ) -> Result<Option<(PathBuf, Result<i64, Error>)>, String> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let friendly = |e| friendly_error(&e);
+        let source = browser.resolve_file_target(src.to_owned()).and_then(wait_result).map_err(friendly)?;
+        let folder = browser.resolve_location(Locator::Path(dest.to_owned())).and_then(wait_result).map_err(friendly)?;
+        let name = src.file_name().ok_or("源名称无效")?.to_owned();
+        wait_transfer(&control.cancel, &control.pause)?;
+        let batch = browser.file_batch_with_journal(
+            vec![FileAction::Move { source, folder, name }], collision, undo_journal_path(),
+        ).map_err(friendly)?;
+        let result = loop {
+            if control.cancel.load(Acquire) {
+                batch.request.cancel();
+            }
+            batch.set_paused(control.pause.load(Acquire));
+            bytes_done.store(base.saturating_add(batch.progress().1), Relaxed);
+            if let Some(mut results) = batch.request.wait(Duration::from_millis(40)).map_err(friendly)? {
+                break results.pop().ok_or("移动没有返回结果，请检查源和目标")?;
+            }
+        };
+        *base = base.saturating_add(batch.progress().1);
+        bytes_done.store(*base, Relaxed);
+        match result {
+            ItemResult::Done { output: Some(path), undo, recovery_id, .. } => {
+                Ok(Some((path, persist_undo(browser, undo, recovery_id))))
+            }
+            ItemResult::Skipped => Ok(None),
+            ItemResult::Failed(e) => Err(friendly_error(&e)),
+            _ => Err("移动未完成，请检查源和目标".into()),
+        }
+    }
+
+    static PART_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    static TRANSFER_JOB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    fn is_shell_or_mtp_dest(path: &Path) -> bool {
+        let s = path.to_string_lossy().to_ascii_lowercase();
+        s.starts_with("shell:") || s.starts_with("::{") || s.starts_with("\\\\?\\usb#")
+    }
+
+    fn is_usb_disconnect_win32_code(code: u32) -> bool {
+        matches!(
+            code,
+            20 | 21 | 29 | 30 | 31 | 1110 | 1167
+        ) // BAD_UNIT, NOT_READY, WRITE_FAULT, READ_FAULT, GEN_FAILURE, MEDIA_CHANGED, DEVICE_NOT_CONNECTED
+    }
+
+    fn format_io_error_with_disconnect(action: &str, path: &Path, err: &windows::core::Error) -> String {
+        let win32 = (err.code().0 as u32) & 0xFFFF;
+        if is_usb_disconnect_win32_code(win32) {
+            "设备已断开，已清理未完成暂存文件并保留源文件".to_string()
+        } else {
+            format!("{action} {}：{err}", path.display())
+        }
+    }
+
+    /// Writes a local file into an MTP / Shell Namespace destination via `SHCreateItemFromParsingName`
+    /// -> `BHID_Storage` (`IStorage::CreateStream`) in 4 MiB chunks with unified byte accounting,
+    /// pause, and instant cancellation.
+    fn copy_local_to_shell_sink(
+        src: &Path,
+        parent_parsing: &str,
+        sanitized_name: &str,
+        base_bytes: &mut u64,
+        bytes_done: &Arc<std::sync::atomic::AtomicU64>,
+        cancel_flag: &Arc<std::sync::atomic::AtomicBool>,
+        pause_flag: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, StructuredStorage::IStorage, COINIT_APARTMENTTHREADED,
+            STGM_SHARE_EXCLUSIVE, STGM_WRITE,
+        };
+        use windows::Win32::UI::Shell::{BHID_Storage, IShellItem, SHCreateItemFromParsingName};
+
+        struct ComGuard;
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize(); }
+            }
+        }
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(|e| e.to_string())?;
+        }
+        let _com = ComGuard;
+
+        let parent_w: Vec<u16> = parent_parsing.encode_utf16().chain(Some(0)).collect();
+        let folder_item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(parent_w.as_ptr()), None) }
+            .map_err(|e| format!("无法访问目标设备路径 {parent_parsing}：{e}"))?;
+        let storage: IStorage = unsafe { folder_item.BindToHandler(None, &BHID_Storage) }
+            .map_err(|e| format!("目标设备不支持流式写入（请检查手机已切换为「文件传输 / MTP」模式）：{e}"))?;
+
+        let name_w: Vec<u16> = sanitized_name.encode_utf16().chain(Some(0)).collect();
+        let stream = unsafe {
+            storage.CreateStream(
+                PCWSTR(name_w.as_ptr()),
+                STGM_WRITE | STGM_SHARE_EXCLUSIVE,
+                0,
+                0,
+            )
+        }
+        .map_err(|e| format!("目标设备拒绝创建文件 {sanitized_name}（可能容量不足或只读）：{e}"))?;
+
+        let mut reader = std::fs::File::open(src)
+            .map_err(|e| format!("无法打开源文件 {}：{e}", src.display()))?;
+        let expected_len = reader.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
+        let mut written_total: u64 = 0;
+
+        loop {
+            while pause_flag.load(std::sync::atomic::Ordering::Acquire)
+                && !cancel_flag.load(std::sync::atomic::Ordering::Acquire)
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = unsafe { storage.DestroyElement(PCWSTR(name_w.as_ptr())) };
+                return Err("已取消".to_string());
+            }
+            use std::io::Read;
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("读取源文件失败 {}：{e}", src.display()))?;
+            if n == 0 {
+                break;
+            }
+            let mut offset = 0usize;
+            while offset < n {
+                let mut cb_written: u32 = 0;
+                let hr = unsafe {
+                    stream.Write(
+                        buf[offset..n].as_ptr().cast(),
+                        (n - offset) as u32,
+                        Some(&mut cb_written),
+                    )
+                };
+                if hr.is_err() || cb_written == 0 {
+                    let _ = unsafe { storage.DestroyElement(PCWSTR(name_w.as_ptr())) };
+                    return Err("设备已断开或写入失败，已保留源文件".to_string());
+                }
+                offset += cb_written as usize;
+                written_total = written_total.saturating_add(cb_written as u64);
+                bytes_done.store(
+                    base_bytes.saturating_add(written_total),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        }
+        if written_total != expected_len {
+            let _ = unsafe { storage.DestroyElement(PCWSTR(name_w.as_ptr())) };
+            return Err(format!("设备写入长度校验失败（源 {expected_len} B，实际 {written_total} B）"));
+        }
+        let _ = src.as_os_str().encode_wide().next();
+        *base_bytes = base_bytes.saturating_add(expected_len);
+        bytes_done.store(*base_bytes, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    // 分块写入暂存文件并拒绝覆盖既有目标。
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct TargetStamp {
+        volume: u32,
+        id: (u32, u32),
+        size: (u32, u32),
+        written: (u32, u32),
+    }
+
+    fn locked_target(path: &Path) -> Option<(std::fs::File, TargetStamp)> {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
+        let file = std::fs::OpenOptions::new().read(true)
+            .access_mode(FILE_GENERIC_READ.0 | DELETE.0)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path).ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+        let excluded = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY
+            | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_SYSTEM;
+        if info.dwFileAttributes & excluded.0 != 0 || info.nNumberOfLinks != 1 {
+            return None;
+        }
+        Some((file, TargetStamp::from_info(info)))
+    }
+
+    impl TargetStamp {
+        fn from_info(info: windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION) -> Self {
+            Self {
+                volume: info.dwVolumeSerialNumber,
+                id: (info.nFileIndexHigh, info.nFileIndexLow),
+                size: (info.nFileSizeHigh, info.nFileSizeLow),
+                written: (info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime),
+            }
+        }
+    }
+
+    // 通过已锁定的文件句柄移动旧内容，拒绝替换并发创建的目标。
+    fn rename_locked(file: &std::fs::File, target: &Path) -> windows::core::Result<()> {
+        use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
+        let wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+        let len = std::mem::size_of::<FILE_RENAME_INFO>() + wide.len() * 2;
+        let mut buf = vec![0u64; len.div_ceil(8)];
+        let ptr = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        unsafe {
+            (*ptr).FileNameLength = (wide.len() * 2) as u32;
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), std::ptr::addr_of_mut!((*ptr).FileName).cast::<u16>(), wide.len());
+            SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileRenameInfo, ptr.cast(), len as u32)
+        }
+    }
+
+    fn publish_replacement(dst: &Path, expected: TargetStamp, backup: &Path,
+        journal: Option<(&Path, &std::fs::File)>,
+        publish: impl FnOnce() -> windows::core::Result<()>) -> Result<(), String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        let (file, stamp) = locked_target(dst).ok_or("原文件已变化或正被占用，已停止替换")?;
+        if stamp != expected {
+            return Err("原文件在确认期间已变化，已停止替换".into());
+        }
+        let receipt = if let Some((dir, stage)) = journal {
+            conflicts::preserve_target_dacl(&file, stage)?;
+            Some(conflicts::prepare(dir, dst, backup, expected, stage)?)
+        } else { None };
+        let rollback_log = || {
+            if let Some(log) = &receipt {
+                let _ = discard_stage(HANDLE(log.as_raw_handle()));
+            }
+        };
+        if rename_locked(&file, backup).is_err() {
+            rollback_log();
+            return Err("无法保留旧文件，已停止替换".into());
+        }
+        if publish().is_err() {
+            return Err(if rename_locked(&file, dst).is_ok() {
+                rollback_log();
+                "提交失败，已还原旧文件".to_owned()
+            } else {
+                format!("提交失败，旧文件保留在 {}", backup.display())
+            });
+        }
+        Ok(())
+    }
+
+    fn can_replace_copy(src: &Path, dst: &Path, is_move: bool) -> Option<TargetStamp> {
+        if is_move || !conflicts::local_disk(dst) {
+            return None;
+        }
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle}};
+        let meta = std::fs::symlink_metadata(src).ok()?;
+        if !meta.is_file() || is_reparse(&meta) {
+            return None;
+        }
+        let source = std::fs::File::open(src).ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(source.as_raw_handle()), &mut info) }.ok()?;
+        let (_, target) = locked_target(dst)?;
+        let id = (info.nFileIndexHigh, info.nFileIndexLow);
+        if id == (0, 0) || target.id == (0, 0)
+            || (info.dwVolumeSerialNumber == target.volume && id == target.id) {
+            return None;
+        }
+        Some(target)
+    }
+
+    #[test]
+    fn conflict_hard_link_alias_is_never_replaced() {
+        let root = std::env::temp_dir().join(format!("luma-conflict-link-{}-{}",
+            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let src = root.join("source.bin");
+        let dest = root.join("alias.bin");
+        let other = root.join("other.bin");
+        std::fs::write(&src, b"same").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        std::fs::hard_link(&src, &dest).unwrap();
+        assert!(can_replace_copy(&src, &dest, false).is_none());
+        assert!(can_replace_copy(&other, &dest, false).is_none());
+        assert!(locked_target(&dest).is_none());
+    }
+
+    #[test]
+    fn conflict_backup_and_concurrent_target_are_preserved() {
+        let root = std::env::temp_dir().join(format!("luma-conflict-{}-{}",
+            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let dest = root.join("file.txt");
+        let source = root.join("stage.txt");
+        let backup = root.join("file backup.txt");
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&dest, b"old").unwrap();
+        assert!(can_replace_copy(&source, &dest, true).is_none());
+        assert!(can_replace_copy(&dest, &dest, false).is_none());
+        let stamp = locked_target(&dest).unwrap().1;
+        std::fs::write(&dest, b"concurrent").unwrap();
+        assert!(publish_replacement(&dest, stamp, &backup, None, || panic!("目标变化后不应继续发布")).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"concurrent");
+        let stamp = locked_target(&dest).unwrap().1;
+        assert!(publish_replacement(&dest, stamp, &backup, None, || Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"concurrent");
+        let (stage, _) = locked_target(&source).unwrap();
+        publish_replacement(&dest, stamp, &backup, None, || rename_locked(&stage, &dest)).unwrap();
+        drop(stage);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"concurrent");
+    }
+
+    fn named_streams(path: &Path, handle: windows::Win32::Foundation::HANDLE) -> Result<Vec<(OsString, u64)>, String> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::{Foundation::ERROR_HANDLE_EOF, Storage::FileSystem::*, System::SystemServices::FILE_NAMED_STREAMS};
+        let mut entry = WIN32_FIND_STREAM_DATA::default();
+        let source = windows::core::HSTRING::from(path.as_os_str());
+        let search = match unsafe { FindFirstStreamW(&source, FindStreamInfoStandard, (&raw mut entry).cast(), None) } {
+            Ok(value) => value,
+            Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => return Ok(Vec::new()),
+            Err(e) => {
+                let mut flags = 0;
+                if unsafe { GetVolumeInformationByHandleW(handle, None, None, None, Some(&mut flags), None) }.is_ok()
+                    && flags & FILE_NAMED_STREAMS == 0 {
+                    return Ok(Vec::new());
+                }
+                return Err(format!("无法枚举备用数据流：{e}"));
+            }
+        };
+        let mut streams = Vec::new();
+        let result = loop {
+            let n = entry.cStreamName.iter().position(|v| *v == 0).unwrap_or(entry.cStreamName.len());
+            let name = OsString::from_wide(&entry.cStreamName[..n]);
+            if name != "::$DATA" {
+                if entry.StreamSize < 0 || entry.cStreamName[..n].iter().any(|v| matches!(*v, 47 | 92)) {
+                    break Err("无效的数据流记录".to_string());
+                }
+                streams.push((name, entry.StreamSize as u64));
+            }
+            if let Err(e) = unsafe { FindNextStreamW(search, (&raw mut entry).cast()) } {
+                break if e.code() == ERROR_HANDLE_EOF.to_hresult() { Ok(()) }
+                    else { Err(format!("读取备用数据流失败：{e}")) };
+            }
+        };
+        unsafe { let _ = FindClose(search); }
+        result?;
+        streams.sort_unstable();
+        Ok(streams)
+    }
+
+    // 仅清理已持有句柄的临时文件，禁止按路径重新定位后删除。
+    fn discard_stage(handle: windows::Win32::Foundation::HANDLE) -> bool {
+        use windows::Win32::Storage::FileSystem::*;
+        let info = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_INFO_EX_FLAGS(FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0),
+        };
+        let plain = FILE_DISPOSITION_INFO { DeleteFile: true };
+        unsafe {
+            SetFileInformationByHandle(handle, FileDispositionInfoEx, (&raw const info).cast(), std::mem::size_of_val(&info) as u32).is_ok()
+            || SetFileInformationByHandle(handle, FileDispositionInfo, (&raw const plain).cast(), std::mem::size_of_val(&plain) as u32).is_ok()
+        }
+    }
+
+    #[test]
+    fn copy_preserves_ads_times_attributes_and_rejects_conflict() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY};
+        let root = std::env::temp_dir().join(format!("luma-streams-{}-{}",
+            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let src = root.join("原件.txt");
+        let dst = root.join("目标.txt");
+        let input = std::fs::OpenOptions::new().write(true).create_new(true).attributes(FILE_ATTRIBUTE_HIDDEN.0).open(&src).unwrap();
+        std::io::Write::write_all(&mut &input, b"primary").unwrap();
+        std::fs::write(root.join("原件.txt:TestData"), b"stream contents").unwrap();
+        let written = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        input.set_modified(written).unwrap();
+        let mut perms = input.metadata().unwrap().permissions();
+        perms.set_readonly(true);
+        input.set_permissions(perms).unwrap();
+        drop(input);
+        let copy = || copy_single_file_cancellable(None, &src, &dst, Collision::Fail,
+            &mut 0, &Arc::default(), &Arc::default(), &Arc::default());
+        copy().unwrap();
+        let out = std::fs::metadata(&dst).unwrap();
+        assert_eq!(out.modified().unwrap(), written);
+        assert_eq!(out.creation_time(), std::fs::metadata(&src).unwrap().creation_time());
+        assert_ne!(out.file_attributes() & FILE_ATTRIBUTE_HIDDEN.0, 0);
+        assert_ne!(out.file_attributes() & FILE_ATTRIBUTE_READONLY.0, 0);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"primary");
+        assert_eq!(std::fs::read(root.join("目标.txt:TestData")).unwrap(), b"stream contents");
+        assert!(copy().is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"primary");
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+    }
+
+    fn verify_named_stream(
+        mut source: impl std::io::Read + std::io::Seek,
+        mut target: impl std::io::Read + std::io::Seek,
+        cancel: &Flag,
+        pause: &Flag,
+    ) -> Result<(), String> {
+        source.rewind().and_then(|_| target.rewind()).map_err(|e| format!("无法复核备用数据流：{e}"))?;
+        let mut buffers = vec![0u8; 128 * 1024];
+        let (left, right) = buffers.split_at_mut(64 * 1024);
+        loop {
+            wait_transfer(cancel, pause)?;
+            let n = source.read(left).map_err(|e| format!("复读源数据流失败：{e}"))?;
+            if n == 0 {
+                let more = target.read(&mut right[..1]).map_err(|e| e.to_string())?;
+                return if more == 0 { Ok(()) } else { Err("目标备用数据流长度不符".into()) };
+            }
+            target.read_exact(&mut right[..n]).map_err(|e| format!("复读目标数据流失败：{e}"))?;
+            if left[..n] != right[..n] {
+                return Err("备用数据流内容不一致，未提交".into());
+            }
+        }
+    }
+
+    #[test]
+    fn stream_readback_detects_same_size_changes_and_cancellation() {
+        use std::io::Cursor;
+        let source = vec![1u8; 65539];
+        let cancel = Flag::default();
+        let pause = Flag::default();
+        let verify = |data: &[u8]| verify_named_stream(Cursor::new(&source), Cursor::new(data), &cancel, &pause);
+        assert!(verify(&source).is_ok());
+        let mut different = source.clone();
+        different[65536] = 2;
+        assert!(verify(&different).is_err());
+        assert!(verify(&source[..65535]).is_err());
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        assert!(verify(&source).is_err());
+    }
+
+    fn copy_single_file_cancellable(
+        replacement: Option<(TargetStamp, &Path, &Path)>,
+        src: &Path,
+        dst: &Path,
+        collision: Collision,
+        base_bytes: &mut u64,
+        bytes_done: &Arc<std::sync::atomic::AtomicU64>,
+        cancel_flag: &Arc<std::sync::atomic::AtomicBool>,
+        pause_flag: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
+        use std::io::{Read, Write};
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::{Foundation::{HANDLE, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS}, Storage::FileSystem::*};
+
+        wait_transfer(cancel_flag, pause_flag)?;
+        let source = std::fs::OpenOptions::new().read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags((FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT).0)
+            .open(src).map_err(|e| format!("无法打开源文件：{e}"))?;
+        let src_handle = HANDLE(source.as_raw_handle());
+        let mut info = FILE_BASIC_INFO::default();
+        unsafe {
+            GetFileInformationByHandleEx(src_handle, FileBasicInfo, (&raw mut info).cast(), std::mem::size_of_val(&info) as u32)
+        }.map_err(|e| format_io_error_with_disconnect("读取源属性失败", src, &e))?;
+        if info.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_DIRECTORY).0 != 0 {
+            return Err("源文件需要专用复制方式，已保留原件".into());
+        }
+        let expected_len = source.metadata().map_err(|e| e.to_string())?.len();
+        let streams = named_streams(src, src_handle)?;
+        let seq = PART_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let staging_path = dst.with_file_name(format!(".luma-part.{}.{}", std::process::id(), seq));
+        let stage = std::fs::OpenOptions::new().write(true).create_new(true)
+            .access_mode((FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE).0
+                | if replacement.is_some() { (READ_CONTROL | WRITE_DAC).0 } else { 0 })
+            .attributes(FILE_ATTRIBUTE_HIDDEN.0).share_mode(FILE_SHARE_NONE.0)
+            .open(&staging_path).map_err(|e| format!("无法创建暂存文件：{e}"))?;
+        let stage_handle = HANDLE(stage.as_raw_handle());
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
+        let mut copy_stream = |mut from: &std::fs::File, mut to: &std::fs::File, length: u64, primary: bool| -> Result<(), String> {
+            let mut written = 0u64;
+            loop {
+                wait_transfer(cancel_flag, pause_flag)?;
+                let n = from.read(&mut buf).map_err(|e| format!("读取数据流失败：{e}"))?;
+                if n == 0 { break; }
+                to.write_all(&buf[..n]).map_err(|e| format!("写入数据流失败：{e}"))?;
+                written = written.saturating_add(n as u64);
+                if primary {
+                    bytes_done.store(base_bytes.saturating_add(written), std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            to.sync_all().map_err(|e| format!("刷新数据流失败：{e}"))?;
+            if written != length || to.metadata().map_err(|e| e.to_string())?.len() != length {
+                return Err("数据流长度校验失败".into());
+            }
+            Ok(())
+        };
+
+        let result = (|| {
+            copy_stream(&source, &stage, expected_len, true)?;
+            for (name, len) in &streams {
+                let mut src_path = src.as_os_str().to_owned();
+                src_path.push(name);
+                let mut dst_path = staging_path.as_os_str().to_owned();
+                dst_path.push(name);
+                let from = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0)
+                    .open(src_path).map_err(|e| format!("无法读取备用数据流：{e}"))?;
+                let to = std::fs::OpenOptions::new().read(true).write(true).create_new(true)
+                    .share_mode(FILE_SHARE_DELETE.0)
+                    .open(dst_path).map_err(|e| format!("无法保留备用数据流，已停止复制：{e}"))?;
+                copy_stream(&from, &to, *len, false)?;
+                verify_named_stream(&from, &to, cancel_flag, pause_flag)?;
+            }
+            if named_streams(src, src_handle)? != streams {
+                return Err("源文件数据流在复制期间发生变化".into());
+            }
+            info.ChangeTime = 0;
+            info.FileAttributes &= (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE
+                | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED).0;
+            if info.FileAttributes == 0 { info.FileAttributes = FILE_ATTRIBUTE_NORMAL.0; }
+            unsafe {
+                SetFileInformationByHandle(stage_handle, FileBasicInfo, (&raw const info).cast(), std::mem::size_of_val(&info) as u32)
+            }.map_err(|e| format_io_error_with_disconnect("复制时间和属性失败", dst, &e))?;
+            stage.sync_all().map_err(|e| e.to_string())?;
+            if let Some((stamp, backup, journal)) = replacement {
+                wait_transfer(cancel_flag, pause_flag)?;
+                return publish_replacement(dst, stamp, backup, Some((journal, &stage)), || rename_locked(&stage, dst));
+            }
+            let mut next = dst.to_owned();
+            for _ in 0..64 {
+                wait_transfer(cancel_flag, pause_flag)?;
+                match rename_locked(&stage, &next) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if matches!(collision, Collision::KeepBoth)
+                        && [ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS].iter().any(|err| err.to_hresult() == e.code()) =>
+                    {
+                        next = resolve_dest_collision(
+                            dst.parent().ok_or("缺少目标文件夹")?,
+                            dst.file_name().ok_or("目标名称无效")?,
+                            collision,
+                        )?.ok_or("目标已存在")?;
+                    }
+                    Err(e) => return Err(format_io_error_with_disconnect("提交目标文件失败", &next, &e)),
+                }
+            }
+            Err("并发写入冲突，请重试，已有目标未被覆盖".to_string())
+        })();
+        if let Err(e) = result {
+            if !discard_stage(stage_handle) {
+                return Err(format!("{e}，暂存文件未清理：{}", staging_path.display()));
+            }
+            return Err(e);
+        }
+        *base_bytes = base_bytes.saturating_add(expected_len);
+        bytes_done.store(*base_bytes, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod transfer_regressions {
+        use super::*;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        #[test]
+        fn later_tasks_preserve_pause_and_cannot_clear_a_cancelled_generation() {
+            let mut group = TransferFlags::default();
+            let first = group.next_job(0);
+            first.pause.store(true, SeqCst);
+            let second = group.next_job(1);
+            assert!(second.pause.load(SeqCst));
+            group.cancel_all();
+            let third = group.next_job(2);
+            for old in [first, second] {
+                assert!(old.cancel.load(SeqCst));
+                assert!(!old.pause.load(SeqCst));
+                assert!(wait_transfer(&old.cancel, &old.pause).is_err());
+            }
+            assert!(wait_transfer(&third.cancel, &third.pause).is_ok());
+        }
+
+        #[test]
+        fn failed_receipt_or_recycle_blocks_older_undo_in_that_window() {
+            let mut first = UndoStack::default();
+            let mut second = UndoStack::default();
+            first.record(Some((7, "移动 A".into())));
+            second.record(Some((8, "移动 B".into())));
+            assert_eq!(first.latest().unwrap().0, 7);
+            first.record(None);
+            assert!(first.latest().is_none());
+            second.record(Some((9, "重命名 C".into())));
+            assert_eq!(second.latest().unwrap().0, 9);
+            assert!(first.latest().is_none());
+        }
+
+        #[test]
+        #[ignore = "需要两个不同卷的专用测试目录"]
+        fn host_move_reopen_undo_and_parallel_keep_both() {
+            let source_root = PathBuf::from(std::env::var_os("KEY_SHELL_TEST_SOURCE").unwrap());
+            let dest_root = PathBuf::from(std::env::var_os("KEY_SHELL_TEST_SECOND_VOLUME").unwrap());
+            let profile = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+            assert!(source_root.is_absolute() && dest_root.is_absolute());
+            assert_ne!(crate::engine_worker::extract_drive_letter(&source_root), crate::engine_worker::extract_drive_letter(&dest_root));
+            assert!(profile.starts_with(&source_root));
+            let id = format!("move-probe-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+            let src = source_root.join(&id);
+            let to = dest_root.join(&id);
+            std::fs::create_dir(&src).unwrap();
+            std::fs::create_dir(&to).unwrap();
+            let browser = Browser::start().unwrap();
+            for directory in [true, false] {
+                let name = if directory { "tree" } else { "single.txt" };
+                let item = src.join(name);
+                if directory { std::fs::create_dir(&item).unwrap(); }
+                let file = |p: &Path| if directory { p.join("a.txt") } else { p.to_owned() };
+                std::fs::write(file(&item), b"original").unwrap();
+                let (out, ack) = journaled_move(&browser, &item, &to, Collision::KeepBoth,
+                    &TransferFlags::default(), &mut 0, &std::sync::atomic::AtomicU64::new(0)).unwrap().unwrap();
+                let receipt = ack.unwrap();
+                assert!(!item.exists());
+                assert_eq!(std::fs::read(file(&out)).unwrap(), b"original");
+                std::fs::write(file(&out), b"after-edit").unwrap();
+                let again = Browser::start().unwrap();
+                let result = wait_result(again.apply_saved_undo(undo_journal_path(), receipt).unwrap()).unwrap();
+                let ItemResult::Done { retained_source: Some(parked), .. } = result else { panic!("撤销缺少暂存路径") };
+                assert_eq!(std::fs::read(file(&item)).unwrap(), b"original");
+                assert_eq!(std::fs::read(file(&parked)).unwrap(), b"after-edit");
+                assert!(!out.exists());
+                println!("cross_volume name={name} restored=true parked_edit=true");
+            }
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|pool| {
+                for n in [1u8, 2] {
+                    let from = src.join(format!("input-{n}"));
+                    std::fs::write(&from, vec![n; 65536]).unwrap();
+                    let dest = to.join("parallel.bin");
+                    let ready = &barrier;
+                    pool.spawn(move || {
+                        ready.wait();
+                        copy_single_file_cancellable(None, &from, &dest, Collision::KeepBoth,
+                            &mut 0, &Arc::default(), &Arc::default(), &Arc::default()).unwrap();
+                    });
+                }
+            });
+            let mut data = ["parallel.bin", "parallel (2).bin"].map(|f| std::fs::read(to.join(f)).unwrap());
+            data.sort();
+            assert_eq!(data, [vec![1; 65536], vec![2; 65536]]);
+            println!("parallel_keep_both verified=2");
+        }
+
+        #[test]
+        fn keep_both_reselects_on_conflict_or_returns_exhaustion() {
+            let dir = Path::new(r"D:\review");
+            let name = std::ffi::OsStr::new("a.txt");
+            let first = choose_destination(dir, name, Collision::KeepBoth, |_| Ok(false)).unwrap().unwrap();
+            let second = choose_destination(dir, name, Collision::KeepBoth, |p| Ok(p == first)).unwrap().unwrap();
+            assert_eq!(second, dir.join("a (2).txt"));
+            assert!(choose_destination(dir, name, Collision::KeepBoth, |_| Ok(true)).is_err());
+            assert!(choose_destination(dir, name, Collision::Skip, |_| Ok(true)).unwrap().is_none());
+        }
+
+        #[test]
+        fn rejects_self_descendant_and_incomplete_device_transfers() {
+            let src = Path::new(r"D:\review");
+            let other = Path::new(r"D:\review2");
+            for target in [src.to_owned(), src.join("child")] {
+                assert!(check_transfer(src, &target, true, false, false).is_err());
+                assert!(check_transfer(src, &target, true, true, false).is_err());
+            }
+            assert!(check_transfer(src, other, true, false, false).is_ok());
+            assert!(check_transfer(src, other, true, false, true).is_err());
+            assert!(check_transfer(src, other, false, true, true).is_err());
+            assert!(check_transfer(src, other, false, false, true).is_ok());
+        }
+    }
+
+    fn publish_shared_transfer_ring(
+        transfer_agg: &TransferAggMap,
+        ring_state: shell_protocol::TransferRingState,
+    ) -> u32 {
+        let mut total_done = 0u64;
+        let mut total_all = 0u64;
+        let mut active_cnt = 0u32;
+        let mut drives: Vec<char> = Vec::new();
+        if let Ok(g) = transfer_agg.lock() {
+            active_cnt = g.len() as u32;
+            for (done_b, tot_b, drvs) in g.values() {
+                total_done = total_done.saturating_add(*done_b);
+                total_all = total_all.saturating_add(*tot_b);
+                for &d in drvs {
+                    if !drives.contains(&d) {
+                        drives.push(d);
+                    }
+                }
+            }
+        }
+        let prog = if ring_state == shell_protocol::TransferRingState::Done {
+            1.0
+        } else if total_all > 0 {
+            (total_done as f64 / total_all as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        shell_protocol::write_shared_transfer_snapshot(&shell_protocol::SharedTransferSnapshot {
+            pid: std::process::id(),
+            app_exe: "luma-files.exe".to_string(),
+            active_count: active_cnt,
+            active_drives: drives,
+            bytes_done: total_done,
+            total_bytes: total_all,
+            progress: prog,
+            state: ring_state,
+            updated_unix_ms: shell_protocol::now_unix_ms(),
+        });
+        // Wake shell-host immediately so Dock square progress ring animates smoothly from frame 0
+        unsafe {
+            use windows::core::PCWSTR;
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                FindWindowW, PostMessageW, RegisterWindowMessageW,
+            };
+            let msg_w: Vec<u16> = "LumaShell.TransferProgress\0".encode_utf16().collect();
+            let msg_id = RegisterWindowMessageW(PCWSTR(msg_w.as_ptr()));
+            let cls_w: Vec<u16> = "MyShellDockWindow\0".encode_utf16().collect();
+            if msg_id != 0
+                && let Ok(dock_hwnd) = FindWindowW(PCWSTR(cls_w.as_ptr()), PCWSTR::null())
+                && !dock_hwnd.0.is_null()
+            {
+                let _ = PostMessageW(Some(dock_hwnd), msg_id, WPARAM(0), LPARAM(0));
+            }
+        }
+        active_cnt
+    }
+
+    fn count_tree_items_and_bytes(p: &Path, cancel: &Flag, pause: &Flag) -> (u64, u64) {
+        let mut items = 0u64;
+        let mut bytes = 0u64;
+        let mut stack = vec![p.to_owned()];
+        while let Some(entry) = stack.pop() {
+            if wait_transfer(cancel, pause).is_err() {
+                break;
+            }
+            items = items.saturating_add(1);
+            let Ok(meta) = std::fs::symlink_metadata(&entry) else { continue };
+            if meta.is_file() {
+                bytes = bytes.saturating_add(meta.len());
+            } else if meta.is_dir() && !is_reparse(&meta)
+                && let Ok(rd) = std::fs::read_dir(&entry)
+            {
+                for child in rd.flatten() {
+                    if wait_transfer(cancel, pause).is_err() {
+                        return (items, bytes);
+                    }
+                    stack.push(child.path());
+                }
+            }
+        }
+        (items, bytes)
+    }
+
+    fn force_remove_tree(
+        root: &Path,
+        done_items: &Arc<std::sync::atomic::AtomicU64>,
+        bytes_done: &Arc<std::sync::atomic::AtomicU64>,
+        cancel_flag: &Flag,
+        pause_flag: &Flag,
+    ) -> Result<(), String> {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+        let mut stack = vec![(root.to_owned(), false)];
+        while let Some((path, visited)) = stack.pop() {
+            wait_transfer(cancel_flag, pause_flag)?;
+            let describe = |e| format!("{}：{e}", path.display());
+            let meta = std::fs::symlink_metadata(&path).map_err(describe)?;
+            let dir = meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            if dir && !is_reparse(&meta) && !visited {
+                stack.push((path.clone(), true));
+                for entry in std::fs::read_dir(&path).map_err(describe)? {
+                    wait_transfer(cancel_flag, pause_flag)?;
+                    stack.push((entry.map_err(describe)?.path(), false));
+                }
+                continue;
+            }
+            if dir {
+                std::fs::remove_dir(&path).map_err(describe)?;
+            } else {
+                std::fs::remove_file(&path).map_err(describe)?;
+                bytes_done.fetch_add(meta.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+            done_items.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn recycle_path_win32(path: &std::path::Path) -> Result<(), String> {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::{
+            SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+            FO_DELETE, SHFILEOPSTRUCTW,
+        };
+        let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+        wide.push(0);
+        wide.push(0);
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: windows::Win32::Foundation::HWND::default(),
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(wide.as_ptr()),
+            pTo: PCWSTR::null(),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+            fAnyOperationsAborted: windows::core::BOOL(0),
+            hNameMappings: std::ptr::null_mut(),
+            lpszProgressTitle: PCWSTR::null(),
+        };
+        let code = unsafe { SHFileOperationW(&mut op) };
+        if code == 0 && !op.fAnyOperationsAborted.as_bool() {
+            Ok(())
+        } else if op.fAnyOperationsAborted.as_bool() {
+            Err("已取消移至回收站".to_string())
+        } else {
+            Err(format!("系统回收站接口返回错误码 0x{code:X}"))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    static RECYCLE_OP_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    struct RecycleOpGuard;
+    impl RecycleOpGuard {
+        fn try_acquire() -> Option<Self> {
+            RECYCLE_OP_BUSY
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .ok()
+                .map(|_| Self)
+        }
+    }
+    impl Drop for RecycleOpGuard {
+        fn drop(&mut self) {
+            RECYCLE_OP_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn is_recycle_bin_path(p: &std::path::Path) -> bool {
+        p.to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("\\$recycle.bin\\")
+    }
+
+    const RESTORE_LIMIT: u32 = 999;
+
+    fn restore_candidate(dest: &Path, is_dir: bool, index: u32) -> PathBuf {
+        if index == 0 {
+            return dest.to_owned();
+        }
+        let mut name = if is_dir { dest.file_name() } else { dest.file_stem() }.unwrap_or_default().to_os_string();
+        name.push(format!(" (已还原 {index})"));
+        if !is_dir && let Some(ext) = dest.extension() {
+            name.push(".");
+            name.push(ext);
+        }
+        dest.with_file_name(name)
+    }
+
+    // 每个候选名直接尝试无替换移动，由文件系统判定并发重名。
+    fn restore_without_replace(source: &Path, dest: &Path) -> Result<u32, &'static str> {
+        use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+        use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+        use windows::core::HSTRING;
+        let is_dir = std::fs::symlink_metadata(source).map_err(|_| "回收站条目无法访问")?.is_dir();
+        let src = HSTRING::from(source.as_os_str());
+        for index in 0..=RESTORE_LIMIT {
+            let candidate = restore_candidate(dest, is_dir, index);
+            let dst = HSTRING::from(candidate.as_os_str());
+            match unsafe { MoveFileExW(&src, &dst, MOVE_FILE_FLAGS(0)) } {
+                Ok(()) => return Ok(index),
+                Err(e) if [ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS].iter().any(|code| code.to_hresult() == e.code()) => continue,
+                Err(_) => return Err("移动失败，请检查权限或原目录"),
+            }
+        }
+        Err("重名已达上限，未覆盖已有项目")
+    }
+
+    // 持有原始元数据句柄，移动完成后只清理该记录。
+    fn restore_recycle_item(source: &Path) -> Result<(u32, bool), &'static str> {
+        use std::io::Read;
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+            FILE_SHARE_READ, FileDispositionInfo, SetFileInformationByHandle,
+        };
+        let name = source.file_name().and_then(|n| n.to_str())
+            .filter(|n| n.len() > 2 && (n.starts_with("$R") || n.starts_with("$r")))
+            .ok_or("回收站条目名称无效")?;
+        let record = source.with_file_name(format!("$I{}", &name[2..]));
+        let mut file = std::fs::OpenOptions::new().read(true)
+            .access_mode(FILE_GENERIC_READ.0 | DELETE.0)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(record).map_err(|_| "无法锁定回收站元数据")?;
+        let meta = file.metadata().map_err(|_| "元数据无法读取")?;
+        if !meta.is_file() || is_reparse(&meta) || meta.len() > 65564 {
+            return Err("元数据格式无效");
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|_| "元数据无法读取")?;
+        let (original, _, _) = super::parse_recycle_bin_i_file(&bytes).ok_or("元数据格式无效")?;
+        let start = if bytes[0] == 2 { 28 } else { 24 };
+        let path_units: Vec<u16> = bytes[start..].chunks_exact(2)
+            .map(|u| u16::from_le_bytes([u[0], u[1]])).collect();
+        if !path_units.contains(&0)
+            || !original.encode_utf16().eq(path_units.iter().copied().take_while(|&ch| ch != 0))
+            || (start == 28 && u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize > path_units.len())
+        {
+            return Err("元数据中的路径不完整");
+        }
+        let dest = Path::new(&original);
+        if !dest.is_absolute() || dest.file_name().is_none()
+            || dest.components().next() != source.components().next()
+            || dest.components().any(|c| matches!(c, std::path::Component::ParentDir))
+            || is_recycle_bin_path(dest)
+        {
+            return Err("原路径无效");
+        }
+        std::fs::create_dir_all(dest.parent().ok_or("原目录无效")?).map_err(|_| "无法创建原目录")?;
+        let index = restore_without_replace(source, dest)?;
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let cleaned = unsafe {
+            SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileDispositionInfo,
+                (&raw const info).cast(), std::mem::size_of_val(&info) as u32)
+        }.is_ok();
+        Ok((index, cleaned))
+    }
+
+    #[cfg(test)]
+    mod restore_tests {
+        use super::*;
+        use std::fs;
+
+        fn fixture() -> (PathBuf, PathBuf, PathBuf) {
+            static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!("luma-restore-{}-{}-{}",
+                std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            fs::create_dir(&root).unwrap();
+            let dest = root.join("原文件.txt");
+            let source = root.join("$Rtest.txt");
+            let record = root.join("$Itest.txt");
+            let units: Vec<_> = dest.to_str().unwrap().encode_utf16().chain([0]).collect();
+            let mut meta = vec![0; 24];
+            meta[0] = 2;
+            meta.extend_from_slice(&(units.len() as u32).to_le_bytes());
+            meta.extend(units.into_iter().flat_map(u16::to_le_bytes));
+            fs::write(&source, b"recovered").unwrap();
+            fs::write(&record, meta).unwrap();
+            (source, record, dest)
+        }
+
+        #[test]
+        fn restore_truncated_metadata_keeps_payload() {
+            let (source, record, dest) = fixture();
+            let mut bytes = fs::read(&record).unwrap();
+            bytes.truncate(bytes.len() - 4);
+            fs::write(&record, bytes).unwrap();
+            assert!(restore_recycle_item(&source).is_err());
+            assert!(source.is_file() && record.is_file() && !dest.exists());
+        }
+
+        #[test]
+        fn restore_exhaustion_preserves_original_and_record() {
+            let (source, record, dest) = fixture();
+            for i in 0..=RESTORE_LIMIT {
+                fs::write(restore_candidate(&dest, false, i), b"keep").unwrap();
+            }
+            assert_eq!(restore_recycle_item(&source), Err("重名已达上限，未覆盖已有项目"));
+            assert_eq!(fs::read(&source).unwrap(), b"recovered");
+            assert_eq!(fs::read(&dest).unwrap(), b"keep");
+            assert!(record.is_file());
+        }
+
+        #[test]
+        fn restore_racing_writers_keep_both_and_clean_only_success() {
+            let (source, record, dest) = fixture();
+            let second = source.with_file_name("$Rsecond.txt");
+            fs::write(&second, b"other").unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            let (chosen, other) = std::thread::scope(|scope| {
+                let competing = scope.spawn(|| {
+                    barrier.wait();
+                    restore_without_replace(&second, &dest).unwrap()
+                });
+                barrier.wait();
+                let (chosen, cleaned) = restore_recycle_item(&source).unwrap();
+                assert!(cleaned && !record.exists());
+                (chosen, competing.join().unwrap())
+            });
+            assert_ne!(chosen, other);
+            assert_eq!(fs::read(restore_candidate(&dest, false, chosen)).unwrap(), b"recovered");
+            assert_eq!(fs::read(restore_candidate(&dest, false, other)).unwrap(), b"other");
+        }
+
+        #[test]
+        fn restore_directory_preserves_existing_children() {
+            let (_, _, dest) = fixture();
+            let source = dest.with_file_name("$Rfolder");
+            fs::create_dir(&source).unwrap();
+            fs::create_dir(&dest).unwrap();
+            fs::write(source.join("item"), b"recovered").unwrap();
+            fs::write(dest.join("item"), b"keep").unwrap();
+            assert_eq!(restore_without_replace(&source, &dest), Ok(1));
+            assert_eq!(fs::read(dest.join("item")).unwrap(), b"keep");
+            assert_eq!(fs::read(restore_candidate(&dest, true, 1).join("item")).unwrap(), b"recovered");
+        }
+    }
+
+    fn finish_archive(
+        task: Result<file_engine::Request<usize>, Error>,
+        verb: &'static str,
+        events: Arc<Mutex<Vec<WorkerEvent>>>,
+        hwnd: isize,
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        flags: TransferFlags,
+    ) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let notify = events.clone();
+        let count = active.clone();
+        active.fetch_add(1, AcqRel);
+        if let Err(error) = std::thread::Builder::new().name("luma-archive".into()).spawn(move || {
+            let result = task.and_then(|req| {
+                loop {
+                    if flags.cancel.load(Acquire) {
+                        req.cancel();
+                    }
+                    if let Some(n) = req.wait(Duration::from_millis(150))? {
+                        return Ok(n);
+                    }
+                }
+            });
+            let message = match &result {
+                Ok(n) => format!("{verb}完成（共 {n} 项）"),
+                Err(e) => format!("{verb}未完成：{}", friendly_error(e)),
+            };
+            let remaining = count.fetch_sub(1, AcqRel) - 1;
+            if remaining == 0 {
+                emit(&notify, hwnd, WorkerEvent::BatchProgress(BatchProgressUi {
+                    title: message.clone(),
+                    finished: true,
+                    failed_reason: result.err().map(|e| friendly_error(&e)),
+                    ..Default::default()
+                }));
+            }
+            emit(&notify, hwnd, WorkerEvent::RefreshPane(PaneId::Left));
+            emit(&notify, hwnd, WorkerEvent::RefreshPane(PaneId::Right));
+            emit(&notify, hwnd, WorkerEvent::Toast(message));
+        }) {
+            active.fetch_sub(1, AcqRel);
+            emit(&events, hwnd, WorkerEvent::Toast(format!("{verb}无法等待结果，请核对目标：{error}")));
+        }
+    }
+
+    fn spawn_decoupled_delete(
+        targets: Vec<PathBuf>,
+        permanent: bool,
+        events: Arc<Mutex<Vec<WorkerEvent>>>,
+        hwnd_raw: isize,
+        active_transfers: Arc<std::sync::atomic::AtomicUsize>,
+        cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+        pause_flag: Arc<std::sync::atomic::AtomicBool>,
+        transfer_agg: TransferAggMap,
+        undo_log: UndoLog,
+    ) {
+        let touches_recycle = targets.iter().any(|p| is_recycle_bin_path(p));
+        let recycle_guard = if touches_recycle {
+            match RecycleOpGuard::try_acquire() {
+                Some(g) => Some(g),
+                None => {
+                    emit(
+                        &events,
+                        hwnd_raw,
+                        WorkerEvent::Toast("回收站正在执行删除或清空操作，请等待当前操作完成…".to_string()),
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if touches_recycle && (!permanent || targets.iter().any(|t| !is_recycle_bin_path(t))) {
+            emit(&events, hwnd_raw, WorkerEvent::Toast("请分开处理回收站与普通位置的项目，并确认删除方式".into()));
+            return;
+        }
+        active_transfers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let job_id = TRANSFER_JOB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let reserve = active_transfers.clone();
+        let notice = events.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("luma-delete-coord".to_string())
+            .spawn(move || {
+                let _recycle_guard = recycle_guard;
+                struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>, TransferAggMap, u64);
+                impl Drop for ActiveGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.1.lock() {
+                            g.remove(&self.2);
+                        }
+                        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let _guard = ActiveGuard(active_transfers, Arc::clone(&transfer_agg), job_id);
+
+                let mut total_items = 0u64;
+                let mut total_bytes = 0u64;
+                let mut touched_drives: Vec<char> = Vec::new();
+                for t in &targets {
+                    let (ci, cb) = count_tree_items_and_bytes(t, &cancel_flag, &pause_flag);
+                    total_items = total_items.saturating_add(ci);
+                    total_bytes = total_bytes.saturating_add(cb);
+                    if let Some(d) = crate::engine_worker::extract_drive_letter(t)
+                        && !touched_drives.contains(&d)
+                    {
+                        touched_drives.push(d);
+                    }
+                }
+                let total_items = total_items.max(targets.len() as u64).max(1);
+                let total_targets = targets.len();
+                if let Ok(mut g) = transfer_agg.lock() {
+                    g.insert(job_id, (0, total_bytes.max(total_items), touched_drives));
+                }
+
+                let verb = if permanent { "永久删除" } else { "移至回收站" };
+                let source_dest_label = if targets.len() == 1 {
+                    let sname = targets[0]
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| targets[0].to_string_lossy().into_owned());
+                    if permanent {
+                        format!("{sname} → 永久删除")
+                    } else {
+                        format!("{sname} → 回收站")
+                    }
+                } else if permanent {
+                    format!("{total_targets} 个项目（共 {total_items} 项）→ 永久删除")
+                } else {
+                    format!("{total_targets} 个项目（共 {total_items} 项）→ 回收站")
+                };
+
+                let done_items = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let bytes_done = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let finished_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let failed_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+                let di_w = Arc::clone(&done_items);
+                let bd_w = Arc::clone(&bytes_done);
+                let ff_w = Arc::clone(&finished_flag);
+                let fc_w = Arc::clone(&failed_count);
+                let fe_w = Arc::clone(&first_err);
+                let cf_w = Arc::clone(&cancel_flag);
+                let pf_w = Arc::clone(&pause_flag);
+                let targets_w = targets.clone();
+
+                let io_handle = std::thread::Builder::new()
+                    .name("luma-delete-io".to_string())
+                    .spawn(move || {
+                        for t in targets_w {
+                            if cf_w.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            while pf_w.load(std::sync::atomic::Ordering::Acquire)
+                                && !cf_w.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                std::thread::sleep(Duration::from_millis(60));
+                            }
+                            if cf_w.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            let res = if permanent {
+                                force_remove_tree(&t, &di_w, &bd_w, &cf_w, &pf_w).and_then(|()| {
+                                    if touches_recycle
+                                        && let (Some(parent), Some(name)) = (t.parent(), t.file_name().and_then(|n| n.to_str()))
+                                        && (name.starts_with("$R") || name.starts_with("$r")) && name.len() > 2
+                                    {
+                                        let metadata = parent.join(format!("$I{}", &name[2..]));
+                                        if let Err(e) = std::fs::remove_file(&metadata)
+                                            && e.kind() != std::io::ErrorKind::NotFound
+                                        {
+                                            return Err(format!("回收信息未清理：{e}"));
+                                        }
+                                    }
+                                    Ok(())
+                                })
+                            } else {
+                                let (ci, cb) = count_tree_items_and_bytes(&t, &cf_w, &pf_w);
+                                let r = wait_transfer(&cf_w, &pf_w).and_then(|_| recycle_path_win32(&t));
+                                if r.is_ok() {
+                                    di_w.fetch_add(ci.max(1), std::sync::atomic::Ordering::Relaxed);
+                                    bd_w.fetch_add(cb, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                r
+                            };
+                            if let Err(err) = res {
+                                fc_w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if let Ok(mut g) = fe_w.lock()
+                                    && g.is_none()
+                                {
+                                    *g = Some(err);
+                                }
+                            }
+                        }
+                        ff_w.store(true, std::sync::atomic::Ordering::Release);
+                    });
+
+                let started = std::time::Instant::now();
+                let mut ever_showed = total_items > 1;
+                let mut speed_history: Vec<u64> = Vec::new();
+                let mut last_hist = started;
+
+                while !finished_flag.load(std::sync::atomic::Ordering::Acquire)
+                    && io_handle.as_ref().is_ok_and(|h| !h.is_finished()) {
+                    std::thread::sleep(Duration::from_millis(60));
+                    let cur_done = done_items.load(std::sync::atomic::Ordering::Relaxed).min(total_items);
+                    let cur_bytes = bytes_done.load(std::sync::atomic::Ordering::Relaxed).min(total_bytes);
+                    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                    if elapsed >= 0.45 {
+                        ever_showed = true;
+                    }
+                    let is_paused = pause_flag.load(std::sync::atomic::Ordering::Acquire);
+                    let avg_bps = (cur_bytes as f64 / elapsed) as u64;
+                    if last_hist.elapsed() >= Duration::from_millis(250) {
+                        last_hist = std::time::Instant::now();
+                        speed_history.push(avg_bps);
+                        if speed_history.len() > 120 {
+                            speed_history.remove(0);
+                        }
+                    }
+                    let progress_val = if total_bytes > 0 { cur_bytes } else { cur_done };
+                    if let Ok(mut g) = transfer_agg.lock()
+                        && let Some(entry) = g.get_mut(&job_id)
+                    {
+                        entry.0 = progress_val;
+                    }
+                    let ring_st = if is_paused {
+                        shell_protocol::TransferRingState::Paused
+                    } else {
+                        shell_protocol::TransferRingState::Running
+                    };
+                    let active_cnt = publish_shared_transfer_ring(&transfer_agg, ring_st);
+                    emit(
+                        &events,
+                        hwnd_raw,
+                        WorkerEvent::BatchProgress(BatchProgressUi {
+                            title: if is_paused {
+                                format!("已暂停{verb}")
+                            } else {
+                                format!("正在{verb}…")
+                            },
+                            source_dest_label: source_dest_label.clone(),
+                            dest_dir: None,
+                            done: cur_done,
+                            total: total_items,
+                            bytes: cur_bytes,
+                            total_bytes,
+                            speed_bps: avg_bps,
+                            avg_speed_bps: avg_bps,
+                            speed_history: speed_history.clone(),
+                            eta_secs: None,
+                            show_window: ever_showed,
+                            failed_reason: None,
+                            stall_hint: None,
+                            paused: is_paused,
+                            active_count: active_cnt,
+                            cancelled: false,
+                            finished: false,
+                            can_undo: false,
+                        }),
+                    );
+                }
+
+                if !io_handle.is_ok_and(|h| h.join().is_ok()) {
+                    failed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some("删除任务中断，请核对结果".into());
+                }
+
+                let was_cancelled = cancel_flag.load(std::sync::atomic::Ordering::Acquire);
+                let final_done = done_items.load(std::sync::atomic::Ordering::Relaxed);
+                let final_bytes = bytes_done.load(std::sync::atomic::Ordering::Relaxed);
+                let fails = failed_count.load(std::sync::atomic::Ordering::Relaxed);
+                let err_msg = first_err.lock().ok().and_then(|g| g.clone());
+
+                if let Ok(mut g) = transfer_agg.lock() {
+                    g.remove(&job_id);
+                }
+                let rem_active = publish_shared_transfer_ring(
+                    &transfer_agg,
+                    if was_cancelled {
+                        shell_protocol::TransferRingState::Idle
+                    } else if fails > 0 {
+                        shell_protocol::TransferRingState::Failed
+                    } else {
+                        shell_protocol::TransferRingState::Done
+                    },
+                );
+
+                emit(
+                    &events,
+                    hwnd_raw,
+                    WorkerEvent::BatchProgress(BatchProgressUi {
+                        title: if was_cancelled {
+                            format!("已取消{verb}")
+                        } else if fails > 0 {
+                            format!("{verb}部分失败")
+                        } else {
+                            format!("{verb}完成")
+                        },
+                        source_dest_label,
+                        dest_dir: None,
+                        done: final_done.min(total_items),
+                        total: total_items,
+                        bytes: final_bytes.min(total_bytes),
+                        total_bytes,
+                        speed_bps: 0,
+                        avg_speed_bps: 0,
+                        speed_history,
+                        eta_secs: Some(0),
+                        show_window: ever_showed,
+                        failed_reason: err_msg.clone(),
+                        stall_hint: None,
+                        paused: false,
+                        active_count: rem_active,
+                        cancelled: was_cancelled,
+                        finished: true,
+                        can_undo: false,
+                    }),
+                );
+
+                emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Left));
+                emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Right));
+                if final_done > 0 {
+                    record_undo(&undo_log, None, &events, hwnd_raw);
+                }
+                if was_cancelled {
+                    emit(&events, hwnd_raw, WorkerEvent::Toast(format!("已取消{verb}")));
+                } else if fails == 0 {
+                    let note = if permanent { "" } else { "，请在回收站还原" };
+                    emit(&events, hwnd_raw, WorkerEvent::Toast(format!("已{verb} {total_targets} 个项目{note}")));
+                } else {
+                    let detail = err_msg.unwrap_or_else(|| "文件可能正被占用或权限不足".to_string());
+                    emit(&events, hwnd_raw, WorkerEvent::Toast(format!("{verb}失败（失败 {fails} 项）：{detail}")));
+                }
+            }) {
+            reserve.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            emit(&notice, hwnd_raw, WorkerEvent::Toast(format!("无法启动删除任务：{e}")));
+        }
+    }
+
+    fn spawn_decoupled_transfer(
+        sources: TransferSources,
+        dest_dir: PathBuf,
+        is_move: bool,
+        is_cross_vol: bool,
+        collision: Collision,
+        events: Arc<Mutex<Vec<WorkerEvent>>>,
+        hwnd_raw: isize,
+        active_transfers: Arc<std::sync::atomic::AtomicUsize>,
+        cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+        pause_flag: Arc<std::sync::atomic::AtomicBool>,
+        transfer_agg: TransferAggMap,
+        undo_log: UndoLog,
+    ) {
+        let sources = sources.into_paths();
+        active_transfers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let job_id = TRANSFER_JOB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let reserve = active_transfers.clone();
+        let notice = events.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("luma-transfer-coord".to_string())
+            .spawn(move || {
+                struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>, TransferAggMap, u64);
+                impl Drop for ActiveGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.1.lock() {
+                            g.remove(&self.2);
+                        }
+                        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let _guard = ActiveGuard(active_transfers, Arc::clone(&transfer_agg), job_id);
+
+                let total_items = sources.len() as u64;
+                let total_bytes = if (is_move && !is_cross_vol) || is_shell_or_mtp_dest(&dest_dir) {
+                    0
+                } else {
+                    sources.iter().fold(0u64, |total, path| {
+                        total.saturating_add(count_tree_items_and_bytes(path, &cancel_flag, &pause_flag).1)
+                    })
+                };
+                let mut touched_drives: Vec<char> = Vec::new();
+                if let Some(d) = crate::engine_worker::extract_drive_letter(&dest_dir) {
+                    touched_drives.push(d);
+                }
+                for s in &sources {
+                    if let Some(d) = crate::engine_worker::extract_drive_letter(s)
+                        && !touched_drives.contains(&d)
+                    {
+                        touched_drives.push(d);
+                    }
+                }
+                if let Ok(mut g) = transfer_agg.lock() {
+                    g.insert(job_id, (0, total_bytes, touched_drives.clone()));
+                }
+
+                let verb = if is_move { "移动" } else { "复制" };
+                let dest_name = dest_dir
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| dest_dir.to_string_lossy().into_owned());
+                let source_dest_label = if sources.len() == 1 {
+                    let sname = sources[0]
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| sources[0].to_string_lossy().into_owned());
+                    format!("{sname} → {dest_name}")
+                } else {
+                    format!("{total_items} 项 → {dest_name}")
+                };
+
+                let done_items = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let bytes_done = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let finished_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let failed_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+                let skipped_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let failed_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+                let di_w = Arc::clone(&done_items);
+                let bd_w = Arc::clone(&bytes_done);
+                let ff_w = Arc::clone(&finished_flag);
+                let fr_w = Arc::clone(&failed_reason);
+                let sc_w = Arc::clone(&skipped_count);
+                let fc_w = Arc::clone(&failed_count);
+                let cf_w = Arc::clone(&cancel_flag);
+                let pf_w = Arc::clone(&pause_flag);
+                let dest_w = dest_dir.clone();
+                let is_shell_dest = is_shell_or_mtp_dest(&dest_w);
+
+                let ev_w = Arc::clone(&events);
+                let asking = Flag::default();
+                let pending = asking.clone();
+                let aborted = Flag::default();
+                let stopped = aborted.clone();
+                let backups = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+                let saved = backups.clone();
+                let io_handle = std::thread::Builder::new()
+                    .name("luma-transfer-io".to_string())
+                    .spawn(move || {
+                        let mut base_bytes = 0u64;
+                        let control = TransferFlags { cancel: cf_w.clone(), pause: pf_w.clone() };
+                        let transfer = (|| -> Result<(), String> {
+                            let local_dest = if is_shell_dest {
+                                dest_w.clone()
+                            } else {
+                                std::fs::canonicalize(&dest_w).map_err(|e| e.to_string())?
+                            };
+                            let browser = if is_move { Some(Browser::start().map_err(|e| friendly_error(&e))?) } else { None };
+                            for src in sources {
+                                wait_transfer(&cf_w, &pf_w)?;
+                                let fname = src.file_name().ok_or("无效的源名称")?;
+                                let meta = std::fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
+                                let canonical = std::fs::canonicalize(&src).map_err(|e| e.to_string())?;
+                                check_transfer(&canonical, &local_dest, meta.is_dir(), is_move, is_shell_dest)?;
+                                use std::sync::atomic::Ordering::{Relaxed, Release};
+                                let mut prompt = |dst: &Path, kind| conflicts::ask(&ev_w, hwnd_raw, job_id, dst, kind, &cf_w, &pending);
+                                if is_move && !is_shell_dest && matches!(collision, Collision::KeepBoth) {
+                                    let dst = dest_w.join(fname);
+                                    if dst.try_exists().map_err(|e| e.to_string())? {
+                                        match prompt(&dst, crate::state::ConflictKind::Copy { can_replace: false }) {
+                                            luma_ui::DialogHit::Skip => { sc_w.fetch_add(1, Relaxed); continue; }
+                                            luma_ui::DialogHit::Confirm => wait_transfer(&cf_w, &pf_w)?,
+                                            _ => { stopped.store(true, Release); return Ok(()); }
+                                        }
+                                    }
+                                }
+                                if let Some(browser) = &browser {
+                                    let Some((output, receipt)) = journaled_move(
+                                        browser, &src, &dest_w, collision, &control, &mut base_bytes, &bd_w,
+                                    )? else {
+                                        sc_w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        continue;
+                                    };
+                                    di_w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    match receipt {
+                                        Ok(id) => {
+                                            let label = format!("移动 {}", output.file_name().unwrap_or(fname).to_string_lossy());
+                                            record_undo(&undo_log, Some((id, label)), &ev_w, hwnd_raw);
+                                        }
+                                        Err(e) => {
+                                            record_undo(&undo_log, None, &ev_w, hwnd_raw);
+                                            return Err(format!("已移动，但撤销记录未确认：{}", friendly_error(&e)));
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if is_shell_dest {
+                                    if is_reparse(&meta) || !meta.is_file() { return Err("不支持此设备项目".into()); }
+                                    let name = crate::engine_worker::sanitize_mtp_filename(&fname.to_string_lossy());
+                                    copy_local_to_shell_sink(&src, &dest_w.to_string_lossy(), &name,
+                                        &mut base_bytes, &bd_w, &cf_w, &pf_w)?;
+                                } else {
+                                    let journal = data_dir().join("replacements");
+                                    let mut copy = conflicts::CopyTree {
+                                        base: &mut base_bytes, bytes: &bd_w, flags: &control, skipped: &sc_w, saved: &saved,
+                                        prompt: &mut prompt, stopped: &stopped, journal: &journal,
+                                    };
+                                    if !copy.copy(&src, &dest_w.join(fname), collision, 0)? { continue; }
+                                }
+                                di_w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Ok(())
+                        })();
+                        if let Err(e) = transfer && !stopped.load(std::sync::atomic::Ordering::Acquire) {
+                            if !cf_w.load(std::sync::atomic::Ordering::Acquire) {
+                                fc_w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if let Ok(mut g) = fr_w.lock() {
+                                *g = Some(e);
+                            }
+                        }
+                        ff_w.store(true, std::sync::atomic::Ordering::SeqCst);
+                    });
+
+                let started_at = std::time::Instant::now();
+                let mut last_advance_at = started_at;
+                let mut last_bytes = 0u64;
+                let mut last_done = 0u64;
+                // r123 P1: True 1.5s sliding window for stable speed & ETA (no 0/4MiB quantization spikes!)
+                let mut speed_window: std::collections::VecDeque<(std::time::Instant, u64)> =
+                    std::collections::VecDeque::with_capacity(24);
+                speed_window.push_back((started_at, 0));
+                let mut smoothed_bps: f64 = 0.0;
+                // 30-second rolling speed history (120 samples @ 250ms)
+                let mut speed_history: Vec<u64> = Vec::with_capacity(120);
+                let mut last_hist_at = started_at;
+                let mut last_eta_display: Option<u64> = None;
+                let mut last_eta_down_at = started_at;
+                let mut last_eta_up_at = started_at;
+                let mut ever_showed_window =
+                    is_cross_vol || is_shell_dest || total_bytes > 256 * 1024 * 1024;
+
+                while !finished_flag.load(std::sync::atomic::Ordering::Acquire)
+                    && io_handle.as_ref().is_ok_and(|h| !h.is_finished()) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let now = std::time::Instant::now();
+                    let cur_bytes = bytes_done.load(std::sync::atomic::Ordering::Relaxed);
+                    let cur_done = done_items.load(std::sync::atomic::Ordering::Relaxed);
+                    let is_paused = pause_flag.load(std::sync::atomic::Ordering::Acquire);
+
+                    if cur_bytes > last_bytes || cur_done > last_done || is_paused {
+                        last_advance_at = now;
+                    }
+                    last_bytes = cur_bytes;
+                    last_done = cur_done;
+
+                    let elapsed_s = started_at.elapsed().as_secs_f64().max(0.1);
+                    let avg_speed_bps = (cur_bytes as f64 / elapsed_s) as u64;
+
+                    // r125 P1: 2.0s sliding window with >=1.0s warmup + single-frame cache-burst clamp
+                    speed_window.push_back((now, cur_bytes));
+                    while speed_window.len() > 2
+                        && speed_window
+                            .front()
+                            .is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_millis(2000))
+                    {
+                        speed_window.pop_front();
+                    }
+                    let raw_window_bps = if is_paused {
+                        0.0
+                    } else if let Some(&(t0, b0)) = speed_window.front() {
+                        let dt = now.duration_since(t0).as_secs_f64();
+                        if dt >= 1.0 {
+                            cur_bytes.saturating_sub(b0) as f64 / dt
+                        } else {
+                            avg_speed_bps as f64
+                        }
+                    } else {
+                        avg_speed_bps as f64
+                    };
+                    // Reject single-frame RAM write-cache spikes (>2.4x sustained avg once >1.5s elapsed)
+                    let clamped_bps = if elapsed_s >= 1.5 && avg_speed_bps > 0 {
+                        let cap = (avg_speed_bps as f64 * 2.4).max(16.0 * 1024.0 * 1024.0);
+                        raw_window_bps.min(cap)
+                    } else {
+                        raw_window_bps
+                    };
+                    smoothed_bps = if is_paused {
+                        0.0
+                    } else if smoothed_bps <= 1.0 {
+                        clamped_bps
+                    } else {
+                        smoothed_bps * 0.72 + clamped_bps * 0.28
+                    };
+                    let speed_bps = smoothed_bps.max(0.0) as u64;
+
+                    if now.duration_since(last_hist_at) >= Duration::from_millis(250) {
+                        last_hist_at = now;
+                        speed_history.push(speed_bps);
+                        if speed_history.len() > 120 {
+                            speed_history.remove(0);
+                        }
+                    }
+
+                    // r131 P1: Strictly bounded balanced ETA — preserves display across pause/resume,
+                    // tracks upward cooldown independently (>= 4.0s strictly), and caps upward step <= +15%.
+                    let raw_eta = if is_paused || elapsed_s < 1.5 || avg_speed_bps < 10_240 || total_bytes <= cur_bytes {
+                        None
+                    } else {
+                        let secs = (total_bytes - cur_bytes) / avg_speed_bps;
+                        if secs > 86_400 { None } else { Some(secs) }
+                    };
+                    let eta_secs = match raw_eta {
+                        None => last_eta_display,
+                        Some(s) => {
+                            let dt_down = now.duration_since(last_eta_down_at).as_secs_f64();
+                            let dt_up = now.duration_since(last_eta_up_at).as_secs_f64();
+                            let (next_val, did_down, did_up) =
+                                super::smooth_eta_step(last_eta_display, s, dt_down, dt_up);
+                            last_eta_display = Some(next_val);
+                            if did_down {
+                                last_eta_down_at = now;
+                            }
+                            if did_up {
+                                last_eta_up_at = now;
+                            }
+                            last_eta_display
+                        }
+                    };
+
+                    if !ever_showed_window
+                        && (elapsed_s > 2.0 || eta_secs.is_some_and(|e| e > 2))
+                    {
+                        ever_showed_window = true;
+                    }
+
+                    // Non-fatal busy hint (>=60s without auto-abort)
+                    let stall_secs = last_advance_at.elapsed().as_secs();
+                    let stall_hint = if asking.load(std::sync::atomic::Ordering::Acquire) {
+                        Some("等待处理同名项目".to_owned())
+                    } else if !is_paused && stall_secs >= 60 {
+                        Some(format!("已 {stall_secs} 秒无进展，设备可能繁忙（仍在等待 I/O…）"))
+                    } else {
+                        None
+                    };
+
+                    if let Ok(mut g) = transfer_agg.lock()
+                        && let Some(entry) = g.get_mut(&job_id)
+                    {
+                        entry.0 = cur_bytes;
+                    }
+                    let ring_st = if is_paused {
+                        shell_protocol::TransferRingState::Paused
+                    } else {
+                        shell_protocol::TransferRingState::Running
+                    };
+                    let active_cnt = publish_shared_transfer_ring(&transfer_agg, ring_st);
+
+                    emit(
+                        &events,
+                        hwnd_raw,
+                        WorkerEvent::BatchProgress(BatchProgressUi {
+                            title: if is_paused {
+                                format!("已暂停{verb}")
+                            } else {
+                                format!("正在{verb}…")
+                            },
+                            source_dest_label: source_dest_label.clone(),
+                            dest_dir: Some(dest_dir.clone()),
+                            done: cur_done,
+                            total: total_items,
+                            bytes: cur_bytes,
+                            total_bytes,
+                            speed_bps,
+                            avg_speed_bps,
+                            speed_history: speed_history.clone(),
+                            eta_secs,
+                            show_window: ever_showed_window,
+                            failed_reason: None,
+                            stall_hint,
+                            paused: is_paused,
+                            active_count: active_cnt,
+                            cancelled: false,
+                            finished: false,
+                            can_undo: false,
+                        }),
+                    );
+                }
+
+                if !io_handle.is_ok_and(|h| h.join().is_ok()) {
+                    failed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    *failed_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some("传输任务中断，请核对结果".into());
+                }
+
+                let final_done = done_items.load(std::sync::atomic::Ordering::Relaxed);
+                let final_bytes = bytes_done.load(std::sync::atomic::Ordering::Relaxed);
+                let final_skipped = skipped_count.load(std::sync::atomic::Ordering::Relaxed);
+                let final_failed = failed_count.load(std::sync::atomic::Ordering::Relaxed);
+                let was_cancelled = aborted.load(std::sync::atomic::Ordering::Acquire) || cancel_flag.load(std::sync::atomic::Ordering::Acquire) && final_done < total_items;
+                let err_detail = failed_reason.lock().ok().and_then(|g| g.clone());
+                let elapsed_s = started_at.elapsed().as_secs_f64().max(0.1);
+                let avg_speed_bps = (final_bytes as f64 / elapsed_s) as u64;
+
+                let mut final_title = if was_cancelled {
+                    format!("已取消{verb}（已完成 {final_done}/{total_items}）")
+                } else if final_failed == 0 && final_skipped == 0 {
+                    format!("{verb}完成（{final_done}/{total_items}）")
+                } else if final_failed == 0 {
+                    format!("{verb}完成：成功 {final_done}，跳过 {final_skipped}")
+                } else if final_done > 0 {
+                    format!("{verb}部分完成：成功 {final_done}，跳过 {final_skipped}，失败 {final_failed}")
+                } else {
+                    format!("{verb}失败（共 {final_failed} 项）")
+                };
+
+                if let Ok(saved) = backups.lock() && let Some(first) = saved.first() {
+                    final_title.push_str(&format!(" · {} 份旧版保存在目标目录，首份 {}", saved.len(), first.display()));
+                }
+                // Remove this job from active agg & publish final Dock ring state
+                if let Ok(mut g) = transfer_agg.lock() {
+                    g.remove(&job_id);
+                }
+                let final_ring_state = if err_detail.is_some() || final_failed > 0 {
+                    shell_protocol::TransferRingState::Failed
+                } else if was_cancelled {
+                    shell_protocol::TransferRingState::Idle
+                } else {
+                    shell_protocol::TransferRingState::Done
+                };
+                let rem_active = publish_shared_transfer_ring(
+                    &transfer_agg,
+                    if transfer_agg.lock().is_ok_and(|g| !g.is_empty()) {
+                        shell_protocol::TransferRingState::Running
+                    } else {
+                        final_ring_state
+                    },
+                );
+
+                emit(
+                    &events,
+                    hwnd_raw,
+                    WorkerEvent::BatchProgress(BatchProgressUi {
+                        title: final_title.clone(),
+                        source_dest_label,
+                        dest_dir: Some(dest_dir.clone()),
+                        done: final_done,
+                        total: total_items,
+                        bytes: final_bytes,
+                        total_bytes,
+                        speed_bps: 0,
+                        avg_speed_bps,
+                        speed_history,
+                        eta_secs: Some(0),
+                        show_window: ever_showed_window && (err_detail.is_some() || !was_cancelled),
+                        failed_reason: err_detail.clone(),
+                        stall_hint: None,
+                        paused: false,
+                        active_count: rem_active,
+                        cancelled: was_cancelled,
+                        finished: true,
+                        can_undo: false,
+                    }),
+                );
+                if let Some(detail) = err_detail {
+                    emit(&events, hwnd_raw, WorkerEvent::Toast(format!("{final_title}：{detail}")));
+                } else {
+                    emit(&events, hwnd_raw, WorkerEvent::Toast(final_title));
+                }
+                emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Left));
+                emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Right));
+            }) {
+            reserve.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            emit(&notice, hwnd_raw, WorkerEvent::Toast(format!("无法启动传输任务：{e}")));
+        }
+    }
+
+    struct FastFindEntry {
+        name: String,
+        is_dir: bool,
+        is_reparse: bool,
+        size: Option<u64>,
+        modified: Option<std::time::SystemTime>,
+        created: Option<std::time::SystemTime>,
+    }
+
+    fn ft_to_sys_time(ft: windows::Win32::Foundation::FILETIME) -> Option<std::time::SystemTime> {
+        let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+        const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+        let unix_100ns = ticks.checked_sub(EPOCH_DIFF_100NS)?;
+        Some(std::time::UNIX_EPOCH + Duration::from_nanos(unix_100ns.saturating_mul(100)))
+    }
+
+    /// Fast single-syscall batched directory enumeration using `FindFirstFileExW` with
+    /// `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH` (eliminates per-entry `stat()` calls).
+    fn scan_dir_find_first_ex(dir: &std::path::Path) -> Vec<FastFindEntry> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+            FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+            WIN32_FIND_DATAW,
+        };
+        use windows::core::PCWSTR;
+
+        let mut pattern = dir.as_os_str().to_os_string();
+        let s = pattern.to_string_lossy();
+        if !s.ends_with('\\') && !s.ends_with('/') {
+            pattern.push("\\");
+        }
+        pattern.push("*");
+        let wide: Vec<u16> = pattern.encode_wide().chain(std::iter::once(0)).collect();
+        let mut data = WIN32_FIND_DATAW::default();
+        let handle = match unsafe {
+            FindFirstFileExW(
+                PCWSTR(wide.as_ptr()),
+                FindExInfoBasic,
+                std::ptr::from_mut(&mut data).cast(),
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        } {
+            Ok(h) => h,
+            Err(_) => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        loop {
+            let len = data
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(data.cFileName.len());
+            let name_u16 = &data.cFileName[..len];
+            let is_dots = name_u16 == [b'.' as u16] || name_u16 == [b'.' as u16, b'.' as u16];
+            if !is_dots && !name_u16.is_empty() {
+                let attrs = data.dwFileAttributes;
+                let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+                let size = (!is_dir)
+                    .then_some(((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64));
+                out.push(FastFindEntry {
+                    name: String::from_utf16_lossy(name_u16),
+                    is_dir,
+                    is_reparse,
+                    size,
+                    modified: ft_to_sys_time(data.ftLastWriteTime),
+                    created: ft_to_sys_time(data.ftCreationTime),
+                });
+            }
+            if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+                break;
+            }
+        }
+        unsafe {
+            let _ = FindClose(handle);
+        }
+        out
+    }
+
+    fn fast_entry_to_file_row(dir: &std::path::Path, ent: FastFindEntry) -> FileRow {
+        let p = dir.join(&ent.name);
+        let (epoch, mod_disp) = format_sys_time(ent.modified);
+        FileRow {
+            id: p.to_string_lossy().into_owned(),
+            file_type: file_type_label(&ent.name, ent.is_dir),
+            size_display: format_size(ent.size, ent.is_dir),
+            size_bytes: ent.size,
+            modified_epoch: epoch,
+            modified_display: mod_disp,
+            created_display: format_sys_time(ent.created).1,
+            cloud_placeholder: false,
+            tag: None,
+            drive_used_ratio: None,
+            name: ent.name,
+            full_path: p,
+            is_dir: ent.is_dir,
+        }
+    }
+
+    fn fallback_walk_search(root: &std::path::Path, query: &str, max_results: usize, max_dirs: usize) -> Vec<FileRow> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(root.to_path_buf());
+        let mut out = Vec::new();
+        let mut visited = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+        while let Some(dir) = queue.pop_front() {
+            if visited >= max_dirs || out.len() >= max_results || std::time::Instant::now() > deadline {
+                break;
+            }
+            visited += 1;
+            for ent in scan_dir_find_first_ex(&dir) {
+                let is_dir = ent.is_dir;
+                let is_reparse = ent.is_reparse;
+                let matched = ent.name.to_lowercase().contains(&q);
+                let sub_path = if is_dir && !is_reparse { Some(dir.join(&ent.name)) } else { None };
+                if matched {
+                    out.push(fast_entry_to_file_row(&dir, ent));
+                    if out.len() >= max_results {
+                        break;
+                    }
+                }
+                if let Some(sp) = sub_path && visited + queue.len() < max_dirs {
+                    queue.push_back(sp);
+                }
+            }
+        }
+        out
+    }
+
+    /// Parallel low-priority streaming subfolder search using `FindFirstFileExW` + `FIND_FIRST_EX_LARGE_FETCH`.
+    /// Streams incremental batches to the UI as matches are found and stops immediately when `cancel` is set.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_parallel_streaming_walk_search(
+        root: PathBuf,
+        query: String,
+        max_results: usize,
+        max_dirs: usize,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        tab_id: u64,
+        req_gen: u64,
+        pane: PaneId,
+        events: Arc<Mutex<Vec<WorkerEvent>>>,
+        hwnd_raw: isize,
+    ) {
+        let _ = std::thread::Builder::new()
+            .name("luma-walk-coord".into())
+            .spawn(move || {
+                use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+                let q = Arc::new(query.trim().to_lowercase());
+                if q.is_empty() || cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let queue = Arc::new(Mutex::new(std::collections::VecDeque::from([root])));
+                let visited = Arc::new(AtomicUsize::new(0));
+                let total_found = Arc::new(AtomicUsize::new(0));
+                let active_workers = Arc::new(AtomicUsize::new(0));
+                let first_batch_sent = Arc::new(AtomicBool::new(false));
+                let deadline = std::time::Instant::now() + Duration::from_millis(6000);
+                let worker_count = std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(2, 4))
+                    .unwrap_or(2);
+                let mut handles = Vec::with_capacity(worker_count);
+                for wi in 0..worker_count {
+                    let q_c = Arc::clone(&q);
+                    let queue_c = Arc::clone(&queue);
+                    let visited_c = Arc::clone(&visited);
+                    let found_c = Arc::clone(&total_found);
+                    let active_c = Arc::clone(&active_workers);
+                    let first_c = Arc::clone(&first_batch_sent);
+                    let cancel_c = Arc::clone(&cancel);
+                    let events_c = Arc::clone(&events);
+                    if let Ok(h) = std::thread::Builder::new()
+                        .name(format!("luma-walk-{wi}"))
+                        .spawn(move || {
+                            unsafe {
+                                use windows::Win32::System::Threading::{
+                                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                                };
+                                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                            }
+                            let mut local_batch: Vec<FileRow> = Vec::with_capacity(16);
+                            let mut last_flush = std::time::Instant::now();
+                            loop {
+                                if cancel_c.load(Ordering::Relaxed)
+                                    || std::time::Instant::now() > deadline
+                                    || found_c.load(Ordering::Relaxed) >= max_results
+                                {
+                                    break;
+                                }
+                                let next_dir = {
+                                    let mut guard = queue_c.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(d) = guard.pop_front() {
+                                        active_c.fetch_add(1, Ordering::AcqRel);
+                                        Some(d)
+                                    } else {
+                                        None
+                                    }
+                                };
+                                let Some(dir) = next_dir else {
+                                    if active_c.load(Ordering::Acquire) == 0 {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(4));
+                                    continue;
+                                };
+                                if visited_c.fetch_add(1, Ordering::Relaxed) < max_dirs {
+                                    let mut subdirs = Vec::new();
+                                    for ent in scan_dir_find_first_ex(&dir) {
+                                        if cancel_c.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        let is_dir = ent.is_dir;
+                                        let is_reparse = ent.is_reparse;
+                                        let matched = ent.name.to_lowercase().contains(q_c.as_str());
+                                        if is_dir && !is_reparse {
+                                            subdirs.push(dir.join(&ent.name));
+                                        }
+                                        if matched {
+                                            let prev = found_c.fetch_add(1, Ordering::Relaxed);
+                                            if prev < max_results {
+                                                local_batch.push(fast_entry_to_file_row(&dir, ent));
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if !subdirs.is_empty() && !cancel_c.load(Ordering::Relaxed) {
+                                        let mut guard = queue_c.lock().unwrap_or_else(|e| e.into_inner());
+                                        let v = visited_c.load(Ordering::Relaxed);
+                                        for sd in subdirs {
+                                            if v + guard.len() >= max_dirs {
+                                                break;
+                                            }
+                                            guard.push_back(sd);
+                                        }
+                                    }
+                                }
+                                active_c.fetch_sub(1, Ordering::AcqRel);
+                                if !local_batch.is_empty()
+                                    && (local_batch.len() >= 16 || last_flush.elapsed() >= Duration::from_millis(120))
+                                    && !cancel_c.load(Ordering::Relaxed)
+                                {
+                                    let append = first_c.swap(true, Ordering::AcqRel);
+                                    let entries = std::mem::take(&mut local_batch);
+                                    emit(
+                                        &events_c,
+                                        hwnd_raw,
+                                        WorkerEvent::SearchResults {
+                                            tab_id,
+                                            req_gen,
+                                            pane,
+                                            entries,
+                                            warming_hint: true,
+                                            append,
+                                        },
+                                    );
+                                    last_flush = std::time::Instant::now();
+                                }
+                            }
+                            if !local_batch.is_empty() && !cancel_c.load(Ordering::Relaxed) {
+                                let append = first_c.swap(true, Ordering::AcqRel);
+                                emit(
+                                    &events_c,
+                                    hwnd_raw,
+                                    WorkerEvent::SearchResults {
+                                        tab_id,
+                                        req_gen,
+                                        pane,
+                                        entries: local_batch,
+                                        warming_hint: true,
+                                        append,
+                                    },
+                                );
+                            }
+                        })
+                    {
+                        handles.push(h);
+                    }
+                }
+                for h in handles {
+                    let _ = h.join();
+                }
+                if !cancel.load(Ordering::Relaxed) {
+                    let append = first_batch_sent.swap(true, Ordering::AcqRel);
+                    emit(
+                        &events,
+                        hwnd_raw,
+                        WorkerEvent::SearchResults {
+                            tab_id,
+                            req_gen,
+                            pane,
+                            entries: Vec::new(),
+                            warming_hint: false,
+                            append,
+                        },
+                    );
+                }
+            });
+    }
+
+    fn friendly_error(err: &Error) -> String {
+        match err {
+            Error::AccessDenied => "没有权限访问此位置。".to_string(),
+            Error::Offline => "该驱动器或网络共享当前离线。".to_string(),
+            Error::NotFound => "找不到指定的文件或文件夹。".to_string(),
+            Error::NotDirectory => "目标路径不是文件夹。".to_string(),
+            Error::StaleReference => "该位置已更改或被移动，请返回上一级重试。".to_string(),
+            Error::PreviewUnavailable => "当前预览组件不可用。".to_string(),
+            Error::PreviewTooLarge => "文件体积超出预览上限，请直接用默认应用打开。".to_string(),
+            Error::Conflict => "目标位置已存在同名项目（拒绝覆盖）。".to_string(),
+            Error::Cancelled => "操作已取消。".to_string(),
+            Error::ArchiveStaging { staging, cause } => {
+                format!(
+                    "归档发布失败且暂存清理未完成，请核对残留路径 {}（原因：{}）",
+                    staging.display(),
+                    friendly_error(cause)
+                )
+            }
+            Error::MoveInterrupted { destination_staging, source_backup } => {
+                if let Some(sb) = source_backup {
+                    format!(
+                        "跨盘移动意外中断，请核对目标暂存 {} 与源卷备份 {}",
+                        destination_staging.display(),
+                        sb.display()
+                    )
+                } else {
+                    format!("跨盘移动意外中断，已保留暂存目录：{}", destination_staging.display())
+                }
+            }
+            other => {
+                let raw = other.to_string();
+                let low = raw.to_ascii_lowercase();
+                if low.contains("storage provider") {
+                    "暂不支持此操作".to_string()
+                } else if low.contains("unsupported") || low.contains("not support") {
+                    "当前文件格式或位置暂不支持此操作。".to_string()
+                } else if low.contains("already exists") {
+                    "目标位置已存在同名项目。".to_string()
+                } else if low.contains("invalid") && low.contains("name") {
+                    "文件名包含系统不支持的字符。".to_string()
+                } else if low.contains("cancel") {
+                    "操作已取消。".to_string()
+                } else {
+                    format!("操作未能完成：{raw}")
+                }
+            }
+        }
+    }
+
+    fn summarize_batch_results(results: &[ItemResult]) -> (usize, usize, usize, Option<String>) {
+        let mut done = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+        let mut first_err: Option<String> = None;
+        for r in results {
+            match r {
+                ItemResult::Done { .. } => done += 1,
+                ItemResult::Skipped => skipped += 1,
+                ItemResult::Failed(e) => {
+                    failed += 1;
+                    if first_err.is_none() {
+                        first_err = Some(friendly_error(e));
+                    }
+                }
+                ItemResult::NotAttempted => {
+                    failed += 1;
+                    if first_err.is_none() {
+                        first_err = Some("部分项目未执行".to_string());
+                    }
+                }
+            }
+        }
+        (done, skipped, failed, first_err)
+    }
+
+    use platform_win32::open_with::{self as programs, Destination, Program};
+    type OpenFile = file_engine::operations::Target;
+
+    #[derive(Default)]
+    struct OpenVault {
+        generation: u64,
+        next: u64,
+        path: PathBuf,
+        file: Option<OpenFile>,
+        remember: bool,
+        ids: HashMap<String, u64>,
+        rows: HashMap<u64, (Program, Option<OpenWithToken>, std::time::Instant)>,
+    }
+
+    type SharedOpenVault = Arc<Mutex<OpenVault>>;
+
+    impl OpenVault {
+        fn reset(&mut self) {
+            self.generation = self.generation.wrapping_add(1);
+            self.ids.clear();
+            self.rows.clear();
+            self.file = None;
+            self.path.clear();
+        }
+
+        fn insert(&mut self, app: Program, token: Option<OpenWithToken>, picked: bool) -> Option<u64> {
+            let key = app.key();
+            let id = if let Some(&id) = self.ids.get(&key) {
+                if !picked { return None; }
+                id
+            } else {
+                self.next += 1;
+                self.ids.insert(key, self.next);
+                self.next
+            };
+            self.rows.insert(id, (app, token, std::time::Instant::now()));
+            Some(id)
+        }
+    }
+
+    fn should_list(recent: bool, recommended: bool, default: bool) -> bool {
+        recent || recommended || default
+    }
+
+    #[test]
+    fn open_with_initial_rows_and_vault_never_reuse_a_stale_selection() {
+        assert!(!should_list(false, false, false));
+        for flags in [(true, false, false), (false, true, false), (false, false, true)] {
+            assert!(should_list(flags.0, flags.1, flags.2));
+        }
+        let mut v = OpenVault::default();
+        let app = Program::handler("Editor.View", "Editor").unwrap();
+        let id = v.insert(app.clone(), None, false).unwrap();
+        assert_eq!(v.insert(app.clone(), None, false), None);
+        assert_eq!(v.insert(app.clone(), None, true), Some(id));
+        let version = v.generation;
+        v.reset();
+        assert_ne!(version, v.generation);
+        assert!(v.rows.is_empty());
+        assert_ne!(v.insert(app, None, true), Some(id));
+    }
+
+    fn list_open_programs(
+        browser: &Browser, vault: &SharedOpenVault, path: PathBuf, file: OpenFile, no_association: bool,
+        events: &Arc<Mutex<Vec<WorkerEvent>>>, hwnd: isize,
+    ) {
+        let started = std::time::Instant::now();
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+        let recent = programs::recent(ext);
+        let can_remember = programs::remember_allowed(&path);
+        let (choices, local_exe_status) = match browser.list_open_with(file.clone()).and_then(|r| r.wait(Duration::from_secs(4))) {
+            Ok(Some(rows)) => (Some(rows), None),
+            Ok(None) => (None, Some("获取推荐程序超时，可选择其他应用".into())),
+            Err(e) => (None, Some(friendly_error(&e))),
+        };
+        let mut candidates = Vec::new();
+        let mut default_app_name = None;
+        let mut all = Vec::new();
+        if let Some(choices) = choices {
+            default_app_name = choices.default_app.and_then(|a| a.display_name);
+            for ch in choices.applications {
+                let Some(name) = ch.token.handler_name() else { continue; };
+                let used = recent.iter().any(|app| app.key().eq_ignore_ascii_case(name));
+                if !should_list(used, ch.recommended, ch.is_default) { continue; }
+                let Some(app) = Program::handler(name, &ch.display_name) else { continue; };
+                all.push((app, Some(ch.token), ch.icon, ch.recommended, ch.is_default));
+            }
+        }
+        for app in &recent {
+            if !matches!(app.destination, Destination::Handler(_)) && !all.iter().any(|(p, ..)| p.key() == app.key()) {
+                all.push((app.clone(), None, None, false, false));
+            }
+        }
+        let rank = |app: &Program| recent.iter().position(|p| p.key() == app.key());
+        all.sort_by_key(|(app, ..)| rank(app).unwrap_or(usize::MAX));
+        let mut state = vault.lock().unwrap_or_else(|e| e.into_inner());
+        state.reset();
+        state.path = path.clone();
+        state.file = Some(file);
+        state.remember = can_remember;
+        let mut icons = Vec::new();
+        for (app, token, resource, recommended, is_default) in all {
+            let Some(row_id) = state.insert(app.clone(), token, false) else { continue; };
+            icons.push((row_id, resource, app.clone()));
+            candidates.push(OpenWithRowUi {
+                row_id, used: rank(&app).is_some(), icon: None, recommended, is_default,
+                search_alias: app.search_alias(), display_name: app.label, more: false, can_remember,
+            });
+        }
+        let generation = state.generation;
+        drop(state);
+        tracing::debug!(action = "open_with_ready", count = candidates.len(), ms = started.elapsed().as_millis() as u64, "luma document handler");
+        emit(events, hwnd, WorkerEvent::OpenWithReady(OpenWithModalState {
+            chooser: Default::default(),
+            file_name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            extension: if ext.is_empty() { String::new() } else { format!(".{ext}") },
+            file_path: path, default_app_name, candidates, no_association, stale_token: false, local_exe_status,
+        }));
+        if icons.is_empty() { return; }
+        let events = Arc::clone(events);
+        let vault = Arc::clone(vault);
+        let browser = browser.clone();
+        // 先显示名单，再按本次选择器的行号回填图标。
+        let launch = std::thread::Builder::new().name("luma-open-icons".into()).spawn(move || {
+            for (row_id, resource, app) in icons {
+                if vault.lock().unwrap_or_else(|e| e.into_inner()).generation != generation { return; }
+                let icon = resource.and_then(|icon| browser.open_app_icon(icon, 40).ok())
+                    .and_then(|req| req.wait(Duration::from_millis(180)).ok().flatten())
+                    .map(|image| (image.width, image.height, image.bgra)).or_else(|| app.icon());
+                if let Some(icon) = icon {
+                    emit(&events, hwnd, WorkerEvent::OpenWithIcon { row_id, icon });
+                }
+            }
+        });
+        if launch.is_err() { tracing::debug!(action = "open_with_icons_unavailable"); }
+    }
+
+    fn more_programs(
+        events: &Arc<Mutex<Vec<WorkerEvent>>>, hwnd: isize, vault: &SharedOpenVault, path: PathBuf, pick: Option<isize>,
+    ) {
+        let (generation, can_remember) = {
+            let state = vault.lock().unwrap_or_else(|e| e.into_inner());
+            if state.path != path || state.file.is_none() {
+                emit(events, hwnd, WorkerEvent::OpenWithStale);
+                return;
+            }
+            (state.generation, state.remember)
+        };
+        let reply = Arc::clone(events);
+        let vault = Arc::clone(vault);
+        let request_path = path.clone();
+        let launch = std::thread::Builder::new().name("luma-open-apps".into()).spawn(move || {
+            let current = || vault.lock().unwrap_or_else(|e| e.into_inner()).generation == generation;
+            let mut rows = Vec::new();
+            let mut insert = |app: Program| {
+                let row_id = {
+                    let mut state = vault.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.generation != generation { return false; }
+                    let Some(id) = state.insert(app.clone(), None, pick.is_some()) else { return true; };
+                    id
+                };
+                let row = OpenWithRowUi {
+                    row_id, icon: app.icon(), search_alias: app.search_alias(), display_name: app.label, can_remember, used: false,
+                    recommended: false, is_default: false, more: pick.is_none(),
+                };
+                if !current() { return false; }
+                if pick.is_some() {
+                    emit(&reply, hwnd, WorkerEvent::OpenWithPicked { path: path.clone(), row });
+                } else {
+                    rows.push(row);
+                    if rows.len() >= 12 {
+                        emit(&reply, hwnd, WorkerEvent::OpenWithMore {
+                            path: path.clone(), rows: std::mem::take(&mut rows), done: false,
+                        });
+                    }
+                }
+                true
+            };
+            if let Some(owner) = pick {
+                match programs::pick(owner) {
+                    Ok(Some(app)) => { insert(app); }
+                    Ok(None) if current() => emit(&reply, hwnd, WorkerEvent::OpenWithCancelled),
+                    Err(e) if current() => emit(&reply, hwnd, WorkerEvent::LocalExeFeedback(e)),
+                    _ => {}
+                }
+            } else {
+                let result = programs::installed(insert);
+                if current() {
+                    emit(&reply, hwnd, WorkerEvent::OpenWithMore { path, rows, done: true });
+                    if let Err(e) = result { emit(&reply, hwnd, WorkerEvent::LocalExeFeedback(e)); }
+                }
+            }
+        });
+        if launch.is_err() {
+            if pick.is_none() {
+                emit(events, hwnd, WorkerEvent::OpenWithMore { path: request_path, rows: Vec::new(), done: true });
+            }
+            emit(events, hwnd, WorkerEvent::LocalExeFeedback("无法启动应用选择线程".into()));
+        }
+    }
+
+    enum Preferred {
+        System,
+        Started,
+        Uncertain,
+    }
+
+    fn run_selected(
+        browser: &Browser, file: OpenFile, app: &Program, token: Option<OpenWithToken>,
+    ) -> Result<Preferred, String> {
+        if !app.validate() { return Err("程序已变化或不可用，请重新选择".into()); }
+        let request = match &app.destination {
+            Destination::Desktop(path, _) => {
+                let program = browser.resolve_file_target(path.clone()).and_then(|r| r.wait(Duration::from_secs(3)))
+                    .map_err(|e| friendly_error(&e))?.ok_or("所选应用定位超时")?;
+                let token = browser.inspect_open_program(program).and_then(|r| r.wait(Duration::from_secs(3)))
+                    .map_err(|e| friendly_error(&e))?.ok_or("所选应用验证超时")?.token;
+                if !app.validate() { return Err("所选应用已变化，请重新选择".into()); }
+                browser.open_with_program(file, token).and_then(|r| r.wait(Duration::from_secs(4))).map(|pid| pid.map(|_| ()))
+            }
+            Destination::Handler(name) => {
+                let token = if let Some(token) = token { token } else {
+                    let choices = browser.list_open_with(file).and_then(|r| r.wait(Duration::from_secs(4)))
+                        .map_err(|e| friendly_error(&e))?.ok_or("重新验证关联超时")?;
+                    choices.applications.into_iter().find(|candidate| candidate.token.handler_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))).ok_or("应用不再关联此文件类型")?.token
+                };
+                browser.open_with_choice(token).and_then(|r| r.wait(Duration::from_secs(4)))
+            }
+            Destination::Package(id) => browser.open_with_package(file, id.clone()).and_then(|r| r.wait(Duration::from_secs(4))),
+        };
+        match request {
+            Ok(Some(())) => Ok(Preferred::Started),
+            Ok(None) | Err(Error::OutcomeUnknown) => Ok(Preferred::Uncertain),
+            Err(e) => Err(friendly_error(&e)),
+        }
+    }
+
+    fn open_preferred(browser: &Browser, file: OpenFile, path: &Path) -> Result<Preferred, String> {
+        let Some(app) = programs::preferred(path)? else { return Ok(Preferred::System); };
+        let result = run_selected(browser, file, &app, None)?;
+        if matches!(result, Preferred::Started) {
+            let _ = programs::record_success(path, &app, false);
+        }
+        Ok(result)
+    }
+
+    fn confirm_program(browser: &Browser, vault: &SharedOpenVault, row_id: u64, remember: bool) -> WorkerEvent {
+        let (app, token, file, path, allowed) = {
+            let mut state = vault.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((app, token, created)) = state.rows.remove(&row_id) else { return WorkerEvent::OpenWithStale; };
+            let Some(file) = state.file.take() else { return WorkerEvent::OpenWithStale; };
+            let path = state.path.clone();
+            state.reset();
+            if created.elapsed() > Duration::from_secs(300) { return WorkerEvent::OpenWithStale; }
+            (app, token, file, path, state.remember)
+        };
+        if remember && (!allowed || !programs::remember_allowed(&path)) {
+            return WorkerEvent::Toast("该文件不支持记住打开方式，请选择仅一次".into());
+        }
+        let msg = match run_selected(browser, file, &app, token) {
+            Ok(Preferred::Started) => match programs::record_success(&path, &app, remember) {
+                Ok(()) if remember => "已启动应用，已保存 Luma 打开方式".into(),
+                Ok(()) => "已启动所选应用".into(),
+                Err(_) if remember => "已启动应用，但无法保存 Luma 打开方式".into(),
+                Err(_) => "已启动应用，使用记录未保存".into(),
+            },
+            Ok(Preferred::Uncertain) => "启动结果待确认，未重复打开或更改偏好".into(),
+            Ok(Preferred::System) => "所选程序不可用".into(),
+            Err(e) => e,
+        };
+        WorkerEvent::Toast(msg)
+    }
+
+    fn start_places_worker(browser: Browser, events: Arc<Mutex<Vec<WorkerEvent>>>, hwnd_raw: isize) -> mpsc::SyncSender<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new().name("luma-places".into()).spawn(move || {
+            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+            let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+            while rx.recv().is_ok() {
+                if let Ok(req) = browser.get_places()
+                    && let Ok(Some(places)) = req.wait(Duration::from_secs(3))
+                {
+                    let mut quick = Vec::new();
+                    let mut drives = Vec::new();
+                    for p in places {
+                        match p {
+                            Place::KnownFolder(kf) => {
+                                if let Ok(r) = browser.resolve_location(Locator::KnownFolder(kf))
+                                    && let Ok(Some(l)) = r.wait(Duration::from_secs(2))
+                                {
+                                    quick.push(SidebarPlace {
+                                        label: known_folder_label(kf).to_string(),
+                                        path: l.path().to_string_lossy().into_owned(),
+                                        is_drive: false,
+                                        free_hint: String::new(),
+                                        used_ratio: 0.0,
+                                    });
+                                }
+                            }
+                            Place::Drive(ch) => {
+                                let (dname, _, free_hint, used_ratio) = resolve_drive_info(ch);
+                                drives.push(SidebarPlace {
+                                    label: dname,
+                                    path: format!("{ch}:\\"),
+                                    is_drive: true,
+                                    free_hint,
+                                    used_ratio,
+                                });
+                            }
+                        }
+                    }
+                    emit(
+                        &events,
+                        hwnd_raw,
+                        WorkerEvent::PlacesLoaded {
+                            places: quick,
+                            drives,
+                        },
+                    );
+                }
+            }
+            if com { unsafe { CoUninitialize(); } }
+        });
+        if thread.is_err() { tracing::warn!("places_worker_unavailable"); }
+        tx
+    }
+
+    fn wait_navigation<T>(req: file_engine::Request<T>, seconds: u64, stale: impl Fn() -> bool) -> Result<Option<T>, Error> {
+        let end = std::time::Instant::now() + Duration::from_secs(seconds);
+        loop {
+            if stale() {
+                req.cancel();
+                return Err(Error::Cancelled);
+            }
+            let remaining = end.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() { return Ok(None); }
+            if let Some(value) = req.wait(remaining.min(Duration::from_millis(24)))? {
+                return Ok(Some(value));
+            }
+        }
+    }
+
+    fn worker_loop(
+        rx: Receiver<WorkerCmd>,
+        events: Arc<Mutex<Vec<WorkerEvent>>>,
+        hwnd_raw: isize,
+        latest_gens: Arc<Mutex<HashMap<(u64, PaneId), u64>>>,
+        active_transfers: Arc<std::sync::atomic::AtomicUsize>,
+        transfer_flags: Arc<Mutex<TransferFlags>>,
+        transfer_agg: TransferAggMap,
+    ) {
+        let next_transfer = || {
+            transfer_flags.lock().unwrap_or_else(|e| e.into_inner())
+                .next_job(active_transfers.load(std::sync::atomic::Ordering::Acquire))
+        };
+        let browser = match Browser::start() {
+            Ok(b) => b.with_folder_sizes(size_index()),
+            Err(e) => {
+                emit(
+                    &events,
+                    hwnd_raw,
+                    WorkerEvent::Toast(format!("文件引擎初始化失败：{e}")),
+                );
+                return;
+            }
+        };
+
+        let backup_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let undo_log = Arc::new(Mutex::new(UndoStack::default()));
+        match browser.available_undo_ids(undo_journal_path()).and_then(wait_result) {
+            Ok(ids) => {
+                let mut stack = undo_log.lock().unwrap_or_else(|e| e.into_inner());
+                stack.entries = ids.into_iter().map(|id| (id, format!("历史操作 #{id}"))).collect();
+                stack.publish(&events, hwnd_raw);
+            }
+            Err(e) => tracing::warn!(error = %e, "读取撤销记录失败"),
+        }
+
+        // Silent background per-volume MFT+USN engines (zero UI jargon!)
+        let mut mft_engines: HashMap<char, Engine> = HashMap::new();
+        let mut pending_index_drives: std::collections::VecDeque<char> = std::collections::VecDeque::new();
+        let mut building_drives: std::collections::HashSet<char> = std::collections::HashSet::new();
+        let mut active_searches: HashMap<(u64, PaneId), (u64, String, Option<PathBuf>)> = HashMap::new();
+        let mut active_walk_cancels: HashMap<(u64, PaneId), Arc<std::sync::atomic::AtomicBool>> = HashMap::new();
+        let mut pane_locs: HashMap<(u64, PaneId), LocationRef> = HashMap::new();
+        let mut pane_tab_ids: HashMap<PaneId, u64> = HashMap::new();
+        let mut pane_watches: HashMap<(u64, PaneId), WatchSubscription> = HashMap::new();
+        let open_vault = SharedOpenVault::default();
+        let mut next_req_id: u64 = 1;
+        let mut include_hidden = false;
+        let mut include_system = false;
+
+        // r225: Bounded next-level directory prefetch LRU cache (max 64 dirs / 5000 rows / 30s TTL).
+        struct PrefetchDirCache {
+            entries: HashMap<String, (std::time::Instant, Vec<FileRow>, bool)>,
+            order: std::collections::VecDeque<String>,
+            total_rows: usize,
+        }
+        impl PrefetchDirCache {
+            const MAX_DIRS: usize = 64;
+            const MAX_ROWS: usize = 5000;
+            const TTL: Duration = Duration::from_secs(30);
+            fn new() -> Self {
+                Self {
+                    entries: HashMap::new(),
+                    order: std::collections::VecDeque::new(),
+                    total_rows: 0,
+                }
+            }
+            fn is_fresh(&self, key: &str) -> bool {
+                self.entries
+                    .get(key)
+                    .is_some_and(|(ts, _, _)| ts.elapsed() < Self::TTL)
+            }
+            fn get_fresh(&mut self, key: &str) -> Option<(Vec<FileRow>, bool)> {
+                let fresh = self.is_fresh(key);
+                if !fresh {
+                    self.invalidate(key);
+                    return None;
+                }
+                if let Some(pos) = self.order.iter().position(|k| k == key) {
+                    self.order.remove(pos);
+                    self.order.push_back(key.to_string());
+                }
+                self.entries.get(key).map(|(_, rows, complete)| (rows.clone(), *complete))
+            }
+            fn invalidate(&mut self, key: &str) {
+                if let Some((_, rows, _)) = self.entries.remove(key) {
+                    self.total_rows = self.total_rows.saturating_sub(rows.len());
+                }
+                if let Some(pos) = self.order.iter().position(|k| k == key) {
+                    self.order.remove(pos);
+                }
+            }
+            fn insert(&mut self, key: String, rows: Vec<FileRow>, complete: bool) {
+                if rows.len() > 600 {
+                    return;
+                }
+                self.invalidate(&key);
+                self.total_rows += rows.len();
+                self.entries.insert(key.clone(), (std::time::Instant::now(), rows, complete));
+                self.order.push_back(key);
+                while self.entries.len() > Self::MAX_DIRS || self.total_rows > Self::MAX_ROWS {
+                    let Some(oldest) = self.order.pop_front() else {
+                        break;
+                    };
+                    if let Some((_, old_rows, _)) = self.entries.remove(&oldest) {
+                        self.total_rows = self.total_rows.saturating_sub(old_rows.len());
+                    }
+                }
+            }
+            fn clear(&mut self) {
+                self.entries.clear();
+                self.order.clear();
+                self.total_rows = 0;
+            }
+        }
+        let prefetch_cache = std::cell::RefCell::new(PrefetchDirCache::new());
+        let places_tx = start_places_worker(browser.clone(), events.clone(), hwnd_raw);
+        let is_pane_gen_stale = |tab_id: u64, pane: PaneId, req_gen: u64| -> bool {
+            if req_gen == 0 {
+                return false;
+            }
+            let latest = latest_gens
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&(tab_id, pane)).copied())
+                .unwrap_or(0);
+            latest != 0 && latest != req_gen
+        };
+
+        let load_pane = |tab_id: u64,
+                         req_gen: u64,
+                         pane: PaneId,
+                         path_str: &str,
+                         select_file: Option<String>,
+                         include_hidden: bool,
+                         include_system: bool,
+                         browser: &Browser,
+                         pane_locs: &mut HashMap<(u64, PaneId), LocationRef>,
+                         pane_tab_ids: &mut HashMap<PaneId, u64>,
+                         pane_watches: &mut HashMap<(u64, PaneId), WatchSubscription>,
+                         next_req_id: &mut u64,
+                         events: &Arc<Mutex<Vec<WorkerEvent>>>| {
+            if is_pane_gen_stale(tab_id, pane, req_gen) {
+                return;
+            }
+            if tab_id != 0 {
+                pane_tab_ids.insert(pane, tab_id);
+            }
+            if let Some(old_w) = pane_watches.remove(&(tab_id, pane)) {
+                old_w.cancel();
+            }
+
+            if let Some((arch_path, inner_dir)) = crate::state::parse_archive_virtual_path(&path_str) {
+                let canon = crate::state::format_archive_virtual_path(&arch_path, &inner_dir);
+                match super::list_archive_virtual_dir(&arch_path, &inner_dir) {
+                    Ok(rows) => emit(
+                        events,
+                        hwnd_raw,
+                        WorkerEvent::PaneLoaded {
+                            done: true,
+                            tab_id,
+                            req_gen,
+                            pane,
+                            path: canon,
+                            entries: rows,
+                            select_file,
+                            error: None,
+                        },
+                    ),
+                    Err(err_msg) => emit(
+                        events,
+                        hwnd_raw,
+                        WorkerEvent::PaneLoaded {
+                            done: true,
+                            tab_id,
+                            req_gen,
+                            pane,
+                            path: canon,
+                            entries: Vec::new(),
+                            select_file,
+                            error: Some(err_msg),
+                        },
+                    ),
+                }
+                return;
+            }
+            let low_p = path_str.trim().to_ascii_lowercase();
+            if low_p == "shell:recyclebinfolder"
+                || low_p == "shell:recyclebin"
+                || low_p.contains("645ff040-5081-101b-9f08-00aa002f954e")
+            {
+                let rows = enumerate_known_shell_folder_items(true);
+                emit(
+                    events,
+                    hwnd_raw,
+                    WorkerEvent::PaneLoaded {
+                        done: true,
+                        tab_id,
+                        req_gen,
+                        pane,
+                        path: "shell:RecycleBinFolder".to_string(),
+                        entries: rows,
+                        select_file,
+                        error: None,
+                    },
+                );
+                return;
+            }
+            if path_str.eq_ignore_ascii_case("shell:NetworkPlacesFolder") {
+                let rows = enumerate_known_shell_folder_items(false);
+                emit(
+                    events,
+                    hwnd_raw,
+                    WorkerEvent::PaneLoaded {
+                        done: true,
+                        tab_id,
+                        req_gen,
+                        pane,
+                        path: "shell:NetworkPlacesFolder".to_string(),
+                        entries: rows,
+                        select_file,
+                        error: None,
+                    },
+                );
+                return;
+            }
+            if path_str.eq_ignore_ascii_case("shell:Wsl") {
+                let rows = enumerate_wsl_distros();
+                emit(
+                    events,
+                    hwnd_raw,
+                    WorkerEvent::PaneLoaded {
+                        done: true,
+                        tab_id,
+                        req_gen,
+                        pane,
+                        path: "shell:Wsl".to_string(),
+                        entries: rows,
+                        select_file,
+                        error: None,
+                    },
+                );
+                return;
+            }
+            let locator = if path_str == "shell:ThisPc" {
+                // Present drives as entries in This PC, strictly sorted by drive letter (C:, D:, E:...)!
+                if let Ok(req) = browser.get_places()
+                    && let Ok(Some(places)) = req.wait(Duration::from_secs(3))
+                {
+                    let mut drive_chars: Vec<char> = places
+                        .into_iter()
+                        .filter_map(|p| match p {
+                            Place::Drive(ch) => Some(ch.to_ascii_uppercase()),
+                            _ => None,
+                        })
+                        .collect();
+                    drive_chars.sort();
+                    drive_chars.dedup();
+                    let rows: Vec<FileRow> = drive_chars
+                        .into_iter()
+                        .map(|ch| {
+                            let (dname, mut dtype, free_hint, used_ratio) = resolve_drive_info(ch);
+                            let root = windows::core::HSTRING::from(format!("{ch}:\\"));
+                            if unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&root) } == 4 {
+                                dtype = "网络驱动器".to_string();
+                            }
+                            FileRow {
+                                id: format!("{ch}:\\"),
+                                name: dname,
+                                full_path: PathBuf::from(format!("{ch}:\\")),
+                                is_dir: true,
+                                file_type: dtype,
+                                size_bytes: None,
+                                size_display: free_hint,
+                                modified_epoch: 0,
+                                modified_display: "—".to_string(),
+                                created_display: "—".to_string(),
+                                cloud_placeholder: false,
+                                tag: None,
+                                drive_used_ratio: Some(used_ratio),
+                            }
+                        })
+                        .collect();
+                    emit(
+                        events,
+                        hwnd_raw,
+                        WorkerEvent::PaneLoaded {
+                            done: true,
+                            tab_id,
+                            req_gen,
+                            pane,
+                            path: "shell:ThisPc".to_string(),
+                            entries: rows,
+                            select_file,
+                            error: None,
+                        },
+                    );
+                    return;
+                }
+                Locator::KnownFolder(KnownFolder::Desktop)
+            } else {
+                Locator::Path(PathBuf::from(path_str))
+            };
+
+            let started = std::time::Instant::now();
+            let stale = || is_pane_gen_stale(tab_id, pane, req_gen);
+            let loc = match browser
+                .resolve_location(locator)
+                .and_then(|r| wait_navigation(r, 4, stale))
+            {
+                Ok(Some(l)) => l,
+                Ok(None) => {
+                    emit(
+                        events,
+                        hwnd_raw,
+                        WorkerEvent::PaneLoaded {
+                            done: true,
+                            tab_id,
+                            req_gen,
+                            pane,
+                            path: path_str.to_string(),
+                            entries: Vec::new(),
+                            select_file: None,
+                            error: Some("打开目录超时，请稍后重试。".to_string()),
+                        },
+                    );
+                    return;
+                }
+                Err(e) => {
+                    emit(
+                        events,
+                        hwnd_raw,
+                        WorkerEvent::PaneLoaded {
+                            done: true,
+                            tab_id,
+                            req_gen,
+                            pane,
+                            path: path_str.to_string(),
+                            entries: Vec::new(),
+                            select_file: None,
+                            error: Some(friendly_error(&e)),
+                        },
+                    );
+                    return;
+                }
+            };
+
+            let resolved_str = loc.path().to_string_lossy().into_owned();
+            // 同一目录的定位请求使用枚举器解析后的父目录路径。
+            let select_file = select_file.map(|requested| {
+                let file = std::path::Path::new(&requested);
+                if file.parent() == Some(std::path::Path::new(path_str))
+                    && let Some(name) = file.file_name()
+                {
+                    return loc.path().join(name).to_string_lossy().into_owned();
+                }
+                requested
+            });
+            if let Ok(sub) = browser.watch_location(loc.clone(), None) {
+                pane_watches.insert((tab_id, pane), sub);
+            }
+
+            let rid = *next_req_id;
+            *next_req_id += 1;
+            let opts = ListOptions {
+                sort: DirectorySort::Name,
+                descending: false,
+                folders_first: true,
+                include_hidden,
+                include_system,
+            };
+            const FIRST_SCREEN_LIMIT: usize = 40;
+            const PAGE_LIMIT: usize = 1000;
+            let norm_cache_key = crate::state::normalize_path_key(&resolved_str);
+            let cached = if req_gen != 0 {
+                prefetch_cache.borrow_mut().get_fresh(&norm_cache_key)
+            } else {
+                None
+            };
+            let first_limit = if cached.is_some() { PAGE_LIMIT } else { FIRST_SCREEN_LIMIT };
+            if let Some((cached_rows, _)) = cached {
+                pane_locs.insert((tab_id, pane), loc.clone());
+                emit(
+                    events,
+                    hwnd_raw,
+                    WorkerEvent::PaneLoaded {
+                        done: false,
+                        tab_id,
+                        req_gen,
+                        pane,
+                        path: resolved_str.clone(),
+                        entries: cached_rows,
+                        select_file: select_file.clone(),
+                        error: None,
+                    },
+                );
+            }
+            let map_entries = |raw: Vec<file_engine::DirectoryEntry>| -> Vec<FileRow> {
+                raw.into_iter()
+                    .map(|e| {
+                        let full_path = loc.path().join(&e.name);
+                        let created_disp = format_sys_time(e.created).1;
+                        let (mod_ep, mod_disp) = format_sys_time(e.modified);
+                        let ftype = file_type_label(&e.display_name, e.is_directory);
+                        FileRow {
+                            id: full_path.to_string_lossy().into_owned(),
+                            name: e.display_name,
+                            full_path,
+                            is_dir: e.is_directory,
+                            file_type: ftype,
+                            size_bytes: e.size,
+                            size_display: format_size(e.size, e.is_directory),
+                            modified_epoch: mod_ep,
+                            modified_display: mod_disp,
+                            created_display: created_disp,
+                            cloud_placeholder: e.attributes & (SIZE_SKIP & !0x400) != 0,
+                            tag: None,
+                            drive_used_ratio: None,
+                        }
+                    })
+                    .collect()
+            };
+            match browser
+                .list_entries(rid, loc.clone(), opts.clone(), None, first_limit)
+                .and_then(|r| wait_navigation(r, 20, stale))
+            {
+                Ok(Some(page)) => {
+                    if is_pane_gen_stale(tab_id, pane, req_gen) {
+                        return;
+                    }
+                    let next_cur = page.next_cursor;
+                    let rows = map_entries(page.entries);
+                    if std::env::var_os("LUMA_LOCATION_PROBE").is_some() {
+                        tracing::info!(rows = rows.len(), ms = started.elapsed().as_millis() as u64, "directory_first_page");
+                    }
+                    pane_locs.insert((tab_id, pane), loc.clone());
+                    // 缓存本次已列出的目录。
+                    prefetch_cache
+                        .borrow_mut()
+                        .insert(norm_cache_key.clone(), rows.clone(), next_cur.is_none());
+                    emit(
+                        events,
+                        hwnd_raw,
+                        WorkerEvent::PaneLoaded {
+                            done: next_cur.is_none(),
+                            tab_id,
+                            req_gen,
+                            pane,
+                            path: resolved_str.clone(),
+                            entries: rows,
+                            select_file,
+                            error: None,
+                        },
+                    );
+                    // Stream remaining pages via cursor pagination, aborting immediately if a newer Navigate arrives!
+                    let mut cur = next_cur;
+                    while let Some(c) = cur {
+                        if is_pane_gen_stale(tab_id, pane, req_gen) {
+                            break;
+                        }
+                        let pr = *next_req_id;
+                        *next_req_id += 1;
+                        match browser
+                            .list_entries(pr, loc.clone(), opts.clone(), Some(c), PAGE_LIMIT)
+                            .and_then(|r| wait_navigation(r, 10, stale))
+                        {
+                            Ok(Some(next_page)) => {
+                                if is_pane_gen_stale(tab_id, pane, req_gen) {
+                                    break;
+                                }
+                                cur = next_page.next_cursor;
+                                let more_rows = map_entries(next_page.entries);
+                                emit(
+                                    events,
+                                    hwnd_raw,
+                                    WorkerEvent::PanePageAppended {
+                                        tab_id,
+                                        req_gen,
+                                        pane,
+                                        path: resolved_str.clone(),
+                                        entries: more_rows,
+                                        done: cur.is_none(),
+                                    },
+                                );
+                            }
+                            _ => {
+                                if !is_pane_gen_stale(tab_id, pane, req_gen) {
+                                    emit(events, hwnd_raw, WorkerEvent::PanePageAppended {
+                                        tab_id, req_gen, pane, path: resolved_str.clone(),
+                                        entries: Vec::new(), done: true,
+                                    });
+                                    emit(events, hwnd_raw, WorkerEvent::Toast("后续目录页加载失败，请刷新重试".into()));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    emit(
+                        events,
+                        hwnd_raw,
+                        WorkerEvent::PaneLoaded {
+                            done: true,
+                            tab_id,
+                            req_gen,
+                            pane,
+                            path: resolved_str,
+                            entries: Vec::new(),
+                            select_file: None,
+                            error: Some("目录枚举已取消或超时。".to_string()),
+                        },
+                    );
+                }
+                Err(e) => {
+                    emit(
+                        events,
+                        hwnd_raw,
+                        WorkerEvent::PaneLoaded {
+                            done: true,
+                            tab_id,
+                            req_gen,
+                            pane,
+                            path: resolved_str,
+                            entries: Vec::new(),
+                            select_file: None,
+                            error: Some(friendly_error(&e)),
+                        },
+                    );
+                }
+            }
+        };
+
+        loop {
+            // r137 P1: Adaptive idle sleep (60ms only while searching/indexing; 1000ms idle) for ~0% idle CPU
+            let poll_ms = if !active_searches.is_empty() || !building_drives.is_empty() {
+                60
+            } else {
+                1000
+            };
+            match rx.recv_timeout(Duration::from_millis(poll_ms)) {
+                Ok(WorkerCmd::ComputeDirSizes { .. }) => {}
+                Ok(WorkerCmd::QueryColumnCatalog { generation, dir }) => {
+                    let ev_tx = Arc::clone(&events);
+                    if std::thread::Builder::new().name("luma-column-catalog".into()).spawn(move || {
+                        let started = std::time::Instant::now();
+                        let columns = crate::property_columns::catalog::enumerate(&dir);
+                        tracing::debug!(target:"luma_files::columns", count=columns.len(),
+                            elapsed_ms=started.elapsed().as_millis() as u64, "目录列枚举结束");
+                        emit(&ev_tx, hwnd_raw, WorkerEvent::ColumnCatalogLoaded { generation, columns });
+                    }).is_err() {
+                        emit(&events, hwnd_raw, WorkerEvent::ColumnCatalogLoaded { generation, columns:Vec::new() });
+                    }
+                }
+                Ok(WorkerCmd::QueryExtraProperties {
+                    tab_id,
+                    req_gen,
+                    pane,
+                    dir_path,
+                    files,
+                    columns,
+                }) => {
+                    let ev_tx = Arc::clone(&events);
+                    let _ = std::thread::Builder::new()
+                        .name("luma-prop-cols".into())
+                        .spawn(move || {
+                            let values = crate::property_columns::query_file_properties_for_dir(
+                                &dir_path,
+                                &files,
+                                &columns,
+                            );
+                            if !values.is_empty() {
+                                emit(
+                                    &ev_tx,
+                                    hwnd_raw,
+                                    WorkerEvent::ExtraPropertiesLoaded {
+                                        tab_id,
+                                        req_gen,
+                                        pane,
+                                        values,
+                                    },
+                                );
+                            }
+                        });
+                }
+                Ok(WorkerCmd::Shutdown) => break,
+                Ok(WorkerCmd::InitPlaces) => {
+                    prefetch_cache.borrow_mut().clear();
+                    let _ = places_tx.try_send(());
+                }
+                Ok(WorkerCmd::Navigate {
+                    tab_id,
+                    req_gen,
+                    pane,
+                    path,
+                    select_file,
+                }) => {
+                    active_searches.remove(&(tab_id, pane));
+                    let resolved_path = expand_short_path(&path);
+                    let select_file = select_file.map(|file| {
+                        let resolved = expand_short_path(&file);
+                        if std::env::var_os("LUMA_LOCATION_PROBE").is_some() {
+                            tracing::info!("location_probe folder_expanded={} file_expanded={}",
+                                resolved_path != path, resolved != file);
+                        }
+                        resolved
+                    });
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        load_pane(
+                            tab_id,
+                            req_gen,
+                            pane,
+                            &resolved_path,
+                            select_file,
+                            include_hidden,
+                            include_system,
+                            &browser,
+                            &mut pane_locs,
+                            &mut pane_tab_ids,
+                            &mut pane_watches,
+                            &mut next_req_id,
+                            &events,
+                        );
+                    }))
+                    .is_err()
+                    {
+                        tracing::error!("load_pane panicked while navigating to {}", resolved_path);
+                        emit(
+                            &events,
+                            hwnd_raw,
+                            WorkerEvent::PaneLoaded {
+                                done: true,
+                                tab_id,
+                                req_gen,
+                                pane,
+                                path: resolved_path,
+                                entries: Vec::new(),
+                                select_file: None,
+                                error: Some("目录加载异常中止，请重试。".to_string()),
+                            },
+                        );
+                    }
+                }
+                Ok(WorkerCmd::Search {
+                    tab_id,
+                    req_gen,
+                    pane,
+                    query,
+                    within_dir,
+                }) => {
+                    if is_pane_gen_stale(tab_id, pane, req_gen) {
+                        continue;
+                    }
+                    let q_trimmed = query.trim().to_string();
+                    if let Some(prev_cancel) = active_walk_cancels.remove(&(tab_id, pane)) {
+                        prev_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if q_trimmed.is_empty() {
+                        active_searches.remove(&(tab_id, pane));
+                        if let Some(loc) = pane_locs.get(&(tab_id, pane)).cloned() {
+                            let p = loc.path().to_string_lossy().into_owned();
+                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                load_pane(
+                                    tab_id,
+                                    req_gen,
+                                    pane,
+                                    &p,
+                                    None,
+                                    include_hidden,
+                                    include_system,
+                                    &browser,
+                                    &mut pane_locs,
+                                    &mut pane_tab_ids,
+                                    &mut pane_watches,
+                                    &mut next_req_id,
+                                    &events,
+                                );
+                            }))
+                            .is_err()
+                            {
+                                tracing::error!("load_pane panicked while clearing search for {}", p);
+                                emit(
+                                    &events,
+                                    hwnd_raw,
+                                    WorkerEvent::PaneLoaded {
+                                        done: true,
+                                        tab_id,
+                                        req_gen,
+                                        pane,
+                                        path: p,
+                                        entries: Vec::new(),
+                                        select_file: None,
+                                        error: Some("目录加载异常中止，请重试。".to_string()),
+                                    },
+                                );
+                            }
+                        } else {
+                            emit(
+                                &events,
+                                hwnd_raw,
+                                WorkerEvent::SearchResults {
+                                    tab_id,
+                                    req_gen,
+                                    pane,
+                                    entries: Vec::new(),
+                                    warming_hint: false,
+                                    append: false,
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    // Prefer the resident index daemon over Named Pipe IPC so GUI windows never
+                    // duplicate in-memory MFT indexes or contend on mft-*.db locks.
+                    if let Some((rows, warming_hint)) =
+                        search_via_daemon_ipc(&q_trimmed, within_dir.as_deref(), 250)
+                    {
+                        if warming_hint {
+                            active_searches.insert((tab_id, pane), (req_gen, q_trimmed, within_dir));
+                        } else {
+                            active_searches.remove(&(tab_id, pane));
+                        }
+                        if !is_pane_gen_stale(tab_id, pane, req_gen) {
+                            emit(
+                                &events,
+                                hwnd_raw,
+                                WorkerEvent::SearchResults {
+                                    tab_id,
+                                    req_gen,
+                                    pane,
+                                    entries: rows,
+                                    warming_hint,
+                                    append: false,
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    // Daemon unreachable (e.g. first launch): ensure it is started in background
+                    // while falling back gracefully for this search.
+                    std::thread::spawn(crate::index_daemon::ensure_daemon_running);
+
+                    let target_drive = within_dir
+                        .as_deref()
+                        .and_then(crate::engine_worker::extract_drive_letter);
+
+                    if let Some(prev_cancel) = active_walk_cancels.remove(&(tab_id, pane)) {
+                        prev_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if target_drive.is_none() && let Some(dir) = within_dir.as_deref()
+                        && !dir.to_string_lossy().to_ascii_lowercase().starts_with("shell:") {
+                        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        active_walk_cancels.insert((tab_id, pane), Arc::clone(&cancel));
+                        spawn_parallel_streaming_walk_search(
+                            dir.to_path_buf(),
+                            q_trimmed,
+                            250,
+                            12000,
+                            cancel,
+                            tab_id,
+                            req_gen,
+                            pane,
+                            Arc::clone(&events),
+                            hwnd_raw,
+                        );
+                        active_searches.remove(&(tab_id, pane));
+                        continue;
+                    }
+                    if let Some(td) = target_drive {
+                        if !mft_engines.contains_key(&td)
+                            && is_local_fixed_non_cloud_drive(td)
+                            && let Ok(eng) = Engine::start(td, mft_db_path(td))
+                        {
+                            mft_engines.insert(td, eng);
+                            building_drives.insert(td);
+                        }
+                    } else {
+                        let mut fixed_drives = Vec::new();
+                        for drv in 'C'..='Z' {
+                            let root_str = format!("{drv}:\\");
+                            if Path::new(&root_str).exists() && is_local_fixed_non_cloud_drive(drv) {
+                                fixed_drives.push(drv);
+                            }
+                        }
+                        let mut started_cold = mft_engines.values().any(|eng| {
+                            matches!(eng.index_status().state, IndexState::Building | IndexState::Rebuilding)
+                        });
+                        for drv in fixed_drives {
+                            if mft_engines.contains_key(&drv) {
+                                continue;
+                            }
+                            let dbp = mft_db_path(drv);
+                            if dbp.exists() || !started_cold {
+                                if let Ok(eng) = Engine::start(drv, dbp) {
+                                    if matches!(
+                                        eng.index_status().state,
+                                        IndexState::Building | IndexState::Rebuilding | IndexState::CatchingUp
+                                    ) {
+                                        building_drives.insert(drv);
+                                        started_cold = true;
+                                    }
+                                    mft_engines.insert(drv, eng);
+                                }
+                            } else if !pending_index_drives.contains(&drv) {
+                                pending_index_drives.push_back(drv);
+                            }
+                        }
+                    }
+
+                    let (rows, warming_hint) = run_mft_and_walk_search(
+                        &mft_engines,
+                        &pending_index_drives,
+                        &q_trimmed,
+                        within_dir.as_deref(),
+                        target_drive,
+                        &mut next_req_id,
+                    );
+                    if warming_hint {
+                        active_searches.insert((tab_id, pane), (req_gen, q_trimmed, within_dir));
+                    } else {
+                        active_searches.remove(&(tab_id, pane));
+                    }
+                    if !is_pane_gen_stale(tab_id, pane, req_gen) {
+                        emit(
+                            &events,
+                            hwnd_raw,
+                            WorkerEvent::SearchResults {
+                                tab_id,
+                                req_gen,
+                                pane,
+                                entries: rows,
+                                warming_hint,
+                                    append: false,
+                            },
+                        );
+                    }
+                }
+                Ok(WorkerCmd::OpenDefault { path }) => {
+                    let path_str_open = path.to_string_lossy().into_owned();
+                    let path = if let Some((arch_path, inner_member)) =
+                        crate::state::parse_archive_virtual_path(&path_str_open)
+                    {
+                        if inner_member.is_empty() {
+                            std::path::PathBuf::from(&arch_path)
+                        } else {
+                            match super::extract_archive_member_to_cache(&arch_path, &inner_member) {
+                                Ok(extracted) => extracted,
+                                Err(msg) => {
+                                    emit(&events, hwnd_raw, WorkerEvent::Toast(msg));
+                                    continue;
+                                }
+                            }
+                        }
+                    } else {
+                        path
+                    };
+                    let target = match browser
+                        .resolve_file_target(path.clone())
+                        .and_then(|r| r.wait(Duration::from_secs(3)))
+                    {
+                        Ok(Some(t)) => t,
+                        Ok(None) | Err(_) => {
+                            emit(&events, hwnd_raw, WorkerEvent::Toast("无法定位目标文件".to_string()));
+                            continue;
+                        }
+                    };
+                    match open_preferred(&browser, target.clone(), &path) {
+                        Ok(Preferred::Started) => continue,
+                        Ok(Preferred::Uncertain) => {
+                            emit(&events, hwnd_raw, WorkerEvent::Toast("启动结果待确认，未重复打开文件".into()));
+                            continue;
+                        }
+                        Ok(Preferred::System) => {}
+                        Err(_) => {
+                            tracing::debug!(action = "fallback", "luma document handler");
+                            emit(&events, hwnd_raw, WorkerEvent::Toast("Luma 所选程序不可用，正在尝试系统默认应用".into()));
+                        }
+                    }
+                    match browser
+                        .open_default_file(target.clone())
+                        .and_then(|r| r.wait(Duration::from_secs(4)))
+                    {
+                        Ok(Some(())) => {}
+                        Err(Error::NoFileAssociation) => {
+                            list_open_programs(&browser, &open_vault, path, target, true, &events, hwnd_raw);
+                        }
+                        Err(e) => emit(&events, hwnd_raw, WorkerEvent::Toast(friendly_error(&e))),
+                        Ok(None) => emit(&events, hwnd_raw, WorkerEvent::Toast("启动结果待确认，未重复打开文件".into())),
+                    }
+                }
+                Ok(WorkerCmd::ListOpenWith { path, no_association }) => {
+                    let event = match browser.resolve_file_target(path.clone()).and_then(|r| r.wait(Duration::from_secs(3))) {
+                        Ok(Some(file)) => {
+                            list_open_programs(&browser, &open_vault, path, file, no_association, &events, hwnd_raw);
+                            continue;
+                        }
+                        Ok(None) => WorkerEvent::Toast("定位目标文件超时，请重试".into()),
+                        Err(e) => WorkerEvent::Toast(friendly_error(&e)),
+                    };
+                    emit(&events, hwnd_raw, event);
+                }
+                Ok(WorkerCmd::MoreOpenWith { path }) => {
+                    more_programs(&events, hwnd_raw, &open_vault, path, None);
+                }
+                Ok(WorkerCmd::PickOpenWith { owner, path }) => {
+                    more_programs(&events, hwnd_raw, &open_vault, path, Some(owner));
+                }
+                Ok(WorkerCmd::OpenWithChoice { row_id, remember }) => {
+                    emit(&events, hwnd_raw, confirm_program(&browser, &open_vault, row_id, remember));
+                }
+                Ok(WorkerCmd::OpenDefaultAppsSettings { owner_hwnd }) => {
+                    let owner = if owner_hwnd != 0 {
+                        Some(HWND(owner_hwnd as *mut std::ffi::c_void))
+                    } else {
+                        None
+                    };
+                    if let Err(e) = file_engine::open::open_default_apps_settings(owner) {
+                        emit(&events, hwnd_raw, WorkerEvent::Toast(friendly_error(&e)));
+                    }
+                }
+                Ok(WorkerCmd::PreviewFile {
+                    req_gen,
+                    path,
+                    pdf_page,
+                    max_edge,
+                }) => {
+                    if path.is_dir() {
+                        let mut folder_count = 0usize;
+                        let mut file_count = 0usize;
+                        let mut preview_entries: Vec<(String, bool)> = Vec::new();
+                        if let Ok(rd) = std::fs::read_dir(&path) {
+                            for entry in rd.take(5000).flatten() {
+                                let is_d = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                                if is_d {
+                                    folder_count += 1;
+                                } else {
+                                    file_count += 1;
+                                }
+                                if preview_entries.len() < 40 {
+                                    preview_entries.push((
+                                        entry.file_name().to_string_lossy().into_owned(),
+                                        is_d,
+                                    ));
+                                }
+                            }
+                        }
+                        preview_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+                        preview_entries.truncate(22);
+                        emit(
+                            &events,
+                            hwnd_raw,
+                            WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Folder {
+                                folder_count,
+                                file_count,
+                                preview_entries,
+                            } },
+                        );
+                        continue;
+                    }
+                    let extension = path.extension().and_then(|v| v.to_str()).unwrap_or_default().to_owned();
+                    let target = match browser
+                        .resolve_file_target(path)
+                        .and_then(|r| r.wait(Duration::from_secs(2)))
+                    {
+                        Ok(Some(t)) => t,
+                        _ => {
+                            emit(
+                                &events,
+                                hwnd_raw,
+                                WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Unavailable(
+                                    "无法读取该文件预览。".to_string(),
+                                ) },
+                            );
+                            continue;
+                        }
+                    };
+                    match browser
+                        .preview(target, PreviewOptions { max_edge, pdf_page })
+                        .and_then(|r| r.wait(Duration::from_secs(5)))
+                    {
+                        Ok(Some(Preview::Text { text, truncated })) => {
+                            emit(
+                                &events,
+                                hwnd_raw,
+                                WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Text { text, truncated } },
+                            );
+                        }
+                        Ok(Some(Preview::Table {
+                            sheet,
+                            rows,
+                            truncated,
+                        })) => {
+                            emit(
+                                &events,
+                                hwnd_raw,
+                                WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Table {
+                                    sheet,
+                                    rows,
+                                    truncated,
+                                } },
+                            );
+                        }
+                        Ok(Some(Preview::Archive {
+                            entries,
+                            total_entries,
+                        })) => {
+                            let names = entries.into_iter().take(24).map(|e| e.name).collect();
+                            emit(
+                                &events,
+                                hwnd_raw,
+                                WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Archive {
+                                    entries: names,
+                                    total_entries,
+                                } },
+                            );
+                        }
+                        Ok(Some(Preview::Media { mime_type, size })) => {
+                            emit(
+                                &events,
+                                hwnd_raw,
+                                WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Media {
+                                    mime_type: mime_type.to_string(),
+                                    size_bytes: size,
+                                } },
+                            );
+                        }
+                        Ok(Some(Preview::Png {
+                            width,
+                            height,
+                            bytes,
+                            pdf_page_count,
+                        })) => {
+                            emit(
+                                &events,
+                                hwnd_raw,
+                                WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Image {
+                                    width,
+                                    height,
+                                    png_bytes: bytes,
+                                    pdf_page,
+                                    pdf_page_count,
+                                } },
+                            );
+                        }
+                        Err(e) => {
+                            let raw_msg = friendly_error(&e);
+                            let msg = if matches!(e, Error::PreviewUnavailable) {
+                                file_engine::preview::preview_unavailable_hint(&extension).to_owned()
+                            } else if matches!(e, Error::Unsupported)
+                                || raw_msg.contains("占位符")
+                                || raw_msg.contains("虚拟位置")
+                            {
+                                "不支持预览该文件".to_string()
+                            } else {
+                                raw_msg
+                            };
+                            emit(
+                                &events,
+                                hwnd_raw,
+                                WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Unavailable(msg) },
+                            );
+                        }
+                        Ok(None) => emit(
+                            &events,
+                            hwnd_raw,
+                            WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Unavailable(
+                                "生成预览超时，请重试或使用默认应用打开。".into(),
+                            ) },
+                        ),
+                    }
+                }
+                Ok(WorkerCmd::NewFolder {
+                    pane,
+                    parent_dir,
+                    name,
+                }) => {
+                    let mut candidate = parent_dir.join(&name);
+                    let mut idx = 1u32;
+                    while candidate.exists() {
+                        candidate = parent_dir.join(format!("{name} ({idx})"));
+                        idx += 1;
+                    }
+                    let final_name = candidate
+                        .file_name()
+                        .map(|n| n.to_os_string())
+                        .unwrap_or_else(|| OsString::from(&name));
+                    let created_ok = if let Ok(r) = browser.resolve_location(Locator::Path(parent_dir.clone()))
+                        && let Ok(Some(folder)) = r.wait(Duration::from_secs(3))
+                        && let Ok(batch) = browser.file_batch(
+                            vec![FileAction::NewDirectory {
+                                folder,
+                                name: final_name,
+                            }],
+                            Collision::KeepBoth,
+                        )
+                    {
+                        let _ = batch.request.wait(Duration::from_secs(5));
+                        true
+                    } else {
+                        std::fs::create_dir(&candidate).is_ok()
+                    };
+                    if created_ok {
+                        let p = parent_dir.to_string_lossy().into_owned();
+                        let sel = Some(candidate.to_string_lossy().into_owned());
+                        let tid = pane_tab_ids.get(&pane).copied().unwrap_or(0);
+                        load_pane(
+                            tid,
+                            0,
+                            pane,
+                            &p,
+                            sel,
+                            include_hidden,
+                            include_system,
+                            &browser,
+                            &mut pane_locs,
+                            &mut pane_tab_ids,
+                            &mut pane_watches,
+                            &mut next_req_id,
+                            &events,
+                        );
+                    }
+                }
+                Ok(WorkerCmd::NewFile {
+                    pane,
+                    parent_dir,
+                    base_name,
+                    ext,
+                    initial_content,
+                }) => {
+                    let dot_ext = if ext.is_empty() { String::new() } else { format!(".{ext}") };
+                    let mut candidate = parent_dir.join(format!("{base_name}{dot_ext}"));
+                    let mut idx = 1u32;
+                    while candidate.exists() {
+                        candidate = parent_dir.join(format!("{base_name} ({idx}){dot_ext}"));
+                        idx += 1;
+                    }
+                    if std::fs::write(&candidate, &initial_content).is_ok() {
+                        let p = parent_dir.to_string_lossy().into_owned();
+                        let sel = Some(candidate.to_string_lossy().into_owned());
+                        let tid = pane_tab_ids.get(&pane).copied().unwrap_or(0);
+                        load_pane(
+                            tid,
+                            0,
+                            pane,
+                            &p,
+                            sel,
+                            include_hidden,
+                            include_system,
+                            &browser,
+                            &mut pane_locs,
+                            &mut pane_tab_ids,
+                            &mut pane_watches,
+                            &mut next_req_id,
+                            &events,
+                        );
+                    }
+                }
+                Ok(WorkerCmd::CopyOrMove {
+                    sources,
+                    dest_dir,
+                    is_move,
+                    collision,
+                }) => {
+                    let dest_drive = crate::engine_worker::extract_drive_letter(&dest_dir);
+                    let all_same_vol = dest_drive.is_some()
+                        && sources
+                            .as_slice()
+                            .iter()
+                            .all(|s| crate::engine_worker::extract_drive_letter(s) == dest_drive);
+
+                    let flags = next_transfer();
+                    spawn_decoupled_transfer(
+                        sources, dest_dir, is_move, !all_same_vol, collision, Arc::clone(&events),
+                        hwnd_raw, Arc::clone(&active_transfers), flags.cancel, flags.pause,
+                        Arc::clone(&transfer_agg), Arc::clone(&undo_log),
+                    );
+                }
+                Ok(WorkerCmd::SetListFilters {
+                    include_hidden: ih,
+                    include_system: is,
+                }) => {
+                    include_hidden = ih;
+                    include_system = is;
+                    emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Left));
+                    emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Right));
+                }
+                Ok(WorkerCmd::DeletePermanent { targets }) => {
+                    if !targets.is_empty() {
+                        let flags = next_transfer();
+                        spawn_decoupled_delete(
+                            targets,
+                            true,
+                            Arc::clone(&events),
+                            hwnd_raw,
+                            Arc::clone(&active_transfers),
+                            flags.cancel,
+                            flags.pause,
+                            Arc::clone(&transfer_agg),
+                            Arc::clone(&undo_log),
+                        );
+                    }
+                }
+                Ok(WorkerCmd::Recycle { targets }) => {
+                    if !targets.is_empty() {
+                        let flags = next_transfer();
+                        spawn_decoupled_delete(
+                            targets,
+                            false,
+                            Arc::clone(&events),
+                            hwnd_raw,
+                            Arc::clone(&active_transfers),
+                            flags.cancel,
+                            flags.pause,
+                            Arc::clone(&transfer_agg),
+                            Arc::clone(&undo_log),
+                        );
+                    }
+                }
+                Ok(WorkerCmd::ZipCreate { sources, dest_zip }) => {
+                    let task = browser.zip_create(dest_zip, sources);
+                    finish_archive(task, "压缩", events.clone(), hwnd_raw, active_transfers.clone(), next_transfer());
+                }
+                Ok(WorkerCmd::ZipExtract { archive, dest_dir }) => {
+                    let task = browser.zip_extract(archive, dest_dir, 512 * 1024 * 1024);
+                    finish_archive(task, "解压", events.clone(), hwnd_raw, active_transfers.clone(), next_transfer());
+                }
+                Ok(WorkerCmd::CopyClipboard { paths }) => {
+                    let locs: Vec<ShellLocation> = paths.into_iter().map(ShellLocation::Path).collect();
+                    if file_engine::interop::copy_to_clipboard(&locs).is_ok() {
+                        emit(&events, hwnd_raw, WorkerEvent::Toast("已复制到剪贴板".to_string()));
+                    }
+                }
+                Ok(WorkerCmd::Rename { path, new_name, pane }) => {
+                    let trimmed = new_name.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let old_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let renamed = (|| -> Result<_, Error> {
+                        let target = wait_result(browser.resolve_file_target(path.clone())?)?;
+                        let batch = browser.file_batch(
+                            vec![FileAction::Rename { source: target, name: OsString::from(trimmed) }],
+                            Collision::KeepBoth,
+                        )?;
+                        match wait_result(batch.request)?.pop() {
+                            Some(ItemResult::Done { output: Some(output), undo, recovery_id, .. }) =>
+                                Ok((output, persist_undo(&browser, undo, recovery_id))),
+                            Some(ItemResult::Failed(e)) => Err(e),
+                            _ => Err(Error::OutcomeUnknown),
+                        }
+                    })();
+                    match renamed {
+                        Ok((output, receipt)) => {
+                            let actual = output.file_name().unwrap_or_default().to_string_lossy();
+                            let message = match receipt {
+                                Ok(id) => {
+                                    record_undo(&undo_log, Some((id, format!("重命名 {old_name} 为 {actual}"))), &events, hwnd_raw);
+                                    format!("已重命名为 {actual}")
+                                }
+                                Err(e) => {
+                                    record_undo(&undo_log, None, &events, hwnd_raw);
+                                    format!("已重命名为 {actual}，撤销记录未确认：{}", friendly_error(&e))
+                                }
+                            };
+                            if let Some(parent_dir) = output.parent() {
+                                let tid = pane_tab_ids.get(&pane).copied().unwrap_or(0);
+                                load_pane(
+                                    tid, 0, pane, &parent_dir.to_string_lossy(),
+                                    Some(output.to_string_lossy().into_owned()), include_hidden,
+                                    include_system, &browser, &mut pane_locs, &mut pane_tab_ids,
+                                    &mut pane_watches, &mut next_req_id, &events,
+                                );
+                            }
+                            emit(&events, hwnd_raw, WorkerEvent::Toast(message));
+                        }
+                        Err(e) => emit(&events, hwnd_raw, WorkerEvent::Toast(format!("重命名失败：{}", friendly_error(&e)))),
+                    }
+                }
+                Ok(WorkerCmd::OpenSystemTool { tool }) => {
+                    use windows::core::{w, HSTRING};
+                    use windows::Win32::UI::Shell::ShellExecuteW;
+                    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+                    unsafe {
+                        match tool {
+                            "folder_options" => {
+                                let _ = ShellExecuteW(None, w!("open"), w!("control.exe"), w!("folders"), None, SW_SHOWNORMAL);
+                            }
+                            "map_drive" => {
+                                let _ = ShellExecuteW(
+                                    None,
+                                    w!("open"),
+                                    w!("rundll32.exe"),
+                                    w!("shell32.dll,SHHelpShortcuts_RunDLL Connect"),
+                                    None,
+                                    SW_SHOWNORMAL,
+                                );
+                            }
+                            "disconnect_drive" => {
+                                let _ = ShellExecuteW(
+                                    None,
+                                    w!("open"),
+                                    w!("rundll32.exe"),
+                                    w!("shell32.dll,SHHelpShortcuts_RunDLL Disconnect"),
+                                    None,
+                                    SW_SHOWNORMAL,
+                                );
+                            }
+                            "add_network" => {
+                                let _ = ShellExecuteW(
+                                    None,
+                                    w!("open"),
+                                    w!("rundll32.exe"),
+                                    w!("shell32.dll,SHHelpShortcuts_RunDLL AddNetPlace"),
+                                    None,
+                                    SW_SHOWNORMAL,
+                                );
+                            }
+                            "media_server" => {
+                                let arg = HSTRING::from("ms-settings:network");
+                                let _ = ShellExecuteW(None, w!("open"), &arg, None, None, SW_SHOWNORMAL);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(WorkerCmd::ShowProperties { path, owner_hwnd, page }) => {
+                    if let Some(tab_name) = page {
+                        use windows::core::{HSTRING, PCWSTR};
+                        use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW};
+                        use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+                        let verb = HSTRING::from("properties");
+                        let file_w = HSTRING::from(path.to_string_lossy().as_ref());
+                        let param_w = HSTRING::from(tab_name.as_str());
+                        let mut sei = SHELLEXECUTEINFOW {
+                            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                            fMask: SEE_MASK_INVOKEIDLIST,
+                            hwnd: HWND(owner_hwnd as *mut std::ffi::c_void),
+                            lpVerb: PCWSTR(verb.as_ptr()),
+                            lpFile: PCWSTR(file_w.as_ptr()),
+                            lpParameters: PCWSTR(param_w.as_ptr()),
+                            nShow: SW_SHOW.0,
+                            ..Default::default()
+                        };
+                        let ok = unsafe { ShellExecuteExW(&mut sei).is_ok() };
+                        if !ok {
+                            let owner = if owner_hwnd != 0 {
+                                Some(HWND(owner_hwnd as *mut std::ffi::c_void))
+                            } else {
+                                None
+                            };
+                            let _ = file_engine::shell::invoke_native(
+                                &ShellLocation::Path(path),
+                                NativeVerb::Properties,
+                                owner,
+                            );
+                        }
+                    } else {
+                        let owner = if owner_hwnd != 0 {
+                            Some(HWND(owner_hwnd as *mut std::ffi::c_void))
+                        } else {
+                            None
+                        };
+                        let _ = file_engine::shell::invoke_native(
+                            &ShellLocation::Path(path),
+                            NativeVerb::Properties,
+                            owner,
+                        );
+                    }
+                }
+                Ok(WorkerCmd::LoadPropertiesAcl { path }) => {
+                    let ev_c = Arc::clone(&events);
+                    let hw = hwnd_raw;
+                    let _ = std::thread::Builder::new()
+                        .name("luma-prop-acl".into())
+                        .spawn(move || {
+                            use std::os::windows::process::CommandExt;
+                            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                            let mut out_lines = Vec::new();
+                            if !path.to_string_lossy().to_ascii_lowercase().starts_with("shell:")
+                                && let Ok(out) = std::process::Command::new("icacls.exe")
+                                    .arg(&path)
+                                    .creation_flags(CREATE_NO_WINDOW)
+                                    .output()
+                            {
+                                let txt = String::from_utf8_lossy(&out.stdout);
+                                for raw in txt.lines() {
+                                    let s = raw.trim();
+                                    if s.is_empty()
+                                        || s.starts_with("Successfully processed")
+                                        || s.contains("已成功处理")
+                                    {
+                                        continue;
+                                    }
+                                    let cleaned = s
+                                        .strip_prefix(path.to_string_lossy().as_ref())
+                                        .unwrap_or(s)
+                                        .trim();
+                                    if !cleaned.is_empty() {
+                                        out_lines.push(cleaned.to_string());
+                                    }
+                                }
+                            }
+                            let mut owner_name: Option<String> = None;
+                            if !path.to_string_lossy().to_ascii_lowercase().starts_with("shell:")
+                                && let Ok(out) = std::process::Command::new("cmd.exe")
+                                    .args(["/C", "dir", "/Q", "/A"])
+                                    .arg(&path)
+                                    .creation_flags(CREATE_NO_WINDOW)
+                                    .output()
+                            {
+                                let txt = String::from_utf8_lossy(&out.stdout);
+                                let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                                for l in txt.lines() {
+                                    if !fname.is_empty() && l.contains(fname) {
+                                        for tok in l.split_whitespace() {
+                                            if tok.contains('\\') {
+                                                owner_name = Some(tok.to_string());
+                                                break;
+                                            }
+                                        }
+                                        if owner_name.is_some() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let child_summary = if path.is_dir() {
+                                let mut fc = 0usize;
+                                let mut dc = 0usize;
+                                if let Ok(rd) = std::fs::read_dir(&path) {
+                                    for e in rd.take(5000).flatten() {
+                                        if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                                            dc += 1;
+                                        } else {
+                                            fc += 1;
+                                        }
+                                    }
+                                }
+                                Some(format!("{dc} 个文件夹，{fc} 个文件"))
+                            } else {
+                                None
+                            };
+                            emit(&ev_c, hw, WorkerEvent::PropertiesAclLoaded { path, acl_lines: out_lines, owner_name, child_summary });
+                        });
+                }
+                Ok(cmd @ (WorkerCmd::UndoLast | WorkerCmd::UndoById { .. })) => {
+                    if active_transfers.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                        emit(&events, hwnd_raw, WorkerEvent::Toast("请等文件操作结束后再撤销".into()));
+                        continue;
+                    }
+                    let id = match cmd {
+                        WorkerCmd::UndoById { id } => Some(id),
+                        _ => undo_log.lock().unwrap_or_else(|e| e.into_inner()).latest().map(|e| e.0),
+                    };
+                    let Some(id) = id else {
+                        emit(&events, hwnd_raw, WorkerEvent::Toast("当前操作不可撤销，已回收项目请在回收站还原".into()));
+                        continue;
+                    };
+                    match browser.apply_saved_undo(undo_journal_path(), id).and_then(wait_result) {
+                        Ok(ItemResult::Done { retained_source, .. }) => {
+                            let mut stack = undo_log.lock().unwrap_or_else(|e| e.into_inner());
+                            stack.entries.retain(|e| e.0 != id);
+                            stack.publish(&events, hwnd_raw);
+                            emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Left));
+                            emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Right));
+                            let message = retained_source.map(|p| format!("已恢复原件，目标副本暂存于 {}", p.display()))
+                                .unwrap_or_else(|| "已撤销选定操作".into());
+                            emit(&events, hwnd_raw, WorkerEvent::Toast(message));
+                        }
+                        Err(e) | Ok(ItemResult::Failed(e)) => {
+                            let message = if matches!(e, Error::Conflict) {
+                                "原位置已被占用或此记录已处理，请核对后重试".to_string()
+                            } else {
+                                format!("撤销失败：{}", friendly_error(&e))
+                            };
+                            emit(&events, hwnd_raw, WorkerEvent::Toast(message));
+                        }
+                        _ => emit(&events, hwnd_raw, WorkerEvent::Toast("未执行撤销，请核对记录".into())),
+                    }
+                }
+                Ok(WorkerCmd::ReviewReplacements) => {
+                    let queue = events.clone();
+                    if let Err(e) = std::thread::Builder::new().name("luma-replacement-review".into()).spawn(move ||
+                        conflicts::review(&queue, hwnd_raw)) {
+                        emit(&events, hwnd_raw, WorkerEvent::Toast(format!("无法读取替换备份：{e}")));
+                    }
+                }
+                Ok(WorkerCmd::ListCrossVolumeBackups) => {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    let generation = backup_epoch.fetch_add(1, SeqCst) + 1;
+                    let j = undo_journal_path();
+                    let list = match browser.active_cross_volume_recoveries(j.clone()).and_then(wait_result) {
+                        Ok(list) => list,
+                        Err(e) => {
+                            emit(&events, hwnd_raw, WorkerEvent::CrossVolumeBackupsLoaded(Vec::new()));
+                            emit(&events, hwnd_raw, WorkerEvent::Toast(format!("备份记录读取失败：{}", friendly_error(&e))));
+                            continue;
+                        }
+                    };
+                    let mut out = Vec::with_capacity(list.len());
+                    for rec in list {
+                        let state = match rec.state {
+                            CrossVolumeState::Available => CrossVolumeBackupStateUi::Available,
+                            CrossVolumeState::Restored => CrossVolumeBackupStateUi::Restored,
+                            CrossVolumeState::Discarded => continue,
+                            CrossVolumeState::NeedsInspection => CrossVolumeBackupStateUi::NeedsInspection,
+                        };
+                        let backup_path = crate::engine_worker::format_cross_volume_backup_path(
+                            rec.state == CrossVolumeState::Restored,
+                            rec.state == CrossVolumeState::NeedsInspection,
+                            &rec.source_backup,
+                            &rec.destination_backup,
+                        );
+                        out.push(CrossVolumeBackupUi {
+                            id: rec.id,
+                            state,
+                            original: rec.original.to_string_lossy().into_owned(),
+                            destination: rec.destination.to_string_lossy().into_owned(),
+                            backup_path,
+                            files: None,
+                            logical_bytes: None,
+                        });
+                    }
+                    emit(&events, hwnd_raw, WorkerEvent::CrossVolumeBackupsLoaded(out.clone()));
+                    let latest = backup_epoch.clone();
+                    let reader = browser.clone();
+                    let notify = events.clone();
+                    if let Err(e) = std::thread::Builder::new().name("luma-backup-space".into()).spawn(move || {
+                        for index in 0..out.len() {
+                            if latest.load(SeqCst) != generation {
+                                return;
+                            }
+                            let rec = &mut out[index];
+                            if matches!(rec.state, CrossVolumeBackupStateUi::Available | CrossVolumeBackupStateUi::Restored)
+                                && let Ok(sr) = reader.cross_volume_backup_space(j.clone(), rec.id)
+                                && let Ok(Some(sp)) = sr.wait(Duration::from_secs(5))
+                            {
+                                rec.files = Some(sp.files);
+                                rec.logical_bytes = Some(sp.logical_bytes);
+                            }
+                            if (index == 4 || index + 1 == out.len()) && latest.load(SeqCst) == generation {
+                                emit(&notify, hwnd_raw, WorkerEvent::CrossVolumeBackupsLoaded(out.clone()));
+                            }
+                        }
+                    }) {
+                        tracing::warn!(error = %e, "备份容量统计未启动");
+                    }
+                }
+                Ok(WorkerCmd::DiscardCrossVolumeBackup { id, confirmed_state }) => {
+                    let j = undo_journal_path();
+                    let eng_state = match confirmed_state {
+                        CrossVolumeBackupStateUi::Available => CrossVolumeState::Available,
+                        CrossVolumeBackupStateUi::Restored => CrossVolumeState::Restored,
+                        CrossVolumeBackupStateUi::Discarded => CrossVolumeState::Discarded,
+                        CrossVolumeBackupStateUi::NeedsInspection => CrossVolumeState::NeedsInspection,
+                    };
+                    match browser
+                        .discard_cross_volume_backup(j, id, eng_state)
+                        .and_then(wait_result)
+                    {
+                        Ok(()) => {
+                            let mut stack = undo_log.lock().unwrap_or_else(|e| e.into_inner());
+                            stack.entries.retain(|e| e.0 != id);
+                            stack.publish(&events, hwnd_raw);
+                            emit(&events, hwnd_raw, WorkerEvent::Toast("已确认清理选中的跨卷备份副本".to_string()));
+                        }
+                        Err(e) => {
+                            emit(&events, hwnd_raw, WorkerEvent::Toast(format!("清理备份失败：{}", friendly_error(&e))));
+                        }
+                    }
+                }
+                Ok(WorkerCmd::CloseTab { tab_id }) => {
+                    for p in [PaneId::Left, PaneId::Right] {
+                        if let Some(w) = pane_watches.remove(&(tab_id, p)) {
+                            w.cancel();
+                        }
+                        pane_locs.remove(&(tab_id, p));
+                    }
+                }
+                Ok(WorkerCmd::EmptyRecycleBin { owner_hwnd, root }) => {
+                    let Some(recycle_guard) = RecycleOpGuard::try_acquire() else {
+                        emit(
+                            &events,
+                            hwnd_raw,
+                            WorkerEvent::Toast("回收站正在执行删除或清空操作，请等待当前操作完成…".to_string()),
+                        );
+                        continue;
+                    };
+                    emit(&events, hwnd_raw, WorkerEvent::Toast("正在清空回收站…".to_string()));
+                    let ev_c = Arc::clone(&events);
+                    let hw = hwnd_raw;
+                    let _ = std::thread::Builder::new()
+                        .name("luma-empty-recycle".into())
+                        .spawn(move || {
+                            let _recycle_guard = recycle_guard;
+                            use windows::core::{HSTRING, PCWSTR};
+                            use windows::Win32::UI::Shell::SHEmptyRecycleBinW;
+                            let root_w = root.as_deref().map(HSTRING::from);
+                            let root_pcw = root_w.as_ref().map(|h| PCWSTR(h.as_ptr())).unwrap_or(PCWSTR::null());
+                            let res = unsafe {
+                                SHEmptyRecycleBinW(
+                                    Some(HWND(owner_hwnd as *mut std::ffi::c_void)),
+                                    root_pcw,
+                                    0,
+                                )
+                            };
+                            match res {
+                                Ok(()) => {
+                                    emit(&ev_c, hw, WorkerEvent::RefreshPane(PaneId::Left));
+                                    emit(&ev_c, hw, WorkerEvent::RefreshPane(PaneId::Right));
+                                    let msg = match &root {
+                                        Some(r) => format!("已清空 {r} 回收站"),
+                                        None => "已清空回收站".to_string(),
+                                    };
+                                    emit(&ev_c, hw, WorkerEvent::Toast(msg));
+                                }
+                                Err(e) => {
+                                    const E_CANCELLED: u32 = 0x8007_04C7;
+                                    const E_UNEXPECTED_EMPTY: u32 = 0x8000_FFFF;
+                                    let code = e.code().0 as u32;
+                                    if code == E_CANCELLED {
+                                        // User cancelled native confirmation dialog
+                                    } else if code == E_UNEXPECTED_EMPTY {
+                                        emit(&ev_c, hw, WorkerEvent::Toast("回收站已为空".to_string()));
+                                    } else {
+                                        emit(&ev_c, hw, WorkerEvent::Toast(format!("清空回收站失败：{e}")));
+                                    }
+                                }
+                            }
+                        });
+                }
+                Ok(WorkerCmd::RestoreRecycleItems { targets }) => {
+                    let Some(recycle_guard) = RecycleOpGuard::try_acquire() else {
+                        emit(
+                            &events,
+                            hwnd_raw,
+                            WorkerEvent::Toast("回收站正在执行删除或清空操作，请等待当前操作完成…".to_string()),
+                        );
+                        continue;
+                    };
+                    let ev_c = Arc::clone(&events);
+                    let hw = hwnd_raw;
+                    let _ = std::thread::Builder::new()
+                        .name("luma-restore-recycle".into())
+                        .spawn(move || {
+                            let _recycle_guard = recycle_guard;
+                            let mut restored = 0usize;
+                            let mut failed = 0usize;
+                            let mut renamed = 0usize;
+                            let mut pending = 0usize;
+                            let mut first_failure = None;
+                            for r_path in targets {
+                                match restore_recycle_item(&r_path) {
+                                    Ok((index, cleaned)) => {
+                                        restored += 1;
+                                        renamed += usize::from(index != 0);
+                                        pending += usize::from(!cleaned);
+                                    }
+                                    Err(reason) => {
+                                        failed += 1;
+                                        first_failure.get_or_insert(reason);
+                                    }
+                                }
+                            }
+                            emit(&ev_c, hw, WorkerEvent::RefreshPane(PaneId::Left));
+                            emit(&ev_c, hw, WorkerEvent::RefreshPane(PaneId::Right));
+                            let mut msg = format!("已还原 {restored} 个项目");
+                            if renamed > 0 {
+                                msg.push_str(&format!("，其中 {renamed} 个已另存为新名称"));
+                            }
+                            if let Some(reason) = first_failure {
+                                msg.push_str(&format!("，{failed} 个失败：{reason}"));
+                            }
+                            if pending > 0 {
+                                msg.push_str(&format!("，{pending} 条回收站记录未清理"));
+                            }
+                            tracing::debug!(target: "luma_files::restore", restored, renamed, failed, pending, ?first_failure);
+                            emit(&ev_c, hw, WorkerEvent::Toast(msg));
+                        });
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let mut newly_ready = false;
+                    building_drives.retain(|drv| {
+                        let still_building = mft_engines.get(drv).is_some_and(|eng| {
+                            matches!(
+                                eng.index_status().state,
+                                IndexState::Building | IndexState::Rebuilding | IndexState::CatchingUp
+                            )
+                        });
+                        if !still_building {
+                            newly_ready = true;
+                        }
+                        still_building
+                    });
+
+                    if !pending_index_drives.is_empty() {
+                        let any_building = mft_engines.values().any(|eng| {
+                            matches!(
+                                eng.index_status().state,
+                                IndexState::Building | IndexState::Rebuilding
+                            )
+                        });
+                        if !any_building
+                            && let Some(next_drv) = pending_index_drives.pop_front()
+                            && !mft_engines.contains_key(&next_drv)
+                            && let Ok(eng) = Engine::start(next_drv, mft_db_path(next_drv))
+                        {
+                            building_drives.insert(next_drv);
+                            mft_engines.insert(next_drv, eng);
+                        }
+                    }
+
+                    if (newly_ready || mft_engines.is_empty()) && !active_searches.is_empty() {
+                        let keys: Vec<(u64, PaneId)> = active_searches.keys().copied().collect();
+                        for key in keys {
+                            let Some((req_gen, q_trimmed, within_dir)) = active_searches.get(&key).cloned() else {
+                                continue;
+                            };
+                            let (tab_id, pane) = key;
+                            if is_pane_gen_stale(tab_id, pane, req_gen) {
+                                active_searches.remove(&key);
+                                continue;
+                            }
+                            let (rows, warming_hint) = if let Some(ipc_res) =
+                                search_via_daemon_ipc(&q_trimmed, within_dir.as_deref(), 250)
+                            {
+                                ipc_res
+                            } else {
+                                let target_drive = within_dir
+                                    .as_deref()
+                                    .and_then(crate::engine_worker::extract_drive_letter);
+                                run_mft_and_walk_search(
+                                    &mft_engines,
+                                    &pending_index_drives,
+                                    &q_trimmed,
+                                    within_dir.as_deref(),
+                                    target_drive,
+                                    &mut next_req_id,
+                                )
+                            };
+                            if !warming_hint {
+                                active_searches.remove(&key);
+                            }
+                            if !is_pane_gen_stale(tab_id, pane, req_gen) {
+                                emit(
+                                    &events,
+                                    hwnd_raw,
+                                    WorkerEvent::SearchResults {
+                                        tab_id,
+                                        req_gen,
+                                        pane,
+                                        entries: rows,
+                                        warming_hint,
+                                    append: false,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    // Poll per-(tab_id, pane) WatchSubscriptions so every open tab stays live across tab switches!
+                    let mut refresh_slots = Vec::new();
+                    for (&(tid, pane), sub) in &pane_watches {
+                        let mut changed = false;
+                        while let Ok(Some(ev)) = sub.try_next() {
+                            if matches!(
+                                ev.change,
+                                DirectoryChange::Upserted(_)
+                                    | DirectoryChange::Removed(_)
+                                    | DirectoryChange::Renamed { .. }
+                                    | DirectoryChange::ResetRequired
+                            ) {
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            refresh_slots.push((tid, pane));
+                        }
+                    }
+                    for (tid, pane) in refresh_slots {
+                        if let Some(loc) = pane_locs.get(&(tid, pane)).cloned() {
+                            let p = loc.path().to_string_lossy().into_owned();
+                            prefetch_cache
+                                .borrow_mut()
+                                .invalidate(&crate::state::normalize_path_key(&p));
+                            load_pane(
+                                tid,
+                                0,
+                                pane,
+                                &p,
+                                None,
+                                include_hidden,
+                                include_system,
+                                &browser,
+                                &mut pane_locs,
+                                &mut pane_tab_ids,
+                                &mut pane_watches,
+                                &mut next_req_id,
+                                &events,
+                            );
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        for (_, w) in pane_watches {
+            w.cancel();
+        }
+        for (_, eng) in mft_engines {
+            eng.shutdown();
+        }
+        drop(browser);
+    }
+}
+
+
+/// Sanitizes filenames for MTP / portable devices by replacing illegal device characters
+/// (`\/:*?"<>|`), trimming trailing dots/spaces, and clamping length to 220 characters.
+pub fn sanitize_mtp_filename(name: &str) -> String {
+    let mut cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
+    if cleaned.is_empty() {
+        cleaned = "file".to_string();
+    }
+    if cleaned.chars().count() > 220 {
+        cleaned = cleaned.chars().take(220).collect();
+    }
+    cleaned
+}
+
+
+/// Pure balanced ETA filter:
+/// - Downward: updates smoothly when `s <= 20`, `dt_down >= 2.0s`, or drop >= 8s.
+/// - Upward: strictly requires BOTH `dt_up >= 4.0s` AND `raw_s > prev * 1.20`,
+///   and strictly caps single upward step to `<= floor(prev * 1.15)` (or `prev + 1` when `prev < 7`).
+pub(crate) fn smooth_eta_step(
+    prev: Option<u64>,
+    raw_s: u64,
+    dt_down_secs: f64,
+    dt_up_secs: f64,
+) -> (u64, bool, bool) {
+    let Some(p) = prev else {
+        return (raw_s, true, true);
+    };
+    if raw_s < p {
+        if raw_s <= 20 || dt_down_secs >= 2.0 || p.saturating_sub(raw_s) >= 8 {
+            return (raw_s, true, false);
+        }
+        return (p, false, false);
+    }
+    if raw_s > p {
+        let thresh = p.saturating_mul(120) / 100;
+        if dt_up_secs >= 4.0 && raw_s > thresh {
+            let max_step = if p >= 7 {
+                p.saturating_mul(115) / 100
+            } else {
+                p + 1
+            };
+            return (raw_s.min(max_step), false, true);
+        }
+    }
+    (p, false, false)
+}
+
+
+// =============================================================================
+// Virtual Archive Filesystem Engine (.zip / .rar / .7z) — Offline Zero-Crate
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArchiveRawEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified_secs: Option<i64>,
+}
+
+fn dos_datetime_to_unix(dos_date: u16, dos_time: u16) -> Option<i64> {
+    let year = 1980 + ((dos_date >> 9) & 0x7F) as i32;
+    let month = ((dos_date >> 5) & 0x0F) as u32;
+    let day = (dos_date & 0x1F) as u32;
+    let hour = ((dos_time >> 11) & 0x1F) as i64;
+    let minute = ((dos_time >> 5) & 0x3F) as i64;
+    let second = ((dos_time & 0x1F) as i64) * 2;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u32;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = (era as i64) * 146_097 + (doe as i64) - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// Pure-Rust ZIP Central Directory parser (instant, zero subprocess overhead).
+pub(crate) fn parse_zip_central_directory(bytes: &[u8]) -> Result<Vec<ArchiveRawEntry>, String> {
+    if bytes.len() < 22 {
+        return Err("ZIP 文件过小".to_string());
+    }
+    let search_start = bytes.len().saturating_sub(65_557);
+    let mut eocd_pos = None;
+    let mut pos = bytes.len() - 22;
+    loop {
+        if bytes[pos..pos + 4] == [0x50, 0x4B, 0x05, 0x06] {
+            let comment_len = u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]) as usize;
+            if pos + 22 + comment_len == bytes.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+        if pos == search_start {
+            break;
+        }
+        pos -= 1;
+    }
+    let eocd = eocd_pos.ok_or_else(|| "未找到 ZIP EOCD 记录".to_string())?;
+    let total_entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]);
+    let cd_size = u32::from_le_bytes([bytes[eocd + 12], bytes[eocd + 13], bytes[eocd + 14], bytes[eocd + 15]]);
+    let cd_offset = u32::from_le_bytes([bytes[eocd + 16], bytes[eocd + 17], bytes[eocd + 18], bytes[eocd + 19]]);
+    if total_entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
+        return Err("ZIP64_FALLBACK".to_string());
+    }
+    let mut cur = cd_offset as usize;
+    let cd_end = cur.saturating_add(cd_size as usize).min(bytes.len());
+    let mut out = Vec::with_capacity(total_entries as usize);
+    while cur + 46 <= cd_end {
+        if bytes[cur..cur + 4] != [0x50, 0x4B, 0x01, 0x02] {
+            break;
+        }
+        let mod_time = u16::from_le_bytes([bytes[cur + 12], bytes[cur + 13]]);
+        let mod_date = u16::from_le_bytes([bytes[cur + 14], bytes[cur + 15]]);
+        let uncomp_size = u32::from_le_bytes([bytes[cur + 24], bytes[cur + 25], bytes[cur + 26], bytes[cur + 27]]) as u64;
+        let name_len = u16::from_le_bytes([bytes[cur + 28], bytes[cur + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[cur + 30], bytes[cur + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[cur + 32], bytes[cur + 33]]) as usize;
+        let ext_attr = u32::from_le_bytes([bytes[cur + 38], bytes[cur + 39], bytes[cur + 40], bytes[cur + 41]]);
+        let name_start = cur + 46;
+        let name_end = name_start + name_len;
+        if name_end > bytes.len() {
+            break;
+        }
+        let raw_name = String::from_utf8_lossy(&bytes[name_start..name_end]).into_owned();
+        let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\') || (ext_attr & 0x10) != 0;
+        let norm = crate::state::normalize_archive_inner_path(&raw_name);
+        if !norm.is_empty() {
+            out.push(ArchiveRawEntry {
+                path: norm,
+                is_dir,
+                size_bytes: if is_dir { 0 } else { uncomp_size },
+                modified_secs: dos_datetime_to_unix(mod_date, mod_time),
+            });
+        }
+        cur = name_end + extra_len + comment_len;
+    }
+    Ok(out)
+}
+
+/// Parses `7z l -slt -ba <archive>` output into `ArchiveRawEntry` items.
+pub(crate) fn parse_7z_slt_output(stdout: &str) -> Vec<ArchiveRawEntry> {
+    let mut out = Vec::new();
+    let mut cur_path = String::new();
+    let mut cur_size = 0u64;
+    let mut cur_dir = false;
+    let flush = |out: &mut Vec<ArchiveRawEntry>, path: &mut String, size: &mut u64, is_dir: &mut bool| {
+        let norm = crate::state::normalize_archive_inner_path(path);
+        if !norm.is_empty() {
+            out.push(ArchiveRawEntry {
+                path: norm,
+                is_dir: *is_dir,
+                size_bytes: if *is_dir { 0 } else { *size },
+                modified_secs: None,
+            });
+        }
+        path.clear();
+        *size = 0;
+        *is_dir = false;
+    };
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(&mut out, &mut cur_path, &mut cur_size, &mut cur_dir);
+            continue;
+        }
+        if let Some(v) = trimmed.strip_prefix("Path = ") {
+            cur_path = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("Size = ") {
+            cur_size = v.trim().parse::<u64>().unwrap_or(0);
+        } else if let Some(v) = trimmed.strip_prefix("Folder = ") {
+            cur_dir = v.trim() == "+";
+        } else if let Some(v) = trimmed.strip_prefix("Attributes = ")
+            && (v.starts_with('D') || v.contains(" D"))
+        {
+            cur_dir = true;
+        }
+    }
+    flush(&mut out, &mut cur_path, &mut cur_size, &mut cur_dir);
+    out
+}
+
+/// Parses `bsdtar -tvf <archive>` (`tar.exe -tvf`) output into `ArchiveRawEntry` items.
+pub(crate) fn parse_tar_tvf_output(stdout: &str) -> Vec<ArchiveRawEntry> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let t = line.trim_end();
+        if t.len() < 12 {
+            continue;
+        }
+        let is_dir_flag = t.starts_with('d');
+        let mut parts = t.split_whitespace();
+        let _perms = parts.next();
+        let _links = parts.next();
+        let _user = parts.next();
+        let _group = parts.next();
+        let size_bytes = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let _mon = parts.next();
+        let _day = parts.next();
+        let Some(time_or_yr) = parts.next() else { continue };
+        let mut rem = t;
+        let mut ok = true;
+        for _ in 0..8 {
+            rem = rem.trim_start();
+            if let Some(sp) = rem.find(char::is_whitespace) {
+                rem = &rem[sp..];
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || time_or_yr.is_empty() {
+            continue;
+        }
+        let raw_name = rem.trim_start();
+        let is_dir = is_dir_flag || raw_name.ends_with('/') || raw_name.ends_with('\\');
+        let norm = crate::state::normalize_archive_inner_path(raw_name);
+        if !norm.is_empty() {
+            out.push(ArchiveRawEntry {
+                path: norm,
+                is_dir,
+                size_bytes: if is_dir { 0 } else { size_bytes },
+                modified_secs: None,
+            });
+        }
+    }
+    out
+}
+
+/// Formats a byte size cleanly for virtual archive rows.
+fn format_archive_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Builds immediate child `FileRow` items for `inner_dir` inside an archive,
+/// synthesizing implicit parent folders when archives omit explicit directory entries.
+pub(crate) fn build_archive_dir_rows(
+    archive_path: &str,
+    inner_dir: &str,
+    raw_entries: &[ArchiveRawEntry],
+) -> Vec<crate::state::FileRow> {
+    let prefix = crate::state::normalize_archive_inner_path(inner_dir);
+    let mut seen_dirs = std::collections::HashSet::<String>::new();
+    let mut rows = Vec::new();
+    let mut file_rows = Vec::new();
+
+    for entry in raw_entries {
+        let p = crate::state::normalize_archive_inner_path(&entry.path);
+        if p.is_empty() {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            p.as_str()
+        } else if let Some(rest) = p.strip_prefix(&prefix).and_then(|r| r.strip_prefix('/')) {
+            rest
+        } else {
+            continue;
+        };
+        if rel.is_empty() {
+            continue;
+        }
+        if let Some(slash) = rel.find('/') {
+            let folder_name = &rel[..slash];
+            if seen_dirs.insert(folder_name.to_ascii_lowercase()) {
+                let child_inner = if prefix.is_empty() {
+                    folder_name.to_string()
+                } else {
+                    format!("{prefix}/{folder_name}")
+                };
+                let virt = crate::state::format_archive_virtual_path(archive_path, &child_inner);
+                rows.push(crate::state::FileRow {
+                    id: virt.clone(),
+                    name: folder_name.to_string(),
+                    full_path: std::path::PathBuf::from(virt),
+                    is_dir: true,
+                    file_type: "压缩包文件夹".to_string(),
+                    size_bytes: None,
+                    size_display: String::new(),
+                    modified_epoch: entry.modified_secs.unwrap_or(0),
+                    modified_display: String::new(),
+                    created_display: String::new(),
+                    cloud_placeholder: false,
+                    tag: None,
+                    drive_used_ratio: None,
+                });
+            }
+        } else if entry.is_dir {
+            if seen_dirs.insert(rel.to_ascii_lowercase()) {
+                let child_inner = if prefix.is_empty() {
+                    rel.to_string()
+                } else {
+                    format!("{prefix}/{rel}")
+                };
+                let virt = crate::state::format_archive_virtual_path(archive_path, &child_inner);
+                rows.push(crate::state::FileRow {
+                    id: virt.clone(),
+                    name: rel.to_string(),
+                    full_path: std::path::PathBuf::from(virt),
+                    is_dir: true,
+                    file_type: "压缩包文件夹".to_string(),
+                    size_bytes: None,
+                    size_display: String::new(),
+                    modified_epoch: entry.modified_secs.unwrap_or(0),
+                    modified_display: String::new(),
+                    created_display: String::new(),
+                    cloud_placeholder: false,
+                    tag: None,
+                    drive_used_ratio: None,
+                });
+            }
+        } else {
+            let child_inner = if prefix.is_empty() {
+                rel.to_string()
+            } else {
+                format!("{prefix}/{rel}")
+            };
+            let virt = crate::state::format_archive_virtual_path(archive_path, &child_inner);
+            let ext = std::path::Path::new(rel)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let ftype = if ext.is_empty() {
+                "文件".to_string()
+            } else {
+                format!("{ext} 文件")
+            };
+            file_rows.push(crate::state::FileRow {
+                id: virt.clone(),
+                name: rel.to_string(),
+                full_path: std::path::PathBuf::from(virt),
+                is_dir: false,
+                file_type: ftype,
+                size_bytes: Some(entry.size_bytes),
+                size_display: format_archive_size(entry.size_bytes),
+                modified_epoch: entry.modified_secs.unwrap_or(0),
+                modified_display: String::new(),
+                created_display: String::new(),
+                cloud_placeholder: false,
+                tag: None,
+                drive_used_ratio: None,
+            });
+        }
+    }
+
+    rows.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    file_rows.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    rows.extend(file_rows);
+    rows
+}
+
+#[cfg(windows)]
+fn run_hidden_cli(program: &str, args: &[&str]) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(not(windows))]
+fn run_hidden_cli(program: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(program).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn find_7z_executable() -> Option<String> {
+    for cand in [
+        r"C:\Program Files\7-Zip\7z.exe",
+        r"C:\Program Files (x86)\7-Zip\7z.exe",
+    ] {
+        if std::path::Path::new(cand).exists() {
+            return Some(cand.to_string());
+        }
+    }
+    if run_hidden_cli("7z", &["i"]).is_some() {
+        return Some("7z".to_string());
+    }
+    None
+}
+
+fn find_unrar_executable() -> Option<String> {
+    for cand in [
+        r"C:\Program Files\WinRAR\UnRAR.exe",
+        r"C:\Program Files (x86)\WinRAR\UnRAR.exe",
+        r"C:\Program Files\WinRAR\Rar.exe",
+    ] {
+        if std::path::Path::new(cand).exists() {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+fn find_tar_executable() -> String {
+    let sys_tar = r"C:\Windows\System32\tar.exe";
+    if std::path::Path::new(sys_tar).exists() {
+        sys_tar.to_string()
+    } else {
+        "tar".to_string()
+    }
+}
+
+pub(crate) fn list_archive_virtual_dir(archive_path: &str, inner_dir: &str) -> Result<Vec<crate::state::FileRow>, String> {
+    let p = std::path::Path::new(archive_path);
+    if !p.is_file() {
+        return Err(format!("压缩包不存在：{archive_path}"));
+    }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // 1. Instant pure-Rust path for standard .zip
+    if ext == "zip"
+        && let Ok(bytes) = std::fs::read(p)
+        && let Ok(entries) = parse_zip_central_directory(&bytes)
+    {
+        return Ok(build_archive_dir_rows(archive_path, inner_dir, &entries));
+    }
+
+    // 2. 7-Zip CLI (handles .7z, .rar, .rar5, .zip, ZIP64)
+    if let Some(z7) = find_7z_executable()
+        && let Some(stdout) = run_hidden_cli(&z7, &["l", "-slt", "-ba", archive_path])
+    {
+        let entries = parse_7z_slt_output(&stdout);
+        return Ok(build_archive_dir_rows(archive_path, inner_dir, &entries));
+    }
+
+    // 3. WinRAR / UnRAR for .rar
+    if ext == "rar"
+        && let Some(unrar) = find_unrar_executable()
+        && let Some(stdout) = run_hidden_cli(&unrar, &["lb", archive_path])
+    {
+        let entries: Vec<ArchiveRawEntry> = stdout
+            .lines()
+            .filter_map(|l| {
+                let norm = crate::state::normalize_archive_inner_path(l);
+                if norm.is_empty() {
+                    None
+                } else {
+                    Some(ArchiveRawEntry {
+                        path: norm,
+                        is_dir: l.ends_with('/') || l.ends_with('\\'),
+                        size_bytes: 0,
+                        modified_secs: None,
+                    })
+                }
+            })
+            .collect();
+        return Ok(build_archive_dir_rows(archive_path, inner_dir, &entries));
+    }
+
+    // 4. Windows 11 built-in bsdtar (tar.exe supports .zip, .7z, .rar via libarchive)
+    let tar_exe = find_tar_executable();
+    if let Some(stdout) = run_hidden_cli(&tar_exe, &["-tvf", archive_path]) {
+        let entries = parse_tar_tvf_output(&stdout);
+        return Ok(build_archive_dir_rows(archive_path, inner_dir, &entries));
+    }
+
+    Err(format!(
+        "无法浏览 {ext} 压缩包（系统未安装 7-Zip / WinRAR 且内置 tar 不支持该格式）"
+    ))
+}
+
+pub(crate) fn extract_archive_member_to_cache(
+    archive_path: &str,
+    inner_member: &str,
+) -> Result<std::path::PathBuf, String> {
+    let norm_member = crate::state::normalize_archive_inner_path(inner_member);
+    if norm_member.is_empty() {
+        return Err("无效的压缩包内部路径".to_string());
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in archive_path.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let cache_dir = std::env::temp_dir()
+        .join("LumaFilesArchiveCache")
+        .join(format!("{hash:016x}"));
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let out_str = cache_dir.to_string_lossy().into_owned();
+    let expected = cache_dir.join(norm_member.replace('/', std::path::MAIN_SEPARATOR_STR));
+
+    if let Some(z7) = find_7z_executable() {
+        let o_arg = format!("-o{out_str}");
+        if run_hidden_cli(&z7, &["x", "-y", &o_arg, archive_path, &norm_member]).is_some()
+            && expected.is_file()
+        {
+            return Ok(expected);
+        }
+    }
+    if archive_path.to_ascii_lowercase().ends_with(".rar")
+        && let Some(unrar) = find_unrar_executable()
+    {
+        let dest_slash = format!("{out_str}\\");
+        if run_hidden_cli(&unrar, &["x", "-y", archive_path, &norm_member, &dest_slash]).is_some()
+            && expected.is_file()
+        {
+            return Ok(expected);
+        }
+    }
+    let tar_exe = find_tar_executable();
+    if run_hidden_cli(&tar_exe, &["-xf", archive_path, "-C", &out_str, &norm_member]).is_some()
+        && expected.is_file()
+    {
+        return Ok(expected);
+    }
+
+    Err(format!("无法解压预览压缩包内文件：{norm_member}"))
+}
+
+/// Parses Windows Vista/7/10/11 Recycle Bin `$I*` binary metadata file.
+/// Returns `(original_full_path, original_size_bytes, deleted_windows_filetime)`.
+pub fn parse_recycle_bin_i_file(bytes: &[u8]) -> Option<(String, u64, u64)> {
+    if bytes.len() < 28 {
+        return None;
+    }
+    let version = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let orig_size = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let del_ft = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    let utf16_slice = if version == 2 {
+        let char_len = u32::from_le_bytes(bytes[24..28].try_into().ok()?) as usize;
+        let max_chars = (bytes.len().saturating_sub(28)) / 2;
+        let n = char_len.min(max_chars);
+        &bytes[28..28 + n * 2]
+    } else if version == 1 {
+        &bytes[24..bytes.len().min(544)]
+    } else {
+        return None;
+    };
+    let mut u16s = Vec::with_capacity(utf16_slice.len() / 2);
+    for chunk in utf16_slice.chunks_exact(2) {
+        let ch = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if ch == 0 {
+            break;
+        }
+        u16s.push(ch);
+    }
+    let path = String::from_utf16_lossy(&u16s).trim().to_string();
+    if path.is_empty() {
+        None
+    } else {
+        Some((path, orig_size, del_ft))
+    }
+}
+
+/// Splits a Recycle Bin original path (e.g. `C:\Users\Alice\Desktop\report.pdf`)
+/// into `(clean_filename, parent_directory)`.
+pub fn split_recycle_display_name(raw_orig_path: &str, fallback: &str) -> (String, String) {
+    let trimmed = raw_orig_path.trim().trim_end_matches(['\\', '/']);
+    if let Some(pos) = trimmed.rfind(['\\', '/']) {
+        let name = trimmed[pos + 1..].trim();
+        let dir = trimmed[..pos].trim();
+        if !name.is_empty() {
+            return (name.to_string(), dir.to_string());
+        }
+    }
+    let name = if !trimmed.is_empty() { trimmed } else { fallback };
+    (name.to_string(), String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parse_recycle_bin_i_file_v2_and_v1_extract_clean_filename_and_dir() {
+        // Win10/11 v2 format
+        let orig = "C:\\Users\\Alice\\Desktop\\测试文档.pdf";
+        let utf16: Vec<u16> = orig.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2u64.to_le_bytes());
+        buf.extend_from_slice(&4096u64.to_le_bytes());
+        buf.extend_from_slice(&133_500_000_000_000_000u64.to_le_bytes());
+        buf.extend_from_slice(&(utf16.len() as u32).to_le_bytes());
+        for w in &utf16 {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        let (path, sz, ft) = super::parse_recycle_bin_i_file(&buf).expect("v2 parse");
+        assert_eq!(path, orig);
+        assert_eq!(sz, 4096);
+        assert_eq!(ft, 133_500_000_000_000_000);
+        let (fname, pdir) = super::split_recycle_display_name(&path, "$R1234.pdf");
+        assert_eq!(fname, "测试文档.pdf");
+        assert_eq!(pdir, "C:\\Users\\Alice\\Desktop");
+
+        // Vista/7 v1 format
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(&1u64.to_le_bytes());
+        v1.extend_from_slice(&512u64.to_le_bytes());
+        v1.extend_from_slice(&133_000_000_000_000_000u64.to_le_bytes());
+        for w in &utf16 {
+            v1.extend_from_slice(&w.to_le_bytes());
+        }
+        let (p1, sz1, _) = super::parse_recycle_bin_i_file(&v1).expect("v1 parse");
+        assert_eq!(p1, orig);
+        assert_eq!(sz1, 512);
+    }
+
+    use super::*;
+
+    #[test]
+    fn smooth_eta_step_enforces_4s_cooldown_and_15pct_upward_cap() {
+        // Initial seed
+        let (v0, _, _) = super::smooth_eta_step(None, 53, 0.0, 0.0);
+        assert_eq!(v0, 53);
+        // 1.54s later, raw ETA spikes to 90s (+70%): MUST hold 53s because dt_up < 4.0s
+        let (v1, _, up1) = super::smooth_eta_step(Some(53), 90, 1.54, 1.54);
+        assert_eq!(v1, 53);
+        assert!(!up1);
+        // 4.1s later, raw ETA is still 90s (> 53 * 1.20 = 63): MUST cap strictly <= floor(53 * 1.15) = 60 (+13.2%)
+        let (v2, _, up2) = super::smooth_eta_step(Some(53), 90, 4.1, 4.1);
+        assert_eq!(v2, 60);
+        assert!(up2);
+        assert!(v2 * 100 <= 53 * 115);
+        // Within +20% deadband (e.g. 60 -> 70 after 5s): holds 60
+        let (v3, _, up3) = super::smooth_eta_step(Some(60), 70, 5.0, 5.0);
+        assert_eq!(v3, 60);
+        assert!(!up3);
+    }
+
+    #[test]
+    fn extract_drive_letter_ignores_shell_virtual_paths() {
+        assert_eq!(extract_drive_letter(std::path::Path::new("F:\\PC\\key-shell")), Some('F'));
+        assert_eq!(extract_drive_letter(std::path::Path::new("c:\\Windows")), Some('C'));
+        assert_eq!(extract_drive_letter(std::path::Path::new("shell:MyComputerFolder")), None);
+        assert_eq!(extract_drive_letter(std::path::Path::new("shell:RecycleBinFolder")), None);
+        assert_eq!(extract_drive_letter(std::path::Path::new("\\server\\share")), None);
+    }
+
+    #[test]
+    fn undo_selection_skips_completed_and_needs_inspection_shows_both_volumes() {
+        assert_eq!(
+            select_latest_available_undo_id(&[(9, false), (8, false), (7, true), (6, true)]),
+            Some(7)
+        );
+        assert_eq!(select_latest_available_undo_id(&[(9, false), (8, false)]), None);
+
+        let src = std::path::Path::new("C:\\src_bak");
+        let dst = std::path::Path::new("F:\\dst_bak");
+        assert_eq!(
+            format_cross_volume_backup_path(false, false, src, dst),
+            "C:\\src_bak"
+        );
+        assert_eq!(
+            format_cross_volume_backup_path(true, false, src, dst),
+            "F:\\dst_bak"
+        );
+        let inspect = format_cross_volume_backup_path(false, true, src, dst);
+        assert!(inspect.contains("C:\\src_bak") && inspect.contains("F:\\dst_bak"));
+    }
+
+    #[test]
+    fn sanitize_mtp_filename_strips_illegal_chars_and_clamps_length() {
+        assert_eq!(sanitize_mtp_filename("photo:2026*?.jpg "), "photo_2026__.jpg");
+        assert_eq!(sanitize_mtp_filename("..."), "file");
+        let long_name = "a".repeat(300);
+        assert_eq!(sanitize_mtp_filename(&long_name).chars().count(), 220);
+    }
+
+    #[test]
+    fn archive_parsers_and_virtual_dir_rows() {
+        let slt = "Path = docs\\guide.md\nSize = 512\nFolder = -\n\nPath = src\\main.rs\nSize = 1024\nFolder = -\n\nPath = README.txt\nSize = 128\nFolder = -\n";
+        let entries = parse_7z_slt_output(slt);
+        assert_eq!(entries.len(), 3);
+        let root_rows = build_archive_dir_rows(r"C:\a.7z", "", &entries);
+        assert_eq!(root_rows.len(), 3);
+        assert!(root_rows[0].is_dir && root_rows[0].name == "docs");
+        assert!(root_rows[1].is_dir && root_rows[1].name == "src");
+        assert!(!root_rows[2].is_dir && root_rows[2].name == "README.txt" && root_rows[2].size_bytes == Some(128));
+
+        let src_rows = build_archive_dir_rows(r"C:\a.7z", "src", &entries);
+        assert_eq!(src_rows.len(), 1);
+        assert_eq!(src_rows[0].name, "main.rs");
+        assert_eq!(src_rows[0].full_path.to_string_lossy(), r"archive://C:\a.7z!/src/main.rs");
+
+        let tvf = "drwxr-xr-x  0 root   root        0 Dec 10 01:00 assets/\n-rw-r--r--  0 root   root     2048 Dec 10 01:00 assets/logo.png\n";
+        let t_entries = parse_tar_tvf_output(tvf);
+        assert_eq!(t_entries.len(), 2);
+        assert!(t_entries[0].is_dir && t_entries[0].path == "assets");
+        assert!(!t_entries[1].is_dir && t_entries[1].size_bytes == 2048);
+
+        let mut zip = Vec::new();
+        let name = b"hello/world.txt";
+        let cd_offset = zip.len() as u32;
+        zip.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        zip.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0]);
+        zip.extend_from_slice(&[0, 0, 0x21, 0x58]);
+        zip.extend_from_slice(&[0, 0, 0, 0]);
+        zip.extend_from_slice(&42u32.to_le_bytes());
+        zip.extend_from_slice(&42u32.to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&[0, 0, 0, 0]);
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(name);
+        let cd_size = (zip.len() as u32) - cd_offset;
+        zip.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        zip.extend_from_slice(&[0, 0, 0, 0]);
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let z_entries = parse_zip_central_directory(&zip).unwrap();
+        assert_eq!(z_entries.len(), 1);
+        assert_eq!(z_entries[0].path, "hello/world.txt");
+        assert_eq!(z_entries[0].size_bytes, 42);
+    }
+}

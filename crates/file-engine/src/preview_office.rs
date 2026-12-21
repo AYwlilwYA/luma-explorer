@@ -1,0 +1,313 @@
+//! 读取办公文档保存的静态缩略图，缺图时保留正文与表格预览。
+use super::{Error, Preview, document_preview, open_zip, raster_preview, spreadsheet_preview};
+use std::io::Read;
+use windows::Win32::System::Com::StructuredStorage::{
+    CreateILockBytesOnHGlobal, IStorage, StgOpenStorageOnILockBytes,
+};
+use windows::Win32::System::Com::{STGM_READ, STGM_SHARE_EXCLUSIVE};
+use windows::core::w;
+
+const COVER_LIMIT: usize = 4 * 1024 * 1024;
+
+fn family(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "doc" | "dot" | "ppt" | "pps" | "pot" | "xls" | "xlt" => "legacy",
+        "docx" | "docm" | "dotx" | "dotm" => "docx",
+        "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => "pptx",
+        "xlsx" | "xlsm" | "xltx" | "xltm" => "xlsx",
+        "xlsb" => "xlsb",
+        "odt" | "odp" | "ods" | "ott" | "otp" | "ots" | "odg" => "odf",
+        _ => return None,
+    })
+}
+
+pub(super) fn supports(ext: &str) -> bool { family(ext).is_some() }
+
+pub fn is_office_document(ext: &str) -> bool {
+    supports(&ext.to_ascii_lowercase())
+}
+
+// 只允许结构可核验的无宏文档交给系统处理程序。
+pub fn registered_document_format(ext: &str) -> bool {
+    matches!(ext, "docx" | "dotx" | "pptx" | "ppsx" | "potx" | "xlsx" | "xltx" | "vsdx" | "xps" | "oxps")
+}
+
+fn passive_relationships(xml: &[u8]) -> bool {
+    use quick_xml::events::Event;
+    if std::str::from_utf8(xml).is_err() || xml.contains(&0) { return false; }
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Empty(tag) | Event::Start(tag)) => {
+                for attr in tag.attributes() {
+                    let Ok(attr) = attr else { return false; };
+                    let Ok(value) = attr.decode_and_unescape_value(reader.decoder()) else { return false; };
+                    let value = value.trim().to_ascii_lowercase();
+                    match attr.key.local_name().as_ref() {
+                        b"TargetMode" if value != "internal" => return false,
+                        b"Target" if value.contains([':', '\\', '%']) || value.starts_with("//") => return false,
+                        b"ContentType" | b"Type" if ["macroenabled", "vbaproject", "activex", "oleobject",
+                            "externallink", "attachedtemplate", "afchunk"].iter().any(|s| value.contains(s)) => return false,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::DocType(_)) | Err(_) => return false,
+            Ok(Event::Eof) => return true,
+            _ => {}
+        }
+    }
+}
+
+// 限制包体大小、解压量和关系表，拒绝活动内容和外部引用。
+pub fn registered_document_safe(data: &[u8], ext: &str) -> bool {
+    if !registered_document_format(ext) || !data.starts_with(b"PK\x03\x04") || data.len() > 32 << 20 {
+        return false;
+    }
+    let Ok(mut zip) = open_zip(data) else { return false; };
+    if zip.len() > 4096 { return false; }
+    let mut main = false;
+    let mut types = false;
+    let mut rels = false;
+    let mut total = 0u64;
+    let mut checks = 0u64;
+    for i in 0..zip.len() {
+        let Ok(file) = zip.by_index(i) else { return false; };
+        let name = file.name().to_ascii_lowercase();
+        total = total.saturating_add(file.size());
+        if total > 96 << 20 || file.enclosed_name().is_none() || name.contains([':', '\\', '\0'])
+            || ["vbaproject", "activex/", "embeddings/", "externallinks/", "macrosheets/", "customui/",
+                "connections.xml", "querytables/", ".bin", ".vba", ".exe", ".js", ".html"]
+                .iter().any(|s| name.contains(s))
+        {
+            return false;
+        }
+        main |= match ext {
+            "docx" | "dotx" => name == "word/document.xml",
+            "pptx" | "ppsx" | "potx" => name == "ppt/presentation.xml",
+            "xlsx" | "xltx" => name == "xl/workbook.xml",
+            "vsdx" => name == "visio/document.xml",
+            _ => name.ends_with(".fdseq"),
+        };
+        types |= name == "[content_types].xml";
+        rels |= name == "_rels/.rels";
+        if name.ends_with(".rels") || name == "[content_types].xml" {
+            checks = checks.saturating_add(file.size());
+            if checks > 4 << 20 { return false; }
+            let size = file.size();
+            let mut xml = Vec::new();
+            if file.take(size + 1).read_to_end(&mut xml).is_err() || xml.len() as u64 != size
+                || !passive_relationships(&xml)
+            {
+                return false;
+            }
+        }
+    }
+    main && types && rels
+}
+
+pub fn registered_preview_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    if !(1..=2048).contains(&width) || !(1..=2048).contains(&height)
+        || rgba.len() != (width * height * 4) as usize { return None; }
+    let Preview::Png { bytes, .. } = super::encode_rgba(rgba, width, height).ok()? else { return None; };
+    Some(bytes)
+}
+
+pub(super) fn preview(data: &[u8], ext: &str, edge: u32) -> Result<Preview, Error> {
+    let format = family(ext).ok_or(Error::Unsupported)?;
+    if format == "legacy" {
+        let summary = read_summary(data)?;
+        return summary_preview(&summary, edge);
+    }
+    if data.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
+        return Err(Error::PreviewUnavailable);
+    }
+    let mut zip = open_zip(data)?;
+    let covers: &[(&str, &str)] = if format == "odf" {
+        &[("Thumbnails/thumbnail.png", "png")]
+    } else {
+        &[("docProps/thumbnail.jpeg", "jpg"), ("docProps/thumbnail.jpg", "jpg"),
+          ("docProps/thumbnail.png", "png")]
+    };
+    for &(entry, kind) in covers {
+        let Ok(file) = zip.by_name(entry) else { continue; };
+        if file.size() == 0 || file.size() > COVER_LIMIT as u64 { continue; }
+        let mut bytes = Vec::new();
+        if file.take(COVER_LIMIT as u64 + 1).read_to_end(&mut bytes).is_ok()
+            && bytes.len() <= COVER_LIMIT
+            && let Ok(image) = raster_preview(&bytes, kind, edge)
+        {
+            tracing::debug!(format = ext, source = "office-thumbnail", "decoded office preview");
+            return Ok(image);
+        }
+    }
+    drop(zip);
+    tracing::debug!(format = ext, source = "office-content", "reading office content");
+    match format {
+        "xlsx" | "xlsb" => spreadsheet_preview(data, format),
+        _ => match document_preview(data, format)? {
+            Preview::Text { text, .. } if text.trim().is_empty() => Err(Error::PreviewUnavailable),
+            preview => Ok(preview),
+        },
+    }
+}
+
+fn read_summary(data: &[u8]) -> Result<Vec<u8>, Error> {
+    if !data.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") { return Err(Error::PreviewUnavailable); }
+    let _sta = crate::shell::Sta::enter().map_err(|_| Error::PreviewUnavailable)?;
+    let unavailable = |_| Error::PreviewUnavailable;
+    unsafe {
+        let bytes = CreateILockBytesOnHGlobal(None, true).map_err(unavailable)?;
+        let mut written = 0;
+        bytes.WriteAt(0, data.as_ptr().cast(), data.len() as u32, Some(&mut written)).map_err(unavailable)?;
+        if written as usize != data.len() { return Err(Error::InvalidRecord); }
+        let mode = STGM_READ | STGM_SHARE_EXCLUSIVE;
+        let storage = StgOpenStorageOnILockBytes(&bytes, None::<&IStorage>, mode, None, None).map_err(unavailable)?;
+        let stream = storage.OpenStream(w!("\u{5}SummaryInformation"), None, mode, 0).map_err(unavailable)?;
+        let mut payload = vec![0u8; COVER_LIMIT + 1];
+        let mut n = 0;
+        stream.Read(payload.as_mut_ptr().cast(), payload.len() as u32, Some(&mut n)).ok().map_err(unavailable)?;
+        if n as usize > COVER_LIMIT { return Err(Error::PreviewTooLarge); }
+        payload.truncate(n as usize);
+        Ok(payload)
+    }
+}
+
+fn number(data: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_le_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize)
+}
+
+// 仅解析 SummaryInformation 的内嵌 Windows DIB，不执行图元或加载对象。
+fn summary_bitmap(data: &[u8]) -> Option<&[u8]> {
+    if !data.starts_with(&[0xfe, 0xff]) || number(data, 24)? != 1 { return None; }
+    let section = data.get(number(data, 44)?..)?;
+    let section = section.get(..number(section, 0)?)?;
+    let count = number(section, 4)?;
+    if count > 1024 { return None; }
+    for i in 0..count {
+        if number(section, 8 + i * 8)? != 17 { continue; }
+        let value = section.get(number(section, 12 + i * 8)?..)?;
+        if number(value, 0)? != 0x47 { return None; }
+        let clip = value.get(8..)?.get(..number(value, 4)?)?;
+        if number(clip, 0)? != u32::MAX as usize || !matches!(number(clip, 4)?, 8 | 17) {
+            return None;
+        }
+        return clip.get(8..);
+    }
+    None
+}
+
+fn summary_preview(data: &[u8], edge: u32) -> Result<Preview, Error> {
+    let dib = summary_bitmap(data).ok_or(Error::PreviewUnavailable)?;
+    let header = number(dib, 0).ok_or(Error::InvalidRecord)?;
+    if !matches!(header, 40 | 108 | 124) || dib.len() <= header
+        || !matches!(number(dib, 12), Some(0x0018_0001 | 0x0020_0001))
+        || number(dib, 16) != Some(0) || number(dib, 32) != Some(0)
+    {
+        return Err(Error::PreviewUnavailable);
+    }
+    let mut bmp = Vec::with_capacity(14 + dib.len());
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&((dib.len() + 14) as u32).to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&((header + 14) as u32).to_le_bytes());
+    bmp.extend_from_slice(dib);
+    tracing::debug!(source = "office-summary-dib", "reading embedded bitmap");
+    raster_preview(&bmp, "bmp", edge)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::ImageEncoder;
+    use std::io::{Cursor, Write};
+    use windows::Win32::System::Com::{STGM_CREATE, STGM_READWRITE};
+    use windows::Win32::System::Com::StructuredStorage::StgCreateDocfileOnILockBytes;
+
+    #[test]
+    fn registered_stream_rejects_active_external_and_wrong_format() {
+        let build = |rel: &'static [u8], extra| {
+            let mut files: Vec<(&str, &[u8])> = vec![("[Content_Types].xml", b"<Types/>"),
+                ("word/document.xml", b"<document/>"), ("_rels/.rels", rel)];
+            if extra { files.push(("word/vbaProject.bin", b"test")); }
+            package(&files)
+        };
+        let valid = build(br#"<Relationship Target="word/document.xml"/>"#, false);
+        assert!(registered_document_safe(&valid, "docx"));
+        assert!(!registered_document_safe(&valid, "docm"));
+        assert!(!registered_document_safe(&valid, "vsdx"));
+        assert!(!registered_document_safe(&build(b"<Relationships/>", true), "docx"));
+        assert!(!registered_document_safe(&build(br#"<Relationship TargetMode="Extern&#97;l"/>"#, false), "docx"));
+        assert!(!registered_document_safe(&build(br#"<Relationship Target="https://example.invalid"/>"#, false), "docx"));
+        assert!(!registered_document_safe(b"PK\x03\x04", "docx"));
+        assert!(registered_preview_png(&[0; 4], 1, 1).unwrap().starts_with(b"\x89PNG"));
+        assert!(registered_preview_png(&[0; 4], u32::MAX, 1).is_none());
+    }
+
+    fn package(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for &(name, data) in entries {
+            writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn preview_office_only_uses_embedded_cover_or_static_document() {
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[70u8, 50, 23, 255].repeat(32), 8, 4, image::ExtendedColorType::Rgba8).unwrap();
+        for (ext, entry) in [("docm", "docProps/thumbnail.png"), ("pptx", "docProps/thumbnail.png"),
+            ("xltx", "docProps/thumbnail.png"), ("odt", "Thumbnails/thumbnail.png")]
+        {
+            let data = package(&[(entry, &png), ("word/vbaProject.bin", b"never read")]);
+            assert!(matches!(preview(&data, ext, 8), Ok(Preview::Png { width: 8, height: 4, .. })));
+        }
+        let data = package(&[
+            ("docProps/thumbnail.jpeg", b"invalid"),
+            ("word/vbaProject.bin", b"ignored"),
+            ("word/document.xml", b"<p><t>Static text</t></p>"),
+        ]);
+        let Preview::Text {text, ..} = preview(&data, "dotm", 100).unwrap() else { panic!() };
+        assert_eq!(text.trim(), "Static text");
+        let slides = package(&[("ppt/slides/slide2.xml", b"<p><t>Two</t></p>"),
+            ("ppt/slides/slide1.xml", b"<p><t>One</t></p>")]);
+        let Preview::Text {text, ..} = preview(&slides, "ppsx", 100).unwrap() else { panic!() };
+        assert_eq!(text.trim(), "One\nTwo");
+    }
+
+    #[test]
+    fn preview_office_legacy_compound_file_reads_only_summary_dib() {
+        let mut summary = vec![0u8; 124];
+        summary[..2].copy_from_slice(&[0xfe, 0xff]);
+        for (at, number) in [(24, 1u32), (44, 48), (48, 76), (52, 1), (56, 17), (60, 16),
+            (64, 0x47), (68, 52), (72, u32::MAX), (76, 8), (80, 40), (84, 1), (88, 1),
+            (92, 0x0018_0001), (100, 4), (120, 0x00ff_8040)]
+        {
+            summary[at..at + 4].copy_from_slice(&number.to_le_bytes());
+        }
+        assert!(summary_bitmap(&summary[..100]).is_none());
+        let _sta = crate::shell::Sta::enter().unwrap();
+        let data = unsafe {
+            let bytes = CreateILockBytesOnHGlobal(None, true).unwrap();
+            {
+                let storage = StgCreateDocfileOnILockBytes(&bytes, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0).unwrap();
+                let stream = storage.CreateStream(w!("\u{5}SummaryInformation"),
+                    STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0).unwrap();
+                let mut written = 0;
+                stream.Write(summary.as_ptr().cast(), summary.len() as u32, Some(&mut written)).ok().unwrap();
+                assert_eq!(written as usize, summary.len());
+            }
+            let mut data = vec![0u8; 65_536];
+            let mut count = 0;
+            bytes.ReadAt(0, data.as_mut_ptr().cast(), data.len() as u32, Some(&mut count)).unwrap();
+            data.truncate(count as usize);
+            data
+        };
+        assert_eq!(read_summary(&data).unwrap(), summary);
+        assert!(matches!(preview(&data, "ppt", 64), Ok(Preview::Png { width: 1, height: 1, .. })));
+        summary[76..80].copy_from_slice(&3u32.to_le_bytes());
+        assert!(summary_bitmap(&summary).is_none());
+    }
+}

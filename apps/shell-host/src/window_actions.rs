@@ -1,0 +1,758 @@
+use platform_win32::{log_input_event, read_window_pid_tid};
+use std::collections::HashMap;
+use std::sync::{
+    Condvar, Mutex, OnceLock,
+    mpsc::{self, SyncSender},
+};
+use std::time::{Duration, Instant};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, IsWindowEnabled, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VIRTUAL_KEY,
+};
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, WPARAM},
+    UI::WindowsAndMessaging::{
+        ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GW_ENABLEDPOPUP, GWL_EXSTYLE,
+        GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowLongPtrW,
+        GetWindowThreadProcessId, HWND_TOP, IsHungAppWindow, IsIconic, IsWindowVisible,
+        SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SW_MINIMIZE, SW_RESTORE,
+        SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW,
+        SetForegroundWindow, SetWindowPos, ShowWindowAsync,
+        WM_NULL, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    },
+};
+
+/// Dummy injected key tag matching `platform_win32::input_hooks::MY_SHELL_INJECTED_TAG` ("SHEL").
+const SHELL_INJECTED_EXTRA_INFO: usize = 0x5348_454C;
+/// Maximum age before a queued focus request is discarded as stale (raised from 500ms in r266
+/// so slow targets under load are not silently dropped while still guarding against old bursts).
+const FOCUS_STALE_MS: u128 = 1500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeAction {
+    Minimize,
+    Restore,
+    Focus,
+    AlreadyMinimized,
+}
+
+// 请求入队后若外部已完成最小化，不再提交或反向还原。
+fn native_action(minimize: bool, iconic: bool, enabled: bool) -> NativeAction {
+    match (minimize, iconic, enabled) {
+        (true, true, _) => NativeAction::AlreadyMinimized,
+        (true, false, true) => NativeAction::Minimize,
+        (false, true, _) => NativeAction::Restore,
+        _ => NativeAction::Focus,
+    }
+}
+
+// 将图标中心转换成系统最小化标题条在对应工作区的左上角。
+fn min_origin(
+    icon: shell_protocol::Rect,
+    inset: (i32, i32),
+    size: (i32, i32),
+) -> Option<(i32, i32)> {
+    if icon.is_empty() || size.0 <= 0 || size.1 <= 0 {
+        return None;
+    }
+    let axis = |a: i32, b: i32, shift: i32, width: i32| {
+        let coord = (a as i64 + b as i64) / 2 - shift as i64 - (width / 2) as i64;
+        i32::try_from(coord).ok()
+    };
+    Some((
+        axis(icon.left, icon.right, inset.0, size.0)?,
+        axis(icon.top, icon.bottom, inset.1, size.1)?,
+    ))
+}
+
+// 从目标屏工作区和窗口 DPI 求最小化坐标。
+fn native_position(hwnd: HWND, icon: shell_protocol::Rect) -> Option<((i32, i32), (i32, i32))> {
+    use windows::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect},
+        UI::{
+            HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+            WindowsAndMessaging::*,
+        },
+    };
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool()
+            || IsHungAppWindow(hwnd).as_bool()
+            || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0
+                != 0
+            || GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CHILD.0 != 0
+        {
+            return None;
+        }
+        let r = RECT {
+            left: icon.left,
+            top: icon.top,
+            right: icon.right,
+            bottom: icon.bottom,
+        };
+        let monitor = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let dpi = GetDpiForWindow(hwnd);
+        if monitor.0.is_null() || dpi == 0 || !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            return None;
+        }
+        let size = (
+            GetSystemMetricsForDpi(SM_CXMINIMIZED, dpi),
+            GetSystemMetricsForDpi(SM_CYMINIMIZED, dpi),
+        );
+        let inset = (
+            mi.rcWork.left - mi.rcMonitor.left,
+            mi.rcWork.top - mi.rcMonitor.top,
+        );
+        Some((min_origin(icon, inset, size)?, size))
+    }
+}
+
+// 只接受可见且可用的最小化按钮屏幕矩形。
+fn caption_contains(r: windows::Win32::Foundation::RECT, state: u32, x: i32, y: i32) -> bool {
+    const UNAVAILABLE: u32 = 1;
+    const INVISIBLE: u32 = 0x8000;
+    const OFFSCREEN: u32 = 0x10000;
+    state & (UNAVAILABLE | INVISIBLE | OFFSCREEN) == 0
+        && x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+// 确认按钮仍按住且目标仍在前台。
+fn caption_valid(show: u32, held: bool, active: bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMAXIMIZED, SW_SHOWNORMAL};
+    held
+        && active
+        && (show == SW_SHOWNORMAL.0 as u32 || show == SW_SHOWMAXIMIZED.0 as u32)
+}
+
+// 限时确认原生最小化按钮，仅更新位置，按钮松开仍由应用处理。
+pub(super) fn prepare_caption(
+    x: i32,
+    y: i32,
+    lookup: impl FnOnce(HWND) -> Option<shell_protocol::Rect>,
+) {
+    use windows::Win32::{
+        Foundation::{POINT, RECT},
+        UI::{
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+            WindowsAndMessaging::*,
+        },
+    };
+    type Job = (isize, (u32, u32), shell_protocol::Rect, i32, i32, Instant);
+    static CHANNEL: OnceLock<Option<SyncSender<Job>>> = OnceLock::new();
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.0.is_null() || WindowFromPoint(POINT { x, y }) != h {
+            return;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(h, &mut rect).is_err() || y < rect.top || y > rect.top.saturating_add(128)
+        {
+            return;
+        }
+        let owner = read_window_pid_tid(h);
+        if owner.0 == 0 || owner.0 == std::process::id() {
+            return;
+        }
+        let Some(icon) = lookup(h) else { return };
+        let tx = CHANNEL.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Job>(1);
+            std::thread::Builder::new()
+                .name("luma-caption-target".into())
+                .spawn(move || {
+                    while let Ok((raw, owner, icon, x, y, time)) = rx.recv() {
+                        let hwnd = HWND(raw as *mut _);
+                        if time.elapsed() > Duration::from_millis(80)
+                            || read_window_pid_tid(hwnd) != owner
+                        {
+                            continue;
+                        }
+                        let mut bar = TITLEBARINFOEX {
+                            cbSize: size_of::<TITLEBARINFOEX>() as u32,
+                            ..Default::default()
+                        };
+                        if SendMessageTimeoutW(
+                            hwnd,
+                            WM_GETTITLEBARINFOEX,
+                            WPARAM(0),
+                            LPARAM((&mut bar as *mut TITLEBARINFOEX) as isize),
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                            24,
+                            None,
+                        ).0 == 0 || !caption_contains(bar.rgrect[2], bar.rgstate[2], x, y) {
+                            continue;
+                        }
+                        let Some(((x, y), _)) = native_position(hwnd, icon) else {
+                            continue;
+                        };
+                        let mut p = WINDOWPLACEMENT {
+                            length: size_of::<WINDOWPLACEMENT>() as u32,
+                            ..Default::default()
+                        };
+                        if GetWindowPlacement(hwnd, &mut p).is_err()
+                            || (p.ptMinPosition.x == x && p.ptMinPosition.y == y)
+                            || read_window_pid_tid(hwnd) != owner
+                            || IsIconic(hwnd).as_bool()
+                            || !caption_valid(
+                                p.showCmd,
+                                GetAsyncKeyState(VK_LBUTTON.0.into()) < 0,
+                                GetForegroundWindow() == hwnd,
+                            )
+                        {
+                            continue;
+                        }
+                        p.flags = WPF_SETMINPOSITION;
+                        p.ptMinPosition = POINT { x, y };
+                        let ok = SetWindowPlacement(hwnd, &p).is_ok();
+                        log_input_event(
+                            "minimize",
+                            &format!(
+                                "native_caption hwnd=0x{raw:X} min={x},{y} show={} accepted={ok}",
+                                p.showCmd
+                            ),
+                        );
+                    }
+                })
+                .ok()?;
+            Some(tx)
+        });
+        if let Some(tx) = tx {
+            let _ = tx.try_send((h.0 as isize, owner, icon, x, y, Instant::now()));
+        }
+    }
+}
+
+// 读取还原矩形和最大化状态，一次请求内提交原生操作与目标位置。
+fn place_native(
+    hwnd: HWND,
+    owner: (u32, u32),
+    icon: shell_protocol::Rect,
+    action: NativeAction,
+) -> bool {
+    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
+    let Some(((x, y), size)) = native_position(hwnd, icon) else {
+        return false;
+    };
+    unsafe {
+        let mut p = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut p).is_err() || read_window_pid_tid(hwnd) != owner {
+            return false;
+        }
+        if IsIconic(hwnd).as_bool() != (action == NativeAction::Restore) {
+            return false;
+        }
+        let was_max = if action == NativeAction::Minimize {
+            IsZoomed(hwnd).as_bool()
+        } else {
+            p.flags.contains(WPF_RESTORETOMAXIMIZED)
+        };
+        p.ptMinPosition = POINT { x, y };
+        p.flags = WPF_SETMINPOSITION | WPF_ASYNCWINDOWPLACEMENT;
+        p.showCmd = if action == NativeAction::Minimize {
+            if was_max {
+                p.flags |= WPF_RESTORETOMAXIMIZED;
+            }
+            SW_SHOWMINIMIZED.0 as u32
+        } else if was_max {
+            SW_SHOWMAXIMIZED.0 as u32
+        } else {
+            SW_RESTORE.0 as u32
+        };
+        let ok = SetWindowPlacement(hwnd, &p).is_ok();
+        log_input_event(
+            "minimize",
+            &format!(
+                "native_place action={action:?} hwnd=0x{:X} icon={},{},{},{} min={x},{y} size={},{} max={was_max} accepted={ok}",
+                hwnd.0 as usize, icon.left, icon.top, icon.right, icon.bottom, size.0, size.1
+            ),
+        );
+        ok
+    }
+}
+
+struct FocusRequest {
+    icon: Option<shell_protocol::Rect>,
+    raw: isize,
+    owner: (u32, u32),
+    start: Instant,
+    toggle: bool,
+}
+
+impl FocusRequest {
+    fn stale(&self, owner: (u32, u32)) -> bool {
+        self.owner != owner || self.start.elapsed().as_millis() >= FOCUS_STALE_MS
+    }
+
+    fn run(self) {
+        let target = HWND(self.raw as *mut _);
+        if self.stale(read_window_pid_tid(target)) {
+            log_input_event(
+                "perf",
+                &format!("window_focus_stale hwnd=0x{:X}", self.raw as usize),
+            );
+            return;
+        }
+        unsafe {
+            let action = native_action(self.toggle, IsIconic(target).as_bool(), IsWindowEnabled(target).as_bool());
+            match action {
+                NativeAction::Minimize | NativeAction::Restore => {
+                    let cmd = if action == NativeAction::Minimize { SW_MINIMIZE } else { SW_RESTORE };
+                    let placed = self.icon.is_some_and(|r| place_native(target, self.owner, r, action));
+                    let queued = placed || (read_window_pid_tid(target) == self.owner
+                        && IsIconic(target).as_bool() == (action == NativeAction::Restore)
+                        && ShowWindowAsync(target, cmd).as_bool());
+                    log_input_event("minimize", &format!(
+                        "native_submit action={action:?} hwnd=0x{:X} queued={queued}", self.raw as usize));
+                    if action == NativeAction::Minimize { return; }
+                }
+                NativeAction::AlreadyMinimized => {
+                    log_input_event("minimize", "native_skip already_minimized");
+                    return;
+                }
+                NativeAction::Focus => {}
+            }
+            let popup = [
+                GetLastActivePopup(target),
+                GetWindow(target, GW_ENABLEDPOPUP).unwrap_or_default(),
+            ]
+            .into_iter()
+            .find(|&h| {
+                !h.0.is_null()
+                    && h != target
+                    && IsWindowVisible(h).as_bool()
+                    && IsWindowEnabled(h).as_bool()
+                    && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 == 0
+            });
+            let focus = popup.unwrap_or(target);
+            if focus != target && IsIconic(focus).as_bool() {
+                let _ = ShowWindowAsync(focus, SW_RESTORE);
+            }
+
+            // r266: Grant foreground-lock permission before SetForegroundWindow so keyboard-driven
+            // Alt+Tab commits (where the last real input belonged to another process) succeed reliably.
+            let fg_hwnd = GetForegroundWindow();
+            let inputs = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0xE8),
+                            wScan: 0,
+                            dwFlags: Default::default(),
+                            time: 0,
+                            dwExtraInfo: SHELL_INJECTED_EXTRA_INFO,
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0xE8),
+                            wScan: 0,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: SHELL_INJECTED_EXTRA_INFO,
+                        },
+                    },
+                },
+            ];
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg_hwnd.0.is_null() {
+                GetWindowThreadProcessId(fg_hwnd, None)
+            } else {
+                0
+            };
+            let target_tid = GetWindowThreadProcessId(focus, None);
+            let attached_fg =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+            let _ = SetWindowPos(
+                focus,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+            let _ = BringWindowToTop(focus);
+            let ok = SetForegroundWindow(focus).as_bool();
+
+            if attached_target {
+                let _ = AttachThreadInput(cur_tid, target_tid, false);
+            }
+            if attached_fg {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+
+            if !ok {
+                let after_fg = GetForegroundWindow();
+                log_input_event(
+                    "perf",
+                    &format!(
+                        "foreground_request_declined target=0x{:X} before_fg=0x{:X} after_fg=0x{:X} attached_fg={} attached_target={}",
+                        focus.0 as usize,
+                        fg_hwnd.0 as usize,
+                        after_fg.0 as usize,
+                        attached_fg as u8,
+                        attached_target as u8,
+                    ),
+                );
+            }
+        }
+        let elapsed = self.start.elapsed().as_millis();
+        if elapsed >= 100 {
+            log_input_event("perf", &format!("window_focus_slow elapsed_ms={elapsed}"));
+        }
+    }
+}
+
+/// Latest-wins focus slot so rapid Alt+Tab / Dock clicks never silently drop under backpressure.
+struct FocusQueue {
+    slot: Mutex<Option<FocusRequest>>,
+    cv: Condvar,
+}
+
+impl FocusQueue {
+    fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push_latest(&self, req: FocusRequest) {
+        let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(req);
+        self.cv.notify_one();
+    }
+
+    fn take_blocking(&self) -> FocusRequest {
+        let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(req) = g.take() {
+                return req;
+            }
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn responsive(hwnd: HWND, timeout: u32) -> bool {
+    if timeout == 0 || hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        !IsHungAppWindow(hwnd).as_bool()
+            && SendMessageTimeoutW(
+                hwnd,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                timeout,
+                None,
+            )
+            .0 != 0
+    }
+}
+
+/// Aero Peek per-window liveness check (r246): removes the shared 60ms batch budget that
+/// starved trailing candidates under heavy GPU/CPU load (e.g. UnrealEditor). Each window is
+/// checked independently via free `IsHungAppWindow` + a short 15ms `WM_NULL` probe.
+pub(super) fn peek_window_responsive(hwnd: HWND) -> bool {
+    responsive(hwnd, 15)
+}
+
+fn peek_gen_map() -> &'static Mutex<HashMap<isize, u64>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, u64>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bump_peek_gen(raw: isize) -> u64 {
+    let mut g = peek_gen_map().lock().unwrap_or_else(|e| e.into_inner());
+    let next = g.get(&raw).copied().unwrap_or(0).wrapping_add(1);
+    g.insert(raw, next);
+    next
+}
+
+fn current_peek_gen(raw: isize) -> u64 {
+    peek_gen_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&raw)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Marks `hwnd` as actively dimmed by Aero Peek so any in-flight async `RestoreRequest`
+/// from a prior hover-out will abort instead of stripping `WS_EX_LAYERED` mid-peek.
+pub(super) fn mark_peek_active(hwnd: HWND) {
+    let _ = bump_peek_gen(hwnd.0 as isize);
+}
+
+struct RestoreRequest {
+    raw: isize,
+    owner: (u32, u32),
+    original: isize,
+    generation: u64,
+}
+
+impl RestoreRequest {
+    fn finish(&self) -> bool {
+        if current_peek_gen(self.raw) != self.generation {
+            return true;
+        }
+        let hwnd = HWND(self.raw as *mut _);
+        if read_window_pid_tid(hwnd) != self.owner {
+            return true;
+        }
+        if !responsive(hwnd, 15) {
+            return false;
+        }
+        if current_peek_gen(self.raw) != self.generation {
+            return true;
+        }
+        unsafe {
+            let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if current & WS_EX_LAYERED.0 as isize == 0 || read_window_pid_tid(hwnd) != self.owner {
+                return true;
+            }
+            let clean = current & !(WS_EX_LAYERED.0 as isize);
+            if clean != self.original {
+                log_input_event("perf", "window_style_preserved");
+            }
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, clean);
+        }
+        true
+    }
+}
+
+fn clean_styles(rx: mpsc::Receiver<RestoreRequest>) {
+    let mut retry: Vec<RestoreRequest> = Vec::new();
+    loop {
+        let request = if retry.is_empty() {
+            let Ok(job) = rx.recv() else {
+                return;
+            };
+            job
+        } else {
+            match rx.recv_timeout(Duration::from_millis(80)) {
+                Ok(job) => job,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    retry.retain(|job| !job.finish());
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        };
+        if !request.finish() {
+            if retry.len() < 256 {
+                retry.push(request);
+            } else {
+                log_input_event("perf", "window_style_retry_full");
+            }
+        }
+    }
+}
+
+pub(super) fn restore_opacity(hwnd: HWND, original: isize) {
+    static TX: OnceLock<Option<SyncSender<RestoreRequest>>> = OnceLock::new();
+    let owner = read_window_pid_tid(hwnd);
+    if owner.0 == 0 || owner.1 == 0 || original & WS_EX_LAYERED.0 as isize != 0 {
+        return;
+    }
+    platform_win32::update_real_window_alpha(hwnd, 255);
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(256);
+        std::thread::Builder::new()
+            .name("luma-style-restore".into())
+            .spawn(move || clean_styles(rx))
+            .ok()
+            .map(|_| tx)
+    });
+    let generation = bump_peek_gen(hwnd.0 as isize);
+    let request = RestoreRequest {
+        raw: hwnd.0 as isize,
+        owner,
+        original,
+        generation,
+    };
+    if !tx.as_ref().is_some_and(|t| t.try_send(request).is_ok()) {
+        log_input_event("perf", "window_style_busy");
+    }
+}
+
+pub(super) fn restore_peek_entry(hwnd: HWND, state: platform_win32::win32_impl::PeekDimState) {
+    let _ = bump_peek_gen(hwnd.0 as isize);
+    if state.pid != 0 {
+        let (cur_pid, _) = read_window_pid_tid(hwnd);
+        if cur_pid != state.pid {
+            return;
+        }
+    }
+    if state.hidden {
+        let _ = platform_win32::win32_impl::peek_restore_window_ex(hwnd, state);
+        return;
+    }
+    if state.wireframe {
+        platform_win32::clear_window_clip(hwnd);
+    }
+    if !state.dimmed {
+        return;
+    }
+    if let Some(orig_alpha) = state.orig_alpha {
+        platform_win32::update_real_window_alpha(hwnd, orig_alpha);
+    } else if (state.orig_ex as u32 & WS_EX_LAYERED.0) != 0 {
+        platform_win32::update_real_window_alpha(hwnd, 255);
+    } else {
+        restore_opacity(hwnd, state.orig_ex);
+    }
+}
+
+pub(super) fn focus_or_toggle_window(hwnd: HWND, toggle: bool) {
+    dock_action(hwnd,toggle,None);
+}
+
+pub(super) fn dock_action(hwnd: HWND, toggle: bool, icon: Option<shell_protocol::Rect>) {
+    static QUEUE: OnceLock<Option<std::sync::Arc<FocusQueue>>> = OnceLock::new();
+    let owner = read_window_pid_tid(hwnd);
+    if owner.0 == 0 || owner.1 == 0 {
+        return;
+    }
+    let queue = QUEUE.get_or_init(|| {
+        let q = std::sync::Arc::new(FocusQueue::new());
+        let q_bg = std::sync::Arc::clone(&q);
+        std::thread::Builder::new()
+            .name("luma-focus".into())
+            .spawn(move || loop {
+                let request = q_bg.take_blocking();
+                request.run();
+            })
+            .ok()
+            .map(|_| q)
+    });
+    let request = FocusRequest {
+        icon,
+        raw: hwnd.0 as isize,
+        owner,
+        toggle,
+        start: Instant::now(),
+    };
+    if let Some(q) = queue.as_ref() {
+        q.push_latest(request);
+    } else {
+        // Fallback: if worker thread failed to spawn, execute directly instead of silently dropping.
+        request.run();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caption_requires_held_native_min_button_on_active_normal_or_max_window() {
+        assert!(caption_valid(1, true, true));
+        assert!(caption_valid(3, true, true));
+        assert!(!caption_valid(2, true, true));
+        use windows::Win32::Foundation::RECT;
+        let button = RECT { left: 855, top: 8, right: 902, bottom: 22 };
+        assert!(caption_contains(button, 0, 878, 11));
+        assert!(!caption_contains(button, 0, 925, 13));
+        assert!(!caption_contains(button, 0, 902, 11));
+        assert!(!caption_contains(button, 0x8000, 878, 11));
+        assert!(!caption_contains(button, 1, 878, 11));
+        assert!(!caption_valid(1, false, true));
+        assert!(!caption_valid(1, true, false));
+    }
+
+    #[test]
+    fn native_origin_tracks_icon_and_workspace() {
+        use shell_protocol::Rect;
+        let icon=Rect{left:474,top:656,right:512,bottom:694};
+        assert_eq!(min_origin(icon,(0,0),(160,28)),Some((413,661)));
+        let left=Rect{left:-1100,top:320,right:-1060,bottom:360};
+        assert_eq!(min_origin(left,(30,42),(240,42)),Some((-1230,277)));
+        assert_eq!(min_origin(icon,(0,0),(0,28)),None);
+    }
+
+    #[test]
+    fn native_window_action_is_single_and_respects_current_state() {
+        use NativeAction::*;
+        assert_eq!(native_action(true, false, true), Minimize);
+        assert_eq!(native_action(true, true, true), AlreadyMinimized);
+        assert_eq!(native_action(false, true, true), Restore);
+        assert_eq!(native_action(false, false, true), Focus);
+        assert_eq!(native_action(true, false, false), Focus);
+        assert_eq!(native_action(false, true, false), Restore);
+    }
+
+    #[test]
+    fn rapid_dock_reversal_keeps_only_latest_intent() {
+        let queue = FocusQueue::new();
+        for toggle in [true, false] {
+            queue.push_latest(FocusRequest {
+            icon: None,
+                raw: 1, owner: (11, 12), toggle, start: Instant::now()
+            });
+        }
+        let request = queue.take_blocking();
+        assert_eq!(native_action(request.toggle, true, true), NativeAction::Restore);
+        assert_eq!(native_action(request.toggle, false, true), NativeAction::Focus);
+        assert!(queue.slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn stale_or_recycled_windows_are_ignored() {
+        let mut request = FocusRequest {
+            icon: None,
+            raw: 1,
+            owner: (12, 34),
+            toggle: false,
+            start: Instant::now(),
+        };
+        assert!(!request.stale((12, 34)));
+        assert!(request.stale((12, 35)));
+        request.start -= std::time::Duration::from_secs(2);
+        assert!(request.stale((12, 34)));
+    }
+
+    #[test]
+    fn focus_queue_coalesces_to_latest_without_dropping() {
+        let q = FocusQueue::new();
+        q.push_latest(FocusRequest {
+            icon: None,
+            raw: 10,
+            owner: (1, 1),
+            toggle: false,
+            start: Instant::now(),
+        });
+        q.push_latest(FocusRequest {
+            icon: None,
+            raw: 20,
+            owner: (2, 2),
+            toggle: true,
+            start: Instant::now(),
+        });
+        let got = q.take_blocking();
+        assert_eq!(got.raw, 20);
+        assert_eq!(got.owner, (2, 2));
+        assert!(got.toggle);
+    }
+}
