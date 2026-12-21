@@ -2685,7 +2685,13 @@ mod win_reg {
                         .is_ok()
                     {
                         if let Some(cmd) = command {
-                            status = invoke_verified_menu(&ctx, hmenu, cmd);
+                            status = invoke_verified_menu(&ctx, hmenu, cmd, || {
+                                if !photo_selection(paths) { return None; }
+                                let data = folder.GetUIObjectOf::<windows::Win32::System::Com::IDataObject>(
+                                    owner, &child_pidls, None,
+                                );
+                                Some(data.and_then(|data| show_photo_printer(&data)))
+                            });
                         }
                         if command.is_none() {
                             collect_classic_menu(&ctx, hmenu, &mut seen_labels, &mut out);
@@ -4386,11 +4392,80 @@ mod win_reg {
         command
     }
 
+    fn photo_selection(paths: &[String]) -> bool {
+        !paths.is_empty() && paths.iter().all(|p| {
+            let path = std::path::Path::new(p);
+            path.extension().and_then(|s| s.to_str()).is_some_and(|s| matches!(
+                s.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "bmp" | "gif" | "tif" | "tiff" |
+                "webp" | "heic" | "heif" | "avif" | "wdp" | "jxr"
+            )) && path.is_file()
+        })
+    }
+
+    // 将整组选中的图片交给 Windows 图片打印向导。
+    fn show_photo_printer(data: &windows::Win32::System::Com::IDataObject) -> windows::core::Result<()> {
+        use windows::Win32::Foundation::POINTL;
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropTarget};
+        use windows::Win32::System::SystemServices::MK_LBUTTON;
+        const WIZARD: windows::core::GUID = windows::core::GUID::from_u128(0x60fd46de_f830_4894_a628_6fa81bc0190d);
+        unsafe {
+            let wizard: IDropTarget = CoCreateInstance(&WIZARD, None, CLSCTX_INPROC_SERVER)?;
+            let mut effect = DROPEFFECT_LINK | DROPEFFECT_MOVE | DROPEFFECT_COPY;
+            wizard.DragEnter(data, MK_LBUTTON, POINTL::default(), &mut effect)?;
+            wizard.Drop(data, MK_LBUTTON, POINTL::default(), &mut effect)?;
+            wait_for_photo_window()
+        }
+    }
+
+    // 为异步创建的向导保留助手进程和 STA 消息循环。
+    fn wait_for_photo_window() -> windows::core::Result<()> {
+        use windows::Win32::Foundation::{HWND, LPARAM, ERROR_TIMEOUT};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use std::time::{Instant, Duration};
+        unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
+            let mut pid = 0;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == std::process::id() && IsWindowVisible(hwnd).as_bool() {
+                    *(param.0 as *mut bool) = true;
+                }
+            }
+            true.into()
+        }
+        let start = Instant::now();
+        let mut seen = false;
+        let mut last = start;
+        loop {
+            let mut visible = false;
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT { return Ok(()); }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                EnumWindows(Some(visit), LPARAM(&mut visible as *mut bool as isize))?;
+            }
+            if visible {
+                seen = true;
+                last = Instant::now();
+            } else if seen && last.elapsed() >= Duration::from_millis(400) {
+                return Ok(());
+            } else if !seen && start.elapsed() >= Duration::from_secs(12) {
+                return Err(windows::core::Error::from_hresult(ERROR_TIMEOUT.to_hresult()));
+            }
+            unsafe { let _ = MsgWaitForMultipleObjects(None, false, 100, QS_ALLINPUT); }
+        }
+    }
+
     // 同一份实时 Shell 菜单上检查唯一标题、规范动词、层次和命令状态后再调用。
     fn invoke_verified_menu(
         ctx: &windows::Win32::UI::Shell::IContextMenu,
         menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
         command: &str,
+        photos: impl FnOnce() -> Option<windows::core::Result<()>>,
     ) -> i32 {
         use windows::Win32::UI::WindowsAndMessaging::*;
         use windows::Win32::UI::Shell::{CMINVOKECOMMANDINFO, IContextMenu2};
@@ -4451,6 +4526,9 @@ mod win_reg {
             if !(1..=0x7fff).contains(&id) { return 2; }
             if sub.is_some() || !wants_popup {
                 if !command_with_verb(ctx, id, base.to_owned()).eq_ignore_ascii_case(command) { return 2; }
+            }
+            if super::print_command(command) && let Some(result) = photos() {
+                return result.map_or_else(|err| err.code().0, |_| 0);
             }
             let invoke = CMINVOKECOMMANDINFO {
                 cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
