@@ -1350,7 +1350,17 @@ mod win_app {
             let code = crate::index_daemon::run_cli(&raw_args[2..]);
             std::process::exit(code);
         }
-        let _ = tracing_subscriber::fmt().with_target(false).try_init();
+        // 验收时可由 LUMA_MENU_LOG_FILE 把菜单日志单独落盘；未设置时保持控制台输出。
+        if let Some(path) = std::env::var_os("LUMA_MENU_LOG_FILE") {
+            let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("luma_files::menu=debug"));
+            let writer = std::fs::OpenOptions::new().create(true).append(true).open(path)
+                .map(tracing_subscriber::fmt::writer::BoxMakeWriter::new)
+                .unwrap_or_else(|_| tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stderr));
+            let _ = tracing_subscriber::fmt().with_target(false).with_writer(writer).with_env_filter(filter).try_init();
+        } else {
+            let _ = tracing_subscriber::fmt().with_target(false).try_init();
+        }
         // Ensure resident background MFT+USN index daemon is active even when launched standalone.
         std::thread::spawn(crate::index_daemon::ensure_daemon_running);
         let (initial_path, select_file, init_pos, dual_right) = parse_initial_args();
