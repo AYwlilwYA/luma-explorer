@@ -36,6 +36,16 @@ jobs:
         shell: pwsh
         run: |
           ./installer/build.ps1 -Compiler C:\Inno6\ISCC.exe
+          $inputs = Get-Content dist/payload.iss | ForEach-Object {
+            if ($_ -notmatch '^Source: "([^"]+)"; DestDir: "\{app\}([^"]*)"; DestName: "([^"]+)";') {
+              throw 'Installer must set an explicit file name'
+            }
+            $dest = ($Matches[2].TrimStart('\') + '/' + $Matches[3]).TrimStart('/').Replace('\','/')
+            (Get-FileHash -LiteralPath $Matches[1]).Hash + '  ' + $dest
+          }
+          if ($inputs.Count -ne 42 -or (Compare-Object $inputs (Get-Content dist/payload.sha256) -CaseSensitive)) {
+            throw 'Installer payload does not match the manifest'
+          }
           cargo test --workspace --locked --release --no-run -j 4
           if ($LASTEXITCODE) { throw 'Test build failed' }
           cargo test --locked --release -p shell-core --lib
@@ -70,4 +80,8 @@ jobs:
         run: |
           cd dist
           sha256sum -c SHA256SUMS.txt
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists. Preserving its assets."
+            exit 0
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Luma $GITHUB_REF_NAME" --generate-notes Luma-Setup-x64.exe SHA256SUMS.txt payload.sha256

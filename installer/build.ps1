@@ -60,7 +60,8 @@ try {
         $relative=$item.Key.Replace('/','\')
         $dir=[IO.Path]::GetDirectoryName($relative)
         if ($dir) {$dir='\'+$dir}
-        'Source: "'+$item.Value+'"; DestDir: "{app}'+$dir+'"; Flags: ignoreversion'
+        $name=[IO.Path]::GetFileName($relative)
+        'Source: "'+$item.Value+'"; DestDir: "{app}'+$dir+'"; DestName: "'+$name+'"; Flags: ignoreversion'
     }
     $entries|Set-Content -Encoding utf8BOM "$Out\payload.iss"
     Get-Content -Encoding utf8 "$PSScriptRoot\Luma.iss"|Set-Content -Encoding utf8BOM "$Out\Luma.iss"
