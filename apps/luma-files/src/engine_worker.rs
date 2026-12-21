@@ -210,8 +210,10 @@ pub mod win {
         },
         LoadPropertySummary {
             summary: crate::property_summary::PropertySummary,
-            recursive: bool,
-            cached_folders: HashMap<PathBuf, u64>,
+        },
+        ScanProperties {
+            path: PathBuf,
+            token: std::sync::Weak<()>,
         },
         LoadPropertiesAcl {
             path: PathBuf,
@@ -288,7 +290,10 @@ pub mod win {
             path: PathBuf,
             acl_lines: Vec<String>,
             owner_name: Option<String>,
-            child_summary: Option<String>,
+        },
+        FolderStats {
+            token: std::sync::Weak<()>,
+            labels: (String, String, String),
         },
         SearchResults {
             tab_id: u64,
@@ -5318,17 +5323,31 @@ pub mod win {
                         );
                     }
                 }
-                Ok(WorkerCmd::LoadPropertySummary { summary, recursive, cached_folders }) => {
+                Ok(WorkerCmd::ScanProperties { path, token }) => {
+                    let ev = Arc::clone(&events);
+                    let hw = hwnd_raw;
+                    let fallback = token.clone();
+                    if std::thread::Builder::new().name("luma-folder-stats".into()).spawn(move || {
+                        let send = |s: &crate::folder_stats::Stats, done| {
+                            emit(&ev, hw, WorkerEvent::FolderStats { token: token.clone(), labels: s.labels(done) });
+                        };
+                        let start = std::time::Instant::now();
+                        let result = crate::folder_stats::scan(&path, true, || token.strong_count() == 0, |s| send(s, false));
+                        tracing::trace!(target: "luma_files::menu", elapsed_ms = start.elapsed().as_millis() as u64, cancelled = result.is_none(), "属性递归统计结束");
+                        if let Some(stats) = result { send(&stats, true); }
+                    }).is_err() {
+                        emit(&events, hw, WorkerEvent::FolderStats { token: fallback, labels: ("无法启动统计".into(), "—".into(), "—".into()) });
+                    }
+                }
+                Ok(WorkerCmd::LoadPropertySummary { summary }) => {
                     let ev = Arc::clone(&events);
                     let hw = hwnd_raw;
                     let mut fallback = summary.clone();
                     if std::thread::Builder::new().name("luma-prop-summary".into()).spawn(move || {
                         use crate::property_summary::{Item, Volume};
                         use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumeInformationW};
-                        let started = std::time::Instant::now();
                         let paths = Arc::downgrade(&summary.paths);
-                        let mut local_drives = HashMap::new();
-                        let stop = || paths.strong_count() <= 1 || started.elapsed() > Duration::from_secs(4);
+                        let stop = || paths.strong_count() <= 1;
                         let result = summary.resolve(|path| {
                             if let Some(root) = crate::state::drive_root(path) {
                                 let w = windows::core::HSTRING::from(root);
@@ -5355,16 +5374,7 @@ pub mod win {
                             }
                             match std::fs::symlink_metadata(path) {
                                 Ok(md) if md.is_dir() => {
-                                    if let Some(&size) = cached_folders.get(path) {
-                                        return Item::CachedFolder(size);
-                                    }
-                                    let size = if recursive && !stop() && path.parent().is_some()
-                                        && super::extract_drive_letter(path).is_some_and(|ch| {
-                                            *local_drives.entry(ch).or_insert_with(|| is_local_fixed_non_cloud_drive(ch))
-                                        })
-                                    {
-                                        walk_size(path, stop).map(|(bytes, _)| bytes)
-                                    } else { None };
+                                    let size = crate::folder_stats::scan(path, false, stop, |_| {}).and_then(|s| s.total());
                                     Item::Folder(size)
                                 }
                                 Ok(md) => Item::File(md.len()),
@@ -5437,23 +5447,7 @@ pub mod win {
                                     }
                                 }
                             }
-                            let child_summary = if path.is_dir() {
-                                let mut fc = 0usize;
-                                let mut dc = 0usize;
-                                if let Ok(rd) = std::fs::read_dir(&path) {
-                                    for e in rd.take(5000).flatten() {
-                                        if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                                            dc += 1;
-                                        } else {
-                                            fc += 1;
-                                        }
-                                    }
-                                }
-                                Some(format!("{dc} 个文件夹，{fc} 个文件"))
-                            } else {
-                                None
-                            };
-                            emit(&ev_c, hw, WorkerEvent::PropertiesAclLoaded { path, acl_lines: out_lines, owner_name, child_summary });
+                            emit(&ev_c, hw, WorkerEvent::PropertiesAclLoaded { path, acl_lines: out_lines, owner_name });
                         });
                 }
                 Ok(cmd @ (WorkerCmd::UndoLast | WorkerCmd::UndoById { .. })) => {

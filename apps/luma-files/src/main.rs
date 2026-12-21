@@ -3,6 +3,8 @@
 mod config;
 mod property_columns;
 mod property_summary;
+#[cfg(windows)]
+mod folder_stats;
 mod shell_ext;
 mod engine_worker;
 mod index_daemon;
@@ -2421,23 +2423,7 @@ mod win_app {
     fn open_summary(ctx: &mut AppContext, paths: Vec<PathBuf>) {
         let summary = crate::property_summary::PropertySummary::loading(paths);
         tracing::trace!(target: "luma_files::menu", count = summary.paths.len(), "打开属性摘要");
-        let pane = ctx.state.current_tab().active();
-        let mut cached_folders = std::collections::HashMap::new();
-        if summary.paths.len() > 1 && summary.paths.iter().any(|p| crate::state::drive_root(p).is_none()) {
-            for row in &pane.entries {
-                if row.is_dir && !row.size_display.starts_with('>')
-                    && let Some(bytes) = row.size_bytes
-                    && pane.selected_paths.contains(row.full_path.to_string_lossy().as_ref())
-                {
-                    cached_folders.insert(row.full_path.clone(), bytes);
-                }
-            }
-        }
-        ctx.engine.send(WorkerCmd::LoadPropertySummary {
-            summary: summary.clone(),
-            recursive: ctx.state.recursive_folder_sizes,
-            cached_folders,
-        });
+        ctx.engine.send(WorkerCmd::LoadPropertySummary { summary: summary.clone() });
         ctx.state.properties_modal = None;
         ctx.state.property_summary = Some(summary);
         ctx.state.open_popup(ActivePopup::PropertiesModal);
@@ -2491,7 +2477,7 @@ mod win_app {
 
         let size_bytes = if is_dir { 0 } else { meta.as_ref().map(|m| m.len()).unwrap_or(0) };
         let size_display = if is_dir {
-            "文件夹".to_string()
+            "正在统计…".to_string()
         } else {
             format!("{} ({} 字节)", format_bytes_adaptive(size_bytes), size_bytes)
         };
@@ -2588,11 +2574,14 @@ mod win_app {
             )
         };
         let size_on_disk_display = if is_dir {
-            "—".to_string()
+            "正在统计…".to_string()
         } else {
             format!("{} ({} 字节)", format_bytes_adaptive(on_disk), on_disk)
         };
-        // Non-blocking: compute folder child summary asynchronously in LoadPropertiesAcl worker thread!
+        let scan_token = is_dir.then(|| std::sync::Arc::new(()));
+        if let Some(token) = &scan_token {
+            ctx.engine.send(WorkerCmd::ScanProperties { path: path.clone(), token: std::sync::Arc::downgrade(token) });
+        }
         let child_summary = if is_dir {
             Some("正在统计…".to_string())
         } else {
@@ -2709,6 +2698,7 @@ mod win_app {
             size_display,
             size_on_disk_display,
             child_summary,
+            scan_token,
             created_display,
             modified_display,
             accessed_display,
@@ -4814,16 +4804,23 @@ mod win_app {
                                         *current = summary;
                                     }
                                 }
-                                WorkerEvent::PropertiesAclLoaded { path, acl_lines, owner_name, child_summary } => {
+                                WorkerEvent::FolderStats { token, labels } => {
+                                    if let Some(pm) = ctx.state.properties_modal.as_mut()
+                                        && let Some(live) = &pm.scan_token
+                                        && token.ptr_eq(&std::sync::Arc::downgrade(live))
+                                    {
+                                        pm.size_display = labels.0;
+                                        pm.size_on_disk_display = labels.1;
+                                        pm.child_summary = Some(labels.2);
+                                    }
+                                }
+                                WorkerEvent::PropertiesAclLoaded { path, acl_lines, owner_name } => {
                                     if let Some(pm) = ctx.state.properties_modal.as_mut()
                                         && pm.path == path
                                     {
                                         pm.security_acl_lines = acl_lines;
                                         if let Some(ow) = owner_name {
                                             pm.owner_name = ow;
-                                        }
-                                        if child_summary.is_some() {
-                                            pm.child_summary = child_summary;
                                         }
                                     }
                                 }
@@ -7775,6 +7772,7 @@ mod win_app {
     fn close_popup_animated(ctx: &mut AppContext) {
         if ctx.state.active_popup == ActivePopup::PropertiesModal {
             ctx.state.property_summary = None;
+            if let Some(pm) = &mut ctx.state.properties_modal { pm.scan_token = None; }
         }
         cancel_menu_request(ctx);
         ctx.renderer.discard_popup_hits();

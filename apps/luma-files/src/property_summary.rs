@@ -37,7 +37,6 @@ pub fn volume_identity(path: &Path) -> Option<String> {
 pub enum Item {
     Drive(Volume),
     Folder(Option<u64>),
-    CachedFolder(u64),
     File(u64),
     Unknown,
 }
@@ -70,7 +69,6 @@ impl PropertySummary {
         let mut roots = Vec::new();
         let mut volumes = std::collections::HashSet::new();
         let mut repeated = false;
-        let mut estimated = false;
         for path in self.paths.iter() {
             if Arc::strong_count(&self.paths) == 1 { return None; }
             match read(path) {
@@ -90,11 +88,6 @@ impl PropertySummary {
                 }
                 Item::File(n) => {
                     files += 1;
-                    size = size.and_then(|t| t.checked_add(n));
-                }
-                Item::CachedFolder(n) => {
-                    estimated = true;
-                    dirs += 1;
                     size = size.and_then(|t| t.checked_add(n));
                 }
                 Item::Folder(n) => {
@@ -131,7 +124,6 @@ impl PropertySummary {
             let location = parent.map(|p| p.display().to_string()).unwrap_or_else(|| "多个位置".into());
             self.rows.push(("位置", location));
             let size_display = if unknown > 0 || drives > 0 { "无法合计".into() }
-                else if estimated && let Some(n) = size { format!("约 {}（含已缓存的文件夹大小）", bytes(n)) }
                 else if let Some(n) = size { format!("{}（{n} 字节）", bytes(n)) }
                 else { "部分文件夹大小未知，无法合计".into() };
             self.rows.push(("大小合计", size_display));
@@ -188,11 +180,9 @@ mod tests {
         let summary = state.clone().resolve(|p| if p.extension().is_some() { Item::File(20) } else { Item::Folder(Some(50)) }).unwrap();
         assert_eq!(summary.detail, "2 个文件夹，1 个文件");
         assert!(summary.rows[1].1.contains("120 字节"));
-        let cached = state.clone().resolve(|_| Item::CachedFolder(100)).unwrap();
-        assert!(cached.rows[1].1.starts_with("约 300 B"));
         let unknown = state.clone().resolve(|_| Item::Folder(None)).unwrap();
         assert!(unknown.rows[1].1.contains("无法合计"));
-        drop((summary, cached, unknown));
+        drop((summary, unknown));
         assert!(state.resolve(|_| unreachable!()).is_none());
     }
 }

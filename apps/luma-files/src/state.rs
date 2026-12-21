@@ -1651,6 +1651,7 @@ pub struct PropertiesModalState {
     pub size_display: String,
     pub size_on_disk_display: String,
     pub child_summary: Option<String>,
+    pub scan_token: Option<std::sync::Arc<()>>,
     pub created_display: String,
     pub modified_display: String,
     pub accessed_display: String,
