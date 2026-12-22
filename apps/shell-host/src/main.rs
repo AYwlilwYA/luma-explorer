@@ -1350,6 +1350,7 @@ fn run_windows_host() {
         timer: BannerTimer,
         pressed: Option<BannerHit>,
         pinned: bool,
+        failed: bool,
         version: u64,
         source_id: String,
         hovered: bool,
@@ -2747,6 +2748,7 @@ fn run_windows_host() {
             timer: BannerTimer::default(),
             pressed: None,
             pinned: false,
+            failed: false,
             version: 0,
             source_id: String::new(),
             hovered: false,
@@ -9241,6 +9243,35 @@ fn run_windows_host() {
             }
         }
 
+        fn notification_app_window(&self, key: &str) -> Option<(isize, u32)> {
+            let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+            let mut best: Option<(u8, isize, u32)> = None;
+            for (wid, win) in self.state.windows.iter() {
+                if !win.visible || win.cloaked { continue; }
+                let Some(exe) = self.window_app_groups.get(wid) else { continue };
+                if !notif_nav::matches_process(key, exe) { continue; }
+                let rank = notif_nav::candidate_rank(
+                    Some(*wid) == self.state.active_focus,
+                    wid.hwnd == fg.0 as isize,
+                    win.minimized,
+                );
+                if best.map_or(true, |(r, _, _)| rank > r) {
+                    best = Some((rank, wid.hwnd, win.pid));
+                }
+            }
+            best.map(|(_, hwnd, pid)| (hwnd, pid))
+        }
+
+        fn installed_app_shortcut(&self, key: &str) -> Option<String> {
+            self.indexed_apps_slot.try_lock().ok().and_then(|slot| {
+                slot.as_ref()?.iter().find(|app| {
+                    notif_nav::matches_installed(key, &app.name)
+                        && app.path.to_ascii_lowercase().ends_with(".lnk")
+                        && std::path::Path::new(&app.path).is_absolute()
+                }).map(|app| app.path.clone())
+            })
+        }
+
         fn activate_notification_app(
             &mut self,
             id: (u64, u64),
@@ -9252,59 +9283,60 @@ fn run_windows_host() {
                 return;
             }
             self.notif_open = None;
-            let target = match notif_nav::target(source, launch_uri) {
-                notif_nav::Target::Direct(uri) => Some(uri),
+            let pending = match notif_nav::target(source, launch_uri) {
+                notif_nav::Target::Direct(uri) => notif_nav::Pending::launch(id, banner, uri),
                 notif_nav::Target::Application(key) => {
-                    let candidate = self.state.windows.iter().filter(|(wid, _)| {
-                        self.window_app_groups.get(*wid).is_some_and(|exe| notif_nav::matches_process(&key, exe))
-                    }).max_by_key(|(wid, _)| Some(**wid) == self.state.active_focus);
-                    if let Some((wid, win)) = candidate {
-                        let ok = notif_nav::focus(wid.hwnd, win.pid);
-                        self.finish_notification_open(id, banner, ok);
-                        return;
+                    if let Some((hwnd_raw, pid)) = self.notification_app_window(&key) {
+                        notif_nav::Pending::focus_window(id, banner, hwnd_raw, pid)
+                    } else {
+                        self.installed_app_shortcut(&key)
+                            .and_then(|path| notif_nav::Pending::launch(id, banner, path))
                     }
-                    self.indexed_apps_slot.try_lock().ok().and_then(|slot| {
-                        slot.as_ref()?.iter().find(|app| {
-                            notif_nav::matches_installed(&key, &app.name)
-                                && app.path.to_ascii_lowercase().ends_with(".lnk")
-                                && std::path::Path::new(&app.path).is_absolute()
-                        }).map(|app| app.path.clone())
-                    })
                 }
                 notif_nav::Target::Unknown => None,
             };
-            self.notif_open = target.and_then(|path| notif_nav::Pending::launch(id, banner, path));
+            self.notif_open = pending;
             if self.notif_open.is_none() {
-                self.finish_notification_open(id, banner, false);
+                self.finish_notification_open(id, banner, false, "no_target");
             } else {
                 self.ensure_anim_running();
             }
         }
 
-        fn finish_notification_open(&mut self, id: (u64, u64), banner: bool, ok: bool) {
-            log_input_event("notif", if ok { "open_accepted" } else { "open_unavailable" });
+        fn finish_notification_open(&mut self, id: (u64, u64), banner: bool, ok: bool, reason: &str) {
+            let banner_live = self.toast_banner.as_ref().is_some_and(|tb| {
+                tb.notif_id == Some(id.0) && tb.version == id.1 && tb.visible && !tb.closing
+            });
+            let center_live = self.notif_center.as_ref().is_some_and(|nc| {
+                nc.visible
+                    && !nc.closing
+                    && nc.item_meta.get(&id.0).is_some_and(|m| m.4 == id.1)
+                    && nc.center.items.iter().any(|item| item.id == id.0 && !item.dismissing)
+            });
+            if !(if banner { banner_live } else { center_live }) {
+                log_input_event("notif", &format!("open_stale reason={reason}"));
+                return;
+            }
+            log_input_event("notif", &format!("open_{} reason={reason}", if ok { "accepted" } else { "unavailable" }));
             if banner {
-                let Some(tb) = &mut self.toast_banner else { return };
-                if tb.notif_id != Some(id.0) || tb.version != id.1 || !tb.visible || tb.closing { return; }
                 if ok {
                     self.begin_close_toast_banner();
                 } else {
-                    tb.pinned = true;
+                    let Some(tb) = &mut self.toast_banner else { return };
+                    // 失败或超时后解除固定，保留可重试的短时反馈，指针离开后倒计时收起。
+                    tb.pinned = false;
+                    tb.failed = true;
+                    tb.timer.start(std::time::Instant::now());
                     tb.update_timer();
                     let _ = self.render_toast_banner_internal();
-                }
-            } else if let Some(nc) = &mut self.notif_center
-                && nc.visible && !nc.closing
-                && nc.item_meta.get(&id.0).is_some_and(|m| m.4 == id.1)
-                && nc.center.items.iter().any(|item| item.id == id.0 && !item.dismissing)
-            {
-                if ok {
-                    self.begin_close_notif_center();
-                } else {
-                    nc.center.show_details(id.0);
                     self.ensure_anim_running();
-                    self.render_notif_center_internal();
                 }
+            } else if ok {
+                self.begin_close_notif_center();
+            } else if let Some(nc) = &mut self.notif_center {
+                nc.center.show_details(id.0);
+                self.ensure_anim_running();
+                self.render_notif_center_internal();
             }
         }
 
@@ -9725,7 +9757,7 @@ fn run_windows_host() {
                 tb.app_icon_key,
                 &tb.title,
                 &tb.body,
-                if waiting { "打开中" } else if tb.pinned { "未打开" } else { "刚刚" },
+                if waiting { "打开中" } else if tb.failed { "未打开" } else { "刚刚" },
                 tb.tone,
                 tb.open_spring.value,
                 tb.closing,
@@ -9745,6 +9777,8 @@ fn run_windows_host() {
                     self.notif_open = None;
                 }
                 tb.pressed = None;
+                tb.pinned = false;
+                tb.failed = false;
                 tb.closing = true;
                 tb.open_spring = SpringValue::snappy(tb.open_spring.value.clamp(0.0, 1.0));
                 tb.open_spring.set_target(0.0);
@@ -9802,6 +9836,7 @@ fn run_windows_host() {
                             tb.version = item.content_hash;
                             tb.pressed = None;
                             tb.pinned = false;
+                            tb.failed = false;
                             tb.update_timer();
                         }
                     }
@@ -9857,6 +9892,7 @@ fn run_windows_host() {
                 tb.source_id = item.source_id;
                 tb.version = item.content_hash;
                 tb.pinned = false;
+                tb.failed = false;
                 tb.pressed = None;
                 tb.tracking_leave = false;
                 tb.timer.start(std::time::Instant::now());
@@ -15640,10 +15676,10 @@ fn run_windows_host() {
 
             // 3c-toast. Stage K r148: Top-right slide-in notification toast banner animation + 5s auto-dismiss
             if let Some(job) = self.notif_open.as_ref() {
-                if let Some(ok) = job.poll() {
+                if let Some(outcome) = job.poll() {
                     let (id, banner) = (job.id, job.banner);
                     self.notif_open = None;
-                    self.finish_notification_open(id, banner, ok);
+                    self.finish_notification_open(id, banner, outcome.opened(), outcome.reason());
                 } else {
                     any_active = true;
                 }
@@ -15661,6 +15697,8 @@ fn run_windows_host() {
                     && tb.timer.ratio(std::time::Instant::now()) <= 0.
                 {
                     tb.closing = true;
+                    tb.pinned = false;
+                    tb.failed = false;
                     tb.open_spring = SpringValue::snappy(tb.open_spring.value.clamp(0.0, 1.0));
                     tb.open_spring.set_target(0.0);
                     any_active = true;
@@ -15688,6 +15726,8 @@ fn run_windows_host() {
                     tb.notif_id = None;
                     tb.timer = BannerTimer::default();
                     tb.pressed = None;
+                    tb.pinned = false;
+                    tb.failed = false;
                     tb.tracking_leave = false;
                     set_bar_window_visible(tb.hwnd, false);
                     toast_dirty = false;
@@ -19069,7 +19109,7 @@ fn run_windows_host() {
                                 .indexed_apps_slot
                                 .lock()
                                 .ok()
-                                .and_then(|mut g| g.take());
+                                .and_then(|g| g.clone());
                             if let Some(entries) = apps
                                 && let Some(launcher) = &mut app.launcher
                             {
@@ -28841,9 +28881,11 @@ fn run_windows_host() {
                                     let (source, uri) = (tb.source_id.clone(), tb.launch_uri.clone());
                                     let version = tb.version;
                                     tb.pinned = true;
+                                    tb.failed = false;
                                     tb.update_timer();
                                     app.activate_notification_app((id, version), true, &source, uri.as_deref());
                                     let _ = app.render_toast_banner_internal();
+                                    app.ensure_anim_running();
                                 }
                                 None => {
                                     let _ = app.render_toast_banner_internal();

@@ -32,7 +32,7 @@ pub fn target(source: &str, launch: Option<&str>) -> Target {
     {
         return Target::Direct(format!(r"shell:AppsFolder\{source}"));
     }
-    let lower = source.to_ascii_lowercase();
+    let lower = source.trim().to_ascii_lowercase();
     match lower.as_str() {
         "windows.systemtoast.windowsupdate" | "windows.systemtoast.windowsupdate.notification" =>
             return Target::Direct("ms-settings:windowsupdate".into()),
@@ -40,11 +40,13 @@ pub fn target(source: &str, launch: Option<&str>) -> Target {
             return Target::Direct("ms-settings:windowsdefender".into()),
         _ => {}
     }
-    let stem = lower.rsplit(['\\','/']).next().unwrap_or_default();
-    let stem = stem.strip_suffix(".exe").unwrap_or(stem);
+    // 桌面应用的来源可能是路径或 AUMID（如 Tencent.QQ!App），只按已知键名映射。
+    let leaf = lower.rsplit(['\\', '/']).next().unwrap_or_default();
+    let base = leaf.split('!').next().unwrap_or(leaf);
+    let stem = base.strip_suffix(".exe").unwrap_or(base);
     let key = match stem {
         "tencent.wechat" | "tencent.weixin" | "weixin" | "wechat" => "wechat",
-        "tencent.qq" | "tencent.qqnt" | "qqnt" | "qq" => "qq",
+        "tencent.qq" | "tencent.qqnt" | "tencent.qq_nt" | "qqnt" | "qq" | "com.tencent.qq" | "com.tencent.qqnt" => "qq",
         "microsoft.vscode" | "microsoft.visualstudiocode" | "vscode" | "code" => "code",
         "microsoft.microsoftedge" | "microsoft.edge" | "msedge" => "msedge",
         "google.chrome" | "chrome" => "chrome",
@@ -57,15 +59,28 @@ pub fn target(source: &str, launch: Option<&str>) -> Target {
     Target::Application(key.to_owned())
 }
 
-pub fn matches_process(key:&str, exe:&str) -> bool {
-    key.eq_ignore_ascii_case(exe) || (key == "wechat" && exe.eq_ignore_ascii_case("weixin"))
-        || (key == "qq" && exe.eq_ignore_ascii_case("qqnt"))
+pub fn matches_process(key: &str, exe: &str) -> bool {
+    let leaf = exe.trim().rsplit(['\\', '/']).next().unwrap_or(exe);
+    let lower = leaf.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    key.eq_ignore_ascii_case(stem)
+        || (key == "wechat" && matches!(stem, "weixin" | "wechat"))
+        || (key == "qq" && matches!(stem, "qq" | "qqnt" | "qq_nt" | "qqntfwk"))
 }
 
-pub fn matches_installed(key:&str, name:&str) -> bool {
+// 多窗口进程优先取前台、活动、未最小化的可见窗口。
+pub fn candidate_rank(active: bool, foreground: bool, minimized: bool) -> u8 {
+    let mut score = 0u8;
+    if foreground { score += 8; }
+    if active { score += 4; }
+    if !minimized { score += 2; }
+    score
+}
+
+pub fn matches_installed(key: &str, name: &str) -> bool {
     let names: &[&str] = match key {
         "wechat" => &["微信", "WeChat", "Weixin"],
-        "qq" => &["QQ", "腾讯QQ"],
+        "qq" => &["QQ", "腾讯QQ", "QQNT", "腾讯QQNT"],
         "code" => &["Visual Studio Code", "VS Code"],
         "msedge" => &["Microsoft Edge"],
         "chrome" => &["Google Chrome"],
@@ -78,21 +93,53 @@ pub fn matches_installed(key:&str, name:&str) -> bool {
 }
 
 #[cfg(windows)]
-pub fn focus(raw: isize, pid: u32) -> bool {
-    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
-    let hwnd = HWND(raw as *mut _);
+fn focus_target_ok(hwnd: windows::Win32::Foundation::HWND, pid: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindowVisible};
     unsafe {
         let mut live = 0;
-        if raw == 0 || pid == 0 || pid == std::process::id()
-            || GetWindowThreadProcessId(hwnd, Some(&mut live)) == 0 || live != pid
-            || !IsWindowVisible(hwnd).as_bool()
-        {
+        GetWindowThreadProcessId(hwnd, Some(&mut live)) != 0 && live == pid && IsWindowVisible(hwnd).as_bool()
+    }
+}
+
+#[cfg(windows)]
+pub fn focus(raw: isize, pid: u32) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    if raw == 0 || pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut _);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(700);
+    loop {
+        if !focus_target_ok(hwnd, pid) {
             return false;
         }
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        unsafe {
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            } else if !SetForegroundWindow(hwnd).as_bool() || GetForegroundWindow() != hwnd {
+                let fg = GetForegroundWindow();
+                let fg_tid = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
+                let cur_tid = GetCurrentThreadId();
+                let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                if attached {
+                    let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                }
+            }
         }
-        GetForegroundWindow() == hwnd || SetForegroundWindow(hwnd).as_bool()
+        if unsafe { GetForegroundWindow() } == hwnd {
+            return focus_target_ok(hwnd, pid);
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 
@@ -100,16 +147,56 @@ pub fn focus(raw: isize, pid: u32) -> bool {
 pub struct Pending {
     pub id: (u64, u64),
     pub banner: bool,
-    result: std::sync::mpsc::Receiver<bool>,
+    result: std::sync::mpsc::Receiver<Result<(), &'static str>>,
     start: std::time::Instant,
 }
 
 #[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenOutcome {
+    Opened,
+    Failed(&'static str),
+    TimedOut,
+}
+
+#[cfg(windows)]
+impl OpenOutcome {
+    pub fn opened(self) -> bool {
+        matches!(self, OpenOutcome::Opened)
+    }
+
+    pub fn reason(self) -> &'static str {
+        match self {
+            OpenOutcome::Opened => "ok",
+            OpenOutcome::Failed(reason) => reason,
+            OpenOutcome::TimedOut => "timeout",
+        }
+    }
+}
+
+#[cfg(windows)]
 impl Pending {
-    pub fn launch(id: (u64, u64), banner: bool, target: String) -> Option<Self> {
-        use windows::{Win32::{System::Com::*, UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL}}, core::{HSTRING, w}};
+    fn timeout() -> std::time::Duration {
+        let ms = std::env::var("LUMA_TEST_NOTIF_OPEN_TIMEOUT_MS").ok().and_then(|v| v.parse::<u64>().ok());
+        ms.map_or(std::time::Duration::from_secs(10), |ms| std::time::Duration::from_millis(ms.clamp(50, 60_000)))
+    }
+
+    fn spawn(id: (u64, u64), banner: bool, work: impl FnOnce() -> Result<(), &'static str> + Send + 'static) -> Option<Self> {
         let (tx, result) = std::sync::mpsc::channel();
-        std::thread::Builder::new().name("luma-notif-open".into()).spawn(move || unsafe {
+        std::thread::Builder::new().name("luma-notif-open".into()).spawn(move || {
+            if let Ok(ms) = std::env::var("LUMA_TEST_NOTIF_OPEN_DELAY_MS") {
+                if let Ok(ms) = ms.parse::<u64>() {
+                    std::thread::sleep(std::time::Duration::from_millis(ms.min(30_000)));
+                }
+            }
+            let _ = tx.send(work());
+        }).ok()?;
+        Some(Self { id, banner, result, start: std::time::Instant::now() })
+    }
+
+    pub fn launch(id: (u64, u64), banner: bool, target: String) -> Option<Self> {
+        Self::spawn(id, banner, move || unsafe {
+            use windows::{Win32::{System::Com::*, UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL}}, core::{HSTRING, w}};
             let co = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let opened = if co.is_err() {
                 false
@@ -127,17 +214,21 @@ impl Pending {
                 };
                 ShellExecuteExW(&mut request).is_ok()
             };
-            let _ = tx.send(opened);
             if co.is_ok() { CoUninitialize(); }
-        }).ok()?;
-        Some(Self { id, banner, result, start: std::time::Instant::now() })
+            if opened { Ok(()) } else { Err("launch_failed") }
+        })
     }
 
-    pub fn poll(&self) -> Option<bool> {
+    pub fn focus_window(id: (u64, u64), banner: bool, hwnd_raw: isize, pid: u32) -> Option<Self> {
+        Self::spawn(id, banner, move || if focus(hwnd_raw, pid) { Ok(()) } else { Err("focus_failed") })
+    }
+
+    pub fn poll(&self) -> Option<OpenOutcome> {
         match self.result.try_recv() {
-            Ok(value) => Some(value),
-            Err(std::sync::mpsc::TryRecvError::Empty) if self.start.elapsed().as_secs() < 10 => None,
-            Err(_) => Some(false),
+            Ok(Ok(())) => Some(OpenOutcome::Opened),
+            Ok(Err(reason)) => Some(OpenOutcome::Failed(reason)),
+            Err(std::sync::mpsc::TryRecvError::Empty) if self.start.elapsed() < Self::timeout() => None,
+            Err(_) => Some(OpenOutcome::TimedOut),
         }
     }
 }
@@ -159,9 +250,42 @@ mod tests {
             Target::Direct(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into()));
         assert_eq!(target("Acme.Utility_123!App /other", None), Target::Unknown);
         assert!(matches_process("wechat", "Weixin"));
+        assert!(matches_process("wechat", "WeChat.exe"));
         assert!(!matches_process("code", "CodeHelper"));
         assert!(matches_installed("code", "Visual Studio Code"));
         assert!(!matches_installed("code", "Uninstall Visual Studio Code"));
         assert_eq!(target("WeChat alert", None), Target::Unknown);
+    }
+
+    #[test]
+    fn qq_and_qqnt_sources_are_recognized_without_loosening_uri_checks() {
+        for source in [
+            "Tencent.QQ", "Tencent.QQNT", "Tencent.QQNT.exe", "QQ", "QQNT", "qq",
+            "com.tencent.qq", "com.tencent.qqnt", "Tencent.QQ!App",
+            r"C:\Program Files\Tencent\QQNT\QQ.exe",
+        ] {
+            assert_eq!(target(source, None), Target::Application("qq".into()), "source={source}");
+        }
+        assert_eq!(target("Tencent.QQNT", Some("https://example.org/x")), Target::Direct("https://example.org/x".into()));
+        assert_eq!(target("Tencent.QQNT", Some("file:///C:/demo")), Target::Application("qq".into()));
+        assert_eq!(target("Tencent.QQNT", Some("javascript:alert(1)")), Target::Application("qq".into()));
+        assert_eq!(target("QQ", None), Target::Application("qq".into()));
+        assert_eq!(target("Luma.Test.App", None), Target::Unknown);
+        for exe in ["QQ", "QQNT", "QQ.exe", "qqnt", r"C:\Program Files\Tencent\QQNT\QQ.exe"] {
+            assert!(matches_process("qq", exe), "exe={exe}");
+        }
+        assert!(!matches_process("qq", "QQProtect"));
+        assert!(!matches_process("qq", "QQBrowser"));
+        assert!(matches_installed("qq", "QQ"));
+        assert!(matches_installed("qq", "腾讯QQ"));
+        assert!(matches_installed("qq", "QQNT"));
+    }
+
+    #[test]
+    fn candidate_rank_prefers_foreground_then_active_then_restored() {
+        assert!(candidate_rank(true, true, true) > candidate_rank(false, false, false));
+        assert!(candidate_rank(false, true, true) > candidate_rank(true, false, false));
+        assert!(candidate_rank(true, false, true) > candidate_rank(false, false, false));
+        assert!(candidate_rank(false, false, false) > candidate_rank(false, false, true));
     }
 }
