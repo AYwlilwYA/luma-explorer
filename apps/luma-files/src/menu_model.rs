@@ -1567,4 +1567,58 @@ mod tests {
             .find(|command| command.id == "core:group_by:file_type")
             .is_some_and(|command| command.checked));
     }
+
+    #[test]
+    fn target_snapshot_rejects_stale_state_and_changed_files() {
+        let mut st = item_state();
+        let pane = PaneId::Left;
+        st.ctx_menu_session_id = 11;
+        let target = st.capture_menu_target(pane, false, 0).expect("snapshot");
+        assert_eq!(target.session, 11);
+        assert!(target.matches_state(&st));
+
+        // 会话、标签页、窗格、请求代次任一变化都使快照过期。
+        st.ctx_menu_session_id = 12;
+        assert!(!target.matches_state(&st));
+        st.ctx_menu_session_id = 11;
+        assert!(target.matches_state(&st));
+        st.closing_ctx_menu = true;
+        assert!(!target.matches_state(&st));
+        st.closing_ctx_menu = false;
+        st.active_popup = ActivePopup::BlankContextMenu { x: 0, y: 0, pane, submenu: None };
+        assert!(!target.matches_state(&st));
+        st.active_popup = ActivePopup::ContextMenu { x: 10, y: 20, pane, submenu: None };
+        assert!(target.matches_state(&st));
+
+        // 选中集合变化后快照不再匹配。
+        st.current_tab_mut().left.selected_paths.insert(r"F:\test\dir".into());
+        assert!(!target.matches_state(&st));
+        st.current_tab_mut().left.selected_paths.remove(r"F:\test\dir");
+        assert!(target.matches_state(&st));
+
+        // 磁盘上的大小或时间戳变化后执行前校验必须失败。
+        let root = std::env::temp_dir().join(format!(
+            "luma-menu-target-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        let file = root.join("a.txt");
+        std::fs::create_dir_all(&root).expect("temp dir");
+        std::fs::write(&file, b"alpha one").expect("write fixture");
+        let meta = std::fs::metadata(&file).expect("meta");
+        let modified = meta.modified().expect("modified")
+            .duration_since(std::time::UNIX_EPOCH).expect("epoch").as_secs() as i64;
+        let mut st = LumaFilesState::new(root.to_string_lossy().into_owned());
+        let path = file.to_string_lossy().into_owned();
+        let p = &mut st.current_tab_mut().left;
+        p.entries = vec![mk_row_named(&path, false, meta.len(), modified)];
+        p.selected_paths.insert(path.clone());
+        p.primary_selected = Some(path.clone());
+        st.ctx_menu_session_id = 3;
+        st.active_popup = ActivePopup::ContextMenu { x: 1, y: 2, pane, submenu: None };
+        let target = st.capture_menu_target(pane, false, 0).expect("disk snapshot");
+        assert!(target.files_match_disk());
+        std::fs::write(&file, b"changed content").expect("rewrite");
+        assert!(!target.files_match_disk());
+        std::fs::remove_dir_all(&root).ok();
+    }
 }
