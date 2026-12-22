@@ -94,6 +94,40 @@ fn start_session(visible: bool, closing: bool) -> bool {
     !visible && !closing
 }
 
+// 能读回单窗转场状态时按原值恢复；读不回时只有系统已关闭最小化/还原动画才可无副作用飞行。
+fn flight_transition_decision(
+    original: Option<bool>,
+    min_anim: impl FnOnce() -> Option<bool>,
+) -> Result<Option<bool>, &'static str> {
+    match original {
+        Some(orig) => Ok(Some(orig)),
+        None if min_anim() == Some(false) => Ok(None),
+        None => Err("transitions_unreadable"),
+    }
+}
+
+#[cfg(test)]
+mod flight_transition_tests {
+    use super::flight_transition_decision;
+
+    #[test]
+    fn readable_state_is_preserved_exactly() {
+        assert_eq!(flight_transition_decision(Some(false), || Some(true)), Ok(Some(false)));
+        assert_eq!(flight_transition_decision(Some(true), || Some(true)), Ok(Some(true)));
+    }
+
+    #[test]
+    fn unreadable_state_never_guesses_when_system_animation_is_on() {
+        assert_eq!(flight_transition_decision(None, || Some(true)), Err("transitions_unreadable"));
+        assert_eq!(flight_transition_decision(None, || None), Err("transitions_unreadable"));
+    }
+
+    #[test]
+    fn unreadable_state_with_system_animation_off_leaves_attribute_untouched() {
+        assert_eq!(flight_transition_decision(None, || Some(false)), Ok(None));
+    }
+}
+
 #[cfg(windows)]
 fn run_windows_host() {
     use crate::dock_window_menu::DockWindowAction;
@@ -1433,7 +1467,35 @@ fn run_windows_host() {
         finish: FlightFinishAction,
         started: std::time::Instant,
         mid_logged: bool,
+        /// 飞行前读到的单窗转场状态；None 表示系统不支持读回且未改动该属性。
+        original_transitions: Option<bool>,
     }
+
+    enum HandoffStage {
+        MinimizeStart {
+            from: Rect,
+            restore_to: Rect,
+            icon_rect: Rect,
+        },
+        RestoreHandoff {
+            restore_to: Rect,
+            icon_rect: Rect,
+        },
+    }
+
+    struct PendingHandoff {
+        wid: WindowId,
+        hwnd: HWND,
+        owner: (u32, u32),
+        stage: HandoffStage,
+        rx: std::sync::mpsc::Receiver<window_actions::NativeHandoffOutcome>,
+        started: std::time::Instant,
+        original_transitions: Option<bool>,
+        deadline_ms: u64,
+    }
+
+    const HANDOFF_START_DEADLINE_MS: u64 = 400;
+    const HANDOFF_RESTORE_DEADLINE_MS: u64 = 900;
 
     #[derive(Debug, Clone)]
     struct DockDragState {
@@ -3602,6 +3664,7 @@ fn run_windows_host() {
         thumb_overlay: Option<ThumbnailDragOverlay>,
         fly_overlay: Option<WindowFlyOverlay>,
         active_flight: Option<WindowFlightState>,
+        pending_handoff: Option<PendingHandoff>,
         dock_restore_bounds: std::collections::HashMap<WindowId, ((u32, u32), Rect)>,
         config: ShellConfig,
         config_store: ConfigStore,
@@ -13380,6 +13443,7 @@ fn run_windows_host() {
                 finish,
                 started: std::time::Instant::now(),
                 mid_logged: false,
+                original_transitions: None,
             });
             self.ensure_anim_running();
         }
@@ -13406,9 +13470,320 @@ fn run_windows_host() {
             }
         }
 
-        fn reset_flight_transitions(&self, hwnd: HWND, owner: (u32, u32)) {
-            if owner.0 != 0 && read_window_pid_tid(hwnd) == owner {
-                set_dwm_transitions_disabled(hwnd, false);
+        fn test_env(name: &str) -> Option<String> {
+            std::env::var(name).ok()
+        }
+
+        // 返回 Ok(Some(原值)) 表示临时禁用并可在结束时按原值恢复；Ok(None) 表示系统已关闭最小化动画、
+        // 无需改动单窗属性；Err 表示无法安全抑制系统动画，调用方应退回单次原生动作。
+        fn begin_flight_transitions(hwnd: HWND) -> Result<Option<bool>, &'static str> {
+            let original = match Self::test_env("LUMA_TEST_FLIGHT_DWM_ORIGINAL").as_deref() {
+                Some("enabled") => Some(false),
+                Some("disabled") => Some(true),
+                Some("unknown") => None,
+                _ => platform_win32::dwm_transitions_disabled(hwnd),
+            };
+            let decision = flight_transition_decision(original, || {
+                match Self::test_env("LUMA_TEST_FLIGHT_MIN_ANIM").as_deref() {
+                    Some("enabled") => Some(true),
+                    Some("disabled") => Some(false),
+                    Some("unknown") => None,
+                    _ => platform_win32::system_minimize_animation_enabled(),
+                }
+            })?;
+            if let Some(orig) = decision {
+                if Self::test_env("LUMA_TEST_FLIGHT_FAKE_TRANSITIONS_FAIL").as_deref() == Some("1")
+                    || !set_dwm_transitions_disabled(hwnd, true)
+                {
+                    return Err("transitions_unavailable");
+                }
+                return Ok(Some(orig));
+            }
+            Ok(None)
+        }
+
+        fn restore_flight_transitions(&self, wid: WindowId, hwnd: HWND, owner: (u32, u32), original: Option<bool>) {
+            let Some(orig) = original else { return; };
+            if owner.0 == 0 || self.registry.get(hwnd.0 as isize) != Some(wid) || read_window_pid_tid(hwnd) != owner {
+                return;
+            }
+            let ok = set_dwm_transitions_disabled(hwnd, orig);
+            platform_win32::log_input_event(
+                "flight",
+                &format!(
+                    "phase=transitions hwnd=0x{:X} owner={}:{} wid_gen={} original={orig} ok={ok}",
+                    hwnd.0 as usize, owner.0, owner.1, wid.generation
+                ),
+            );
+        }
+
+        fn submit_handoff(
+            &mut self,
+            wid: WindowId,
+            hwnd: HWND,
+            owner: (u32, u32),
+            toggle: bool,
+            icon_rect: Rect,
+            stage: HandoffStage,
+            original_transitions: Option<bool>,
+            deadline_ms: u64,
+        ) -> bool {
+            let Some(rx) = window_actions::submit_native_handoff(
+                hwnd.0 as isize,
+                toggle,
+                icon_rect,
+                wid,
+                owner,
+                std::sync::Arc::clone(&self.registry),
+            ) else {
+                return false;
+            };
+            self.pending_handoff = Some(PendingHandoff {
+                wid,
+                hwnd,
+                owner,
+                stage,
+                rx,
+                started: std::time::Instant::now(),
+                original_transitions,
+                deadline_ms,
+            });
+            self.ensure_anim_running();
+            true
+        }
+
+        fn cancel_pending_handoff(&mut self, phase: &str) {
+            let Some(pending) = self.pending_handoff.take() else { return; };
+            let (kind, from, to) = match &pending.stage {
+                HandoffStage::MinimizeStart { from, icon_rect, .. } => ("minimize", *from, *icon_rect),
+                HandoffStage::RestoreHandoff { restore_to, icon_rect } => ("restore", *icon_rect, *restore_to),
+            };
+            if let Some(ov) = &mut self.fly_overlay {
+                ov.hide();
+            }
+            self.restore_flight_transitions(pending.wid, pending.hwnd, pending.owner, pending.original_transitions);
+            let alive = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(pending.hwnd)).as_bool() }
+                && read_window_pid_tid(pending.hwnd) == pending.owner;
+            if !alive {
+                self.dock_restore_bounds.remove(&pending.wid);
+            }
+            Self::flight_log(
+                phase,
+                pending.hwnd,
+                pending.owner,
+                kind,
+                from,
+                to,
+                0.0,
+                pending.started.elapsed().as_millis(),
+                "phase=pending_cancel",
+            );
+        }
+
+        fn poll_pending_handoff(&mut self) {
+            let Some(pending) = self.pending_handoff.as_ref() else { return; };
+            let elapsed_ms = pending.started.elapsed().as_millis() as u64;
+            let result = match pending.rx.try_recv() {
+                Ok(v) => Some((v, false)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    (elapsed_ms >= pending.deadline_ms).then_some((window_actions::NativeHandoffOutcome::Failed, true))
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some((window_actions::NativeHandoffOutcome::Failed, false))
+                }
+            };
+            let Some((outcome, timed_out)) = result else { return; };
+            let pending = self.pending_handoff.take().expect("pending handoff checked above");
+            let alive = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(pending.hwnd)).as_bool() }
+                && read_window_pid_tid(pending.hwnd) == pending.owner
+                && self.registry.get(pending.hwnd.0 as isize) == Some(pending.wid);
+            match pending.stage {
+                HandoffStage::MinimizeStart { from, restore_to, icon_rect } => {
+                    if timed_out {
+                        if let Some(ov) = &mut self.fly_overlay {
+                            ov.hide();
+                        }
+                        self.restore_flight_transitions(pending.wid, pending.hwnd, pending.owner, pending.original_transitions);
+                        Self::flight_log(
+                            "timeout",
+                            pending.hwnd,
+                            pending.owner,
+                            "minimize",
+                            from,
+                            icon_rect,
+                            0.0,
+                            pending.started.elapsed().as_millis(),
+                            "reason=handoff_timeout",
+                        );
+                        return;
+                    }
+                    match outcome {
+                        window_actions::NativeHandoffOutcome::Applied if alive && is_window_minimized(pending.hwnd) => {
+                            let mut sp = SpringValue::entrance(0.0);
+                            sp.set_target(1.0);
+                            self.active_flight = Some(WindowFlightState {
+                                wid: pending.wid,
+                                target_hwnd: pending.hwnd,
+                                owner: pending.owner,
+                                from,
+                                to: icon_rect,
+                                current: from,
+                                progress: sp,
+                                finish: FlightFinishAction::DockMinimize { restore_to, icon_rect },
+                                started: std::time::Instant::now(),
+                                mid_logged: false,
+                                original_transitions: pending.original_transitions,
+                            });
+                            Self::flight_log(
+                                "start",
+                                pending.hwnd,
+                                pending.owner,
+                                "minimize",
+                                from,
+                                icon_rect,
+                                0.0,
+                                0,
+                                "handoff=source_minimized",
+                            );
+                            self.ensure_anim_running();
+                        }
+                        window_actions::NativeHandoffOutcome::Stale => {
+                            if let Some(ov) = &mut self.fly_overlay {
+                                ov.hide();
+                            }
+                            self.restore_flight_transitions(pending.wid, pending.hwnd, pending.owner, pending.original_transitions);
+                            self.dock_restore_bounds.remove(&pending.wid);
+                            Self::flight_log(
+                                "window_gone",
+                                pending.hwnd,
+                                pending.owner,
+                                "minimize",
+                                from,
+                                icon_rect,
+                                0.0,
+                                pending.started.elapsed().as_millis(),
+                                "phase=handoff",
+                            );
+                        }
+                        _ if !alive => {
+                            if let Some(ov) = &mut self.fly_overlay {
+                                ov.hide();
+                            }
+                            self.restore_flight_transitions(pending.wid, pending.hwnd, pending.owner, pending.original_transitions);
+                            self.dock_restore_bounds.remove(&pending.wid);
+                            Self::flight_log(
+                                "window_gone",
+                                pending.hwnd,
+                                pending.owner,
+                                "minimize",
+                                from,
+                                icon_rect,
+                                0.0,
+                                pending.started.elapsed().as_millis(),
+                                "phase=handoff",
+                            );
+                        }
+                        window_actions::NativeHandoffOutcome::Failed => {
+                            if let Some(ov) = &mut self.fly_overlay {
+                                ov.hide();
+                            }
+                            self.restore_flight_transitions(pending.wid, pending.hwnd, pending.owner, pending.original_transitions);
+                            self.dock_restore_bounds.remove(&pending.wid);
+                            Self::flight_log(
+                                "fallback",
+                                pending.hwnd,
+                                pending.owner,
+                                "minimize",
+                                from,
+                                icon_rect,
+                                0.0,
+                                pending.started.elapsed().as_millis(),
+                                "reason=native_failed",
+                            );
+                            if !is_window_minimized(pending.hwnd) {
+                                window_actions::dock_action(pending.hwnd, true, Some(icon_rect));
+                            }
+                        }
+                        window_actions::NativeHandoffOutcome::Applied => {
+                            if let Some(ov) = &mut self.fly_overlay {
+                                ov.hide();
+                            }
+                            self.restore_flight_transitions(pending.wid, pending.hwnd, pending.owner, pending.original_transitions);
+                            self.dock_restore_bounds.remove(&pending.wid);
+                            Self::flight_log(
+                                "fallback",
+                                pending.hwnd,
+                                pending.owner,
+                                "minimize",
+                                from,
+                                icon_rect,
+                                0.0,
+                                pending.started.elapsed().as_millis(),
+                                "reason=native_not_minimized",
+                            );
+                        }
+                    }
+                }
+                HandoffStage::RestoreHandoff { restore_to, icon_rect } => {
+                    let restored = alive && !is_window_minimized(pending.hwnd);
+                    if let Some(ov) = &mut self.fly_overlay {
+                        ov.hide();
+                    }
+                    self.restore_flight_transitions(pending.wid, pending.hwnd, pending.owner, pending.original_transitions);
+                    self.dock_restore_bounds.remove(&pending.wid);
+                    if timed_out {
+                        Self::flight_log(
+                            "timeout",
+                            pending.hwnd,
+                            pending.owner,
+                            "restore",
+                            icon_rect,
+                            restore_to,
+                            1.0,
+                            pending.started.elapsed().as_millis(),
+                            "reason=handoff_timeout native_applied=false",
+                        );
+                    } else if !alive || outcome == window_actions::NativeHandoffOutcome::Stale {
+                        Self::flight_log(
+                            "window_gone",
+                            pending.hwnd,
+                            pending.owner,
+                            "restore",
+                            icon_rect,
+                            restore_to,
+                            1.0,
+                            pending.started.elapsed().as_millis(),
+                            "phase=handoff",
+                        );
+                    } else if outcome == window_actions::NativeHandoffOutcome::Applied && restored {
+                        Self::flight_log(
+                            "handoff",
+                            pending.hwnd,
+                            pending.owner,
+                            "restore",
+                            icon_rect,
+                            restore_to,
+                            1.0,
+                            pending.started.elapsed().as_millis(),
+                            "native_applied=true",
+                        );
+                    } else {
+                        Self::flight_log(
+                            "fallback",
+                            pending.hwnd,
+                            pending.owner,
+                            "restore",
+                            icon_rect,
+                            restore_to,
+                            1.0,
+                            pending.started.elapsed().as_millis(),
+                            "native_applied=false",
+                        );
+                        if alive {
+                            window_actions::dock_action(pending.hwnd, false, Some(icon_rect));
+                        }
+                    }
+                }
             }
         }
 
@@ -13419,7 +13794,7 @@ fn run_windows_host() {
             }
             let dock = matches!(flight.finish, FlightFinishAction::DockMinimize { .. } | FlightFinishAction::DockRestore { .. });
             if dock {
-                self.reset_flight_transitions(flight.target_hwnd, flight.owner);
+                self.restore_flight_transitions(flight.wid, flight.target_hwnd, flight.owner, flight.original_transitions);
                 if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(flight.target_hwnd)).as_bool() } {
                     self.dock_restore_bounds.remove(&flight.wid);
                 }
@@ -13525,6 +13900,13 @@ fn run_windows_host() {
             if self.active_flight.is_some() {
                 self.cancel_active_flight("switch");
             }
+            if let Some(pending) = self.pending_handoff.as_ref() {
+                if pending.hwnd == hwnd {
+                    // 该窗口正在等待原生交接，忽略重复点击，避免重复 toggle。
+                    return;
+                }
+                self.cancel_pending_handoff("switch");
+            }
             if !minimize_intent && !restore_intent {
                 window_actions::dock_action(hwnd, toggle, icon);
                 return;
@@ -13554,49 +13936,40 @@ fn run_windows_host() {
                     window_actions::dock_action(hwnd, toggle, icon);
                     return;
                 }
+                let original_transitions = match Self::begin_flight_transitions(hwnd) {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        if let Some(ov) = &mut self.fly_overlay {
+                            ov.hide();
+                        }
+                        Self::flight_log("fallback", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, &format!("reason={reason}"));
+                        window_actions::dock_action(hwnd, toggle, icon);
+                        return;
+                    }
+                };
                 self.prune_dock_restore_bounds();
                 self.dock_restore_bounds.insert(wid, (owner, from));
-                if !set_dwm_transitions_disabled(hwnd, true) {
+                let submitted = self.submit_handoff(
+                    wid,
+                    hwnd,
+                    owner,
+                    true,
+                    icon_rect,
+                    HandoffStage::MinimizeStart { from, restore_to: from, icon_rect },
+                    original_transitions,
+                    HANDOFF_START_DEADLINE_MS,
+                );
+                if !submitted {
                     if let Some(ov) = &mut self.fly_overlay {
                         ov.hide();
                     }
+                    self.restore_flight_transitions(wid, hwnd, owner, original_transitions);
                     self.dock_restore_bounds.remove(&wid);
-                    Self::flight_log("fallback", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, "reason=transitions_unavailable");
+                    Self::flight_log("fallback", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, "reason=handoff_unavailable");
                     window_actions::dock_action(hwnd, toggle, icon);
                     return;
                 }
-                let applied = window_actions::dock_action_now(hwnd, true, Some(icon_rect));
-                if !applied || !is_window_minimized(hwnd) {
-                    if let Some(ov) = &mut self.fly_overlay {
-                        ov.hide();
-                    }
-                    self.reset_flight_transitions(hwnd, owner);
-                    self.dock_restore_bounds.remove(&wid);
-                    let alive = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() }
-                        && read_window_pid_tid(hwnd) == owner;
-                    if !alive {
-                        Self::flight_log("window_gone", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, "phase_start");
-                        return;
-                    }
-                    Self::flight_log("fallback", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, &format!("reason=native_not_applied applied={applied}"));
-                    window_actions::dock_action(hwnd, true, icon);
-                    return;
-                }
-                let mut sp = SpringValue::entrance(0.0);
-                sp.set_target(1.0);
-                self.active_flight = Some(WindowFlightState {
-                    wid,
-                    target_hwnd: hwnd,
-                    owner,
-                    from,
-                    to: icon_rect,
-                    current: from,
-                    progress: sp,
-                    finish: FlightFinishAction::DockMinimize { restore_to: from, icon_rect },
-                    started: std::time::Instant::now(),
-                    mid_logged: false,
-                });
-                Self::flight_log("start", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, "handoff=source_minimized");
+                Self::flight_log("handoff_request", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, &format!("original_transitions={original_transitions:?}"));
                 self.ensure_anim_running();
             } else {
                 let restore_max = platform_win32::is_window_maximized_or_restore_max(hwnd);
@@ -13625,14 +13998,17 @@ fn run_windows_host() {
                     window_actions::dock_action(hwnd, toggle, icon);
                     return;
                 }
-                if !set_dwm_transitions_disabled(hwnd, true) {
-                    if let Some(ov) = &mut self.fly_overlay {
-                        ov.hide();
+                let original_transitions = match Self::begin_flight_transitions(hwnd) {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        if let Some(ov) = &mut self.fly_overlay {
+                            ov.hide();
+                        }
+                        Self::flight_log("fallback", hwnd, owner, "restore", icon_rect, restore_to, 0.0, 0, &format!("reason={reason}"));
+                        window_actions::dock_action(hwnd, toggle, icon);
+                        return;
                     }
-                    Self::flight_log("fallback", hwnd, owner, "restore", icon_rect, restore_to, 0.0, 0, "reason=transitions_unavailable");
-                    window_actions::dock_action(hwnd, toggle, icon);
-                    return;
-                }
+                };
                 let mut sp = SpringValue::entrance(0.0);
                 sp.set_target(1.0);
                 self.active_flight = Some(WindowFlightState {
@@ -13646,6 +14022,7 @@ fn run_windows_host() {
                     finish: FlightFinishAction::DockRestore { restore_to, icon_rect },
                     started: std::time::Instant::now(),
                     mid_logged: false,
+                    original_transitions,
                 });
                 Self::flight_log("start", hwnd, owner, "restore", icon_rect, restore_to, 0.0, 0, "handoff=source_minimized");
                 self.ensure_anim_running();
@@ -14844,6 +15221,10 @@ fn run_windows_host() {
             self.last_anim_tick = now;
 
             let mut any_active = false;
+            self.poll_pending_handoff();
+            if self.pending_handoff.is_some() {
+                any_active = true;
+            }
             if self.tray_drag.is_some() {
                 self.tray_tick();
                 any_active |= self.tray_drag.is_some();
@@ -16127,7 +16508,7 @@ fn run_windows_host() {
                         }
                     }
                     FlightFinishAction::DockMinimize { restore_to: _, icon_rect: _ } => {
-                        self.reset_flight_transitions(done.target_hwnd, done.owner);
+                        self.restore_flight_transitions(done.wid, done.target_hwnd, done.owner, done.original_transitions);
                         Self::flight_log(
                             "complete",
                             done.target_hwnd,
@@ -16140,26 +16521,58 @@ fn run_windows_host() {
                             "handoff=source_minimized",
                         );
                     }
-                    FlightFinishAction::DockRestore { restore_to: _, icon_rect } => {
-                        let applied = window_actions::dock_action_now(done.target_hwnd, false, Some(icon_rect));
+                    FlightFinishAction::DockRestore { restore_to, icon_rect } => {
                         if let Some(ov) = &mut self.fly_overlay {
-                            ov.hide();
+                            let _ = ov.update_rect(
+                                done.target_hwnd,
+                                restore_to.left,
+                                restore_to.top,
+                                restore_to.width().max(32),
+                                restore_to.height().max(32),
+                                255,
+                            );
                         }
-                        self.reset_flight_transitions(done.target_hwnd, done.owner);
-                        self.dock_restore_bounds.remove(&done.wid);
-                        Self::flight_log(
-                            if applied { "handoff" } else { "fallback" },
+                        let submitted = self.submit_handoff(
+                            done.wid,
                             done.target_hwnd,
                             done.owner,
-                            "restore",
-                            done.from,
-                            done.to,
-                            1.0,
-                            done.started.elapsed().as_millis(),
-                            &format!("native_applied={applied}"),
+                            false,
+                            icon_rect,
+                            HandoffStage::RestoreHandoff { restore_to, icon_rect },
+                            done.original_transitions,
+                            HANDOFF_RESTORE_DEADLINE_MS,
                         );
-                        if !applied {
+                        if !submitted {
+                            if let Some(ov) = &mut self.fly_overlay {
+                                ov.hide();
+                            }
+                            self.restore_flight_transitions(done.wid, done.target_hwnd, done.owner, done.original_transitions);
+                            self.dock_restore_bounds.remove(&done.wid);
+                            Self::flight_log(
+                                "fallback",
+                                done.target_hwnd,
+                                done.owner,
+                                "restore",
+                                done.from,
+                                done.to,
+                                1.0,
+                                done.started.elapsed().as_millis(),
+                                "native_applied=false reason=handoff_unavailable",
+                            );
                             window_actions::dock_action(done.target_hwnd, false, Some(icon_rect));
+                        } else {
+                            any_active = true;
+                            Self::flight_log(
+                                "handoff_request",
+                                done.target_hwnd,
+                                done.owner,
+                                "restore",
+                                done.from,
+                                done.to,
+                                1.0,
+                                done.started.elapsed().as_millis(),
+                                "native_applied=false",
+                            );
                         }
                     }
                     FlightFinishAction::FreeDropCommit {
@@ -16347,6 +16760,10 @@ fn run_windows_host() {
                 any_active = true;
             }
 
+            // 等待有界原生交接期间保持 180Hz 轮询，避免定时器停摆。
+            if self.pending_handoff.is_some() {
+                any_active = true;
+            }
             // True zero-idle-CPU guarantee: park 180Hz compositor thread immediately once settled
             if !any_active {
                 self.anim_active = false;
@@ -17804,6 +18221,7 @@ fn run_windows_host() {
             thumb_overlay,
             fly_overlay,
             active_flight: None,
+            pending_handoff: None,
             dock_restore_bounds: std::collections::HashMap::new(),
             config,
             config_store,
@@ -18057,6 +18475,7 @@ fn run_windows_host() {
             if app.alttab.as_ref().is_some_and(|at| at.hint_dirty) {
                 let _ = app.config_store.save(&app.config);
             }
+            app.cancel_pending_handoff("exit");
             app.cancel_active_flight("exit");
             if let Some(fm) = app.file_manager_window.take() {
                 unsafe { let _ = DestroyWindow(fm.hwnd); }
