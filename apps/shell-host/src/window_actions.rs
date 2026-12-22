@@ -232,6 +232,7 @@ fn place_native(
     owner: (u32, u32),
     icon: shell_protocol::Rect,
     action: NativeAction,
+    immediate: bool,
 ) -> bool {
     use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
     let Some(((x, y), size)) = native_position(hwnd, icon) else {
@@ -254,7 +255,10 @@ fn place_native(
             p.flags.contains(WPF_RESTORETOMAXIMIZED)
         };
         p.ptMinPosition = POINT { x, y };
-        p.flags = WPF_SETMINPOSITION | WPF_ASYNCWINDOWPLACEMENT;
+        p.flags = WPF_SETMINPOSITION;
+        if !immediate {
+            p.flags |= WPF_ASYNCWINDOWPLACEMENT;
+        }
         p.showCmd = if action == NativeAction::Minimize {
             if was_max {
                 p.flags |= WPF_RESTORETOMAXIMIZED;
@@ -291,30 +295,43 @@ impl FocusRequest {
     }
 
     fn run(self) {
+        let _ = self.run_inner(false);
+    }
+
+    fn run_now(self) -> bool {
+        self.run_inner(true)
+    }
+
+    fn run_inner(self, immediate: bool) -> bool {
         let target = HWND(self.raw as *mut _);
         if self.stale(read_window_pid_tid(target)) {
             log_input_event(
                 "perf",
                 &format!("window_focus_stale hwnd=0x{:X}", self.raw as usize),
             );
-            return;
+            return false;
         }
         unsafe {
             let action = native_action(self.toggle, IsIconic(target).as_bool(), IsWindowEnabled(target).as_bool());
             match action {
                 NativeAction::Minimize | NativeAction::Restore => {
                     let cmd = if action == NativeAction::Minimize { SW_MINIMIZE } else { SW_RESTORE };
-                    let placed = self.icon.is_some_and(|r| place_native(target, self.owner, r, action));
+                    let placed = self.icon.is_some_and(|r| place_native(target, self.owner, r, action, immediate));
+                    if immediate && !placed {
+                        log_input_event("minimize", &format!(
+                            "native_place_failed action={action:?} hwnd=0x{:X}", self.raw as usize));
+                        return false;
+                    }
                     let queued = placed || (read_window_pid_tid(target) == self.owner
                         && IsIconic(target).as_bool() == (action == NativeAction::Restore)
                         && ShowWindowAsync(target, cmd).as_bool());
                     log_input_event("minimize", &format!(
                         "native_submit action={action:?} hwnd=0x{:X} queued={queued}", self.raw as usize));
-                    if action == NativeAction::Minimize { return; }
+                    if action == NativeAction::Minimize { return placed; }
                 }
                 NativeAction::AlreadyMinimized => {
                     log_input_event("minimize", "native_skip already_minimized");
-                    return;
+                    return false;
                 }
                 NativeAction::Focus => {}
             }
@@ -419,6 +436,7 @@ impl FocusRequest {
         if elapsed >= 100 {
             log_input_event("perf", &format!("window_focus_slow elapsed_ms={elapsed}"));
         }
+        true
     }
 }
 
@@ -660,6 +678,22 @@ pub(super) fn dock_action(hwnd: HWND, toggle: bool, icon: Option<shell_protocol:
         // Fallback: if worker thread failed to spawn, execute directly instead of silently dropping.
         request.run();
     }
+}
+
+/// 同步执行一次 Dock 最小化/还原，用于缩略图飞行的当帧交接；目标无响应或未生效返回 false。
+pub(super) fn dock_action_now(hwnd: HWND, toggle: bool, icon: Option<shell_protocol::Rect>) -> bool {
+    let owner = read_window_pid_tid(hwnd);
+    if owner.0 == 0 || owner.1 == 0 || !responsive(hwnd, 25) {
+        return false;
+    }
+    FocusRequest {
+        icon,
+        raw: hwnd.0 as isize,
+        owner,
+        toggle,
+        start: Instant::now(),
+    }
+    .run_now()
 }
 
 #[cfg(test)]

@@ -612,7 +612,8 @@ impl WindowFlyOverlay {
         })
     }
 
-    pub fn update_rect(&mut self, source: HWND, x: i32, y: i32, w: i32, h: i32, opacity: u8) {
+    /// 更新缩略图目标矩形；返回缩略图是否已成功注册（失败时调用方应回退原生动作）。
+    pub fn update_rect(&mut self, source: HWND, x: i32, y: i32, w: i32, h: i32, opacity: u8) -> bool {
         let w = w.max(24);
         let h = h.max(24);
         unsafe {
@@ -651,6 +652,7 @@ impl WindowFlyOverlay {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNA);
                 self.visible = true;
             }
+            self.thumb.is_some()
         }
     }
 

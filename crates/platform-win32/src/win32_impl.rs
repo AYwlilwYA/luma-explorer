@@ -2104,18 +2104,19 @@ pub fn apply_win11_acrylic_backdrop(hwnd: HWND, dark_mode: bool) -> Result<(), W
 /// DirectComposition windows remain 100% alpha-transparent with zero 1-frame DWM backdrop flash.
 /// Enables or disables Windows DWM native show/hide/minimize transition animations
 /// (`DWMWA_TRANSITIONS_FORCEDISABLED`) so they never fight with LumaShell's 180Hz animations.
-pub fn set_dwm_transitions_disabled(hwnd: HWND, disabled: bool) {
+pub fn set_dwm_transitions_disabled(hwnd: HWND, disabled: bool) -> bool {
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
     let val: i32 = if disabled { 1 } else { 0 };
     unsafe {
         if !hwnd.0.is_null() {
-            let _ = DwmSetWindowAttribute(
+            return DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_TRANSITIONS_FORCEDISABLED,
                 &val as *const i32 as *const c_void,
                 std::mem::size_of::<i32>() as u32,
-            );
+            ).is_ok();
         }
+        false
     }
 }
 

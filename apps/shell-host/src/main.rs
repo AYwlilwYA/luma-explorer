@@ -138,7 +138,7 @@ fn run_windows_host() {
         query_user_notification_state,
         read_clipboard_text,
         read_window_pid_tid, read_window_restore_bounds, read_window_visible_bounds, register_alt_space_hotkey,
-        register_bottom_appbar, register_top_appbar, release_mouse_capture, reposition_shell_window, reposition_shell_window_topmost,
+        register_bottom_appbar, register_top_appbar, release_mouse_capture, reposition_shell_window, reposition_shell_window_topmost, set_dwm_transitions_disabled,
         request_mouse_leave_tracking, scan_default_projects,
         scan_start_menu_apps, deregister_shell_hook_window, register_shell_hook_window, register_shellhook_message, set_bar_window_visible, is_taskbar_suppression_active, set_taskbar_suppression_active, suppress_native_toast_windows, set_taskman_window, read_window_raw_normal_position, read_window_raw_rect, update_real_window_alpha,
         show_and_focus_launcher, teleport_window_to_monitor, trigger_win_hold_timeout, unregister_appbar, unregister_hotkey,
@@ -1412,15 +1412,27 @@ fn run_windows_host() {
             bounds: (i32, i32, i32, i32),
             insert_slot: Option<(usize, usize)>,
         },
+        DockMinimize {
+            restore_to: Rect,
+            icon_rect: Rect,
+        },
+        DockRestore {
+            restore_to: Rect,
+            icon_rect: Rect,
+        },
     }
 
     struct WindowFlightState {
         wid: WindowId,
         target_hwnd: HWND,
+        owner: (u32, u32),
         from: Rect,
         to: Rect,
+        current: Rect,
         progress: SpringValue,
         finish: FlightFinishAction,
+        started: std::time::Instant,
+        mid_logged: bool,
     }
 
     #[derive(Debug, Clone)]
@@ -3590,6 +3602,7 @@ fn run_windows_host() {
         thumb_overlay: Option<ThumbnailDragOverlay>,
         fly_overlay: Option<WindowFlyOverlay>,
         active_flight: Option<WindowFlightState>,
+        dock_restore_bounds: std::collections::HashMap<WindowId, ((u32, u32), Rect)>,
         config: ShellConfig,
         config_store: ConfigStore,
         context_menu: Option<ContextMenuInstance>,
@@ -10138,7 +10151,7 @@ fn run_windows_host() {
                     let thwnd = HWND(wid.hwnd as *mut c_void);
                     log_input_event("dock", &format!("window_menu row={i} action={action:?} count={}", group_wids.len()));
                     match action {
-                        DockWindowAction::ToggleMinimized => window_actions::dock_action(thwnd, !minimized, self.dock_item_screen_rect_for_hwnd(thwnd)),
+                        DockWindowAction::ToggleMinimized => self.dock_toggle_window(thwnd, !minimized, self.dock_item_screen_rect_for_hwnd(thwnd)),
                         DockWindowAction::TogglePinned => {
                             let (pid, _) = read_window_pid_tid(thwnd);
                             let app_key = self
@@ -13354,12 +13367,284 @@ fn run_windows_host() {
             self.active_flight = Some(WindowFlightState {
                 wid,
                 target_hwnd,
+                owner: read_window_pid_tid(target_hwnd),
                 from,
                 to,
+                current: from,
                 progress: sp,
                 finish,
+                started: std::time::Instant::now(),
+                mid_logged: false,
             });
             self.ensure_anim_running();
+        }
+
+        fn flight_log(phase: &str, hwnd: HWND, owner: (u32, u32), kind: &str, from: Rect, to: Rect, progress: f32, elapsed_ms: u128, extra: &str) {
+            platform_win32::log_input_event(
+                "flight",
+                &format!(
+                    "phase={phase} kind={kind} hwnd=0x{:X} owner={}:{} from={},{},{},{} to={},{},{},{} t={progress:.3} elapsed_ms={elapsed_ms}{}{}",
+                    hwnd.0 as usize, owner.0, owner.1,
+                    from.left, from.top, from.right, from.bottom,
+                    to.left, to.top, to.right, to.bottom,
+                    if extra.is_empty() { "" } else { " " }, extra
+                ),
+            );
+        }
+
+        fn flight_kind(finish: &FlightFinishAction) -> &'static str {
+            match finish {
+                FlightFinishAction::ReturnToDock => "return",
+                FlightFinishAction::FreeDropCommit { .. } => "freedrop",
+                FlightFinishAction::DockMinimize { .. } => "minimize",
+                FlightFinishAction::DockRestore { .. } => "restore",
+            }
+        }
+
+        fn reset_flight_transitions(&self, hwnd: HWND, owner: (u32, u32)) {
+            if owner.0 != 0 && read_window_pid_tid(hwnd) == owner {
+                set_dwm_transitions_disabled(hwnd, false);
+            }
+        }
+
+        fn cancel_active_flight(&mut self, phase: &str) {
+            let Some(flight) = self.active_flight.take() else { return; };
+            if let Some(ov) = &mut self.fly_overlay {
+                ov.hide();
+            }
+            let dock = matches!(flight.finish, FlightFinishAction::DockMinimize { .. } | FlightFinishAction::DockRestore { .. });
+            if dock {
+                self.reset_flight_transitions(flight.target_hwnd, flight.owner);
+                if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(flight.target_hwnd)).as_bool() } {
+                    self.dock_restore_bounds.remove(&flight.wid);
+                }
+            }
+            Self::flight_log(
+                phase,
+                flight.target_hwnd,
+                flight.owner,
+                Self::flight_kind(&flight.finish),
+                flight.from,
+                flight.to,
+                flight.progress.value.clamp(0.0, 1.0),
+                flight.started.elapsed().as_millis(),
+                "",
+            );
+        }
+
+        fn prune_dock_restore_bounds(&mut self) {
+            let registry = &self.registry;
+            self.dock_restore_bounds.retain(|wid, ((pid, tid), _)| {
+                registry.get(wid.hwnd) == Some(*wid)
+                    && read_window_pid_tid(HWND(wid.hwnd as *mut c_void)) == (*pid, *tid)
+            });
+        }
+
+        fn reverse_dock_flight(&mut self, hwnd: HWND, icon: Option<Rect>) {
+            let Some(flight) = self.active_flight.as_ref() else { return; };
+            let (restore_to, icon_rect, to_restore) = match &flight.finish {
+                FlightFinishAction::DockMinimize { restore_to, icon_rect } => (*restore_to, *icon_rect, true),
+                FlightFinishAction::DockRestore { restore_to, icon_rect } => (*restore_to, *icon_rect, false),
+                _ => return,
+            };
+            let cur = flight.current;
+            let owner = flight.owner;
+            let wid = flight.wid;
+            let old_t = flight.progress.value.clamp(0.0, 1.0);
+            let old_kind = Self::flight_kind(&flight.finish);
+            let icon = icon.or(Some(icon_rect));
+            let ok = self.fly_overlay.as_mut().is_some_and(|ov| {
+                ov.update_rect(hwnd, cur.left, cur.top, cur.width(), cur.height(), if to_restore { 235 } else { 210 })
+            });
+            if !ok {
+                self.cancel_active_flight("reverse_overlay_missing");
+                if to_restore {
+                    window_actions::dock_action(hwnd, false, icon);
+                }
+                return;
+            }
+            let mut sp = SpringValue::entrance(0.0);
+            sp.set_target(1.0);
+            let new_finish = if to_restore {
+                FlightFinishAction::DockRestore { restore_to, icon_rect }
+            } else {
+                FlightFinishAction::DockMinimize { restore_to, icon_rect }
+            };
+            let new_to = if to_restore { restore_to } else { icon_rect };
+            if let Some(flight) = self.active_flight.as_mut() {
+                flight.from = cur;
+                flight.to = new_to;
+                flight.current = cur;
+                flight.progress = sp;
+                flight.finish = new_finish;
+                flight.started = std::time::Instant::now();
+                flight.mid_logged = false;
+            }
+            Self::flight_log(
+                "reverse",
+                hwnd,
+                owner,
+                if to_restore { "restore" } else { "minimize" },
+                cur,
+                new_to,
+                old_t,
+                0,
+                &format!("from_kind={old_kind} wid_gen={}", wid.generation),
+            );
+            self.ensure_anim_running();
+        }
+
+        fn dock_toggle_window(&mut self, hwnd: HWND, toggle: bool, icon: Option<Rect>) {
+            let owner = read_window_pid_tid(hwnd);
+            if owner.0 == 0 || owner.1 == 0 {
+                return;
+            }
+            let wid = self.registry.get(hwnd.0 as isize).or_else(|| {
+                self.state.windows.keys().find(|id| id.hwnd == hwnd.0 as isize).copied()
+            });
+            let Some(wid) = wid else {
+                window_actions::dock_action(hwnd, toggle, icon);
+                return;
+            };
+            let iconic = is_window_minimized(hwnd);
+            let minimize_intent = toggle && !iconic;
+            let restore_intent = !minimize_intent && iconic;
+
+            if self.active_flight.as_ref().is_some_and(|f| {
+                f.target_hwnd == hwnd
+                    && matches!(f.finish, FlightFinishAction::DockMinimize { .. } | FlightFinishAction::DockRestore { .. })
+            }) {
+                self.reverse_dock_flight(hwnd, icon);
+                return;
+            }
+            if self.active_flight.is_some() {
+                self.cancel_active_flight("switch");
+            }
+            if !minimize_intent && !restore_intent {
+                window_actions::dock_action(hwnd, toggle, icon);
+                return;
+            }
+            let icon_rect = icon.or_else(|| self.dock_target(hwnd, None));
+            let Some(icon_rect) = icon_rect else {
+                Self::flight_log("fallback", hwnd, owner, if minimize_intent { "minimize" } else { "restore" }, Rect::default(), Rect::default(), 0.0, 0, "reason=no_icon_rect");
+                window_actions::dock_action(hwnd, toggle, icon);
+                return;
+            };
+            let Some(ov) = &mut self.fly_overlay else {
+                Self::flight_log("fallback", hwnd, owner, if minimize_intent { "minimize" } else { "restore" }, Rect::default(), icon_rect, 0.0, 0, "reason=no_overlay");
+                window_actions::dock_action(hwnd, toggle, icon);
+                return;
+            };
+            if minimize_intent {
+                let from = read_window_visible_bounds(hwnd);
+                if from.width() <= 0 || from.height() <= 0 {
+                    Self::flight_log("fallback", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, "reason=empty_bounds");
+                    window_actions::dock_action(hwnd, toggle, icon);
+                    return;
+                }
+                let ok = ov.update_rect(hwnd, from.left, from.top, from.width(), from.height(), 235);
+                if !ok {
+                    Self::flight_log("fallback", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, "reason=thumbnail_unavailable");
+                    ov.hide();
+                    window_actions::dock_action(hwnd, toggle, icon);
+                    return;
+                }
+                self.prune_dock_restore_bounds();
+                self.dock_restore_bounds.insert(wid, (owner, from));
+                if !set_dwm_transitions_disabled(hwnd, true) {
+                    if let Some(ov) = &mut self.fly_overlay {
+                        ov.hide();
+                    }
+                    self.dock_restore_bounds.remove(&wid);
+                    Self::flight_log("fallback", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, "reason=transitions_unavailable");
+                    window_actions::dock_action(hwnd, toggle, icon);
+                    return;
+                }
+                let applied = window_actions::dock_action_now(hwnd, true, Some(icon_rect));
+                if !applied || !is_window_minimized(hwnd) {
+                    if let Some(ov) = &mut self.fly_overlay {
+                        ov.hide();
+                    }
+                    self.reset_flight_transitions(hwnd, owner);
+                    self.dock_restore_bounds.remove(&wid);
+                    let alive = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() }
+                        && read_window_pid_tid(hwnd) == owner;
+                    if !alive {
+                        Self::flight_log("window_gone", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, "phase_start");
+                        return;
+                    }
+                    Self::flight_log("fallback", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, &format!("reason=native_not_applied applied={applied}"));
+                    window_actions::dock_action(hwnd, true, icon);
+                    return;
+                }
+                let mut sp = SpringValue::entrance(0.0);
+                sp.set_target(1.0);
+                self.active_flight = Some(WindowFlightState {
+                    wid,
+                    target_hwnd: hwnd,
+                    owner,
+                    from,
+                    to: icon_rect,
+                    current: from,
+                    progress: sp,
+                    finish: FlightFinishAction::DockMinimize { restore_to: from, icon_rect },
+                    started: std::time::Instant::now(),
+                    mid_logged: false,
+                });
+                Self::flight_log("start", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, "handoff=source_minimized");
+                self.ensure_anim_running();
+            } else {
+                let restore_max = platform_win32::is_window_maximized_or_restore_max(hwnd);
+                let restore_to = self.dock_restore_bounds.get(&wid)
+                    .filter(|((pid, tid), _)| (*pid, *tid) == owner)
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| {
+                        if restore_max {
+                            monitor_id_for_hwnd(hwnd)
+                                .and_then(|id| self.state.monitors.iter().find(|m| m.id == id))
+                                .map(|m| m.work_area)
+                                .unwrap_or_else(|| read_window_restore_bounds(hwnd))
+                        } else {
+                            read_window_restore_bounds(hwnd)
+                        }
+                    });
+                if restore_to.width() <= 0 || restore_to.height() <= 0 {
+                    Self::flight_log("fallback", hwnd, owner, "restore", icon_rect, restore_to, 0.0, 0, "reason=empty_restore_bounds");
+                    window_actions::dock_action(hwnd, toggle, icon);
+                    return;
+                }
+                let ok = ov.update_rect(hwnd, icon_rect.left, icon_rect.top, icon_rect.width(), icon_rect.height(), 235);
+                if !ok {
+                    Self::flight_log("fallback", hwnd, owner, "restore", icon_rect, restore_to, 0.0, 0, "reason=thumbnail_unavailable");
+                    ov.hide();
+                    window_actions::dock_action(hwnd, toggle, icon);
+                    return;
+                }
+                if !set_dwm_transitions_disabled(hwnd, true) {
+                    if let Some(ov) = &mut self.fly_overlay {
+                        ov.hide();
+                    }
+                    Self::flight_log("fallback", hwnd, owner, "restore", icon_rect, restore_to, 0.0, 0, "reason=transitions_unavailable");
+                    window_actions::dock_action(hwnd, toggle, icon);
+                    return;
+                }
+                let mut sp = SpringValue::entrance(0.0);
+                sp.set_target(1.0);
+                self.active_flight = Some(WindowFlightState {
+                    wid,
+                    target_hwnd: hwnd,
+                    owner,
+                    from: icon_rect,
+                    to: restore_to,
+                    current: icon_rect,
+                    progress: sp,
+                    finish: FlightFinishAction::DockRestore { restore_to, icon_rect },
+                    started: std::time::Instant::now(),
+                    mid_logged: false,
+                });
+                Self::flight_log("start", hwnd, owner, "restore", icon_rect, restore_to, 0.0, 0, "handoff=source_minimized");
+                self.ensure_anim_running();
+            }
         }
 
         fn begin_close_start_menu(&mut self) {
@@ -15757,6 +16042,23 @@ fn run_windows_host() {
                 self.active_flight = None;
                 if let Some(overlay) = &mut self.fly_overlay { overlay.hide(); }
             }
+            let dock_cancel = self.active_flight.as_ref().and_then(|f| {
+                if !matches!(f.finish, FlightFinishAction::DockMinimize { .. } | FlightFinishAction::DockRestore { .. }) {
+                    return None;
+                }
+                let alive = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(f.target_hwnd)).as_bool() }
+                    && read_window_pid_tid(f.target_hwnd) == f.owner;
+                if !alive {
+                    Some("window_gone")
+                } else if !is_window_minimized(f.target_hwnd) {
+                    Some("state_changed")
+                } else {
+                    None
+                }
+            });
+            if let Some(reason) = dock_cancel {
+                self.cancel_active_flight(reason);
+            }
             let mut completed_flight: Option<WindowFlightState> = None;
             if let Some(flight) = &mut self.active_flight {
                 let moving = flight.progress.step(dt);
@@ -15767,18 +16069,45 @@ fn run_windows_host() {
                 let w = lerp(flight.from.width().max(32), flight.to.width().max(32));
                 let h = lerp(flight.from.height().max(32), flight.to.height().max(32));
                 let is_return = matches!(flight.finish, FlightFinishAction::ReturnToDock);
+                let is_free = matches!(flight.finish, FlightFinishAction::FreeDropCommit { .. });
+                let is_dock_min = matches!(flight.finish, FlightFinishAction::DockMinimize { .. });
+                let is_dock_restore = matches!(flight.finish, FlightFinishAction::DockRestore { .. });
+                let is_dock = is_dock_min || is_dock_restore;
+                let current = Rect { left: x, top: y, right: x + w, bottom: y + h };
+                flight.current = current;
+                if is_dock && !flight.mid_logged && t >= 0.5 {
+                    flight.mid_logged = true;
+                    platform_win32::log_input_event(
+                        "flight",
+                        &format!(
+                            "phase=mid kind={} hwnd=0x{:X} owner={}:{} from={},{},{},{} to={},{},{},{} cur={},{},{},{} t={t:.3} elapsed_ms={}",
+                            Self::flight_kind(&flight.finish),
+                            flight.target_hwnd.0 as usize, flight.owner.0, flight.owner.1,
+                            flight.from.left, flight.from.top, flight.from.right, flight.from.bottom,
+                            flight.to.left, flight.to.top, flight.to.right, flight.to.bottom,
+                            x, y, x + w, y + h,
+                            flight.started.elapsed().as_millis(),
+                        ),
+                    );
+                }
                 if let Some(ov) = &mut self.fly_overlay {
                     let alpha = if is_return {
                         (235.0 * (1.0 - t).powf(1.4)).round().clamp(0.0, 255.0) as u8
-                    } else {
+                    } else if is_free {
                         (210.0 + 45.0 * t).round().clamp(0.0, 255.0) as u8
+                    } else if is_dock_min {
+                        (235.0 - 85.0 * t).round().clamp(0.0, 255.0) as u8
+                    } else {
+                        (235.0 + 20.0 * t).round().clamp(0.0, 255.0) as u8
                     };
                     ov.update_rect(flight.target_hwnd, x, y, w, h, alpha);
                 }
-                let done_thresh = if is_return { 0.99 } else { 0.95 };
+                let done_thresh = if is_return { 0.99 } else if is_dock { 0.985 } else { 0.95 };
                 if !moving || t >= done_thresh {
-                    if let Some(ov) = &mut self.fly_overlay {
-                        ov.hide();
+                    if !is_dock_restore {
+                        if let Some(ov) = &mut self.fly_overlay {
+                            ov.hide();
+                        }
                     }
                     completed_flight = self.active_flight.take();
                 } else {
@@ -15790,6 +16119,42 @@ fn run_windows_host() {
                     FlightFinishAction::ReturnToDock => {
                         if let Some(ov) = &mut self.fly_overlay {
                             ov.hide();
+                        }
+                    }
+                    FlightFinishAction::DockMinimize { restore_to: _, icon_rect: _ } => {
+                        self.reset_flight_transitions(done.target_hwnd, done.owner);
+                        Self::flight_log(
+                            "complete",
+                            done.target_hwnd,
+                            done.owner,
+                            "minimize",
+                            done.from,
+                            done.to,
+                            1.0,
+                            done.started.elapsed().as_millis(),
+                            "handoff=source_minimized",
+                        );
+                    }
+                    FlightFinishAction::DockRestore { restore_to: _, icon_rect } => {
+                        let applied = window_actions::dock_action_now(done.target_hwnd, false, Some(icon_rect));
+                        if let Some(ov) = &mut self.fly_overlay {
+                            ov.hide();
+                        }
+                        self.reset_flight_transitions(done.target_hwnd, done.owner);
+                        self.dock_restore_bounds.remove(&done.wid);
+                        Self::flight_log(
+                            if applied { "handoff" } else { "fallback" },
+                            done.target_hwnd,
+                            done.owner,
+                            "restore",
+                            done.from,
+                            done.to,
+                            1.0,
+                            done.started.elapsed().as_millis(),
+                            &format!("native_applied={applied}"),
+                        );
+                        if !applied {
+                            window_actions::dock_action(done.target_hwnd, false, Some(icon_rect));
                         }
                     }
                     FlightFinishAction::FreeDropCommit {
@@ -17434,6 +17799,7 @@ fn run_windows_host() {
             thumb_overlay,
             fly_overlay,
             active_flight: None,
+            dock_restore_bounds: std::collections::HashMap::new(),
             config,
             config_store,
             context_menu,
@@ -17686,6 +18052,7 @@ fn run_windows_host() {
             if app.alttab.as_ref().is_some_and(|at| at.hint_dirty) {
                 let _ = app.config_store.save(&app.config);
             }
+            app.cancel_active_flight("exit");
             if let Some(fm) = app.file_manager_window.take() {
                 unsafe { let _ = DestroyWindow(fm.hwnd); }
             }
@@ -19666,7 +20033,7 @@ fn run_windows_host() {
                                     app.tray_finish(false);
                                     app.close_all_popovers_except(None);
                                     app.drag = None;
-                                    app.active_flight = None;
+                                    app.cancel_active_flight("display_rebuild");
                                     let _ = app.desktop_grid.end_drag();
                                     let _ = app.desktop_grid.end_folder_resize_drag();
                                     app.desktop_grid.end_marquee();
@@ -21633,7 +22000,13 @@ fn run_windows_host() {
                     match action {
                         UpAction::Bring(target, owner) => launch_placement::bring_here(target, owner),
                         UpAction::Click(target_hwnd, is_active, icon) => {
-                            window_actions::dock_action(target_hwnd, is_active, icon);
+                            UI_APP.with(|cell| {
+                                if let Ok(mut guard) = cell.try_borrow_mut()
+                                    && let Some(app) = guard.as_mut()
+                                {
+                                    app.dock_toggle_window(target_hwnd, is_active, icon);
+                                }
+                            });
                         }
 
                         UpAction::None => {}
