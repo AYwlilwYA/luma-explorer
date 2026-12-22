@@ -453,13 +453,19 @@ impl FileMenu<'_> {
             (x, anchor.1)
         });
         let root_x = px.clamp(l, (r - w).max(l));
-        let root_y = py.clamp(t, (b - h).max(t));
+        let locked = previous.is_some();
+        let root_y = if locked { py.clamp(t, (b - 1).max(t)) } else { py.clamp(t, (b - h).max(t)) };
+        if locked {
+            // 已展示的菜单保持顶部不动，补项超高时转为滚动，避免已有热区位移。
+            let cap = (b - root_y).max(1) as f32 / scale;
+            if size.height > cap { size.height = (cap - 0.01).max(0.); }
+        }
         size = size.pinned(root_x, t, l, r, b, scale);
         let (x, left) = size.placement(root_x, l, r, scale);
         let child_h = if size.child_width > 0. {
             pixels(16. + self.child_content(LumaMenuVisualTokens::dark_default()))
         } else { 0 };
-        let y = root_y.min((b - child_h).max(t));
+        let y = if locked { root_y } else { root_y.min((b - child_h).max(t)) };
         let mut anim = *anim;
         anim.origin_x = (anchor.0 - x) as f32 / scale;
         anim.origin_y = (anchor.1 - y) as f32 / scale;
@@ -1060,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_menu_async_growth_moves_up_before_scrolling() {
+    fn screen_menu_async_growth_keeps_hot_rows_and_scrolls() {
         let a = opened();
         for dpi in [96, 120, 144, 168, 192] {
             let scale = dpi as f32 / 96.;
@@ -1069,18 +1075,20 @@ mod tests {
             let display = [-2560, -1520, 0, -40];
             let at = |m: &FileMenu<'_>, prev| m.on_screen(display, dpi, (-50, -75), prev, 0., 0., &a, &a, 2);
             let first = at(&menu, None);
+            let first_row = first.layout.hits().find(|(s, _)| *s == FileSlot::Row(0)).map(|(_, r)| r);
             menu.rows.extend((0..9).map(|_| FileRow::default()));
             let full = at(&menu, Some(first.root));
-            assert_eq!(full.layout.max_scroll, 0.);
-            assert!(full.root.1 < first.root.1 && full.root.0 == first.root.0);
-            assert!(full.y + (full.height * scale).ceil() as i32 <= display[3]);
-            assert!(full.layout.hits().any(|(s, _)| s == FileSlot::Row(14)));
+            assert_eq!(full.root, first.root);
+            assert_eq!(full.layout.hits().find(|(s, _)| *s == FileSlot::Row(0)).map(|(_, r)| r), first_row);
+            assert!(full.layout.max_scroll > 0.);
+            assert!(full.layout.hits().all(|(s, _)| s != FileSlot::Row(14)));
+            let below = full.y + (full.height * scale).ceil() as i32;
+            assert!(below <= display[3]);
             menu.rows.extend((0..80).map(|_| FileRow::default()));
             let long = at(&menu, Some(full.root));
-            assert!(long.layout.max_scroll > 0.);
-            assert_eq!(long.y, display[1] + (8. * scale).ceil() as i32);
-            let below = long.y + (long.height * scale).ceil() as i32;
-            assert!((display[3] - below) as f32 <= (8. * scale).ceil() + 1.);
+            assert_eq!(long.root, first.root);
+            assert!(long.layout.max_scroll > full.layout.max_scroll);
+            assert_eq!(long.layout.hits().find(|(s, _)| *s == FileSlot::Row(0)).map(|(_, r)| r), first_row);
         }
     }
 
