@@ -199,6 +199,7 @@ pub mod d2d {
             if rail.toggle_hovered {
                 self.fill_rounded(tog, 7.0, palette.card_hover.mul_alpha(alpha));
             }
+            self.draw_proximity_reveal(tog, 7.0, palette, alpha, false);
             let cx = tog.x + tog.w * 0.5;
             let cy = tog.y + tog.h * 0.5;
             let bar_col = palette.text_secondary.mul_alpha(alpha);
@@ -235,8 +236,8 @@ pub mod d2d {
                     self.fill_rounded(r, 8.0, palette.card_hover.mul_alpha(1.2 * alpha));
                 } else if is_hov {
                     self.fill_rounded(r, 8.0, palette.card_hover.mul_alpha(alpha));
-                    self.draw_proximity_reveal(r, 8.0, palette, alpha, false);
                 }
+                self.draw_proximity_reveal(r, 8.0, palette, alpha, false);
 
                 let ic_col = if is_sel {
                     palette.accent.mul_alpha(alpha)

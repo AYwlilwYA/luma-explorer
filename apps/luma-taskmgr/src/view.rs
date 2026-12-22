@@ -2094,12 +2094,17 @@ impl View {
         }
     }
 
-    pub fn draw(&mut self, c: &LumaCanvas, w: f32, h: f32) {
+    pub fn draw(&mut self, c: &mut LumaCanvas, w: f32, h: f32) {
         self.last_w = w;
         self.last_h = h;
         let p = palette(self.dark);
         self.hits.clear();
         self.track = None;
+        let overlay_open = self.sheet.is_some()
+            || self.affinity.is_some()
+            || self.luma_menu.is_visible()
+            || self.dialog.is_visible();
+        c.set_proximity_reveal(if overlay_open { None } else { self.cursor });
 
         c.fill_rect(R::new(0., 0., w, h), p.window_bg);
 
@@ -2154,6 +2159,10 @@ impl View {
             TaskmgrPage::Settings => self.draw_settings_page(c, &p, page_r, page_alpha),
         }
         c.pop_clip();
+
+        if overlay_open {
+            c.set_proximity_reveal(self.cursor);
+        }
 
         // 4. 属性详情页 Modal
         if self.sheet.is_some() {

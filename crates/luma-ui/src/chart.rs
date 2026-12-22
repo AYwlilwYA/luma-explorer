@@ -221,6 +221,7 @@ impl crate::widgets::d2d::LumaCanvas {
         let accent = chart.accent_override.unwrap_or(palette.accent);
         self.fill_rounded(bounds, 10.0, palette.sidebar_bg.mul_alpha(0.86 * alpha));
         self.stroke_rounded(bounds, 10.0, 1.0, palette.card_border.mul_alpha(0.78 * alpha));
+        self.draw_proximity_reveal(bounds, 10.0, palette, alpha, false);
 
         let show_peak = bounds.w >= 318.0;
         let latest_x = bounds.right() - if show_peak { 196.0 } else { 112.0 };
@@ -431,6 +432,7 @@ impl crate::widgets::d2d::LumaCanvas {
         };
         self.fill_rounded(bounds, 9.0, bg);
         self.stroke_rounded(bounds, 9.0, if selected { 1.4 } else { 1.0 }, border);
+        self.draw_proximity_reveal(bounds, 9.0, palette, alpha, false);
 
         let mini = RectF::new(bounds.x + 8.0, bounds.y + 8.0, 56.0, (bounds.h - 16.0).max(24.0));
         self.fill_rounded(mini, 6.0, palette.card_bg.mul_alpha(0.75 * alpha));
@@ -494,6 +496,7 @@ impl crate::widgets::d2d::LumaCanvas {
         };
         self.fill_rounded(rect, 6.0, bg);
         self.stroke_rounded(rect, 6.0, 1.0, border);
+        self.draw_proximity_reveal(rect, 6.0, palette, alpha, false);
 
         let plot_r = RectF::new(rect.x + 3.0, rect.y + 3.0, (rect.w - 6.0).max(8.0), (rect.h - 6.0).max(8.0));
         if chart.samples.len() >= 2 {

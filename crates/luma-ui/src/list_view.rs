@@ -772,6 +772,21 @@ fn estimate_text_px(text: &str, font_px: f32) -> f32 {
     text.chars().map(char_display_units).sum::<f32>() * font_px
 }
 
+fn visible_row_range(
+    row_count: usize,
+    row_height: f32,
+    scroll_y: f32,
+    view_h: f32,
+) -> std::ops::Range<usize> {
+    if row_count == 0 || row_height <= 0.0 || view_h <= 0.0 {
+        return 0..0;
+    }
+    let first = ((scroll_y - row_height) / row_height).floor().max(0.0) as usize;
+    let first = first.min(row_count);
+    let last = (((scroll_y + view_h + row_height) / row_height).ceil() as usize + 1).min(row_count);
+    if first >= last { first..first } else { first..last }
+}
+
 fn wrap_tooltip_lines(text: &str, max_units: f32, max_lines: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
@@ -811,7 +826,7 @@ fn wrap_tooltip_lines(text: &str, max_units: f32, max_lines: usize) -> Vec<Strin
 pub mod d2d {
     use super::{
         ListCellTone, ListRowIcon, ListViewHit, ListViewHitKind, LumaListView,
-        LumaListVisualTokens, compute_column_widths,
+        LumaListVisualTokens, compute_column_widths, visible_row_range,
     };
     use crate::scrollbar::ScrollMetrics;
     use crate::theme::{LumaPalette, Rgba};
@@ -990,7 +1005,6 @@ pub mod d2d {
                     tokens.row_height - 2.0,
                 );
                 self.fill_rounded(pill_r, 6.0, tokens.row_hover.mul_alpha(alpha));
-                self.draw_proximity_reveal(pill_r, 6.0, palette, alpha, false);
             }
 
             if single_sel_idx.is_some() {
@@ -1009,7 +1023,8 @@ pub mod d2d {
                 );
             }
 
-            for (i, row) in lv.rows.iter().enumerate() {
+            for i in visible_row_range(lv.rows.len(), tokens.row_height, sy, vp.h) {
+                let row = &lv.rows[i];
                 let ry = vp.y + 4.0 + i as f32 * tokens.row_height - sy;
                 let rr = RectF::new(vp.x + 6.0, ry, vp.w - 14.0, tokens.row_height - 2.0);
                 if rr.bottom() < vp.y || rr.y > vp.bottom() {
@@ -1024,6 +1039,7 @@ pub mod d2d {
                 if row.is_group_header && !is_sel {
                     self.fill_rounded(rr, 6.0, tokens.header_bg.mul_alpha(0.55 * alpha));
                 }
+                self.draw_proximity_reveal(rr, 6.0, palette, alpha, false);
 
                 let indent_px = (row.indent_level as f32 * 16.0).min(64.0);
                 let mut left_pad = 10.0 + indent_px;
@@ -1264,6 +1280,18 @@ pub mod d2d {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_row_range_only_covers_viewport_rows() {
+        let range = visible_row_range(10_000, 28.0, 0.0, 500.0);
+        assert!(range.start == 0);
+        assert!(range.end <= 22);
+        let scrolled = visible_row_range(10_000, 28.0, 28_000.0, 500.0);
+        assert!(scrolled.start >= 998);
+        assert!(scrolled.end <= 1022);
+        assert_eq!(visible_row_range(0, 28.0, 0.0, 500.0), 0..0);
+        assert_eq!(visible_row_range(5, 28.0, 9999.0, 500.0), 5..5);
+    }
 
     #[test]
     fn list_view_supports_custom_task_manager_and_file_manager_schemas() {

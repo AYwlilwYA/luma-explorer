@@ -324,7 +324,7 @@ impl App {
         let mut ps = PAINTSTRUCT::default();
         unsafe { BeginPaint(h, &mut ps) };
         let mut pending_icons = false;
-        if let Some(c) = &self.canvas {
+        if let Some(c) = &mut self.canvas {
             c.begin_draw(crate::view::palette(self.view.dark).window_bg);
             let scale = self.dpi / 96.0;
             self.view
