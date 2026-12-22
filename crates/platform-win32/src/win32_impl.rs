@@ -2120,6 +2120,46 @@ pub fn set_dwm_transitions_disabled(hwnd: HWND, disabled: bool) -> bool {
     }
 }
 
+/// 读取单窗 DWM 转场禁用状态；系统不支持该属性读回时返回 None（Win10 1809 返回 E_INVALIDARG）。
+pub fn dwm_transitions_disabled(hwnd: HWND) -> Option<bool> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut value: i32 = 0;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &mut value as *mut i32 as *mut c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+        .ok()?;
+    }
+    Some(value != 0)
+}
+
+/// 系统「最小化和最大化时动画窗口」开关；读取失败返回 None。
+pub fn system_minimize_animation_enabled() -> Option<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ANIMATIONINFO, SPI_GETANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut info = ANIMATIONINFO {
+        cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
+        iMinAnimate: 0,
+    };
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETANIMATION,
+            info.cbSize,
+            Some(&mut info as *mut ANIMATIONINFO as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .ok()?;
+    }
+    Some(info.iMinAnimate != 0)
+}
+
 
 /// Clips a floating popup HWND (including both Direct2D and child DWM thumbnails) to
 /// `(left, top, right, bottom)` in window-local physical pixels with rounded corners.

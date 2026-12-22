@@ -614,6 +614,10 @@ impl WindowFlyOverlay {
 
     /// 更新缩略图目标矩形；返回缩略图是否已成功注册（失败时调用方应回退原生动作）。
     pub fn update_rect(&mut self, source: HWND, x: i32, y: i32, w: i32, h: i32, opacity: u8) -> bool {
+        // 客机故障注入：模拟缩略图注册失败。
+        if std::env::var("LUMA_TEST_FLIGHT_FAKE_THUMBNAIL_FAIL").ok().as_deref() == Some("1") {
+            return false;
+        }
         let w = w.max(24);
         let h = h.max(24);
         unsafe {
