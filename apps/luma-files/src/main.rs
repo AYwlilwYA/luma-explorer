@@ -234,7 +234,7 @@ pub(crate) fn point_in_tab_bar_strip(
 mod win_app {
     use crate::config::load_config;
     use crate::engine_worker::win::{
-        EngineController, WorkerCmd, WorkerEvent, WM_LUMA_FILES_UPDATE,
+        AddressOutcome, EngineController, WorkerCmd, WorkerEvent, WM_LUMA_FILES_UPDATE,
     };
     use crate::renderer::win::{FilesRenderer, HitTarget};
     use crate::state::{
@@ -5349,6 +5349,44 @@ mod win_app {
                                 WorkerEvent::Toast(t) => {
                                     set_toast(ctx, t);
                                 }
+                                WorkerEvent::AddressResolved { tab_id, pane, seq, outcome } => {
+                                    let probe = std::env::var_os("LUMA_LOCATION_PROBE").is_some();
+                                    let Some(request_id) = ctx.state.address_pending.as_ref().filter(|p| {
+                                        p.tab_id == tab_id && p.pane == pane && p.seq == seq
+                                    }).map(|p| p.request_id) else {
+                                        if probe { tracing::info!("location_probe address_stale stage=pending"); }
+                                        continue;
+                                    };
+                                    let still_current = {
+                                        let tab = ctx.state.current_tab();
+                                        tab.id == tab_id
+                                            && tab.active_pane == pane
+                                            && tab.pane(pane).active_request_id == request_id
+                                    };
+                                    ctx.state.address_pending = None;
+                                    if !still_current {
+                                        if probe { tracing::info!("location_probe address_stale stage=view"); }
+                                        continue;
+                                    }
+                                    match outcome {
+                                        AddressOutcome::Navigate(path) => {
+                                            if probe { tracing::info!("location_probe address_apply action=navigate target={path}"); }
+                                            ctx.state.current_tab_mut().pane_mut(pane).navigate_to(path.clone());
+                                            on_navigated(ctx);
+                                            send_navigate(ctx, pane, path, None);
+                                        }
+                                        AddressOutcome::Open(path) => {
+                                            if probe { tracing::info!("location_probe address_apply action=open target={}", path.to_string_lossy()); }
+                                            ctx.engine.send(WorkerCmd::OpenDefault { path });
+                                        }
+                                        AddressOutcome::Missing(raw) => {
+                                            if probe { tracing::info!("location_probe address_apply action=missing target={raw}"); }
+                                            ctx.state.trigger_addr_shake();
+                                            kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
+                                            set_toast(ctx, format!("路径不存在：{raw}"));
+                                        }
+                                    }
+                                }
                                 WorkerEvent::RefreshPane(pane) => {
                                     let tab = ctx.state.current_tab();
                                     let current = tab.pane(pane);
@@ -6792,6 +6830,7 @@ mod win_app {
                                 if !ctx.state.editing_address() {
                                     let cur = ctx.state.current_tab().active().current_path.clone();
                                     ctx.state.address_input.set_all(cur, true);
+                                    ctx.state.invalidate_address_submit();
                                     ctx.state.input_focus = InputFocus::AddressBar;
                                 }
                                 open_edit_ctx_menu(ctx, x, y);
@@ -6923,6 +6962,7 @@ mod win_app {
                             } else if vk == 0x44 {
                                 let cur = ctx.state.current_tab().active().current_path.clone();
                                 ctx.state.address_input.set_all(cur, true);
+                                ctx.state.invalidate_address_submit();
                                 ctx.state.input_focus = InputFocus::AddressBar;
                                 handled = true;
                             }
@@ -7118,6 +7158,7 @@ mod win_app {
                                 0x4C => {
                                     let cur = ctx.state.current_tab().active().current_path.clone();
                                     ctx.state.address_input.set_all(cur, true);
+                                    ctx.state.invalidate_address_submit();
                                     ctx.state.input_focus = InputFocus::AddressBar;
                                 }
                                 0x46 => {
@@ -7612,7 +7653,7 @@ mod win_app {
     fn commit_active_input(ctx: &mut AppContext) {
         match ctx.state.input_focus {
             InputFocus::AddressBar => {
-                let next = ctx
+                let raw = ctx
                     .state
                     .address_input
                     .text
@@ -7621,19 +7662,30 @@ mod win_app {
                     .trim()
                     .to_string();
                 ctx.state.clear_input_focus();
-                if !next.is_empty() {
-                    let is_virtual = next.to_ascii_lowercase().starts_with("shell:") || next.starts_with("\\\\");
-                    if !is_virtual && !std::path::Path::new(&next).exists() {
-                        ctx.state.trigger_addr_shake();
-                        kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
-                        set_toast(ctx, format!("路径不存在：{next}"));
-                    } else {
-                        let pane = ctx.state.current_tab().active_pane;
-                        ctx.state.current_tab_mut().pane_mut(pane).navigate_to(next.clone());
-                        on_navigated(ctx);
-                        send_navigate(ctx, pane, next, None);
-                    }
+                if raw.is_empty() {
+                    return;
                 }
+                let tab = ctx.state.current_tab();
+                let tab_id = tab.id;
+                let pane = tab.active_pane;
+                let p = tab.pane(pane);
+                let base_dir = p.current_path.clone();
+                let request_id = p.active_request_id;
+                ctx.state.invalidate_address_submit();
+                let seq = ctx.state.address_submit_seq;
+                ctx.state.address_pending = Some(crate::state::AddressPending {
+                    tab_id,
+                    pane,
+                    seq,
+                    request_id,
+                });
+                ctx.engine.send(WorkerCmd::ResolveAddress {
+                    tab_id,
+                    pane,
+                    seq,
+                    raw,
+                    base_dir,
+                });
             }
             InputFocus::SearchBox => {
                 sync_search_query(ctx);
@@ -8344,6 +8396,7 @@ mod win_app {
                 let _ = PostMessageW(Some(ctx.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
             HitTarget::Tab(i) => {
+                ctx.state.invalidate_address_submit();
                 ctx.state.active_tab_idx = i;
                 ensure_active_tab_visible(ctx);
                 ctx.state.breadcrumb_scroll_x = f32::INFINITY;
@@ -8403,6 +8456,7 @@ mod win_app {
                 if !ctx.state.editing_address() {
                     let cur = ctx.state.current_tab().active().current_path.clone();
                     ctx.state.address_input.set_all(cur, true);
+                    ctx.state.invalidate_address_submit();
                     ctx.state.input_focus = InputFocus::AddressBar;
                 }
                 dismiss_edit_ctx_menu(ctx);
@@ -9374,6 +9428,7 @@ URL=https://
                                 ctx.state.tabs.clear();
                                 ctx.state.tabs.push(keep);
                                 ctx.state.active_tab_idx = 0;
+                                ctx.state.invalidate_address_submit();
                             }
                         }
                         "tab_close_right" => {
@@ -9382,6 +9437,7 @@ URL=https://
                                 if ctx.state.active_tab_idx >= ctx.state.tabs.len() {
                                     ctx.state.active_tab_idx = ctx.state.tabs.len().saturating_sub(1);
                                 }
+                                ctx.state.invalidate_address_submit();
                             }
                         }
                         "tab_new_win" => {

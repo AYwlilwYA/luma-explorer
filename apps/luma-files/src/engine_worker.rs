@@ -143,6 +143,13 @@ pub mod win {
         OpenDefault {
             path: PathBuf,
         },
+        ResolveAddress {
+            tab_id: u64,
+            pane: PaneId,
+            seq: u64,
+            raw: String,
+            base_dir: String,
+        },
         ListOpenWith {
             path: PathBuf,
             no_association: bool,
@@ -260,6 +267,13 @@ pub mod win {
     }
 
     #[derive(Debug, Clone)]
+    pub enum AddressOutcome {
+        Navigate(String),
+        Open(PathBuf),
+        Missing(String),
+    }
+
+    #[derive(Debug, Clone)]
     pub enum WorkerEvent {
         Conflict(crate::state::ConflictPromptUi),
         DropConflict(u64),
@@ -320,6 +334,12 @@ pub mod win {
         },
         BatchProgress(BatchProgressUi),
         Toast(String),
+        AddressResolved {
+            tab_id: u64,
+            pane: PaneId,
+            seq: u64,
+            outcome: AddressOutcome,
+        },
         RefreshPane(PaneId),
         UndoSummary(Option<String>),
         CrossVolumeBackupsLoaded(Vec<CrossVolumeBackupUi>),
@@ -4522,6 +4542,44 @@ pub mod win {
                 Ok(WorkerCmd::InitPlaces) => {
                     prefetch_cache.borrow_mut().clear();
                     let _ = places_tx.try_send(());
+                }
+                Ok(WorkerCmd::ResolveAddress {
+                    tab_id,
+                    pane,
+                    seq,
+                    raw,
+                    base_dir,
+                }) => {
+                    let outcome = match crate::state::resolve_address_input(&raw, &base_dir) {
+                        crate::state::AddressTarget::Navigate(path) => AddressOutcome::Navigate(path),
+                        crate::state::AddressTarget::Invalid => AddressOutcome::Missing(raw),
+                        crate::state::AddressTarget::Probe(path) => {
+                            let resolved = expand_short_path(&path.to_string_lossy());
+                            let probe = PathBuf::from(&resolved);
+                            match std::fs::metadata(&probe) {
+                                Ok(meta) if meta.is_dir() => AddressOutcome::Navigate(resolved),
+                                Ok(_) if crate::state::is_supported_archive_path(&probe) => {
+                                    AddressOutcome::Navigate(crate::state::format_archive_virtual_path(&resolved, ""))
+                                }
+                                Ok(_) => AddressOutcome::Open(probe),
+                                Err(_) => AddressOutcome::Missing(raw),
+                            }
+                        }
+                    };
+                    if let Ok(ms) = std::env::var("LUMA_TEST_ADDRESS_DELAY_MS") {
+                        if let Ok(ms) = ms.parse::<u64>() {
+                            std::thread::sleep(Duration::from_millis(ms.min(30_000)));
+                        }
+                    }
+                    if std::env::var_os("LUMA_LOCATION_PROBE").is_some() {
+                        let (kind, target) = match &outcome {
+                            AddressOutcome::Navigate(p) => ("navigate", p.clone()),
+                            AddressOutcome::Open(p) => ("open", p.to_string_lossy().into_owned()),
+                            AddressOutcome::Missing(raw) => ("missing", raw.clone()),
+                        };
+                        tracing::info!("location_probe address_resolve kind={kind} target={target}");
+                    }
+                    emit(&events, hwnd_raw, WorkerEvent::AddressResolved { tab_id, pane, seq, outcome });
                 }
                 Ok(WorkerCmd::Navigate {
                     tab_id,

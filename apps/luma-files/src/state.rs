@@ -894,6 +894,64 @@ pub fn archive_virtual_parent(raw: &str) -> Option<String> {
     Some("shell:ThisPc".to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddressTarget {
+    Navigate(String),
+    Probe(std::path::PathBuf),
+    Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressPending {
+    pub tab_id: u64,
+    pub pane: PaneId,
+    pub seq: u64,
+    pub request_id: u64,
+}
+
+// 地址栏输入只做字符串解析：虚拟位置与归档虚拟路径直接导航，相对路径按任务窗格目录展开，其余交给工作线程探测。
+pub fn resolve_address_input(raw: &str, base_dir: &str) -> AddressTarget {
+    let text = raw.trim().trim_matches('"').trim();
+    if text.is_empty() {
+        return AddressTarget::Invalid;
+    }
+    if text.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("shell:")) || is_archive_virtual_path(text) {
+        return AddressTarget::Navigate(text.to_string());
+    }
+    let path = std::path::Path::new(text);
+    if path.is_absolute() {
+        return AddressTarget::Probe(normalize_lexical_path(path));
+    }
+    let base = base_dir.trim();
+    if base.is_empty()
+        || base.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("shell:"))
+        || is_archive_virtual_path(base)
+    {
+        return AddressTarget::Invalid;
+    }
+    AddressTarget::Probe(normalize_lexical_path(&std::path::Path::new(base).join(path)))
+}
+
+// 仅按路径字面折叠 `.` 与 `..`，不访问磁盘，供相对路径解析后保持显示路径干净。
+fn normalize_lexical_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop && out.pop() {
+                    continue;
+                }
+                out.push(comp.as_os_str());
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Splits a Windows path into clean clickable breadcrumb segments: `(label, full_target_path)`.
 pub fn path_breadcrumbs(raw: &str) -> Vec<(String, String)> {
     let trimmed = raw.trim();
@@ -1864,6 +1922,8 @@ pub struct LumaFilesState {
     pub registered_preview: Option<PreviewContentUi>,
     pub preview_gen: u64,
     pub next_req_gen: u64,
+    pub address_submit_seq: u64,
+    pub address_pending: Option<AddressPending>,
     pub preview_pdf_page: u16,
     pub preview_scroll_y: f32,
     pub preview_scroll_target_y: f32,
@@ -2047,6 +2107,8 @@ impl LumaFilesState {
             registered_preview: None,
             preview_gen: 0,
             next_req_gen: 1,
+            address_submit_seq: 0,
+            address_pending: None,
             preview_pdf_page: 0,
             preview_scroll_y: 0.0,
             preview_scroll_target_y: 0.0,
@@ -2906,6 +2968,12 @@ impl LumaFilesState {
         self.addr_shake_anim.restart_entrance(220.0);
     }
 
+    /// 让在途地址栏解析结果失效，用于切页、切窗格和后续提交。
+    pub fn invalidate_address_submit(&mut self) {
+        self.address_submit_seq = self.address_submit_seq.wrapping_add(1);
+        self.address_pending = None;
+    }
+
     /// Returns current horizontal shake offset in DIP (`0.0` when settled or `level == 0`).
     #[inline]
     pub fn addr_shake_offset_x(&self) -> f32 {
@@ -3194,6 +3262,7 @@ impl LumaFilesState {
     }
 
     pub fn add_tab(&mut self, path: String) {
+        self.invalidate_address_submit();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let dual = self.current_tab().dual_pane;
@@ -3210,6 +3279,7 @@ impl LumaFilesState {
         dual_pane: bool,
         active_pane: PaneId,
     ) -> usize {
+        self.invalidate_address_submit();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let mut tab = TabState::new(id, left_path, right_path, dual_pane);
@@ -3221,6 +3291,7 @@ impl LumaFilesState {
     }
 
     pub fn close_tab(&mut self, idx: usize) {
+        self.invalidate_address_submit();
         if self.tabs.len() <= 1 || idx >= self.tabs.len() {
             return;
         }
@@ -3258,6 +3329,7 @@ impl LumaFilesState {
 
     /// MT Manager behavior: clicking either pane binds top address bar & actions to it.
     pub fn activate_pane(&mut self, pane: PaneId) {
+        self.invalidate_address_submit();
         let tab = self.current_tab_mut();
         if tab.dual_pane {
             tab.active_pane = pane;
@@ -3267,6 +3339,7 @@ impl LumaFilesState {
     }
 
     pub fn swap_panes(&mut self) {
+        self.invalidate_address_submit();
         let tab = self.current_tab_mut();
         if !tab.dual_pane {
             return;
@@ -4039,6 +4112,65 @@ mod tests {
         assert_eq!(crumbs.last().unwrap().1, r"archive://C:\work\demo.7z!/src/core");
         let arch_crumb = crumbs.iter().find(|(l, _)| l == "demo.7z").unwrap();
         assert_eq!(arch_crumb.1, r"archive://C:\work\demo.7z");
+    }
+
+    #[test]
+    fn address_input_resolves_virtual_relative_and_absolute_paths() {
+        let nested = std::env::temp_dir().join("luma-addr 空格 测试").join("子目录");
+        let parent = nested.parent().unwrap().to_path_buf();
+        let base = nested.to_string_lossy().into_owned();
+        assert_eq!(resolve_address_input("  ", &base), AddressTarget::Invalid);
+        assert_eq!(resolve_address_input("shell:ThisPc", &base), AddressTarget::Navigate("shell:ThisPc".into()));
+        assert_eq!(resolve_address_input("SHELL:RecycleBinFolder", &base), AddressTarget::Navigate("SHELL:RecycleBinFolder".into()));
+        assert_eq!(
+            resolve_address_input(r"  archive://C:\work\资料.zip!/src/根  ", &base),
+            AddressTarget::Navigate(r"archive://C:\work\资料.zip!/src/根".into())
+        );
+        let abs = r"C:\工作 目录\file 'q' 名称.txt";
+        assert_eq!(resolve_address_input(abs, &base), AddressTarget::Probe(abs.into()));
+        assert_eq!(
+            resolve_address_input(&format!("\"{abs}\""), &base),
+            AddressTarget::Probe(abs.into())
+        );
+        assert_eq!(
+            resolve_address_input(r"sub dir\报告 1.txt", &base),
+            AddressTarget::Probe(nested.join("sub dir").join("报告 1.txt"))
+        );
+        assert_eq!(
+            resolve_address_input(r"..\上一级.txt", &base),
+            AddressTarget::Probe(parent.join("上一级.txt"))
+        );
+        assert_eq!(
+            resolve_address_input(r"\rooted\file.txt", &base),
+            resolve_address_input(r"C:\rooted\file.txt", &base)
+        );
+        assert_eq!(
+            resolve_address_input(r"\\server\share\dir", &base),
+            AddressTarget::Probe(std::path::PathBuf::from(r"\\server\share\dir"))
+        );
+        assert_eq!(resolve_address_input("relative.txt", "shell:ThisPc"), AddressTarget::Invalid);
+        assert_eq!(
+            resolve_address_input("relative.txt", r"archive://C:\work\demo.zip!/src"),
+            AddressTarget::Invalid
+        );
+    }
+
+    #[test]
+    fn address_submit_is_invalidated_by_tab_and_pane_switch() {
+        let mut st = LumaFilesState::new(r"F:\test".into());
+        let tab = st.current_tab().id;
+        let pane = st.current_tab().active_pane;
+        st.address_pending = Some(AddressPending { tab_id: tab, pane, seq: 7, request_id: 3 });
+        st.address_submit_seq = 7;
+        st.add_tab(r"F:\test".into());
+        assert!(st.address_pending.is_none());
+        assert!(st.address_submit_seq > 7);
+        let tab = st.current_tab().id;
+        let seq = st.address_submit_seq;
+        st.address_pending = Some(AddressPending { tab_id: tab, pane, seq, request_id: 4 });
+        st.activate_pane(PaneId::Right);
+        assert!(st.address_pending.is_none());
+        assert!(st.address_submit_seq > seq);
     }
 
     #[test]
