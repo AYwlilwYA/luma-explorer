@@ -696,6 +696,70 @@ pub(super) fn dock_action_now(hwnd: HWND, toggle: bool, icon: Option<shell_proto
     .run_now()
 }
 
+/// 缩略图飞行交接结果；Stale 表示 HWND 已销毁或复用，调用方不得再操作该窗口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NativeHandoffOutcome {
+    Applied,
+    Failed,
+    Stale,
+}
+
+fn test_flag(name: &str) -> bool {
+    std::env::var(name).ok().as_deref() == Some("1")
+}
+
+fn handoff_identity_ok(
+    registry: &platform_win32::WindowIdRegistry,
+    wid: shell_protocol::WindowId,
+    hwnd: HWND,
+    owner: (u32, u32),
+) -> bool {
+    registry.get(wid.hwnd) == Some(wid) && read_window_pid_tid(hwnd) == owner
+}
+
+/// 在工作线程执行原生最小化/还原，主线程只做有界等待；目标阻塞不会卡住 shell UI。
+pub(super) fn submit_native_handoff(
+    hwnd_raw: isize,
+    toggle: bool,
+    icon: shell_protocol::Rect,
+    wid: shell_protocol::WindowId,
+    owner: (u32, u32),
+    registry: std::sync::Arc<platform_win32::WindowIdRegistry>,
+) -> Option<std::sync::mpsc::Receiver<NativeHandoffOutcome>> {
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("luma-dock-handoff".into())
+        .spawn(move || {
+            let hwnd = HWND(hwnd_raw as *mut _);
+            let outcome = if !handoff_identity_ok(&registry, wid, hwnd, owner) {
+                NativeHandoffOutcome::Stale
+            } else if test_flag("LUMA_TEST_FLIGHT_FAKE_NATIVE_FAIL") {
+                NativeHandoffOutcome::Failed
+            } else {
+                if let Some(ms) = std::env::var("LUMA_TEST_FLIGHT_NATIVE_DELAY_MS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                if !handoff_identity_ok(&registry, wid, hwnd, owner) {
+                    NativeHandoffOutcome::Stale
+                } else if dock_action_now(hwnd, toggle, Some(icon)) {
+                    NativeHandoffOutcome::Applied
+                } else if !handoff_identity_ok(&registry, wid, hwnd, owner) {
+                    NativeHandoffOutcome::Stale
+                } else {
+                    NativeHandoffOutcome::Failed
+                }
+            };
+            let _ = tx.send(outcome);
+        });
+    if spawned.is_err() {
+        return None;
+    }
+    Some(rx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
