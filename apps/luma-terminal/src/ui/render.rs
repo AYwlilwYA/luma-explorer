@@ -405,7 +405,7 @@ impl App {
         }
         let pointer = self.hovered.filter(|_| self.tab_overlay());
         let canvas = &mut self.surface.as_mut().unwrap().canvas;
-        canvas.set_reveal(pointer, canvas.reveal_radius, canvas.reveal_intensity);
+        canvas.set_proximity_reveal(pointer);
         let surface = self.surface.as_ref().unwrap();
         let c = &surface.canvas;
         let mut p = LumaPalette::dark();

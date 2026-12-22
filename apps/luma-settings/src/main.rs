@@ -276,8 +276,8 @@ mod win_app {
                 stiffness: 340.0,
                 damping: 22.0,
                 radius: 10.0,
-                reveal_radius: 140.0,
-                reveal_intensity: 0.95,
+                reveal_radius: luma_ui::DEFAULT_REVEAL_RADIUS,
+                reveal_intensity: luma_ui::DEFAULT_REVEAL_INTENSITY,
                 ripple_strength: luma_ui::click_feedback::DEFAULT_STRENGTH,
             }
         }

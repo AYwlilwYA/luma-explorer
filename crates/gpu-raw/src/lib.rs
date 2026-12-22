@@ -7314,7 +7314,7 @@ mod win_impl {
                 }));
                 {
                     let mut canvas = self.luma_canvas.borrow_mut();
-                    canvas.set_reveal(cursor_dip, 120.0, 0.14);
+                    canvas.set_proximity_reveal(cursor_dip);
                     draw_fn(&mut canvas, &palette, w, h);
                 }
                 dc.EndDraw(None, None)
@@ -10864,7 +10864,7 @@ mod win_impl {
                     StartMenuSlideOrigin::TopStartButton => -(1.0 - ease) * slide_dist,
                 };
                 let mut frame = StartMenuFrame::new(w, h, oy);
-                self.luma_canvas.borrow_mut().set_reveal(cursor_dip, 114., 0.42);
+                self.luma_canvas.borrow_mut().set_proximity_reveal(cursor_dip);
                 let panel_alpha = (p * 1.45).clamp(0.0, 1.0);
                 dc.PushAxisAlignedClip(
                     &D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h },
@@ -11383,7 +11383,7 @@ mod win_impl {
                                 let tile_r = luma_ui::RectF::new(tl, tt, (tr - tl).max(16.0), (tb - tt).max(16.0));
                                 let pal = self.current_palette();
                                 let mut lc = self.luma_canvas.borrow_mut();
-                                lc.set_reveal(cursor_dip, 114., 0.42);
+                                lc.set_proximity_reveal(cursor_dip);
                                 if right_tab == 0 { frame.push(StartMenu2Hit::PinnedTile(i), tile_r, 0.); }
                                 lc.draw_start_tile(tile_r, &tile.title, &pal, hov_t, prs_t, te, |r| {
                                         self.draw_cached_icon(tile.icon_key, &D2D_RECT_F {

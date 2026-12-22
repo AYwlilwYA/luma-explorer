@@ -4,6 +4,20 @@
 //! (`ID2D1RadialGradientBrush` centered at the live cursor) across all buttons, cards,
 //! list rows, segmented controls, checkboxes, radios, steppers, inputs, and popups.
 
+/// 统一的鼠标邻近打光默认参数。
+pub const DEFAULT_REVEAL_RADIUS: f32 = 140.0;
+pub const DEFAULT_REVEAL_INTENSITY: f32 = 0.95;
+pub const REVEAL_RADIUS_MIN: f32 = 40.0;
+pub const REVEAL_RADIUS_MAX: f32 = 260.0;
+pub const REVEAL_INTENSITY_MAX: f32 = 1.2;
+const REVEAL_BORDER_GAIN: f32 = 0.58;
+const REVEAL_BORDER_OPACITY_MAX: f32 = 0.72;
+const REVEAL_FILL_RADIUS_SCALE: f32 = 0.9;
+const REVEAL_FILL_OPACITY: f32 = 0.45;
+const REVEAL_STROKE_WIDTH: f32 = 1.35;
+const BORDERLESS_HOVER_BASE: f32 = 0.68;
+const BORDERLESS_HOVER_GAIN: f32 = 0.2;
+
 /// Device-independent pixel (DIP) rectangle with clean hit-testing helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RectF {
@@ -143,7 +157,13 @@ pub enum TextStyle {
 
 #[cfg(windows)]
 pub mod d2d {
-    use super::{BannerTone, ButtonTone, RectF, TextStyle};
+    use super::{
+        BORDERLESS_HOVER_BASE, BORDERLESS_HOVER_GAIN, BannerTone, ButtonTone,
+        DEFAULT_REVEAL_INTENSITY, DEFAULT_REVEAL_RADIUS, REVEAL_BORDER_GAIN,
+        REVEAL_BORDER_OPACITY_MAX, REVEAL_FILL_OPACITY, REVEAL_FILL_RADIUS_SCALE,
+        REVEAL_INTENSITY_MAX, REVEAL_RADIUS_MAX, REVEAL_RADIUS_MIN, REVEAL_STROKE_WIDTH, RectF,
+        TextStyle,
+    };
     use crate::motion::{ClickEffectStyle, ClickRipple, ParticleBurst, RippleLayer, RipplePool, SlideIndicator, area_opacity_factor, current_motion_budget};
     use crate::text_input::TextFieldState;
     use crate::theme::{LumaPalette, Rgba};
@@ -643,8 +663,8 @@ pub mod d2d {
                     dock_light: std::cell::RefCell::new(None),
                     clip_layer,
                     cursor_pos: None,
-                    reveal_radius: 135.0,
-                    reveal_intensity: 0.9,
+                    reveal_radius: DEFAULT_REVEAL_RADIUS,
+                    reveal_intensity: DEFAULT_REVEAL_INTENSITY,
                     icon_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
                     pending_icons: std::cell::RefCell::new(std::collections::HashSet::new()),
                 })
@@ -654,8 +674,22 @@ pub mod d2d {
         /// Updates live cursor coordinates & proximity reveal parameters for this frame.
         pub fn set_reveal(&mut self, cursor: Option<(f32, f32)>, radius: f32, intensity: f32) {
             self.cursor_pos = cursor;
-            self.reveal_radius = radius.clamp(40.0, 260.0);
-            self.reveal_intensity = intensity.clamp(0.0, 1.2);
+            self.reveal_radius = radius.clamp(REVEAL_RADIUS_MIN, REVEAL_RADIUS_MAX);
+            self.reveal_intensity = intensity.clamp(0.0, REVEAL_INTENSITY_MAX);
+        }
+
+        /// 使用统一默认值设置本帧邻近光源；关闭动效或指针不可用时熄灭。
+        pub fn set_proximity_reveal(&mut self, cursor: Option<(f32, f32)>) {
+            let live = if current_motion_budget().allows_reveal_highlight {
+                cursor.filter(|(x, y)| x.is_finite() && y.is_finite() && *x >= 0. && *y >= 0.)
+            } else {
+                None
+            };
+            self.set_reveal(
+                live,
+                DEFAULT_REVEAL_RADIUS,
+                if live.is_some() { DEFAULT_REVEAL_INTENSITY } else { 0.0 },
+            );
         }
 
         pub fn resize(&self, width_px: u32, height_px: u32, dpi: f32) {
@@ -991,7 +1025,8 @@ pub mod d2d {
             let mut center = D2D1_ELLIPSE::default().point;
             center.X = cx;
             center.Y = cy;
-            let op = (self.reveal_intensity * alpha * 0.58).clamp(0.0, 0.72);
+            let op = (self.reveal_intensity * alpha * REVEAL_BORDER_GAIN)
+                .clamp(0.0, REVEAL_BORDER_OPACITY_MAX);
 
             unsafe {
                 if include_fill {
@@ -1002,9 +1037,9 @@ pub mod d2d {
                     };
                     if let Some(fb) = fill_b {
                         fb.SetCenter(center);
-                        fb.SetRadiusX(self.reveal_radius * 0.9);
-                        fb.SetRadiusY(self.reveal_radius * 0.9);
-                        fb.SetOpacity(op * 0.45);
+                        fb.SetRadiusX(self.reveal_radius * REVEAL_FILL_RADIUS_SCALE);
+                        fb.SetRadiusY(self.reveal_radius * REVEAL_FILL_RADIUS_SCALE);
+                        fb.SetOpacity(op * REVEAL_FILL_OPACITY);
                         self.target.FillRoundedRectangle(&rr, fb);
                     }
                 }
@@ -1018,7 +1053,7 @@ pub mod d2d {
                     bb.SetRadiusX(self.reveal_radius);
                     bb.SetRadiusY(self.reveal_radius);
                     bb.SetOpacity(op);
-                    self.target.DrawRoundedRectangle(&rr, bb, 1.35, None);
+                    self.target.DrawRoundedRectangle(&rr, bb, REVEAL_STROKE_WIDTH, None);
                 }
             }
         }
@@ -2172,6 +2207,7 @@ pub mod d2d {
             alpha: f32,
         ) {
             self.draw_glass_group_card(rect, 11.0, palette, alpha);
+            self.draw_proximity_reveal(rect, 11.0, palette, alpha, false);
             self.draw_text(
                 title,
                 RectF::new(rect.x + 12.0, rect.y + 6.0, 140.0, 16.0),
@@ -2218,8 +2254,15 @@ pub mod d2d {
 
         // 用实际可交互层的局部坐标更新文件界面光源。
         pub fn set_file_reveal(&mut self, cursor: (f32, f32), interactive: bool) {
-            let live = Self::file_cursor(cursor, interactive && current_motion_budget().allows_reveal_highlight);
-            self.set_reveal(live, 140., if live.is_some() { 0.95 } else { 0. });
+            let live = Self::file_cursor(
+                cursor,
+                interactive && current_motion_budget().allows_reveal_highlight,
+            );
+            self.set_reveal(
+                live,
+                DEFAULT_REVEAL_RADIUS,
+                if live.is_some() { DEFAULT_REVEAL_INTENSITY } else { 0.0 },
+            );
         }
 
         fn file_cursor((x, y): (f32, f32), enabled: bool) -> Option<(f32, f32)> {
@@ -2291,7 +2334,7 @@ pub mod d2d {
         fn borderless_gain(distance: f32, radius: f32, hover: f32) -> f32 {
             let proximity = (1. - distance / radius.max(1.)).clamp(0., 1.);
             let eased = proximity * proximity * (3. - 2. * proximity);
-            eased * (0.68 + 0.2 * hover.clamp(0., 1.))
+            eased * (BORDERLESS_HOVER_BASE + BORDERLESS_HOVER_GAIN * hover.clamp(0., 1.))
         }
 
         // 默认点击用整行水墨填充，其他用户选定样式继续使用通用涟漪。

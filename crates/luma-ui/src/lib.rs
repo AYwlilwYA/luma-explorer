@@ -116,7 +116,10 @@ pub use toast::{LumaToast, LumaToastStack, ToastHit, ToastHitKind, ToastTone};
 pub use toolbar::{LumaToolbarItem, ToolbarHit, ToolbarIcon, layout_toolbar_items};
 pub use tooltip::LumaTooltip;
 pub use tree_view::{FlattenedTreeRow, LumaTreeNode, LumaTreeView, TreeHit, TreeHitKind, TreeNodeIcon};
-pub use widgets::{BannerTone, ButtonTone, RectF, TextStyle};
+pub use widgets::{
+    BannerTone, ButtonTone, DEFAULT_REVEAL_INTENSITY, DEFAULT_REVEAL_RADIUS, REVEAL_INTENSITY_MAX,
+    REVEAL_RADIUS_MAX, REVEAL_RADIUS_MIN, RectF, TextStyle,
+};
 
 #[cfg(windows)]
 pub use click_feedback::draw_click_halos;

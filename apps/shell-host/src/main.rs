@@ -9384,7 +9384,6 @@ fn run_windows_host() {
                     if win_alpha <= 0.02 {
                         return;
                     }
-                    canvas.set_reveal(cursor_dip, 130.0, 0.25);
                     let bounds = UiRectF::new(
                         6.0,
                         6.0 + slide_y + overscroll_y * 0.45,
