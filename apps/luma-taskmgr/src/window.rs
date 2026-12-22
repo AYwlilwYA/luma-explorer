@@ -1857,17 +1857,7 @@ extern "system" fn wnd(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 });
             }
             WM_SETTINGCHANGE => {
-                let mut animations = BOOL(1);
-                if SystemParametersInfoW(
-                    SPI_GETCLIENTAREAANIMATION,
-                    0,
-                    Some((&raw mut animations).cast()),
-                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                )
-                .is_ok()
-                {
-                    luma_ui::set_os_reduce_motion(!animations.as_bool());
-                }
+                luma_ui::set_os_reduce_motion(luma_ui::motion::query_os_reduce_motion());
                 sync_global_theme(h);
             }
             WM_SETCURSOR => {
@@ -2156,17 +2146,7 @@ pub fn run() -> windows::core::Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let mut animations = BOOL(1);
-        if SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some((&raw mut animations).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-        .is_ok()
-        {
-            luma_ui::set_os_reduce_motion(!animations.as_bool());
-        }
+        luma_ui::set_os_reduce_motion(luma_ui::motion::query_os_reduce_motion());
         let class = w!("LumaTaskManagerWindow");
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
         let wc = WNDCLASSW {

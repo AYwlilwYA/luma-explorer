@@ -8848,6 +8848,11 @@ fn run_windows_host() {
                     top_toast: ql.status_toast.as_ref().map(|(msg, err, rem)| (msg.as_str(), *err, (*rem / 0.35).clamp(0.0, 1.0))),
                 }
             });
+            let reveal_cursor = if cc.subpage_active || sub_t > 0.01 {
+                self.quick_list.as_ref().and_then(|q| q.cursor_dip)
+            } else {
+                cc.cursor_dip
+            };
             let r = self.gpu.render_control_center_modular(
                 &cc.surface,
                 &ddc_sliders,
@@ -8860,7 +8865,7 @@ fn run_windows_host() {
                 lock_pending,
                 cc.hovered_action,
                 cc.pressed,
-                cc.cursor_dip,
+                reveal_cursor,
                 cc.open_spring.value,
                 cc.active_tab,
                 cc.tab_spring.value,
@@ -23496,6 +23501,20 @@ fn run_windows_host() {
                                     let _ = app.render_volume_popup_internal();
                                 }
                             }
+                        }
+                    });
+                    LRESULT(0)
+                }
+                WM_MOUSELEAVE => {
+                    UI_APP.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut()
+                            && let Some(app) = guard.as_mut()
+                            && let Some(vp) = &mut app.volume_popup
+                        {
+                            vp.hovered_action = VolumePopupAction::None;
+                            vp.cursor_dip = None;
+                            app.ensure_anim_running();
+                            let _ = app.render_volume_popup_internal();
                         }
                     });
                     LRESULT(0)

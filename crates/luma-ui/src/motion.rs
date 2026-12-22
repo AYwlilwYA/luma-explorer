@@ -1025,6 +1025,10 @@ pub fn query_os_reduce_motion() -> bool {
     if std::env::var("LUMA_REDUCE_MOTION").ok().as_deref() == Some("1") {
         return true;
     }
+    // 测试环境显式要求完整动效时，不受客机系统动画开关降级。
+    if std::env::var("LUMA_VM_MOTION").ok().as_deref() == Some("full") {
+        return false;
+    }
     use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
     use windows::Win32::UI::WindowsAndMessaging::{
         SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
