@@ -1061,6 +1061,10 @@ mod win_app {
         pending_row_click: Option<(PaneId, usize)>,
         menu_opened_at: Option<Instant>,
         menu_first_frame_logged: bool,
+        // 首帧后补入扩展的展示时刻与目标数量，用于三段性能统计。
+        menu_core_logged: bool,
+        menu_ext_logged: bool,
+        menu_first_rows: usize,
         menu_source: &'static str,
     }
 
@@ -1721,6 +1725,9 @@ mod win_app {
                     pending_row_click: None,
                     menu_opened_at: None,
                     menu_first_frame_logged: true,
+                    menu_core_logged: true,
+                    menu_ext_logged: true,
+                    menu_first_rows: 0,
                     menu_source: "",
                 });
                 if let Some(ctx) = cell.borrow_mut().as_mut() { submit_tags(ctx, None); }
@@ -1860,6 +1867,9 @@ mod win_app {
         }
         ctx.menu_opened_at = Some(started);
         ctx.menu_first_frame_logged = false;
+        ctx.menu_core_logged = false;
+        ctx.menu_ext_logged = false;
+        ctx.menu_first_rows = 0;
         ctx.menu_source = "item";
         crate::shell_ext::cancel_hover_prewarm();
         cancel_menu_request(ctx);
@@ -1879,13 +1889,19 @@ mod win_app {
         }
         ctx.last_anim_tick = Some(Instant::now());
         kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
-        let Some((paths, dirs)) = ctx.state.menu_selection(Some(primary_dir)) else { return };
         let shift = unsafe {
             (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
                 windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
             ) as u16 & 0x8000) != 0
         } as u8;
         crate::shell_ext::set_menu_modifiers(shift);
+        // 先冻结目标，再判断是否请求扩展；超过扩展上限或虚拟目录时仍保留完整快照。
+        ctx.state.capture_menu_target(pane, primary_dir, shift);
+        let Some((paths, dirs)) = ctx.state.menu_selection(Some(primary_dir)) else {
+            let selected = ctx.state.current_tab().pane(pane).selected_paths.len();
+            tracing::debug!(target: "luma_files::menu", session, selected, "files menu core only");
+            return;
+        };
         let epoch = crate::shell_ext::current_live_ctx_epoch();
         let scope = crate::shell_ext::menu_scope(&paths, &dirs);
         let (cached, exact) = crate::shell_ext::immediate_menu(&paths, &dirs);
@@ -1898,7 +1914,6 @@ mod win_app {
                 _ => cat.file.clone(),
             }
         });
-        ctx.state.capture_menu_target(pane, primary_dir, shift);
         let count = ctx.state.begin_menu_extensions(scope, items);
         tracing::debug!(exact, count, elapsed_us = started.elapsed().as_micros() as u64, "files menu initial");
         if !exact {
@@ -1970,6 +1985,9 @@ mod win_app {
         ctx.state.closing_ctx_menu = false;
         ctx.menu_opened_at = Some(Instant::now());
         ctx.menu_first_frame_logged = false;
+        ctx.menu_core_logged = false;
+        ctx.menu_ext_logged = false;
+        ctx.menu_first_rows = 0;
         ctx.menu_source = "background";
         ctx.state.ctx_menu_anim.open_from(x as f32, y as f32);
         if let Some(ms) = motion_timer_ms(ctx.state.motion_level) {
@@ -2079,15 +2097,42 @@ mod win_app {
             |rt| ctx.renderer.render_floating_ctx_on_dc(rt, &ctx.state, &menu, layout, &actions, &children,
                 ctx.floating_ctx_hover, ctx.floating_ctx_pressed, &ctx.floating_menu_bars),
         );
+        let rows_now = menu.rows.len();
+        let children_now = menu.children.len();
+        let (target_count, target_scope) = match ctx.state.ctx_menu_target.as_ref().filter(|t| !t.items.is_empty()) {
+            Some(t) => (t.items.len(), t.scope),
+            None => {
+                let p = ctx.state.current_tab().active();
+                (p.selected_paths.len().max(p.primary_selected.is_some() as usize), "none")
+            }
+        };
         if !ctx.state.closing_ctx_menu {
             if !ctx.menu_first_frame_logged && let Some(opened) = ctx.menu_opened_at {
                 ctx.menu_first_frame_logged = true;
+                ctx.menu_first_rows = rows_now;
                 tracing::debug!(target: "luma_files::menu", session, source = ctx.menu_source,
                     first_frame_us = opened.elapsed().as_micros() as u64,
-                    rows = menu.rows.len(), children = menu.children.len(), "menu first frame");
+                    rows = rows_now, children = children_now,
+                    hits = hits.as_ref().map_or(0, |h| h.len()),
+                    targets = target_count, scope = target_scope, "menu first frame");
             }
             ctx.state.ctx_menu_locked_win_pos = Some((session, screen.root.0, screen.root.1, screen.left));
             ctx.floating_ctx_hits = hits.unwrap_or_default();
+            if !ctx.menu_core_logged && let Some(opened) = ctx.menu_opened_at {
+                ctx.menu_core_logged = true;
+                tracing::debug!(target: "luma_files::menu", session, source = ctx.menu_source,
+                    core_us = opened.elapsed().as_micros() as u64,
+                    hits = ctx.floating_ctx_hits.len(), rows = rows_now,
+                    targets = target_count, scope = target_scope, "menu core ready");
+            }
+            if ctx.menu_first_frame_logged && !ctx.menu_ext_logged && rows_now > ctx.menu_first_rows
+                && let Some(opened) = ctx.menu_opened_at {
+                ctx.menu_ext_logged = true;
+                tracing::debug!(target: "luma_files::menu", session, source = ctx.menu_source,
+                    ext_us = opened.elapsed().as_micros() as u64,
+                    rows = rows_now, added_rows = rows_now - ctx.menu_first_rows,
+                    targets = target_count, scope = target_scope, "menu ext shown");
+            }
             ctx.floating_ctx_max_scroll = layout.max_scroll;
             ctx.state.ctx_menu_scroll_y = ctx.state.ctx_menu_scroll_y.clamp(0., layout.max_scroll);
             ctx.floating_main_bounds = layout.main_bounds;

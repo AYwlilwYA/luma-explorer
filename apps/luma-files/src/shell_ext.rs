@@ -430,7 +430,6 @@ fn builtin_label_verbs(label: &str) -> Option<&'static [&'static str]> {
         "复制文件地址" | "复制路径" | "copy as path" => &["copyaspath"],
         "以管理员身份运行" | "run as administrator" => &["runas", "runasuser"],
         "打开方式" | "open with" | "openas" => &["openas", "openwith"],
-        "打印" | "print" => &["print", "printto"],
         "压缩为 zip 文件" | "compress to zip file" => &["compresstozip"],
         _ => return None,
     })
@@ -5954,6 +5953,9 @@ mod menu_placement_tests {
 #[cfg(all(test, windows))]
 #[test]
 fn only_verified_print_actions_request_sync() {
+    assert!(!is_duplicate_builtin_live_label("打印", "print"));
+    assert!(!is_duplicate_builtin_live_label("打印图片", "printto"));
+    assert!(is_duplicate_builtin_live_label("复制", "copy"));
     assert!(print_command("icom:0:打印(P)"));
     assert!(print_command("icom:0:Custom\u{1f}PrInT"));
     assert!(!print_command("icom:0:打印\u{1f}edit"));
