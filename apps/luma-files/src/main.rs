@@ -1040,6 +1040,8 @@ mod win_app {
         floating_menu_bars: luma_ui::file_menu::FileMenuBars,
         floating_ctx_max_scroll: f32,
         menu_aim: luma_ui::menu_aim::MenuAim,
+        // Esc 关闭子菜单后，指针未真正移动前不得因窗口改尺寸产生的鼠标消息重新展开。
+        submenu_esc_suppress: Option<(i32, i32)>,
         floating_main_bounds: luma_ui::RectF,
         floating_child_bounds: luma_ui::RectF,
         floating_child_scroll: f32,
@@ -1699,6 +1701,7 @@ mod win_app {
                     floating_menu_bars: Default::default(),
                     floating_ctx_max_scroll: 0.0,
                     menu_aim: Default::default(),
+                    submenu_esc_suppress: None,
                     floating_main_bounds: Default::default(),
                     floating_child_bounds: Default::default(),
                     floating_child_scroll: 0.,
@@ -1918,7 +1921,35 @@ mod win_app {
         });
     }
 
+    fn open_context_menu_from_keyboard(ctx: &mut AppContext) {
+        let pane = ctx.state.current_tab().active_pane;
+        let (primary, selected_info, current_path) = {
+            let p = ctx.state.current_tab().pane(pane);
+            let info = p.primary_selected.as_ref().and_then(|target_path| {
+                p.entries.iter().position(|r| r.full_path.to_string_lossy() == target_path.as_str())
+                    .map(|idx| (idx, p.entries[idx].is_dir))
+            });
+            (p.primary_selected.clone(), info, p.current_path.clone())
+        };
+        if let Some((idx, is_dir)) = selected_info {
+            let anchor = ctx.renderer.rect_for_file_row(pane, idx);
+            let (x, y) = anchor
+                .map(|r| (r.0.round() as i32, (r.1 + 12.0).round() as i32))
+                .unwrap_or((180, 200));
+            open_file_menu(ctx, pane, x, y, is_dir);
+        } else if primary.is_some() {
+            open_file_menu(ctx, pane, 180, 200, false);
+        } else {
+            let y = if current_path.eq_ignore_ascii_case("shell:ThisPc") { 180 } else { 200 };
+            open_background_menu(ctx, pane, 180, y);
+        }
+    }
+
     fn open_background_menu(ctx: &mut AppContext, pane: PaneId, x: i32, y: i32) {
+        // 测试环境同样可清空缓存，让背景菜单的冷/热对比成立。
+        if std::env::var("LUMA_MENU_BENCH_COLD").ok().as_deref() == Some("1") {
+            crate::shell_ext::invalidate_live_context_menu_cache();
+        }
         crate::shell_ext::set_menu_modifiers(0);
         ctx.state.activate_pane(pane);
         ctx.state.current_tab_mut().pane_mut(pane).clear_selection();
@@ -1963,6 +1994,7 @@ mod win_app {
 
     fn reset_overlay(ctx: &mut AppContext) {
         ctx.menu_aim.reset();
+        ctx.submenu_esc_suppress = None;
         ctx.space_down_at = None;
         ctx.space_hold_triggered = false;
         ctx.state.ctx_menu_locked_win_pos = None;
@@ -2186,10 +2218,16 @@ mod win_app {
     fn floating_key(ctx: &mut AppContext, vk: u16, shift: bool, repeat: bool) {
         ctx.menu_aim.reset();
         if ctx.state.closing_ctx_menu { return; }
-        let child = ctx.state.submenu_anim.opening;
+        // 子菜单是否存在与开合动画进度无关，动画结束后 Esc 仍应只退一层。
+        let child = ctx.state.current_submenu().is_some();
         if vk == VK_ESCAPE.0 || vk == VK_LEFT.0 {
             if child {
                 change_submenu(ctx, None);
+                // 以屏幕坐标记录，子菜单收起后窗口原点变化不影响判断。
+                let mut point = POINT::default();
+                ctx.submenu_esc_suppress = unsafe { GetCursorPos(&mut point) }
+                    .is_ok()
+                    .then_some((point.x, point.y));
                 let (menu, actions, _) = FilesRenderer::floating_model(&ctx.state);
                 ctx.menu_focus = menu.rows.iter().position(|row| row.active)
                     .map(|i| (FileSlot::Row(i), actions[i].clone()));
@@ -2296,6 +2334,16 @@ mod win_app {
                             let Some(pt) = menu_client_point(ctx,point) else {return};
                             pt
                         } else { (x_px / scale, y_px / scale) };
+                        if let Some((sx, sy)) = ctx.submenu_esc_suppress {
+                            // 只比较真实指针位置；窗口自身缩放引发的移动消息不算用户移动。
+                            let mut cursor = POINT::default();
+                            if unsafe { GetCursorPos(&mut cursor) }.is_ok()
+                                && (cursor.x - sx).abs() <= 2 && (cursor.y - sy).abs() <= 2
+                            {
+                                return;
+                            }
+                            ctx.submenu_esc_suppress = None;
+                        }
                         if !ctx.tracking_menu_pointer {
                             ctx.tracking_menu_pointer = track_pointer_leave(hwnd);
                         }
@@ -6774,6 +6822,24 @@ mod win_app {
             WM_SYSKEYDOWN => {
                 if handle_preview_shortcut(hwnd, wparam, lparam) { return LRESULT(0); }
                 let vk = wparam.0 as u16;
+                // Shift+F10 以系统键形式到达，与菜单键复用同一目标解析。
+                if vk == VK_F10.0 && is_shift_down() {
+                    let mut opened = false;
+                    APP.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
+                            if ctx.state.active_popup.floating_anchor().is_some() {
+                                return;
+                            }
+                            open_context_menu_from_keyboard(ctx);
+                            sync_floating_ctx_menu(ctx);
+                            opened = true;
+                        }
+                    });
+                    if opened {
+                        repaint(hwnd);
+                        return LRESULT(0);
+                    }
+                }
                 if is_alt_down() {
                     let mut handled = false;
                     APP.with(|cell| {
@@ -7130,31 +7196,9 @@ mod win_app {
                             }
                         } else if vk == VK_F2.0 {
                             start_inline_rename(ctx);
-                        } else if vk == VK_APPS.0 || (vk == VK_F10.0 && is_shift_down()) {
-                            let pane = ctx.state.current_tab().active_pane;
-                            let (primary, selected_info, current_path) = {
-                                let p = ctx.state.current_tab().pane(pane);
-                                let info = p.primary_selected.as_ref().and_then(|target_path| {
-                                    p.entries.iter().position(|r| r.full_path.to_string_lossy() == target_path.as_str())
-                                        .map(|idx| (idx, p.entries[idx].is_dir))
-                                });
-                                (p.primary_selected.clone(), info, p.current_path.clone())
-                            };
-                            if let Some((idx, is_dir)) = selected_info {
-                                let anchor = ctx.renderer.rect_for_file_row(pane, idx);
-                                let (x, y) = anchor
-                                    .map(|r| (r.0.round() as i32, (r.1 + 12.0).round() as i32))
-                                    .unwrap_or((180, 200));
-                                open_file_menu(ctx, pane, x, y, is_dir);
-                                sync_floating_ctx_menu(ctx);
-                            } else if primary.is_some() {
-                                open_file_menu(ctx, pane, 180, 200, false);
-                                sync_floating_ctx_menu(ctx);
-                            } else {
-                                let y = if current_path.eq_ignore_ascii_case("shell:ThisPc") { 180 } else { 200 };
-                                open_background_menu(ctx, pane, 180, y);
-                                sync_floating_ctx_menu(ctx);
-                            }
+                        } else if vk == VK_APPS.0 {
+                            open_context_menu_from_keyboard(ctx);
+                            sync_floating_ctx_menu(ctx);
                         } else if vk == VK_F5.0 {
                             submit_tags(ctx, None);
                             let pane = ctx.state.current_tab().active_pane;
