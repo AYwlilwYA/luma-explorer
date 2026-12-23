@@ -1,5 +1,6 @@
 use super::model::*;
 use crate::inspect::{Sheet, Tab};
+use crate::sample::{EndPlan, EndRisk, EndTarget};
 use luma_ui::{
     ButtonTone, ListCellTone, ListRowIcon, ListViewHitKind, LumaCanvas, LumaCheckGrid,
     LumaDialog, LumaKeyValueGrid, LumaKeyValueItem, LumaListCell, LumaListColumn, LumaListRow,
@@ -72,6 +73,7 @@ pub enum Action {
     OpenServicesMsc,
     SettingClick(usize, usize),
     DialogConfirm,
+    DialogAcknowledge,
     DialogCancel,
     ToastClose(u64),
     Dismiss,
@@ -91,8 +93,8 @@ pub enum Action {
 
 #[derive(Debug, Clone)]
 pub enum DialogState {
-    EndTask(Key, String),
-    EndTree(Key, String),
+    EndTask(EndPlan),
+    EndTree(EndPlan),
     RunNewTask,
     UserDisconnect(u32, String),
     UserLogoff(u32, String),
@@ -668,21 +670,124 @@ impl View {
         );
     }
 
-    pub fn open_end_dialog(&mut self, key: Key, name: String, tree: bool) {
-        if tree {
-            self.dialog_state = Some(DialogState::EndTree(key, name.clone()));
-            self.dialog.open_danger(
-                "结束进程树",
-                format!("确定要终止「{name}」(PID {}) 及其全部子进程吗？未保存的数据将会丢失。", key.pid),
-                "结束进程树",
-            );
+    pub fn open_end_dialog(&mut self, plan: EndPlan, tree: bool) {
+        let Some(root) = plan.targets.first().cloned() else {
+            return;
+        };
+        let requires_ack = plan.requires_ack;
+        let critical: Vec<&EndTarget> = plan
+            .targets
+            .iter()
+            .filter(|t| t.risk == EndRisk::Critical)
+            .collect();
+        let has_explorer = plan.targets.iter().any(|t| t.risk == EndRisk::Explorer);
+        let has_system = plan
+            .targets
+            .iter()
+            .any(|t| t.risk == EndRisk::SystemComponent);
+        let mut lines: Vec<String> = Vec::new();
+        let title = if tree {
+            let children = plan.targets.len().saturating_sub(1);
+            lines.push(format!(
+                "将结束「{}」(PID {}) 及其 {children} 个已核验子进程，共 {} 个进程。",
+                root.name,
+                root.key.pid,
+                plan.targets.len()
+            ));
+            lines.push("未保存的数据将会丢失。".into());
+            if plan.skipped > 0 {
+                lines.push(format!(
+                    "另有 {} 个子进程无法核验、受系统保护或属于其他会话，不会结束。",
+                    plan.skipped
+                ));
+            }
+            if has_explorer {
+                lines.push("其中包含 Explorer，结束可能影响桌面、任务栏、开始菜单与文件操作。".into());
+            }
+            if has_system {
+                lines.push("其中包含系统组件，结束可能影响相关系统功能与稳定性。".into());
+            }
+            if !critical.is_empty() {
+                lines.push(
+                    "以下关键进程将被结束，可能导致蓝屏、系统重启或未保存数据丢失：".into(),
+                );
+                for target in critical.iter().take(10) {
+                    lines.push(format!("  {} (PID {})", target.name, target.key.pid));
+                }
+                if critical.len() > 10 {
+                    lines.push(format!(
+                        "  另有 {} 个关键进程，共 {} 个。",
+                        critical.len() - 10,
+                        critical.len()
+                    ));
+                }
+            }
+            if requires_ack {
+                "结束关键进程树？"
+            } else {
+                "结束进程树？"
+            }
         } else {
-            self.dialog_state = Some(DialogState::EndTask(key, name.clone()));
-            self.dialog.open_danger(
-                "结束任务",
-                format!("确定要终止「{name}」(PID {}) 吗？未保存的数据将会丢失。", key.pid),
-                "结束任务",
-            );
+            match root.risk {
+                EndRisk::Critical => {
+                    lines.push(format!(
+                        "即将结束关键系统进程「{}」(PID {})。",
+                        root.name, root.key.pid
+                    ));
+                    lines.push("结束关键进程可能导致蓝屏、系统重启或未保存数据丢失。".into());
+                    lines.push("必须勾选下方风险确认后才能执行，默认取消。".into());
+                    "结束关键进程？"
+                }
+                EndRisk::Explorer => {
+                    lines.push(format!(
+                        "即将结束 Explorer「{}」(PID {})。",
+                        root.name, root.key.pid
+                    ));
+                    lines.push(
+                        "Explorer 是 Windows 桌面外壳，结束可能影响桌面、任务栏、开始菜单与文件操作。"
+                            .into(),
+                    );
+                    lines.push("系统通常会尝试自动重启 Explorer；未保存的数据可能会丢失。".into());
+                    "结束 Explorer 进程？"
+                }
+                EndRisk::SystemComponent => {
+                    lines.push(format!(
+                        "即将结束系统组件「{}」(PID {})。",
+                        root.name, root.key.pid
+                    ));
+                    lines.push(
+                        "结束该组件可能影响系统、桌面、任务栏或 Dock 的相关功能与稳定性。".into(),
+                    );
+                    lines.push("未保存的数据可能会丢失。".into());
+                    "结束系统组件？"
+                }
+                EndRisk::Normal => {
+                    lines.push(format!(
+                        "确定要终止「{}」(PID {}) 吗？",
+                        root.name, root.key.pid
+                    ));
+                    lines.push("未保存的数据将会丢失。".into());
+                    "结束任务？"
+                }
+            }
+        };
+        let message = lines.join("\n");
+        let confirm = if tree { "结束进程树" } else { "结束任务" };
+        let ack_label = if tree {
+            "我已了解关键进程的蓝屏、重启与数据丢失风险"
+        } else {
+            "我已了解蓝屏、重启或数据丢失风险，仍要结束"
+        };
+        self.dialog_state = Some(if tree {
+            DialogState::EndTree(plan)
+        } else {
+            DialogState::EndTask(plan)
+        });
+        if requires_ack {
+            self.dialog
+                .open_guarded_ack(title, message, ack_label, confirm);
+        } else {
+            self.dialog.open_guarded(title, message, confirm);
         }
     }
 
@@ -733,8 +838,8 @@ impl View {
         let items = vec![
             LumaMenuItem::action_owned("switch_to", "切换到", ""),
             LumaMenuItem::separator(),
-            LumaMenuItem::danger_owned("end", "结束任务", "Del").with_disabled(!allowed),
-            LumaMenuItem::danger_owned("end_tree", "结束进程树", "").with_disabled(!allowed),
+            LumaMenuItem::danger_owned("end", "结束任务", "Del"),
+            LumaMenuItem::danger_owned("end_tree", "结束进程树", ""),
             LumaMenuItem::action_owned(
                 if suspended { "suspend_off" } else { "suspend_on" },
                 suspend_label,
@@ -2204,19 +2309,21 @@ impl View {
         // 7. 统一模态对话框 (LumaDialog)
         if self.dialog.is_visible() {
             let vp = R::new(0., 0., w, h);
+            if let Some((cx, cy)) = self.cursor {
+                self.dialog.pointer_move(vp, cx, cy);
+            }
             c.draw_dialog(vp, &self.dialog, self.cursor, &p);
-            let dh = self.dialog.hit_test(
-                vp,
-                self.cursor.map(|x| x.0).unwrap_or(-1.),
-                self.cursor.map(|x| x.1).unwrap_or(-1.),
-            );
             let panel = self.dialog.panel_rect(vp);
             let (confirm_r, cancel_r) = self.dialog.button_rects(panel);
             self.hits.push((vp, Action::DialogCancel));
             self.hits.push((panel, Action::Ignore));
-            self.hits.push((confirm_r, Action::DialogConfirm));
+            if let Some(ack_r) = self.dialog.acknowledgement_rect(panel) {
+                self.hits.push((ack_r, Action::DialogAcknowledge));
+            }
+            if self.dialog.confirm_allowed() {
+                self.hits.push((confirm_r, Action::DialogConfirm));
+            }
             self.hits.push((cancel_r, Action::DialogCancel));
-            let _ = dh;
         }
 
         // 7.5 统一点击水波纹与粒子反馈 (crates/luma-ui RipplePool + ParticleBurst)
@@ -2341,7 +2448,7 @@ impl View {
             TaskmgrPage::Processes => vec![
                 LumaToolbarItem::pill_btn("run", "运行新任务", ToolbarIcon::Plus, ButtonTone::Primary),
                 LumaToolbarItem::pill_btn("end", "结束任务", ToolbarIcon::Delete, ButtonTone::Danger)
-                    .with_disabled(self.table.current().is_none_or(|t| !t.allowed)),
+                    .with_disabled(self.table.current().is_none()),
                 LumaToolbarItem::separator(),
                 LumaToolbarItem::pill_btn("group", "按类型分组", ToolbarIcon::Sort, ButtonTone::Secondary)
                     .with_active(self.settings.group_by_type),

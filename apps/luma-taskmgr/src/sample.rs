@@ -97,7 +97,7 @@ fn image(handle: HANDLE, buf: &mut [u16]) -> Option<PathBuf> {
 fn session(pid: u32) -> Option<u32> {
     let mut id = 0;
     unsafe { windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(pid, &mut id).ok()? }
-    (id != 0).then_some(id)
+    Some(id)
 }
 
 struct TokenExtras {
@@ -423,6 +423,619 @@ impl Guard {
                 && level.ProtectionLevel == PROTECTION_LEVEL_NONE
         }
     }
+}
+
+// 结束权限与风险判定独立于 allowed，避免影响挂起、优先级、相关性等其他修改权限。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndRisk {
+    Normal,
+    SystemComponent,
+    Explorer,
+    Critical,
+}
+
+impl EndRisk {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::SystemComponent => "system_component",
+            Self::Explorer => "explorer",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub fn is_critical(self) -> bool {
+        matches!(self, Self::Critical)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EndTarget {
+    pub key: Key,
+    pub name: String,
+    pub path: PathBuf,
+    pub risk: EndRisk,
+}
+
+#[derive(Clone, Debug)]
+pub struct EndPlan {
+    pub targets: Vec<EndTarget>,
+    pub skipped: usize,
+    pub requires_ack: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum EndError {
+    Changed(String),
+    Refused(String),
+    System(String),
+}
+
+impl EndError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Changed(m) | Self::Refused(m) | Self::System(m) => m,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Changed(_) => "changed",
+            Self::Refused(_) => "refused",
+            Self::System(_) => "system",
+        }
+    }
+}
+
+fn end_log_enabled() -> bool {
+    matches!(
+        std::env::var("LUMA_TASKMGR_END_LOG").as_deref(),
+        Ok("1" | "true" | "TRUE" | "on" | "ON")
+    )
+}
+
+fn end_log_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("LUMA_TASKMGR_END_LOG_FILE").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("LumaShell")
+        .join("taskmgr-end.log")
+}
+
+fn end_log(event: &str, detail: &str) {
+    if !end_log_enabled() {
+        return;
+    }
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().ok();
+    let path = end_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let _ = writeln!(file, "{ms} event={event} {detail}");
+    }
+}
+
+fn env_has_pid(name: &str, pid: u32) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| v.split(',').any(|p| p.trim().parse::<u32>().ok() == Some(pid)))
+}
+
+// 仅测试开关：模拟关键标记与终止调用拦截，不修改系统保护、关键标记或真实关键进程。
+fn simulated_critical(pid: u32) -> bool {
+    env_has_pid("LUMA_TASKMGR_END_SIM_CRITICAL_PIDS", pid)
+}
+
+fn simulated_unknown(pid: u32) -> bool {
+    env_has_pid("LUMA_TASKMGR_END_SIM_UNKNOWN_PID", pid)
+}
+
+fn simulated_protected(pid: u32) -> bool {
+    env_has_pid("LUMA_TASKMGR_END_SIM_PROTECTED_PIDS", pid)
+}
+
+fn simulated_intercept() -> bool {
+    matches!(
+        std::env::var("LUMA_TASKMGR_END_SIM_INTERCEPT").as_deref(),
+        Ok("1" | "true" | "TRUE")
+    )
+}
+
+fn simulated_stale_once(pid: u32) -> bool {
+    static USED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    if !env_has_pid("LUMA_TASKMGR_END_SIM_STALE_ONCE", pid) {
+        return false;
+    }
+    if let Ok(mut used) = USED.lock() {
+        if used.contains(&pid) {
+            return false;
+        }
+        used.push(pid);
+        true
+    } else {
+        false
+    }
+}
+
+fn describe_error(e: &windows::core::Error) -> String {
+    let hr = e.code().0 as u32;
+    if (hr & 0xFFFF_0000) == 0x8007_0000 {
+        format!("错误 {}：{}", hr & 0xFFFF, e.message())
+    } else {
+        format!("错误 0x{hr:08X}：{}", e.message())
+    }
+}
+
+fn path_under_dir(path: &Path, dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    let root = dir.to_string_lossy().to_lowercase();
+    let root = root.trim_end_matches('\\');
+    if root.is_empty() {
+        return false;
+    }
+    let text = path.to_string_lossy().to_lowercase();
+    text == root
+        || text
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+const WINDOWS_ONLY_NAMES: &[&str] = &[
+    "system.exe",
+    "registry.exe",
+    "csrss.exe",
+    "lsass.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "services.exe",
+    "svchost.exe",
+    "smss.exe",
+    "dwm.exe",
+    "sihost.exe",
+    "conhost.exe",
+    "fontdrvhost.exe",
+    "explorer.exe",
+];
+
+const LUMA_SHELL_NAMES: &[&str] = &[
+    "shell-host.exe",
+    "shell-watchdog.exe",
+    "tray-bridge.exe",
+    "luma-taskmgr.exe",
+];
+
+fn classify_end_risk(critical: bool, name: &str, path: &Path, windows: &Path) -> EndRisk {
+    if critical {
+        return EndRisk::Critical;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower == "explorer.exe" {
+        return EndRisk::Explorer;
+    }
+    if path_under_dir(path, windows) || LUMA_SHELL_NAMES.contains(&lower.as_str()) {
+        return EndRisk::SystemComponent;
+    }
+    EndRisk::Normal
+}
+
+fn end_precheck(
+    key: Key,
+    name: &str,
+    path: Option<&Path>,
+    guard: &Guard,
+) -> Result<(), EndError> {
+    if key.pid <= 4 {
+        return Err(EndError::Refused(format!(
+            "PID {} 属于系统核心进程，Windows 不允许结束",
+            key.pid
+        )));
+    }
+    if key.pid == std::process::id() {
+        return Err(EndError::Refused("不能结束任务管理器自身".into()));
+    }
+    if key.born == 0 {
+        return Err(EndError::Refused("无法核验进程身份：缺少创建时间".into()));
+    }
+    let Some(path) = path else {
+        return Err(EndError::Refused("无法核验进程身份：缺少映像路径".into()));
+    };
+    let lower = path.to_string_lossy().to_lowercase();
+    if !path.is_absolute()
+        || lower.as_bytes().get(1) != Some(&b':')
+        || !lower.ends_with(".exe")
+    {
+        return Err(EndError::Refused(
+            "无法核验进程身份：映像路径不是本地可执行文件".into(),
+        ));
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err(EndError::Refused("无法核验进程身份：缺少进程文件名".into()));
+    };
+    if name.is_empty() || file_name.to_lowercase() != name.to_lowercase() {
+        return Err(EndError::Refused(
+            "无法核验进程身份：进程名称与映像路径不一致".into(),
+        ));
+    }
+    if simulated_unknown(key.pid) {
+        return Err(EndError::Refused(
+            "无法核验进程身份：模拟未知映像信息".into(),
+        ));
+    }
+    let lower_name = file_name.to_ascii_lowercase();
+    if WINDOWS_ONLY_NAMES.contains(&lower_name.as_str()) && !path_under_dir(path, &guard.windows)
+    {
+        return Err(EndError::Refused(
+            "无法核验进程身份：系统进程映像路径异常".into(),
+        ));
+    }
+    let Some(current) = guard.session else {
+        return Err(EndError::Refused("无法确认当前会话".into()));
+    };
+    let Some(target_session) = session(key.pid) else {
+        return Err(EndError::Refused("无法核验进程所属会话".into()));
+    };
+    if target_session != current {
+        return Err(EndError::Refused(format!(
+            "该进程属于其他会话（会话 {}），不能结束",
+            target_session
+        )));
+    }
+    Ok(())
+}
+
+fn verify_live_identity(
+    h: HANDLE,
+    key: Key,
+    name: &str,
+    path: &Path,
+    windows: &Path,
+    allow_terminate: bool,
+) -> Result<EndRisk, EndError> {
+    if unsafe { GetProcessId(h) } != key.pid {
+        return Err(EndError::Changed("进程标识已变化".into()));
+    }
+    if unsafe { WaitForSingleObject(h, 0) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        return Err(EndError::Changed("进程已退出".into()));
+    }
+    if allow_terminate && simulated_stale_once(key.pid) {
+        end_log(
+            "identity_changed",
+            &format!("pid={} born={} sim=stale_once", key.pid, key.born),
+        );
+        return Err(EndError::Changed(
+            "进程创建时间或标识已变化（模拟 PID 复用）".into(),
+        ));
+    }
+    let born = times(h)
+        .map(|v| v.0)
+        .ok_or_else(|| EndError::Refused("无法核验进程创建时间".into()))?;
+    if born != key.born {
+        end_log(
+            "identity_changed",
+            &format!("pid={} born={} live_born={born}", key.pid, key.born),
+        );
+        return Err(EndError::Changed(
+            "进程创建时间已变化（可能 PID 被复用）".into(),
+        ));
+    }
+    let live_path = image(h, &mut vec![0u16; 32768])
+        .ok_or_else(|| EndError::Refused("无法核验进程映像路径（系统拒绝查询）".into()))?;
+    if !paths_equal(&live_path, path) {
+        end_log("identity_changed", &format!("pid={} reason=path", key.pid));
+        return Err(EndError::Changed("进程映像路径已变化".into()));
+    }
+    let Some(live_name) = live_path.file_name().and_then(|n| n.to_str()) else {
+        return Err(EndError::Refused("无法核验进程名称".into()));
+    };
+    if live_name.to_lowercase() != name.to_lowercase() {
+        end_log("identity_changed", &format!("pid={} reason=name", key.pid));
+        return Err(EndError::Changed("进程名称已变化".into()));
+    }
+    let mut level = PROCESS_PROTECTION_LEVEL_INFORMATION::default();
+    unsafe {
+        GetProcessInformation(
+            h,
+            ProcessProtectionLevelInfo,
+            (&raw mut level).cast(),
+            size_of_val(&level) as u32,
+        )
+    }
+    .map_err(|e| {
+        EndError::Refused(format!("无法核验进程保护状态（{}）", describe_error(&e)))
+    })?;
+    if level.ProtectionLevel != PROTECTION_LEVEL_NONE || simulated_protected(key.pid) {
+        return Err(if allow_terminate {
+            EndError::Changed("进程保护状态已变化，已中止，请重新确认".into())
+        } else {
+            EndError::Refused("该系统受保护进程不允许结束".into())
+        });
+    }
+    let mut critical = BOOL(0);
+    unsafe { IsProcessCritical(h, &mut critical) }.map_err(|e| {
+        EndError::Refused(format!("无法核验进程关键状态（{}）", describe_error(&e)))
+    })?;
+    let mut is_critical = critical.as_bool();
+    if simulated_critical(key.pid) {
+        is_critical = true;
+    }
+    Ok(classify_end_risk(is_critical, name, &live_path, windows))
+}
+
+fn assess_end_task(task: &Task, guard: &Guard) -> Result<EndTarget, EndError> {
+    end_precheck(task.key, &task.name, task.path.as_deref(), guard)?;
+    let path = task
+        .path
+        .clone()
+        .ok_or_else(|| EndError::Refused("无法核验进程身份：缺少映像路径".into()))?;
+    let h = Owned(
+        unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                task.key.pid,
+            )
+        }
+        .map_err(|e| {
+            EndError::Refused(format!(
+                "无法打开进程核验身份或保护状态（{}）",
+                describe_error(&e)
+            ))
+        })?,
+    );
+    let risk = verify_live_identity(
+        h.0,
+        task.key,
+        &task.name,
+        &path,
+        &guard.windows,
+        false,
+    )?;
+    Ok(EndTarget {
+        key: task.key,
+        name: task.name.clone(),
+        path,
+        risk,
+    })
+}
+
+pub fn plan_end(root: &Task, all: &[Task], tree: bool) -> Result<EndPlan, EndError> {
+    let guard = Guard::new();
+    let root_target = match assess_end_task(root, &guard) {
+        Ok(target) => target,
+        Err(e) => {
+            end_log(
+                "plan_refused",
+                &format!(
+                    "tree={} pid={} born={} kind={} reason={}",
+                    tree,
+                    root.key.pid,
+                    root.key.born,
+                    e.kind(),
+                    e.message()
+                ),
+            );
+            return Err(e);
+        }
+    };
+    let mut targets = vec![root_target];
+    let mut skipped = 0usize;
+    if tree {
+        let mut visited = HashSet::new();
+        visited.insert(root.key);
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back((root.key, root.key.born));
+        while let Some((parent_key, parent_born)) = queue.pop_front() {
+            for child in all {
+                if child.parent != parent_key.pid || child.key.pid == parent_key.pid || child.key.pid == 0 {
+                    continue;
+                }
+                if !visited.insert(child.key) {
+                    continue;
+                }
+                if parent_born == 0 || child.key.born == 0 || child.key.born <= parent_born {
+                    skipped += 1;
+                    continue;
+                }
+                match assess_end_task(child, &guard) {
+                    Ok(target) => {
+                        targets.push(target);
+                        queue.push_back((child.key, child.key.born));
+                    }
+                    Err(e) => {
+                        skipped += 1;
+                        end_log(
+                            "child_skipped",
+                            &format!(
+                                "pid={} born={} kind={} reason={}",
+                                child.key.pid,
+                                child.key.born,
+                                e.kind(),
+                                e.message()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let requires_ack = targets.iter().any(|t| t.risk.is_critical());
+    end_log(
+        "plan",
+        &format!(
+            "pid={} tree={} count={} skipped={} ack={} risks={}",
+            root.key.pid,
+            tree,
+            targets.len(),
+            skipped,
+            requires_ack,
+            targets
+                .iter()
+                .map(|t| t.risk.label())
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    );
+    Ok(EndPlan {
+        targets,
+        skipped,
+        requires_ack,
+    })
+}
+
+fn verify_end_target(target: &EndTarget, guard: &Guard) -> Result<Owned, EndError> {
+    end_precheck(target.key, &target.name, Some(&target.path), guard)?;
+    let h = Owned(
+        unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                false,
+                target.key.pid,
+            )
+        }
+        .map_err(|e| {
+            EndError::System(format!(
+                "请求结束 PID {} 的 Windows 终止权限失败（{}）",
+                target.key.pid,
+                describe_error(&e)
+            ))
+        })?,
+    );
+    let risk = verify_live_identity(
+        h.0,
+        target.key,
+        &target.name,
+        &target.path,
+        &guard.windows,
+        true,
+    )?;
+    if risk != target.risk {
+        end_log(
+            "risk_changed",
+            &format!(
+                "pid={} born={} from={} to={}",
+                target.key.pid,
+                target.key.born,
+                target.risk.label(),
+                risk.label()
+            ),
+        );
+        return Err(EndError::Changed(format!(
+            "进程风险状态已变化（{} → {}），已中止，请重新确认",
+            target.risk.label(),
+            risk.label()
+        )));
+    }
+    Ok(h)
+}
+
+pub fn execute_end_plan(plan: &EndPlan) -> Result<usize, EndError> {
+    let guard = Guard::new();
+    if guard.session.is_none() {
+        return Err(EndError::Refused("无法确认当前会话".into()));
+    }
+    if plan.targets.is_empty() {
+        return Err(EndError::Refused("没有可结束的目标进程".into()));
+    }
+    let mut verified = Vec::with_capacity(plan.targets.len());
+    for target in &plan.targets {
+        match verify_end_target(target, &guard) {
+            Ok(handle) => verified.push((target, handle)),
+            Err(e) => {
+                end_log(
+                    "verify_failed",
+                    &format!(
+                        "pid={} born={} kind={} reason={}",
+                        target.key.pid,
+                        target.key.born,
+                        e.kind(),
+                        e.message()
+                    ),
+                );
+                return Err(e);
+            }
+        }
+    }
+    let mut killed = 0usize;
+    let mut first_error: Option<String> = None;
+    let total = verified.len();
+    for (target, handle) in verified.into_iter().rev() {
+        if target.risk.is_critical() && simulated_intercept() {
+            end_log(
+                "terminate_intercepted",
+                &format!(
+                    "pid={} born={} risk={}",
+                    target.key.pid,
+                    target.key.born,
+                    target.risk.label()
+                ),
+            );
+            killed += 1;
+            continue;
+        }
+        match unsafe { TerminateProcess(handle.0, 1) } {
+            Ok(()) => {
+                killed += 1;
+                end_log(
+                    "terminated",
+                    &format!(
+                        "pid={} born={} risk={}",
+                        target.key.pid,
+                        target.key.born,
+                        target.risk.label()
+                    ),
+                );
+            }
+            Err(e) => {
+                let detail = describe_error(&e);
+                end_log(
+                    "terminate_denied",
+                    &format!(
+                        "pid={} born={} risk={} error={}",
+                        target.key.pid,
+                        target.key.born,
+                        target.risk.label(),
+                        detail
+                    ),
+                );
+                if first_error.is_none() {
+                    first_error = Some(format!(
+                        "Windows 拒绝结束 PID {}（{}）",
+                        target.key.pid, detail
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(message) = first_error {
+        let message = if killed > 0 {
+            format!("{}；已结束 {killed}/{total} 个进程", message)
+        } else {
+            message
+        };
+        end_log(
+            "execute_failed",
+            &format!("killed={killed} total={total} reason={message}"),
+        );
+        return Err(EndError::System(message));
+    }
+    end_log("execute_ok", &format!("killed={killed} total={total}"));
+    Ok(killed)
 }
 
 fn collect_window_pids() -> std::collections::HashSet<u32> {
@@ -1705,40 +2318,6 @@ pub fn end_confirmed(task: &Task) -> Result<(), &'static str> {
     unsafe { TerminateProcess(h.0, 1) }.map_err(|_| "系统拒绝结束进程")
 }
 
-pub fn end_process_tree(root: &Task, all_tasks: &[Task]) -> Result<usize, &'static str> {
-    if !root.allowed {
-        return Err("该进程只读或受系统保护");
-    }
-    let mut stack = vec![root.key.pid];
-    let mut pids = Vec::new();
-    let mut visited = std::collections::HashSet::new();
-    while let Some(pid) = stack.pop() {
-        if !visited.insert(pid) {
-            continue;
-        }
-        pids.push(pid);
-        for t in all_tasks {
-            if t.parent == pid && t.key.pid != pid && t.allowed {
-                stack.push(t.key.pid);
-            }
-        }
-    }
-    let mut killed = 0usize;
-    for pid in pids.into_iter().rev() {
-        if let Some(t) = all_tasks.iter().find(|x| x.key.pid == pid)
-            && end_confirmed(t).is_ok()
-        {
-            killed += 1;
-        }
-    }
-    if killed == 0 {
-        Err("未能结束进程树")
-    } else {
-        Ok(killed)
-    }
-}
-
-
 pub fn suspend_or_resume_process(task: &Task, suspend: bool) -> Result<(), &'static str> {
     if task.key.pid <= 4 || task.key.born == 0 || !task.allowed {
         return Err("系统保护或只读进程不支持挂起/恢复");
@@ -2349,6 +2928,64 @@ mod tests {
         assert_ne!(local_start(born), "未知");
         assert_eq!(local_start(0), "未知");
     }
+    #[test]
+    fn end_risk_and_identity_refusals_are_independent_from_allowed() {
+        let windows = Path::new(r"C:\Windows");
+        assert_eq!(
+            classify_end_risk(true, "sample.exe", Path::new(r"D:\lab\sample.exe"), windows),
+            EndRisk::Critical
+        );
+        assert_eq!(
+            classify_end_risk(false, "explorer.exe", Path::new(r"C:\Windows\explorer.exe"), windows),
+            EndRisk::Explorer
+        );
+        assert_eq!(
+            classify_end_risk(false, "svchost.exe", Path::new(r"C:\Windows\System32\svchost.exe"), windows),
+            EndRisk::SystemComponent
+        );
+        assert_eq!(
+            classify_end_risk(false, "shell-host.exe", Path::new(r"D:\luma\shell-host.exe"), windows),
+            EndRisk::SystemComponent
+        );
+        assert_eq!(
+            classify_end_risk(false, "LumaEndSample.exe", Path::new(r"D:\lab\LumaEndSample.exe"), windows),
+            EndRisk::Normal
+        );
+        let guard = Guard {
+            windows: windows.to_path_buf(),
+            session: session(std::process::id()),
+        };
+        assert!(matches!(
+            end_precheck(Key { pid: 4, born: 1 }, "System", Some(Path::new(r"C:\Windows\System32\ntoskrnl.exe")), &guard),
+            Err(EndError::Refused(_))
+        ));
+        let self_pid = std::process::id();
+        assert!(matches!(
+            end_precheck(Key { pid: self_pid, born: 1 }, "luma-taskmgr.exe", Some(Path::new(r"D:\x\luma-taskmgr.exe")), &guard),
+            Err(EndError::Refused(_))
+        ));
+        assert!(matches!(
+            end_precheck(Key { pid: 12345, born: 0 }, "a.exe", Some(Path::new(r"D:\a.exe")), &guard),
+            Err(EndError::Refused(_))
+        ));
+        assert!(matches!(
+            end_precheck(Key { pid: 12345, born: 1 }, "a.exe", None, &guard),
+            Err(EndError::Refused(_))
+        ));
+        assert!(matches!(
+            end_precheck(Key { pid: 12345, born: 1 }, "b.exe", Some(Path::new(r"D:\a.exe")), &guard),
+            Err(EndError::Refused(_))
+        ));
+        assert!(matches!(
+            end_precheck(Key { pid: 12345, born: 1 }, "lsass.exe", Some(Path::new(r"D:\lsass.exe")), &guard),
+            Err(EndError::Refused(_))
+        ));
+        assert!(matches!(
+            end_precheck(Key { pid: 12345, born: 1 }, "a.exe", Some(Path::new(r"\\server\a.exe")), &guard),
+            Err(EndError::Refused(_))
+        ));
+    }
+
     #[test]
     fn exclude_system_shell_and_ambiguous_paths() {
         let root = Path::new(r"C:\Windows");

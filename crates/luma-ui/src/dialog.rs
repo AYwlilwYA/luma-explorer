@@ -22,6 +22,7 @@ pub enum DialogHit {
     Skip,
     Replace,
     Cancel,
+    Acknowledge,
     Input,
     Panel,
     Backdrop,
@@ -49,6 +50,9 @@ pub struct LumaDialog {
     pub input_placeholder: String,
     pub input_value: String,
     pub prompt_input: Option<crate::TextFieldState>,
+    pub require_ack: bool,
+    pub ack_label: String,
+    pub acknowledged: bool,
     pub anim: SpringValue,
     interaction: Option<Interaction>,
     conflict: Option<bool>,
@@ -68,6 +72,9 @@ impl Default for LumaDialog {
             input_placeholder: String::new(),
             input_value: String::new(),
             prompt_input: None,
+            require_ack: false,
+            ack_label: String::new(),
+            acknowledged: false,
             anim: SpringValue::snappy(0.0),
             interaction: None,
             conflict: None,
@@ -93,6 +100,9 @@ impl LumaDialog {
         self.cancel_label = "取消".to_string();
         self.show_input = false;
         self.prompt_input = None;
+        self.require_ack = false;
+        self.ack_label.clear();
+        self.acknowledged = false;
         self.animate_to(1.0);
     }
 
@@ -107,6 +117,52 @@ impl LumaDialog {
             focus: Some(DialogHit::Cancel),
             ..Default::default()
         });
+    }
+
+    // 风险确认框默认取消，必须显式勾选后才能执行确认动作。
+    pub fn open_guarded_ack(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        ack_label: impl Into<String>,
+        confirm: impl Into<String>,
+    ) {
+        self.open_guarded(title, message, confirm);
+        self.require_ack = true;
+        self.ack_label = ack_label.into();
+        self.acknowledged = false;
+    }
+
+    pub fn requires_acknowledgement(&self) -> bool {
+        self.require_ack
+    }
+
+    pub fn acknowledged(&self) -> bool {
+        self.acknowledged
+    }
+
+    pub fn confirm_allowed(&self) -> bool {
+        !self.require_ack || self.acknowledged
+    }
+
+    pub fn acknowledgement_rect(&self, panel: RectF) -> Option<RectF> {
+        self.require_ack.then(|| {
+            let by = panel.bottom() - 48.0;
+            RectF::new(panel.x + 20.0, by - 34.0, panel.w - 40.0, 26.0)
+        })
+    }
+
+    pub fn toggle_acknowledgement(&mut self) {
+        if !self.require_ack {
+            return;
+        }
+        self.acknowledged = !self.acknowledged;
+        if !self.acknowledged
+            && let Some(s) = &mut self.interaction
+            && s.focus == Some(DialogHit::Confirm)
+        {
+            s.focus = Some(DialogHit::Cancel);
+        }
     }
 
     pub fn open_prompt(
@@ -127,6 +183,9 @@ impl LumaDialog {
         self.cancel_label = "取消".to_string();
         self.show_input = true;
         self.prompt_input = None;
+        self.require_ack = false;
+        self.ack_label.clear();
+        self.acknowledged = false;
         self.input_placeholder = placeholder.into();
         self.input_value = initial_value.into();
         self.animate_to(1.0);
@@ -168,6 +227,9 @@ impl LumaDialog {
         self.cancel_label = "取消".into();
         self.show_input = false;
         self.prompt_input = None;
+        self.require_ack = false;
+        self.ack_label.clear();
+        self.acknowledged = false;
         self.input_placeholder.clear();
         self.input_value.clear();
         self.interaction = Some(Interaction::default());
@@ -250,7 +312,7 @@ impl LumaDialog {
         let hit = self.hit_test(vp, x, y);
         let s = self.interaction.get_or_insert_with(Interaction::default);
         s.pointer = Some((vp, x, y));
-        let over = matches!(hit, DialogHit::Confirm | DialogHit::Skip | DialogHit::Replace | DialogHit::Cancel).then_some(hit);
+        let over = matches!(hit, DialogHit::Confirm | DialogHit::Skip | DialogHit::Replace | DialogHit::Cancel | DialogHit::Acknowledge).then_some(hit);
         s.hot.set_hovered(over);
         s.hot.set_pressed(over.filter(|h| Some(*h) == s.held));
     }
@@ -262,7 +324,7 @@ impl LumaDialog {
         let hit = self.hit_test(vp, x, y);
         let held = matches!(
             hit,
-            DialogHit::Confirm | DialogHit::Skip | DialogHit::Replace | DialogHit::Cancel | DialogHit::Backdrop
+            DialogHit::Confirm | DialogHit::Skip | DialogHit::Replace | DialogHit::Cancel | DialogHit::Acknowledge | DialogHit::Backdrop
         )
         .then_some(hit);
         self.interaction
@@ -283,6 +345,10 @@ impl LumaDialog {
         match hit {
             DialogHit::Confirm | DialogHit::Skip | DialogHit::Replace => Some(hit),
             DialogHit::Cancel | DialogHit::Backdrop => Some(DialogHit::Cancel),
+            DialogHit::Acknowledge => {
+                self.toggle_acknowledgement();
+                None
+            }
             _ => None,
         }
     }
@@ -309,13 +375,20 @@ impl LumaDialog {
         if vk == 27 {
             return Some(DialogHit::Cancel);
         }
+        let conflict = self.conflict;
+        let require_ack = self.require_ack;
+        let confirm_ok = self.confirm_allowed();
+        let mut toggle_ack = false;
+        let mut immediate = None;
+        let mut handled = false;
         if let Some(state) = &mut self.interaction
             && let Some(focus) = state.focus
         {
+            handled = true;
             if state.held.is_some() {
                 return None;
             }
-            if let Some(replace) = self.conflict {
+            if let Some(replace) = conflict {
                 let order: &[DialogHit] = if replace {
                     &[DialogHit::Confirm, DialogHit::Skip, DialogHit::Replace, DialogHit::Cancel]
                 } else {
@@ -330,17 +403,40 @@ impl LumaDialog {
                 });
                 return None;
             }
-            state.focus = Some(match vk {
-                9 if focus == DialogHit::Cancel => DialogHit::Confirm,
-                9 | 0x25 => DialogHit::Cancel,
-                0x27 => DialogHit::Confirm,
-                13 | 32 => return Some(focus),
-                _ => return None,
-            });
-            return None;
+            let order: &[DialogHit] = if require_ack {
+                if confirm_ok {
+                    &[DialogHit::Acknowledge, DialogHit::Cancel, DialogHit::Confirm]
+                } else {
+                    &[DialogHit::Acknowledge, DialogHit::Cancel]
+                }
+            } else {
+                &[DialogHit::Cancel, DialogHit::Confirm]
+            };
+            let i = order.iter().position(|h| *h == focus).unwrap_or(0);
+            match vk {
+                9 | 0x27 | 0x28 => {
+                    state.focus = Some(order[(i + 1) % order.len()]);
+                }
+                0x25 | 0x26 => {
+                    state.focus = Some(order[(i + order.len() - 1) % order.len()]);
+                }
+                13 | 32 => match focus {
+                    DialogHit::Acknowledge => toggle_ack = true,
+                    DialogHit::Cancel => immediate = Some(DialogHit::Cancel),
+                    DialogHit::Confirm if confirm_ok => immediate = Some(DialogHit::Confirm),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if toggle_ack {
+            self.toggle_acknowledgement();
+        }
+        if handled {
+            return immediate;
         }
         match vk {
-            13 if !self.interaction.as_ref().is_some_and(|s| s.held.is_some()) => {
+            13 if !self.interaction.as_ref().is_some_and(|s| s.held.is_some()) && confirm_ok => {
                 Some(DialogHit::Confirm)
             }
             _ => None,
@@ -357,9 +453,10 @@ impl LumaDialog {
         let extra_lines = if self.conflict.is_some() || self.show_input {
             0
         } else {
-            self.message.lines().count().saturating_sub(2).min(7)
+            self.message.lines().count().saturating_sub(2).min(14)
         };
-        let h = if self.conflict.is_some() { 224. } else if self.show_input { 210.0 } else { 172.0 + extra_lines as f32 * 22.0 };
+        let ack_extra = if self.require_ack { 46.0 } else { 0.0 };
+        let h = if self.conflict.is_some() { 224. } else if self.show_input { 210.0 } else { 172.0 + ack_extra + extra_lines as f32 * 22.0 };
         let t = self.anim.value.clamp(0.0, 1.0);
         let scale = 0.92 + 0.08 * t;
         let sw = w * scale;
@@ -390,6 +487,11 @@ impl LumaDialog {
         if !panel.contains(px, py) {
             return DialogHit::Backdrop;
         }
+        if let Some(ack) = self.acknowledgement_rect(panel)
+            && ack.contains(px, py)
+        {
+            return DialogHit::Acknowledge;
+        }
         if let Some(replace) = self.conflict {
             for (hit, rect) in self.conflict_buttons(panel) {
                 if (hit != DialogHit::Replace || replace) && rect.contains(px, py) {
@@ -400,7 +502,11 @@ impl LumaDialog {
         }
         let (cancel, confirm) = self.button_rects(panel);
         if confirm.contains(px, py) {
-            return DialogHit::Confirm;
+            return if self.confirm_allowed() {
+                DialogHit::Confirm
+            } else {
+                DialogHit::Panel
+            };
         }
         if cancel.contains(px, py) {
             return DialogHit::Cancel;
@@ -522,7 +628,7 @@ impl crate::widgets::d2d::LumaCanvas {
             TextStyle::Heading,
             palette.text_primary.mul_alpha(t),
         );
-        let max_lines = if dialog.conflict.is_some() || dialog.show_input { 2 } else { 9 };
+        let max_lines = if dialog.conflict.is_some() || dialog.show_input { 2 } else { 16 };
         for (i, line) in dialog.message.lines().take(max_lines).enumerate() {
             self.draw_text(
                 line,
@@ -559,6 +665,32 @@ impl crate::widgets::d2d::LumaCanvas {
                 TextStyle::Body,
                 fg,
             );
+        }
+
+        if let Some(ack_r) = dialog.acknowledgement_rect(panel) {
+            let hot = dialog
+                .interaction
+                .as_ref()
+                .map_or(0., |s| s.hot.hover_amount(DialogHit::Acknowledge));
+            let hover = if hot > 0. {
+                hot
+            } else if cursor.is_some_and(|(x, y)| ack_r.contains(x, y)) {
+                1.
+            } else {
+                0.
+            };
+            self.draw_checkbox(
+                ack_r,
+                &dialog.ack_label,
+                if dialog.acknowledged { 1.0 } else { 0.0 },
+                false,
+                palette,
+                hover,
+                t,
+            );
+            if dialog.interaction.as_ref().and_then(|s| s.focus) == Some(DialogHit::Acknowledge) {
+                self.stroke_rounded(ack_r.inset(-3., -2.), 8., 1.5, palette.accent.with_alpha(t));
+            }
         }
 
         // Action buttons
@@ -624,11 +756,11 @@ impl crate::widgets::d2d::LumaCanvas {
             confirm_r,
             8.0,
             &dialog.confirm_label,
-            confirm_tone,
+            if dialog.confirm_allowed() { confirm_tone } else { ButtonTone::Secondary },
             palette,
-            confirm_hov,
-            confirm_press,
-            t,
+            if dialog.confirm_allowed() { confirm_hov } else { 0. },
+            if dialog.confirm_allowed() { confirm_press } else { 0. },
+            if dialog.confirm_allowed() { t } else { 0.42 * t },
         );
         if let Some(focus) = dialog.interaction.as_ref().and_then(|s| s.focus) {
             let r = if focus == DialogHit::Confirm {
@@ -724,6 +856,38 @@ mod tests {
         assert_eq!(d.key(27, false), Some(DialogHit::Cancel));
         d.close();
         assert_eq!(d.key(13, false), None);
+    }
+
+    #[test]
+    fn guarded_acknowledgement_blocks_confirm_until_explicit_toggle() {
+        let mut d = LumaDialog::default();
+        let vp = RectF::new(0., 0., 630., 320.);
+        d.open_guarded_ack("结束关键进程？", "可能导致蓝屏、重启或数据丢失", "我已了解风险", "结束");
+        d.anim.snap(1.);
+        assert!(d.requires_acknowledgement());
+        assert!(!d.acknowledged());
+        assert!(!d.confirm_allowed());
+        assert_eq!(d.key(13, false), Some(DialogHit::Cancel));
+        assert_eq!(d.key(13, true), None);
+        let panel = d.panel_rect(vp);
+        let (cancel, confirm) = d.button_rects(panel);
+        let ack = d.acknowledgement_rect(panel).unwrap();
+        assert_eq!(d.hit_test(vp, confirm.x + 4., confirm.y + 4.), DialogHit::Panel);
+        assert_eq!(d.hit_test(vp, ack.x + 4., ack.y + 4.), DialogHit::Acknowledge);
+        assert_eq!(d.hit_test(vp, cancel.x + 4., cancel.y + 4.), DialogHit::Cancel);
+        assert!(d.press(vp, ack.x + 6., ack.y + 6.));
+        assert_eq!(d.release(vp, ack.x + 6., ack.y + 6.), None);
+        assert!(d.acknowledged() && d.confirm_allowed());
+        assert_eq!(d.hit_test(vp, confirm.x + 4., confirm.y + 4.), DialogHit::Confirm);
+        assert_eq!(d.key(13, false), Some(DialogHit::Cancel));
+        d.key(9, false);
+        assert_eq!(d.key(13, false), Some(DialogHit::Confirm));
+        d.toggle_acknowledgement();
+        assert!(!d.acknowledged());
+        assert_eq!(d.hit_test(vp, confirm.x + 4., confirm.y + 4.), DialogHit::Panel);
+        d.toggle_acknowledgement();
+        assert!(d.press(vp, confirm.x + 4., confirm.y + 4.));
+        assert_eq!(d.release(vp, confirm.x + 4., confirm.y + 4.), Some(DialogHit::Confirm));
     }
 
     #[test]

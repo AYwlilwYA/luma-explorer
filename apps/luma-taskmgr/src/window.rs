@@ -1,9 +1,9 @@
 use super::{
     model::{Sample, TaskmgrPage},
     sample::{
-        Sampler, analyze_wait_chain, create_dump_file, disconnect_session, end_confirmed,
-        end_process_tree, get_process_affinity, list_startup_apps, logoff_session,
-        pick_process_at_screen_point, set_efficiency_mode, set_process_affinity,
+        EndError, Sampler, analyze_wait_chain, create_dump_file, disconnect_session,
+        end_confirmed, execute_end_plan, get_process_affinity, list_startup_apps, logoff_session,
+        pick_process_at_screen_point, plan_end, set_efficiency_mode, set_process_affinity,
         set_process_priority, suspend_or_resume_process, switch_to_process_window,
         toggle_startup_app,
     },
@@ -11,7 +11,7 @@ use super::{
     view::{Action, AffinityModal, DialogState, View},
 };
 use crate::inspect::{Reader, Tab};
-use luma_ui::{LumaCanvas, LumaCheckGrid, TitleBarButton, ToastTone};
+use luma_ui::{DialogHit, LumaCanvas, LumaCheckGrid, TitleBarButton, ToastTone};
 use std::{
     cell::RefCell,
     os::windows::ffi::OsStrExt,
@@ -385,9 +385,9 @@ impl App {
                     return None;
                 }
             }
-            return match key {
-                VK_RETURN => Some(Action::DialogConfirm),
-                VK_ESCAPE => Some(Action::DialogCancel),
+            return match self.view.dialog.key(vk as u32, repeat) {
+                Some(DialogHit::Confirm) => Some(Action::DialogConfirm),
+                Some(DialogHit::Cancel) => Some(Action::DialogCancel),
                 _ => None,
             };
         }
@@ -883,6 +883,21 @@ fn active_task(a: &App) -> Option<super::model::Task> {
         .cloned()
 }
 
+fn begin_end(tree: bool) {
+    let payload = with_app(|a| active_task(a).map(|t| (t, a.view.table.data.tasks.clone())));
+    let Some((task, all)) = payload else {
+        return;
+    };
+    match plan_end(&task, &all, tree) {
+        Ok(plan) => with_app(|a| a.view.open_end_dialog(plan, tree)),
+        Err(EndError::Changed(reason)) => with_app(|a| {
+            a.view.push_toast("进程身份已变化", &reason, ToastTone::Warning);
+            a.request();
+        }),
+        Err(e) => with_app(|a| a.view.push_toast("无法结束进程", e.message(), ToastTone::Warning)),
+    }
+}
+
 fn act(h: HWND, action: Action) {
     match action {
         Action::TitleDrag => unsafe {
@@ -1244,28 +1259,8 @@ fn act(h: HWND, action: Action) {
                 }
             }
         }
-        Action::End => {
-            with_app(|a| {
-                if let Some(t) = active_task(a) {
-                    if t.allowed {
-                        a.view.open_end_dialog(t.key, t.name.clone(), false);
-                    } else {
-                        a.view.push_toast("拒绝操作", "系统关键进程不可直接结束", ToastTone::Warning);
-                    }
-                }
-            });
-        }
-        Action::EndTree => {
-            with_app(|a| {
-                if let Some(t) = active_task(a) {
-                    if t.allowed {
-                        a.view.open_end_dialog(t.key, t.name.clone(), true);
-                    } else {
-                        a.view.push_toast("拒绝操作", "系统关键进程不可直接结束", ToastTone::Warning);
-                    }
-                }
-            });
-        }
+        Action::End => begin_end(false),
+        Action::EndTree => begin_end(true),
         Action::Efficiency(enable) => {
             let task = with_app(|a| active_task(a));
             if let Some(t) = task {
@@ -1598,44 +1593,59 @@ fn act(h: HWND, action: Action) {
                 a.view.sync_settings_ui();
             });
         }
+        Action::DialogAcknowledge => {
+            with_app(|a| {
+                a.view.dialog.toggle_acknowledgement();
+                a.invalidate(h);
+            });
+        }
         Action::DialogConfirm => {
             let state = with_app(|a| {
+                if !a.view.dialog.confirm_allowed() {
+                    return None;
+                }
                 a.view.dialog.close();
                 a.view.dialog_state.take()
             });
             if let Some(st) = state {
                 match st {
-                    DialogState::EndTask(key, name) => {
-                        let task = with_app(|a| a.view.table.data.tasks.iter().find(|t| t.key == key).cloned());
-                        if let Some(t) = task {
-                            match end_confirmed(&t) {
-                                Ok(()) => with_app(|a| {
-                                    a.view.push_toast("已结束任务", &format!("{name} (PID {})", key.pid), ToastTone::Success);
+                    DialogState::EndTask(plan) => {
+                        let root_name = plan.targets.first().map(|t| t.name.clone()).unwrap_or_default();
+                        let root_pid = plan.targets.first().map(|t| t.key.pid).unwrap_or(0);
+                        match execute_end_plan(&plan) {
+                            Ok(_) => with_app(|a| {
+                                a.view.push_toast("已结束任务", &format!("{root_name} (PID {root_pid})"), ToastTone::Success);
+                                a.request();
+                            }),
+                            Err(EndError::Changed(reason)) => {
+                                with_app(|a| {
+                                    a.view.push_toast("结束已中止", &reason, ToastTone::Warning);
                                     a.request();
-                                }),
-                                Err(e) => with_app(|a| a.view.push_toast("结束任务失败", e, ToastTone::Error)),
+                                });
+                                begin_end(false);
                             }
+                            Err(e) => with_app(|a| a.view.push_toast("结束任务失败", e.message(), ToastTone::Error)),
                         }
                     }
-                    DialogState::EndTree(key, name) => {
-                        let (task, all) = with_app(|a| {
-                            (
-                                a.view.table.data.tasks.iter().find(|t| t.key == key).cloned(),
-                                a.view.table.data.tasks.clone(),
-                            )
-                        });
-                        if let Some(t) = task {
-                            match end_process_tree(&t, &all) {
-                                Ok(cnt) => with_app(|a| {
-                                    a.view.push_toast(
-                                        "已结束进程树",
-                                        &format!("{name}（共终止 {cnt} 个进程）"),
-                                        ToastTone::Success,
-                                    );
+                    DialogState::EndTree(plan) => {
+                        let root_name = plan.targets.first().map(|t| t.name.clone()).unwrap_or_default();
+                        match execute_end_plan(&plan) {
+                            Ok(cnt) => with_app(|a| {
+                                a.view.push_toast(
+                                    "已结束进程树",
+                                    &format!("{root_name}（共终止 {cnt} 个进程）"),
+                                    ToastTone::Success,
+                                );
+                                a.request();
+                            }),
+                            Err(EndError::Changed(reason)) => {
+                                with_app(|a| {
+                                    a.view.push_toast("结束已中止", &reason, ToastTone::Warning);
                                     a.request();
-                                }),
-                                Err(e) => with_app(|a| a.view.push_toast("结束进程树失败", e, ToastTone::Error)),
+                                });
+                                begin_end(true);
                             }
+                            Err(e) => with_app(|a| a.view.push_toast("结束进程树失败", e.message(), ToastTone::Error)),
                         }
                     }
                     DialogState::RunNewTask => {
