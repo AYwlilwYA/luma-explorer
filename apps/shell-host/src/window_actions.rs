@@ -121,29 +121,299 @@ fn caption_contains(r: windows::Win32::Foundation::RECT, state: u32, x: i32, y: 
         && x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
-// 确认按钮仍按住且目标仍在前台。
-fn caption_valid(show: u32, held: bool, active: bool) -> bool {
+// 最小化按钮只对前台普通或最大化窗口生效，不再依赖异步线程读到按键仍按住。
+fn caption_valid(show: u32, active: bool) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMAXIMIZED, SW_SHOWNORMAL};
-    held
-        && active
+    active
         && (show == SW_SHOWNORMAL.0 as u32 || show == SW_SHOWMAXIMIZED.0 as u32)
+}
+
+#[derive(Clone, Copy)]
+enum MinTargetSource {
+    Caption { x: i32, y: i32 },
+    Layout { trigger: &'static str },
+}
+
+impl MinTargetSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Caption { .. } => "caption",
+            Self::Layout { trigger } => trigger,
+        }
+    }
+}
+
+struct MinTargetJob {
+    raw: isize,
+    owner: (u32, u32),
+    wid: shell_protocol::WindowId,
+    icon: shell_protocol::Rect,
+    source: MinTargetSource,
+    queued: Instant,
+}
+
+// 最新目标覆盖旧的布局同步；标题栏首点任务优先于后台布局同步，避免快速点击被冲掉。
+struct MinTargetQueue {
+    slot: Mutex<Option<MinTargetJob>>,
+    cv: Condvar,
+}
+
+impl MinTargetQueue {
+    fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, job: MinTargetJob) {
+        let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let keep_caption = matches!(g.as_ref().map(|j| j.source), Some(MinTargetSource::Caption { .. }))
+            && matches!(job.source, MinTargetSource::Layout { .. });
+        if !keep_caption {
+            *g = Some(job);
+        }
+        self.cv.notify_one();
+    }
+
+    fn take_blocking(&self) -> MinTargetJob {
+        let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = g.take() {
+                return job;
+            }
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn min_target_queue(
+    registry: &std::sync::Arc<platform_win32::WindowIdRegistry>,
+) -> Option<&'static std::sync::Arc<MinTargetQueue>> {
+    static QUEUE: OnceLock<Option<std::sync::Arc<MinTargetQueue>>> = OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            let q = std::sync::Arc::new(MinTargetQueue::new());
+            let q_bg = std::sync::Arc::clone(&q);
+            let reg = std::sync::Arc::clone(registry);
+            std::thread::Builder::new()
+                .name("luma-min-target".into())
+                .spawn(move || loop {
+                    let job = q_bg.take_blocking();
+                    process_min_target(job, &reg);
+                })
+                .ok()
+                .map(|_| q)
+        })
+        .as_ref()
+}
+
+fn push_min_target(
+    job: MinTargetJob,
+    registry: &std::sync::Arc<platform_win32::WindowIdRegistry>,
+) -> bool {
+    let Some(q) = min_target_queue(registry) else {
+        log_input_event(
+            "minimize",
+            &format!("native_caption_skip hwnd=0x{:X} source={} reason=worker_unavailable",
+                job.raw as usize, job.source.label()),
+        );
+        return false;
+    };
+    q.push(job);
+    true
+}
+
+fn process_min_target(job: MinTargetJob, registry: &platform_win32::WindowIdRegistry) {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let hwnd = HWND(job.raw as *mut _);
+    let source = job.source.label();
+    let elapsed_ms = job.queued.elapsed().as_millis();
+    let max_age = match job.source {
+        MinTargetSource::Caption { .. } => 1200,
+        MinTargetSource::Layout { .. } => 2000,
+    };
+    let skip = |reason: &str| {
+        log_input_event(
+            "minimize",
+            &format!(
+                "native_caption_skip hwnd=0x{:X} source={source} reason={reason} elapsed_ms={elapsed_ms} icon={},{},{},{}",
+                job.raw as usize, job.icon.left, job.icon.top, job.icon.right, job.icon.bottom
+            ),
+        );
+    };
+    if elapsed_ms > max_age {
+        skip("stale");
+        return;
+    }
+    if !handoff_identity_ok(registry, job.wid, hwnd, job.owner) {
+        skip("identity");
+        return;
+    }
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            skip("iconic");
+            return;
+        }
+        if GetForegroundWindow() != hwnd {
+            skip("not_foreground");
+            return;
+        }
+    }
+    match job.source {
+        MinTargetSource::Caption { x, y } => {
+            let mut bar = TITLEBARINFOEX {
+                cbSize: size_of::<TITLEBARINFOEX>() as u32,
+                ..Default::default()
+            };
+            if unsafe {
+                SendMessageTimeoutW(
+                    hwnd,
+                    WM_GETTITLEBARINFOEX,
+                    WPARAM(0),
+                    LPARAM((&mut bar as *mut TITLEBARINFOEX) as isize),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                    24,
+                    None,
+                )
+                .0 == 0
+            } || !caption_contains(bar.rgrect[2], bar.rgstate[2], x, y)
+            {
+                skip("caption_moved");
+                return;
+            }
+        }
+        MinTargetSource::Layout { .. } => {
+            // 布局主动同步只在没有按键交互时写入，避免干扰正在进行的点击或拖拽。
+            if platform_win32::is_left_mouse_button_down() {
+                skip("pointer_down");
+                return;
+            }
+            let up = platform_win32::last_lbutton_up_ms();
+            let tick = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+            if up != 0 && tick.wrapping_sub(up) < 120 {
+                skip("recent_click");
+                return;
+            }
+        }
+    }
+    let Some(((min_x, min_y), _)) = native_position(hwnd, job.icon) else {
+        skip("no_native_position");
+        return;
+    };
+    apply_min_target(&job, registry, min_x, min_y, source, elapsed_ms, &skip);
+}
+
+fn apply_min_target(
+    job: &MinTargetJob,
+    registry: &platform_win32::WindowIdRegistry,
+    x: i32,
+    y: i32,
+    source: &str,
+    elapsed_ms: u128,
+    skip: &impl Fn(&str),
+) {
+    use windows::Win32::{
+        Foundation::POINT,
+        UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowPlacement, SetWindowPlacement,
+            WINDOWPLACEMENT, WPF_SETMINPOSITION,
+        },
+    };
+    let hwnd = HWND(job.raw as *mut _);
+    unsafe {
+        let mut p = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut p).is_err() {
+            skip("get_placement");
+            return;
+        }
+        if !caption_valid(p.showCmd, GetForegroundWindow() == hwnd) {
+            skip("show_state");
+            return;
+        }
+        if p.ptMinPosition.x == x && p.ptMinPosition.y == y {
+            log_input_event(
+                "minimize",
+                &format!(
+                    "native_caption hwnd=0x{:X} source={source} icon={},{},{},{} min={x},{y} show={} accepted=true unchanged=true stored_min={x},{y} elapsed_ms={elapsed_ms}",
+                    job.raw as usize, job.icon.left, job.icon.top, job.icon.right, job.icon.bottom, p.showCmd
+                ),
+            );
+            return;
+        }
+        if !handoff_identity_ok(registry, job.wid, hwnd, job.owner) {
+            skip("identity");
+            return;
+        }
+        if !responsive(hwnd, 25) {
+            skip("unresponsive");
+            return;
+        }
+        p.flags = WPF_SETMINPOSITION;
+        p.ptMinPosition = POINT { x, y };
+        let ok = SetWindowPlacement(hwnd, &p).is_ok();
+        let mut after = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let stored = GetWindowPlacement(hwnd, &mut after).is_ok();
+        log_input_event(
+            "minimize",
+            &format!(
+                "native_caption hwnd=0x{:X} source={source} icon={},{},{},{} min={x},{y} show={} accepted={ok} stored={stored} stored_min={},{} elapsed_ms={elapsed_ms}",
+                job.raw as usize, job.icon.left, job.icon.top, job.icon.right, job.icon.bottom,
+                p.showCmd, after.ptMinPosition.x, after.ptMinPosition.y
+            ),
+        );
+    }
+}
+
+// 后台同步当前最小化目标，仅改 ptMinPosition，不改显示状态与焦点。
+pub(super) fn sync_min_target(
+    hwnd: HWND,
+    wid: shell_protocol::WindowId,
+    owner: (u32, u32),
+    icon: shell_protocol::Rect,
+    registry: &std::sync::Arc<platform_win32::WindowIdRegistry>,
+    trigger: &'static str,
+) {
+    if hwnd.0.is_null() || owner.0 == 0 || icon.is_empty() {
+        return;
+    }
+    log_input_event(
+        "minimize",
+        &format!(
+            "native_min_sync_request hwnd=0x{:X} icon={},{},{},{} source={trigger}",
+            hwnd.0 as usize, icon.left, icon.top, icon.right, icon.bottom
+        ),
+    );
+    let _ = push_min_target(
+        MinTargetJob {
+            raw: hwnd.0 as isize,
+            owner,
+            wid,
+            icon,
+            source: MinTargetSource::Layout { trigger },
+            queued: Instant::now(),
+        },
+        registry,
+    );
 }
 
 // 限时确认原生最小化按钮，仅更新位置，按钮松开仍由应用处理。
 pub(super) fn prepare_caption(
     x: i32,
     y: i32,
+    registry: &std::sync::Arc<platform_win32::WindowIdRegistry>,
     lookup: impl FnOnce(HWND) -> Option<shell_protocol::Rect>,
 ) {
     use windows::Win32::{
         Foundation::{POINT, RECT},
-        UI::{
-            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
-            WindowsAndMessaging::*,
-        },
+        UI::WindowsAndMessaging::*,
     };
-    type Job = (isize, (u32, u32), shell_protocol::Rect, i32, i32, Instant);
-    static CHANNEL: OnceLock<Option<SyncSender<Job>>> = OnceLock::new();
     unsafe {
         let h = GetForegroundWindow();
         if h.0.is_null() || WindowFromPoint(POINT { x, y }) != h {
@@ -158,71 +428,34 @@ pub(super) fn prepare_caption(
         if owner.0 == 0 || owner.0 == std::process::id() {
             return;
         }
-        let Some(icon) = lookup(h) else { return };
-        let tx = CHANNEL.get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel::<Job>(1);
-            std::thread::Builder::new()
-                .name("luma-caption-target".into())
-                .spawn(move || {
-                    while let Ok((raw, owner, icon, x, y, time)) = rx.recv() {
-                        let hwnd = HWND(raw as *mut _);
-                        if time.elapsed() > Duration::from_millis(80)
-                            || read_window_pid_tid(hwnd) != owner
-                        {
-                            continue;
-                        }
-                        let mut bar = TITLEBARINFOEX {
-                            cbSize: size_of::<TITLEBARINFOEX>() as u32,
-                            ..Default::default()
-                        };
-                        if SendMessageTimeoutW(
-                            hwnd,
-                            WM_GETTITLEBARINFOEX,
-                            WPARAM(0),
-                            LPARAM((&mut bar as *mut TITLEBARINFOEX) as isize),
-                            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
-                            24,
-                            None,
-                        ).0 == 0 || !caption_contains(bar.rgrect[2], bar.rgstate[2], x, y) {
-                            continue;
-                        }
-                        let Some(((x, y), _)) = native_position(hwnd, icon) else {
-                            continue;
-                        };
-                        let mut p = WINDOWPLACEMENT {
-                            length: size_of::<WINDOWPLACEMENT>() as u32,
-                            ..Default::default()
-                        };
-                        if GetWindowPlacement(hwnd, &mut p).is_err()
-                            || (p.ptMinPosition.x == x && p.ptMinPosition.y == y)
-                            || read_window_pid_tid(hwnd) != owner
-                            || IsIconic(hwnd).as_bool()
-                            || !caption_valid(
-                                p.showCmd,
-                                GetAsyncKeyState(VK_LBUTTON.0.into()) < 0,
-                                GetForegroundWindow() == hwnd,
-                            )
-                        {
-                            continue;
-                        }
-                        p.flags = WPF_SETMINPOSITION;
-                        p.ptMinPosition = POINT { x, y };
-                        let ok = SetWindowPlacement(hwnd, &p).is_ok();
-                        log_input_event(
-                            "minimize",
-                            &format!(
-                                "native_caption hwnd=0x{raw:X} min={x},{y} show={} accepted={ok}",
-                                p.showCmd
-                            ),
-                        );
-                    }
-                })
-                .ok()?;
-            Some(tx)
-        });
-        if let Some(tx) = tx {
-            let _ = tx.try_send((h.0 as isize, owner, icon, x, y, Instant::now()));
-        }
+        let Some(wid) = registry.get(h.0 as isize) else { return };
+        let Some(icon) = lookup(h) else {
+            log_input_event(
+                "minimize",
+                &format!(
+                    "native_caption_unavailable hwnd=0x{:X} press={x},{y}", h.0 as usize
+                ),
+            );
+            return;
+        };
+        log_input_event(
+            "minimize",
+            &format!(
+                "native_caption_request hwnd=0x{:X} icon={},{},{},{} press={x},{y} gen={}",
+                h.0 as usize, icon.left, icon.top, icon.right, icon.bottom, wid.generation
+            ),
+        );
+        let _ = push_min_target(
+            MinTargetJob {
+                raw: h.0 as isize,
+                owner,
+                wid,
+                icon,
+                source: MinTargetSource::Caption { x, y },
+                queued: Instant::now(),
+            },
+            registry,
+        );
     }
 }
 
@@ -765,10 +998,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn caption_requires_held_native_min_button_on_active_normal_or_max_window() {
-        assert!(caption_valid(1, true, true));
-        assert!(caption_valid(3, true, true));
-        assert!(!caption_valid(2, true, true));
+    fn caption_accepts_active_normal_or_max_window_without_checked_hold() {
+        assert!(caption_valid(1, true));
+        assert!(caption_valid(3, true));
+        assert!(!caption_valid(2, true));
         use windows::Win32::Foundation::RECT;
         let button = RECT { left: 855, top: 8, right: 902, bottom: 22 };
         assert!(caption_contains(button, 0, 878, 11));
@@ -776,8 +1009,7 @@ mod tests {
         assert!(!caption_contains(button, 0, 902, 11));
         assert!(!caption_contains(button, 0x8000, 878, 11));
         assert!(!caption_contains(button, 1, 878, 11));
-        assert!(!caption_valid(1, false, true));
-        assert!(!caption_valid(1, true, false));
+        assert!(!caption_valid(1, false));
     }
 
     #[test]
@@ -829,6 +1061,40 @@ mod tests {
         assert!(request.stale((12, 35)));
         request.start -= std::time::Duration::from_secs(2);
         assert!(request.stale((12, 34)));
+    }
+
+    #[test]
+    fn caption_click_job_is_not_replaced_by_background_layout_sync() {
+        let q = MinTargetQueue::new();
+        let icon = shell_protocol::Rect { left: 10, top: 20, right: 42, bottom: 52 };
+        let wid = shell_protocol::WindowId::new(0x100, 7);
+        q.push(MinTargetJob {
+            raw: 0x100,
+            owner: (10, 20),
+            wid,
+            icon,
+            source: MinTargetSource::Layout { trigger: "layout" },
+            queued: Instant::now(),
+        });
+        q.push(MinTargetJob {
+            raw: 0x100,
+            owner: (10, 20),
+            wid,
+            icon,
+            source: MinTargetSource::Caption { x: 500, y: 12 },
+            queued: Instant::now(),
+        });
+        q.push(MinTargetJob {
+            raw: 0x100,
+            owner: (10, 20),
+            wid,
+            icon,
+            source: MinTargetSource::Layout { trigger: "render" },
+            queued: Instant::now(),
+        });
+        let job = q.take_blocking();
+        assert!(matches!(job.source, MinTargetSource::Caption { x: 500, y: 12 }));
+        assert!(q.slot.lock().unwrap().is_none());
     }
 
     #[test]

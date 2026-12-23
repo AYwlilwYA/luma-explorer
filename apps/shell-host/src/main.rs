@@ -3768,6 +3768,8 @@ fn run_windows_host() {
         shell_hook_hwnd: HWND,
         msg_taskbar_created: u32,
         watchdog_active: bool,
+        min_target_pending: bool,
+        min_target_synced: Option<(WindowId, (u32, u32), Rect)>,
     }
 
     impl UiThreadApp {
@@ -4298,11 +4300,13 @@ fn run_windows_host() {
             tracing::info!(
                 "SharedGpuEngine recovered: {ok_count}/{total_count} surfaces rebuilt"
             );
+            self.min_target_pending = true;
             (ok_count, total_count)
         }
 
         fn apply_configuration(&mut self, mut next: ShellConfig) {
             if std::env::args().any(|a| a == "--trial") { return; }
+            self.min_target_pending = true;
             if std::env::args_os().any(|arg| arg == "--desktop-session") {
                 next.takeover_taskbar = true;
                 next.takeover_desktop = true;
@@ -6262,32 +6266,50 @@ fn run_windows_host() {
 
         // 只计算系统动画的目的地，绝不在同步查询里启动另一段动画。
         fn dock_item_screen_rect_for_hwnd(&self, hwnd: HWND) -> Option<Rect> {
-            self.dock_target(hwnd, None)
+            self.minimize_target_with_source(hwnd).map(|(rc, _)| rc)
+        }
+
+        // 最小化落点：实时布局优先，布局未就绪或槽位未出现时使用当前槽位/静止区域估算。
+        fn minimize_target_with_source(&self, hwnd: HWND) -> Option<(Rect, &'static str)> {
+            if let Some(rc) = self.dock_target_impl(hwnd, None, true) {
+                return Some((rc, "live"));
+            }
+            self.dock_fallback_target(hwnd).map(|rc| (rc, "fallback"))
         }
 
         fn dock_target(&self, hwnd: HWND, preferred: Option<usize>) -> Option<Rect> {
+            self.dock_target_impl(hwnd, preferred, false)
+        }
+
+        fn dock_target_impl(&self, hwnd: HWND, preferred: Option<usize>, minimize: bool) -> Option<Rect> {
             use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
             let owner = read_window_pid_tid(hwnd);
             if owner.0 == 0 { return None; }
+            let wid = self.registry.get(hwnd.0 as isize)?;
             let monitor = monitor_id_for_hwnd(hwnd);
             let compact = self.config.dock_style != DockStyle::DetailedPill;
             self.docks.iter().enumerate().filter_map(|(i, dock)| {
-                if dock.dodged || dock.anim_hiding || !dock.slot_anims_initialized { return None; }
+                let hidden = dock.dodged || dock.anim_hiding;
+                if (hidden && !minimize) || !dock.slot_anims_initialized { return None; }
                 let (idx, entry) = dock.rendered_groups.iter().enumerate().find_map(|(idx, group)| {
                     group.iter().find_map(|id| {
-                        if id.hwnd != hwnd.0 as isize { return None; }
+                        if *id != wid { return None; }
                         let entry = self.state.windows.get(id)?;
                         ((entry.pid, entry.tid) == owner).then_some((idx, entry))
                     })
                 })?;
                 let slot = dock.slot_anims.iter().position(|s| !s.exiting && s.live_idx == Some(idx))?;
                 if self.drag.as_ref().is_some_and(|drag| drag.active_drag
-                    && drag.source_dock_idx == i && drag.source_item_idx == slot)
-                    || !unsafe { IsWindowVisible(dock.hwnd).as_bool() }
-                {
+                    && drag.source_dock_idx == i && drag.source_item_idx == slot) {
                     return None;
                 }
-                let canvas = read_window_raw_rect(dock.hwnd);
+                let hidden_now = hidden || !unsafe { IsWindowVisible(dock.hwnd).as_bool() };
+                if !minimize && hidden_now { return None; }
+                let canvas = if minimize && hidden_now {
+                    dock.screen_rect
+                } else {
+                    read_window_raw_rect(dock.hwnd)
+                };
                 if canvas.is_empty() { return None; }
                 let mut display = dock.host_monitor.bounds;
                 if let DockRegionState::CapsuleClip { top, .. } = dock.region_state {
@@ -6307,21 +6329,152 @@ fn run_windows_host() {
                     let presence: Vec<_> = dock.slot_anims.iter().map(|s| s.presence.value).collect();
                     let mut lifts = vec![0.; presence.len()];
                     let mut offsets = vec![0.; presence.len()];
-                    lifts[slot] = lift;
+                    if !minimize {
+                        lifts[slot] = lift;
+                    }
                     offsets[slot] = dock.slot_anims[slot].offset_x.value;
                     *gpu_raw::compute_dock_visual_slots_dip(&presence, &lifts, &offsets,
                         width, pill, height, true).get(slot)?
                 } else {
                     let slots = dock.slot_anims.iter().enumerate().map(|(n, s)|
-                        (s.presence.value, if n == slot { lift } else { 0. }));
+                        (s.presence.value, if !minimize && n == slot { lift } else { 0. }));
                     gpu_raw::detailed_dock_slots_dip(slots, width, pill, height).nth(slot)?
                 };
-                let rc = desktop_effects::native_dock_rect(canvas, display, geometry, dock.surface.dpi,
-                    dock.compact_progress, compact && (0.001..0.999).contains(&lift))?;
+                let moving = compact && !minimize && (0.001..0.999).contains(&lift);
+                let rc = match desktop_effects::native_dock_rect(
+                    canvas, display, geometry, dock.surface.dpi, dock.compact_progress, moving,
+                ) {
+                    Some(rc) => rc,
+                    None if minimize => desktop_effects::transient_slot_target(
+                        canvas, display, geometry, dock.surface.dpi, dock.compact_progress,
+                    )?,
+                    None => return None,
+                };
                 let local = monitor.unwrap_or(entry.monitor) == dock.host_monitor.id;
                 let rank = desktop_effects::dock_rank(i, preferred, local, dock.is_remote_proxy || dock.is_dwell());
                 Some((rank, rc))
             }).min_by_key(|(rank, _)| *rank).map(|(_, rc)| rc)
+        }
+
+        // 布局尚未生成时，按该屏 Dock 的窗口顺序与静止区域估算图标位置。
+        fn dock_fallback_target(&self, hwnd: HWND) -> Option<Rect> {
+            let owner = read_window_pid_tid(hwnd);
+            if owner.0 == 0 { return None; }
+            let wid = self.registry.get(hwnd.0 as isize)?;
+            let entry = self.state.windows.get(&wid)?;
+            if (entry.pid, entry.tid) != owner
+                || entry.minimized || !entry.visible || entry.cloaked || entry.title.trim().is_empty()
+            {
+                return None;
+            }
+            let window_monitor = monitor_id_for_hwnd(hwnd).unwrap_or(entry.monitor);
+            let mut best: Option<((bool, bool, bool), usize, usize, usize)> = None;
+            for (di, dock) in self.docks.iter().enumerate() {
+                if dock.is_dwell() { continue; }
+                let wins: Vec<WindowId> = self.state.dock_windows()
+                    .filter(|w| w.monitor == dock.owner_monitor.id && !w.title.trim().is_empty())
+                    .map(|w| w.id)
+                    .collect();
+                let Some(pos) = wins.iter().position(|id| *id == wid) else { continue; };
+                let local = window_monitor == dock.host_monitor.id;
+                let rank = desktop_effects::dock_rank(di, None, local, dock.is_remote_proxy);
+                if best.is_none_or(|(best_rank, _, _, _)| rank < best_rank) {
+                    best = Some((rank, di, pos, wins.len()));
+                }
+            }
+            let (_, di, pos, count) = best?;
+            let dock = self.docks.get(di)?;
+            desktop_effects::fallback_slot_target(
+                dock.screen_rect,
+                dock.host_monitor.bounds,
+                count,
+                pos,
+                dock.surface.dpi.max(96.0),
+            )
+        }
+
+        fn ensure_minimize_layout_for_foreground(&mut self) {
+            use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+            let fg = unsafe { GetForegroundWindow() };
+            if fg.0.is_null() { return; }
+            let owner = read_window_pid_tid(fg);
+            if owner.0 == 0 || owner.0 == std::process::id() { return; }
+            let Some(wid) = self.registry.get(fg.0 as isize) else { return; };
+            let Some(entry) = self.state.windows.get(&wid) else { return; };
+            if entry.minimized || !entry.visible || entry.cloaked || entry.title.trim().is_empty() {
+                return;
+            }
+            if !self.docks.iter().any(|dock| dock.owner_monitor.id == entry.monitor) {
+                return;
+            }
+            let rendered = self.docks.iter().any(|dock| {
+                dock.slot_anims_initialized
+                    && dock.rendered_groups.iter().any(|group| group.contains(&wid))
+            });
+            if !rendered {
+                let _ = self.render_all_docks();
+            }
+        }
+
+        fn dock_layout_settled(&self) -> bool {
+            self.bars.iter().all(|bar| bar.compact.is_settled() && bar.slide_y_spring.is_settled())
+                && self.docks.iter().all(|dock| {
+                    dock.width_spring.is_settled()
+                        && dock.pos_x_spring.is_settled()
+                        && dock.height_spring.is_settled()
+                        && dock.slide_y_spring.is_settled()
+                        && dock.slot_anims.iter().all(|sl| sl.presence.is_settled() && sl.offset_x.is_settled())
+                })
+        }
+
+        fn min_sync_ready(&self) -> bool {
+            if self.drag.is_some() || self.active_flight.is_some() || self.pending_handoff.is_some() {
+                return false;
+            }
+            if platform_win32::is_left_mouse_button_down() {
+                return false;
+            }
+            let up = platform_win32::last_lbutton_up_ms();
+            if up == 0 { return true; }
+            let tick = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+            tick.wrapping_sub(up) >= 120
+        }
+
+        fn sync_active_min_target(&mut self, trigger: &'static str) {
+            if !crate::pure_commands::active() { return; }
+            let Some(wid) = self.state.active_focus else { return; };
+            let Some(entry) = self.state.windows.get(&wid) else { return; };
+            if entry.minimized || !entry.visible || entry.cloaked || entry.title.trim().is_empty() {
+                return;
+            }
+            if self.registry.get(wid.hwnd) != Some(wid) { return; }
+            let hwnd = HWND(wid.hwnd as *mut _);
+            let owner = read_window_pid_tid(hwnd);
+            if owner.0 == 0 || owner.0 == std::process::id() || (entry.pid, entry.tid) != owner {
+                return;
+            }
+            let Some((icon, source)) = self.minimize_target_with_source(hwnd) else { return; };
+            let key = (wid, owner, icon);
+            if self.min_target_synced == Some(key) { return; }
+            self.min_target_synced = Some(key);
+            log_input_event(
+                "minimize",
+                &format!(
+                    "native_min_target hwnd=0x{:X} trigger={trigger} source={source} icon={},{},{},{} gen={}",
+                    wid.hwnd as usize, icon.left, icon.top, icon.right, icon.bottom, wid.generation
+                ),
+            );
+            window_actions::sync_min_target(hwnd, wid, owner, icon, &self.registry, trigger);
+        }
+
+        fn try_sync_min_target(&mut self, trigger: &'static str) {
+            if !self.min_target_pending { return; }
+            if self.dock_layout_settled() && self.min_sync_ready() {
+                self.sync_active_min_target(trigger);
+                self.min_target_pending = false;
+            } else {
+                self.ensure_anim_running();
+            }
         }
 
         fn begin_close_dock_preview(&mut self) {
@@ -12636,6 +12789,9 @@ fn run_windows_host() {
                 self.gpu
                     .render_dock_styled(&emerged.surface, &e_items, e_hl, None, is_compact, None)?;
             }
+            if self.min_target_pending {
+                self.try_sync_min_target("render");
+            }
             Ok(())
         }
 
@@ -13947,7 +14103,7 @@ fn run_windows_host() {
                 window_actions::dock_action(hwnd, toggle, icon);
                 return;
             }
-            let icon_rect = icon.or_else(|| self.dock_target(hwnd, None));
+            let icon_rect = icon.or_else(|| self.dock_target(hwnd, None)).or_else(|| self.dock_fallback_target(hwnd));
             let Some(icon_rect) = icon_rect else {
                 Self::flight_log("fallback", hwnd, owner, if minimize_intent { "minimize" } else { "restore" }, Rect::default(), Rect::default(), 0.0, 0, "reason=no_icon_rect");
                 window_actions::dock_action(hwnd, toggle, icon);
@@ -16804,6 +16960,14 @@ fn run_windows_host() {
             if self.pending_handoff.is_some() {
                 any_active = true;
             }
+            if self.min_target_pending {
+                if self.dock_layout_settled() && self.min_sync_ready() {
+                    self.sync_active_min_target("settled");
+                    self.min_target_pending = false;
+                } else {
+                    any_active = true;
+                }
+            }
             // True zero-idle-CPU guarantee: park 180Hz compositor thread immediately once settled
             if !any_active {
                 self.anim_active = false;
@@ -17164,6 +17328,7 @@ fn run_windows_host() {
             for d in &mut self.docks {
                 d.scroll_offset = 0;
             }
+            self.min_target_pending = true;
             tracing::info!(
                 "[{}] DockStyle switched to {:?}",
                 APP_BRAND_NAME,
@@ -17193,6 +17358,7 @@ fn run_windows_host() {
                 match &ev {
                     SystemEvent::FocusChanged(Some(wid)) => {
                         check_vis = true;
+                        self.min_target_synced = None;
                         self.active_focus_hwnd.store(wid.hwnd as isize, Ordering::Relaxed);
                         for dw in &self.desktops {
                             sink_desktop_if_above_app(dw.hwnd);
@@ -17211,6 +17377,7 @@ fn run_windows_host() {
                     }
                     SystemEvent::FocusChanged(None) => {
                         check_vis = true;
+                        self.min_target_synced = None;
                         self.active_focus_hwnd.store(0, Ordering::Relaxed);
                     }
                     SystemEvent::WindowCreated { id, pid, visible, cloaked, title, .. } => {
@@ -17249,6 +17416,9 @@ fn run_windows_host() {
                 }
                 dirty |= self.state.apply_event(ev);
             }
+            if check_vis || dirty.intersects(DirtyFlags::DOCK_WINDOWS | DirtyFlags::MONITORS) {
+                self.min_target_pending = true;
+            }
             let vis_actions = if check_vis {
                 self.evaluate_fullscreen_and_dodge()
             } else {
@@ -17268,6 +17438,9 @@ fn run_windows_host() {
                     active_rect_changed = true;
                 }
                 dirty |= self.state.apply_event(ev);
+            }
+            if dirty.intersects(DirtyFlags::DOCK_WINDOWS | DirtyFlags::MONITORS) {
+                self.min_target_pending = true;
             }
             let vis_actions = if active_rect_changed {
                 self.evaluate_fullscreen_and_dodge()
@@ -18366,6 +18539,8 @@ fn run_windows_host() {
             shell_hook_hwnd: hidden.broadcast_hwnd,
             msg_taskbar_created: hidden.msg_taskbar_created,
             watchdog_active: watchdog_ok && !pure,
+            min_target_pending: true,
+            min_target_synced: None,
         };
         app.configure_zones();
         app.arm_clock_timer();
@@ -18811,16 +18986,23 @@ fn run_windows_host() {
             }
             if sh_msg != 0 && msg == sh_msg && (wparam.0 as u32) == HSHELL_GETMINRECT && lparam.0 != 0 {
                 let info = &mut *(lparam.0 as *mut SHELLHOOKINFO);
-                let target_rc = UI_APP.with(|cell| {
+                let (target_rc, registered, tracked) = UI_APP.with(|cell| {
                     if let Ok(guard) = cell.try_borrow()
                         && let Some(app) = guard.as_ref()
                     {
-                        app.dock_item_screen_rect_for_hwnd(info.hwnd)
+                        let tracked = app.state.windows.iter()
+                            .find(|(id, _)| id.hwnd == info.hwnd.0 as isize)
+                            .map(|(id, w)| (id.generation, w.pid, w.tid, w.visible, w.minimized, w.cloaked));
+                        (
+                            app.minimize_target_with_source(info.hwnd),
+                            app.registry.get(info.hwnd.0 as isize).map(|id| id.generation),
+                            tracked,
+                        )
                     } else {
-                        None
+                        (None, None, None)
                     }
                 });
-                if let Some(rc) = target_rc {
+                if let Some((rc, source)) = target_rc {
                     info.rc = windows::Win32::Foundation::RECT {
                         left: rc.left,
                         top: rc.top,
@@ -18828,12 +19010,13 @@ fn run_windows_host() {
                         bottom: rc.bottom,
                     };
                     log_input_event("minimize", &format!(
-                        "native_target hwnd=0x{:X} rect=({},{},{},{})",
+                        "native_target hwnd=0x{:X} rect=({},{},{},{}) source={source}",
                         info.hwnd.0 as usize, rc.left, rc.top, rc.right, rc.bottom));
                     return LRESULT(1);
                 }
                 log_input_event("minimize", &format!(
-                    "native_target_missing hwnd=0x{:X}", info.hwnd.0 as usize));
+                    "native_target_missing hwnd=0x{:X} registered_gen={:?} tracked={:?}",
+                    info.hwnd.0 as usize, registered, tracked));
             }
             if sh_msg != 0 && msg == sh_msg {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -19847,14 +20030,19 @@ fn run_windows_host() {
                                 close_window_graceful(HWND(wid.hwnd as *mut c_void));
                             }
                         }
-                        platform_win32::GLOBAL_EVENT_POINTER_DOWN => {
+                        platform_win32::GLOBAL_EVENT_POINTER_DOWN
+                        | platform_win32::GLOBAL_EVENT_LEFT_POINTER_DOWN => {
+                            let left = wparam.0 == platform_win32::GLOBAL_EVENT_LEFT_POINTER_DOWN;
                             let (cx, cy) = platform_win32::pointer_position(lparam.0);
                             UI_APP.with(|cell| {
                                 if let Ok(mut guard) = cell.try_borrow_mut()
                                     && let Some(app) = guard.as_mut()
                                 {
-                                    if crate::pure_commands::active() && is_physical_lbutton_down() {
-                                        window_actions::prepare_caption(cx, cy, |h| app.dock_item_screen_rect_for_hwnd(h));
+                                    if left && crate::pure_commands::active() {
+                                        app.ensure_minimize_layout_for_foreground();
+                                        window_actions::prepare_caption(cx, cy, &app.registry, |h| {
+                                            app.minimize_target_with_source(h).map(|(rc, _)| rc)
+                                        });
                                     }
                                     if let Some(ov) = &mut app.tray_overflow
                                         && ov.visible && !ov.closing && app.tray_drag.is_none()
@@ -22192,6 +22380,7 @@ fn run_windows_host() {
                                         dock.expanded_group_keys.push(gk);
                                     }
                                     let _ = SetTimer(Some(app.msg_hwnd), TIMER_DOCK_COLLAPSE_CHECK_ID, 120, None);
+                                    app.min_target_pending = true;
                                     app.hide_drag_visuals();
                                     let _ = app.render_all_docks();
                                     app.ensure_anim_running();
@@ -22492,6 +22681,7 @@ fn run_windows_host() {
                                 let next_off = (d.scroll_offset as isize + dir).clamp(0, max_scroll as isize) as usize;
                                 if next_off != d.scroll_offset {
                                     d.scroll_offset = next_off;
+                                    app.min_target_pending = true;
                                     let _ = app.render_all_docks();
                                 }
                                 return None;
@@ -22528,6 +22718,7 @@ fn run_windows_host() {
                             {
                                 app.docks[dock_idx].expanded_group_keys.push(gk.clone());
                                 let _ = SetTimer(Some(app.msg_hwnd), TIMER_DOCK_COLLAPSE_CHECK_ID, 120, None);
+                                app.min_target_pending = true;
                                 let _ = app.render_all_docks();
                                 let positions: Vec<usize> = app.docks[dock_idx]
                                     .rendered_group_keys

@@ -18,6 +18,8 @@ pub const ALTTAB_EVENT_CHAR: usize = 6;
 pub const GLOBAL_EVENT_LBUTTON_DOWN: usize = 7;
 pub const GLOBAL_EVENT_POINTER_DOWN: usize = 8;
 pub const ALTTAB_EVENT_RELEASE: usize = 9;
+// 左键按下独立事件：主线程异步分发时仍可确认是最小化按钮首点。
+pub const GLOBAL_EVENT_LEFT_POINTER_DOWN: usize = 10;
 
 // 保留负坐标与跨屏点击时的完整位置。
 pub fn pointer_position(raw: isize) -> (i32, i32) {
@@ -88,7 +90,7 @@ mod win_hooks {
     use super::{
         is_test_radial_enabled, SideButtonBinding, ALTTAB_EVENT_BACKTICK, ALTTAB_EVENT_CANCEL,
         ALTTAB_EVENT_CHAR, ALTTAB_EVENT_COMMIT, ALTTAB_EVENT_DELETE, ALTTAB_EVENT_TAB,
-        GLOBAL_EVENT_LBUTTON_DOWN, GLOBAL_EVENT_POINTER_DOWN, pack_pointer, RADIAL_EVENT_ARM_HOLD, RADIAL_EVENT_CANCEL,
+        GLOBAL_EVENT_LBUTTON_DOWN, GLOBAL_EVENT_LEFT_POINTER_DOWN, GLOBAL_EVENT_POINTER_DOWN, pack_pointer, RADIAL_EVENT_ARM_HOLD, RADIAL_EVENT_CANCEL,
         RADIAL_EVENT_CANCEL_HOLD, RADIAL_EVENT_COMMIT, RADIAL_EVENT_WHEEL,
     };
     use shell_core::{WinKeyDecision, WinKeyStateMachine};
@@ -575,9 +577,13 @@ mod win_hooks {
                             &format!("LBUTTON_DOWN hw_ms={} x={} y={}", ms.time, ms.pt.x, ms.pt.y),
                         );
                     }
-                    let event = if msg == WM_LBUTTONDOWN && ALTTAB_ACTIVE_FLAG.load(Ordering::Acquire) {
-                        SHELF_PRESS.store(true, Ordering::Release);
-                        GLOBAL_EVENT_LBUTTON_DOWN
+                    let event = if msg == WM_LBUTTONDOWN {
+                        if ALTTAB_ACTIVE_FLAG.load(Ordering::Acquire) {
+                            SHELF_PRESS.store(true, Ordering::Release);
+                            GLOBAL_EVENT_LBUTTON_DOWN
+                        } else {
+                            GLOBAL_EVENT_LEFT_POINTER_DOWN
+                        }
                     } else {
                         GLOBAL_EVENT_POINTER_DOWN
                     };

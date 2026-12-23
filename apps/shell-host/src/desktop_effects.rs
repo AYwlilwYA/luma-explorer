@@ -110,6 +110,43 @@ pub fn dock_rank(index: usize, preferred: Option<usize>, local: bool, proxy: boo
     (preferred != Some(index), !local, proxy)
 }
 
+// 槽位尚未达到可见阈值时，用其当前中心估算图标落点，避免首点回落到系统默认位置。
+pub fn transient_slot_target(canvas: Rect, display: Rect, slot: gpu_raw::DockVisualSlot,
+    dpi: f32, progress: f32) -> Option<Rect> {
+    if !dpi.is_finite() || dpi <= 0. || !progress.is_finite() { return None; }
+    let px = dpi.max(96.) / 96.;
+    let size = if slot.icon_sz > 0. {
+        (slot.icon_sz * px).round().max(12.)
+    } else {
+        (24.0 * px).round().max(16.)
+    };
+    let cx = slot.cx * px;
+    let cy = if slot.icon_sz > 0. {
+        (slot.icon_y + slot.icon_sz * 0.5) * px
+    } else {
+        ((slot.card_top + slot.card_bottom) * 0.5) * px
+    };
+    let scale = if progress > 0.002 { luma_ui::edge_shelf::compact_scale(progress) } else { 1. };
+    minimize_target(canvas, display, (cx - size * 0.5, cy - size * 0.5, size), scale)
+}
+
+// 布局尚未生成时，按窗口所在 Dock 数量均分静止区域，给出该屏实际图标的近似落点。
+pub fn fallback_slot_target(canvas: Rect, display: Rect, count: usize, index: usize, dpi: f32) -> Option<Rect> {
+    if canvas.is_empty() || display.is_empty() || count == 0 || index >= count
+        || !dpi.is_finite() || dpi <= 0. {
+        return None;
+    }
+    let slot_w = (canvas.width() / count as i32).max(40);
+    let offset = index.min(count - 1) as i32;
+    let left = canvas.left.checked_add(offset.checked_mul(slot_w)?)?;
+    let cx = left.checked_add(slot_w / 2)?;
+    let cy = canvas.top.checked_add(canvas.height() / 2)?;
+    let size = ((24.0 * dpi.max(96.) / 96.).round() as i32).max(16);
+    let x = cx.checked_sub(size / 2)?.checked_sub(canvas.left)?;
+    let y = cy.checked_sub(size / 2)?.checked_sub(canvas.top)?;
+    minimize_target(canvas, display, (x as f32, y as f32, size as f32), 1.0)
+}
+
 // 详细模式的窄按钮没有图标，直接返回可见按钮范围。
 pub fn native_dock_rect(canvas: Rect, display: Rect, slot: gpu_raw::DockVisualSlot,
     dpi: f32, progress: f32, moving: bool) -> Option<Rect> {
@@ -250,6 +287,35 @@ mod tests {
         assert!((moving.left + moving.right + 180).abs() <= 2);
         assert!(native_dock_rect(canvas, canvas, layout(0., 0., 0.), 96., 0., false).is_none());
         assert!(native_dock_rect(canvas, canvas, layout(1., 0., 400.), 96., 0., false).is_none());
+    }
+
+    #[test]
+    fn fallback_slot_target_places_new_window_inside_its_dock_slot() {
+        let canvas = Rect { left: 100, top: 900, right: 500, bottom: 988 };
+        let screen = Rect { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let first = fallback_slot_target(canvas, screen, 2, 0, 96.).unwrap();
+        let second = fallback_slot_target(canvas, screen, 2, 1, 96.).unwrap();
+        assert_eq!(first, Rect { left: 188, top: 932, right: 212, bottom: 956 });
+        assert_eq!(second, Rect { left: 388, top: 932, right: 412, bottom: 956 });
+        assert!(fallback_slot_target(canvas, screen, 0, 0, 96.).is_none());
+        assert!(fallback_slot_target(canvas, screen, 2, 2, 96.).is_none());
+        assert!(fallback_slot_target(canvas, screen, 2, 0, 0.).is_none());
+        assert!(fallback_slot_target(canvas, screen, 2, 0, f32::NAN).is_none());
+    }
+
+    #[test]
+    fn transient_slot_target_covers_slot_before_presence_becomes_visible() {
+        let canvas = Rect { left: 100, top: 900, right: 500, bottom: 988 };
+        let hidden = gpu_raw::compute_dock_visual_slots_dip(
+            &[0.02], &[0.], &[0.], 400., 400., 88., true)[0];
+        assert!(!hidden.visible);
+        assert!(native_dock_rect(canvas, canvas, hidden, 96., 0., false).is_none());
+        let target = transient_slot_target(canvas, canvas, hidden, 96., 0.).unwrap();
+        assert_eq!(target, Rect { left: 288, top: 932, right: 312, bottom: 956 });
+        let grown = gpu_raw::compute_dock_visual_slots_dip(
+            &[0.5], &[0.], &[0.], 400., 400., 88., true)[0];
+        let scaled = transient_slot_target(canvas, canvas, grown, 96., 1.).is_some();
+        assert!(scaled);
     }
 
     #[test]

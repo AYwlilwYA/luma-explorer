@@ -49,7 +49,7 @@ pub use window_capture::{fit_capture_dimensions, luma_debug_enabled, normalize_c
 pub use input_log::{input_log_path, is_input_log_enabled, log_input_event, set_input_log_enabled};
 pub use input_hooks::{
     is_test_radial_enabled, SideButtonBinding, ALTTAB_EVENT_BACKTICK, ALTTAB_EVENT_CANCEL,
-    ALTTAB_EVENT_CHAR, ALTTAB_EVENT_COMMIT, ALTTAB_EVENT_DELETE, ALTTAB_EVENT_TAB, GLOBAL_EVENT_LBUTTON_DOWN, GLOBAL_EVENT_POINTER_DOWN, pointer_position, RADIAL_EVENT_ARM_HOLD, RADIAL_EVENT_CANCEL,
+    ALTTAB_EVENT_CHAR, ALTTAB_EVENT_COMMIT, ALTTAB_EVENT_DELETE, ALTTAB_EVENT_TAB, GLOBAL_EVENT_LBUTTON_DOWN, GLOBAL_EVENT_LEFT_POINTER_DOWN, GLOBAL_EVENT_POINTER_DOWN, pointer_position, RADIAL_EVENT_ARM_HOLD, RADIAL_EVENT_CANCEL,
     RADIAL_EVENT_CANCEL_HOLD, RADIAL_EVENT_COMMIT, RADIAL_EVENT_STEP, RADIAL_EVENT_WHEEL,
 };
 pub use projects_index::{scan_default_projects, scan_directory_for_projects};
