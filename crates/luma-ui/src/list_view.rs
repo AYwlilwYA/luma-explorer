@@ -787,6 +787,7 @@ fn visible_row_range(
     if first >= last { first..first } else { first..last }
 }
 
+#[cfg(test)]
 fn wrap_tooltip_lines(text: &str, max_units: f32, max_lines: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
@@ -818,6 +819,58 @@ fn wrap_tooltip_lines(text: &str, max_units: f32, max_lines: usize) -> Vec<Strin
     }
     if !cur.is_empty() && lines.len() < max_lines {
         lines.push(cur);
+    }
+    lines
+}
+
+// 按实际字宽换行，避免估算宽度与真实字体不一致导致提示文字被裁切。
+fn wrap_tooltip_lines_measured(
+    text: &str,
+    max_width: f32,
+    max_lines: usize,
+    measure: impl Fn(&str) -> f32,
+) -> Vec<String> {
+    let max_width = max_width.max(24.0);
+    let max_lines = max_lines.max(1);
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut buf = [0u8; 4];
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\r' {
+            if !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+                if lines.len() >= max_lines {
+                    return lines;
+                }
+            }
+            continue;
+        }
+        let mut candidate = String::with_capacity(cur.len() + 4);
+        candidate.push_str(&cur);
+        candidate.push(ch);
+        if !cur.is_empty() && measure(&candidate) > max_width {
+            lines.push(std::mem::take(&mut cur));
+            if lines.len() >= max_lines {
+                if let Some(last) = lines.last_mut() {
+                    last.push('…');
+                }
+                return lines;
+            }
+        }
+        if cur.is_empty() {
+            // 单字符宽度超过上限时仍保留一个字符，避免死循环。
+            cur.push(ch);
+        } else {
+            cur.push(ch);
+        }
+        let _ = ch.encode_utf8(&mut buf);
+    }
+    if !cur.is_empty() && lines.len() < max_lines {
+        lines.push(cur);
+    } else if !cur.is_empty() && !lines.is_empty() {
+        if let Some(last) = lines.last_mut() {
+            last.push('…');
+        }
     }
     lines
 }
@@ -1236,13 +1289,15 @@ pub mod d2d {
                 && lv.active_resize.is_none()
                 && lv.hbar_drag.is_none()
             {
-                let lines = super::wrap_tooltip_lines(&full_text, 56.0, 6);
+                let max_tip_w = (rect.w - 24.0).clamp(140.0, 560.0);
+                let measure = |s: &str| self.measure_text_width(s, TextStyle::Caption);
+                let lines = super::wrap_tooltip_lines_measured(&full_text, max_tip_w - 28.0, 8, measure);
                 if !lines.is_empty() {
                     let max_line_w = lines
                         .iter()
-                        .map(|l| super::estimate_text_px(l, 12.0))
+                        .map(|l| measure(l))
                         .fold(0.0f32, f32::max);
-                    let tip_w = (max_line_w + 22.0).clamp(120.0, (rect.w - 24.0).clamp(140.0, 520.0));
+                    let tip_w = (max_line_w + 28.0).clamp(120.0, max_tip_w);
                     let line_h = 16.5f32;
                     let tip_h = lines.len() as f32 * line_h + 14.0;
                     let mut tx = mx + 12.0;
@@ -1264,7 +1319,7 @@ pub mod d2d {
                     for (li, line) in lines.iter().enumerate() {
                         self.draw_text(
                             line,
-                            RectF::new(tip_r.x + 10.0, tip_r.y + 7.0 + li as f32 * line_h, tip_r.w - 20.0, line_h),
+                            RectF::new(tip_r.x + 12.0, tip_r.y + 7.0 + li as f32 * line_h, (tip_r.w - 24.0).max(16.0), line_h),
                             TextStyle::Caption,
                             palette.text_primary.mul_alpha(alpha),
                         );
@@ -1335,5 +1390,18 @@ mod tests {
         assert_eq!(tm.scroll_x, 120.0);
         let wrapped = wrap_tooltip_lines("C:\\Program Files\\VeryLongAppPath\\bin\\worker.exe --flag-one --flag-two --flag-three", 30.0, 4);
         assert!(wrapped.len() >= 2);
+    }
+
+    #[test]
+    fn measured_wrap_keeps_every_line_within_width_and_loses_no_text() {
+        let text = "\"C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\LumaTMcmd-5a75b772c9104e6f9103951638c5a5a1\\中文目录 测试目录\\very-long-folder-segment-nested\\LumaCmdLong.exe\" --title \"中文参数 参数\" --note \"带空格 arg 引号\"";
+        let width = |s: &str| s.chars().map(|c| if c.is_ascii() { 6.2 } else { 11.5 }).sum::<f32>();
+        let lines = wrap_tooltip_lines_measured(text, 480.0, 8, width);
+        assert!(lines.len() >= 3);
+        assert!(lines.iter().all(|l| width(l) <= 480.0), "lines={lines:?}");
+        assert_eq!(lines.concat(), text.replace(['\n', '\r'], ""));
+        let capped = wrap_tooltip_lines_measured(&"abc ".repeat(200), 100.0, 3, |s| s.chars().count() as f32 * 6.0);
+        assert_eq!(capped.len(), 3);
+        assert!(capped.last().unwrap().ends_with('…'));
     }
 }
