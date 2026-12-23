@@ -1544,11 +1544,13 @@ pub mod d2d {
 
             let text_w = (rect.right() - text_x - 12.0).max(16.0);
             let text_r = RectF::new(text_x, rect.y + (rect.h - 18.0) * 0.5, text_w, 20.0);
+            let scroll = state.scroll_for_caret_with(text_w, |text, idx| self.measure_text_x(text, idx));
+            let origin_x = text_x - scroll;
             self.push_clip(RectF::new(text_x - 2.0, rect.y + 2.0, text_w + 4.0, rect.h - 4.0));
 
             if let Some((a, b)) = state.selection_range() {
-                let x0 = text_x + self.measure_text_x(&state.text, a);
-                let x1 = text_x + self.measure_text_x(&state.text, b);
+                let x0 = origin_x + self.measure_text_x(&state.text, a);
+                let x1 = origin_x + self.measure_text_x(&state.text, b);
                 let sel_r = RectF::new(x0, rect.y + 7.0, (x1 - x0).max(2.0), rect.h - 14.0);
                 self.fill_rounded(sel_r, 3.0, palette.accent.with_alpha(0.32 * alpha));
             }
@@ -1556,12 +1558,17 @@ pub mod d2d {
             if state.text.is_empty() {
                 self.draw_text(placeholder, text_r, TextStyle::Body, palette.text_muted.mul_alpha(alpha));
             } else {
-                self.draw_text(&state.text, text_r, TextStyle::Body, palette.text_primary.mul_alpha(alpha));
+                self.draw_text(
+                    &state.text,
+                    RectF::new(origin_x, text_r.y, (text_r.right() - origin_x).max(text_r.w), text_r.h),
+                    TextStyle::Body,
+                    palette.text_primary.mul_alpha(alpha),
+                );
             }
 
             let ca = state.caret_alpha() * alpha;
             if ca > 0.02 {
-                let cx = text_x + self.measure_text_x(&state.text, state.caret);
+                let cx = origin_x + self.measure_text_x(&state.text, state.caret);
                 self.draw_line(cx, rect.y + 8.0, cx, rect.bottom() - 8.0, 1.6, palette.accent.mul_alpha(ca));
             }
             self.pop_clip();

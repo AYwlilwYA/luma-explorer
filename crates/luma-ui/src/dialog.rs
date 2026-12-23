@@ -192,8 +192,13 @@ impl LumaDialog {
     }
 
     pub fn enable_prompt_editing(&mut self) {
+        self.enable_prompt_editing_limit(96);
+    }
+
+    /// 启用带最大字符数的输入框编辑（长路径/命令行需要更大的上限）。
+    pub fn enable_prompt_editing_limit(&mut self, max_chars: usize) {
         if !self.open || !self.show_input { return; }
-        let mut field = crate::TextFieldState::default();
+        let mut field = crate::TextFieldState::new(max_chars.max(1));
         field.text.clone_from(&self.input_value);
         field.set_focused(true);
         field.focus_spring.snap(1.);
@@ -209,6 +214,48 @@ impl LumaDialog {
             if !extend { field.anchor = field.caret; }
             field.blink_phase = 0.;
         }
+    }
+
+    /// 可横向滚动的输入框命中：返回点击位置最近的字符下标。
+    pub fn prompt_index_at_x(
+        &self,
+        vp: RectF,
+        x: f32,
+        measure: impl Fn(&str, usize) -> f32,
+    ) -> Option<usize> {
+        if !self.open || !self.show_input {
+            return None;
+        }
+        let field = self.prompt_input.as_ref()?;
+        let rect = self.input_rect(self.panel_rect(vp));
+        let view_w = (rect.w - 24.0).max(16.0);
+        let scroll = field.scroll_for_caret_with(view_w, &measure);
+        let local_x = (x - (rect.x + 12.0)).clamp(0.0, view_w) + scroll;
+        let total = field.char_len();
+        let mut best = 0usize;
+        let mut best_dist = f32::MAX;
+        for i in 0..=total {
+            let cx = measure(&field.text, i);
+            let dist = (cx - local_x).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                best = i;
+            }
+        }
+        Some(best)
+    }
+
+    pub fn prompt_hit_index(
+        &self,
+        vp: RectF,
+        x: f32,
+        y: f32,
+        measure: impl Fn(&str, usize) -> f32,
+    ) -> Option<usize> {
+        if self.hit_test(vp, x, y) != DialogHit::Input {
+            return None;
+        }
+        self.prompt_index_at_x(vp, x, measure)
     }
 
     // 打开以取消为安全选项的警告框。
@@ -827,6 +874,24 @@ mod tests {
         d.open_guarded("删除", "", "确定");
         assert!(d.prompt_input.is_none());
         assert_eq!(d.key(13, false), Some(DialogHit::Cancel));
+    }
+
+    #[test]
+    fn prompt_hit_index_tracks_horizontal_scroll() {
+        let mut d = LumaDialog::default();
+        let vp = RectF::new(0., 0., 640., 480.);
+        d.open_prompt("运行", "", "", "", "运行");
+        d.enable_prompt_editing_limit(256);
+        d.anim.snap(1.);
+        let field = d.prompt_input.as_mut().unwrap();
+        field.insert_str(&"a".repeat(80));
+        let r = d.input_rect(d.panel_rect(vp));
+        let measure = |_: &str, idx: usize| idx as f32 * 10.;
+        let left = d.prompt_hit_index(vp, r.x + 12., r.y + 10., measure).unwrap();
+        let right = d.prompt_hit_index(vp, r.x + 60., r.y + 10., measure).unwrap();
+        assert_eq!(left, 48);
+        assert_eq!(right, 52);
+        assert!(d.prompt_hit_index(vp, r.x + 12., r.y - 20., measure).is_none());
     }
 
     #[test]

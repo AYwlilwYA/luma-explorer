@@ -68,6 +68,7 @@ struct App {
     modal: bool,
     minimized: bool,
     high: Option<u16>,
+    prompt_drag: bool,
 }
 
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
@@ -160,6 +161,7 @@ impl App {
             modal: false,
             minimized: false,
             high: None,
+            prompt_drag: false,
         })
     }
 
@@ -357,7 +359,9 @@ impl App {
         if self.view.dialog.is_visible()
             && matches!(self.view.dialog_state, Some(DialogState::RunNewTask))
         {
-            self.view.dialog.input_value.push(ch);
+            if let Some(field) = self.view.dialog.prompt_input.as_mut() {
+                field.insert_char(ch);
+            }
             return;
         }
         if let Some(sheet) = &mut self.view.sheet {
@@ -379,10 +383,55 @@ impl App {
         let key = VIRTUAL_KEY(vk);
 
         if self.view.dialog.is_visible() {
+            if self.view.luma_menu.is_visible() {
+                if key == VK_ESCAPE {
+                    self.view.luma_menu.close();
+                }
+                return None;
+            }
             if matches!(self.view.dialog_state, Some(DialogState::RunNewTask)) {
-                if key == VK_BACK {
-                    self.view.dialog.input_value.pop();
+                if vk == 0xE5 {
                     return None;
+                }
+                if let Some(field) = self.view.dialog.prompt_input.as_mut() {
+                    match key {
+                        VK_BACK => {
+                            field.backspace();
+                            return None;
+                        }
+                        VK_DELETE => {
+                            field.delete_forward();
+                            return None;
+                        }
+                        VK_LEFT => {
+                            field.move_left(shift);
+                            return None;
+                        }
+                        VK_RIGHT => {
+                            field.move_right(shift);
+                            return None;
+                        }
+                        VK_HOME => {
+                            field.move_home(shift);
+                            return None;
+                        }
+                        VK_END => {
+                            field.move_end(shift);
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
+                if ctrl {
+                    return match key {
+                        VK_A => Some(Action::RunTextOp(3)),
+                        VK_C => Some(Action::RunTextOp(1)),
+                        VK_X => Some(Action::RunTextOp(0)),
+                        VK_V => Some(Action::RunTextOp(2)),
+                        VK_Z => Some(Action::RunTextOp(if shift { 6 } else { 5 })),
+                        VK_Y => Some(Action::RunTextOp(6)),
+                        _ => None,
+                    };
                 }
             }
             return match self.view.dialog.key(vk as u32, repeat) {
@@ -516,6 +565,66 @@ impl App {
             VK_ESCAPE if !self.view.search.text.is_empty() => Some(Action::Clear),
             _ => None,
         }
+    }
+
+    fn run_prompt_hit_index(&self, x: f32, y: f32) -> Option<usize> {
+        if !matches!(self.view.dialog_state, Some(DialogState::RunNewTask)) {
+            return None;
+        }
+        let canvas = self.canvas.as_ref()?;
+        let scale = (self.dpi / 96.0).max(1.0);
+        let vp = luma_ui::RectF::new(
+            0.0,
+            0.0,
+            self.size.0 as f32 / scale,
+            self.size.1 as f32 / scale,
+        );
+        self.view
+            .dialog
+            .prompt_hit_index(vp, x, y, |text, idx| canvas.measure_text_x(text, idx))
+    }
+
+    fn run_prompt_index(&self, x: f32) -> Option<usize> {
+        if !matches!(self.view.dialog_state, Some(DialogState::RunNewTask)) {
+            return None;
+        }
+        let canvas = self.canvas.as_ref()?;
+        let scale = (self.dpi / 96.0).max(1.0);
+        let vp = luma_ui::RectF::new(
+            0.0,
+            0.0,
+            self.size.0 as f32 / scale,
+            self.size.1 as f32 / scale,
+        );
+        self.view
+            .dialog
+            .prompt_index_at_x(vp, x, |text, idx| canvas.measure_text_x(text, idx))
+    }
+
+    fn run_prompt_press(&mut self, x: f32, y: f32, shift: bool) -> bool {
+        let Some(idx) = self.run_prompt_hit_index(x, y) else {
+            return false;
+        };
+        let Some(field) = self.view.dialog.prompt_input.as_mut() else {
+            return false;
+        };
+        field.set_caret_from_click(idx, shift);
+        self.prompt_drag = true;
+        true
+    }
+
+    fn run_prompt_drag_to(&mut self, x: f32) -> bool {
+        if !self.prompt_drag {
+            return false;
+        }
+        let Some(idx) = self.run_prompt_index(x) else {
+            return false;
+        };
+        let Some(field) = self.view.dialog.prompt_input.as_mut() else {
+            return false;
+        };
+        field.set_caret_from_click(idx, true);
+        true
     }
 }
 
@@ -1026,6 +1135,61 @@ fn act(h: HWND, action: Action) {
             }),
             _ => {}
         },
+        Action::RunTextOp(op) => {
+            match op {
+                0 | 1 => {
+                    let sel = with_app(|a| {
+                        a.view
+                            .dialog
+                            .prompt_input
+                            .as_ref()
+                            .map(|f| f.selected_text())
+                            .unwrap_or_default()
+                    });
+                    if !sel.is_empty() {
+                        copy_text(h, &sel);
+                        if op == 0 {
+                            with_app(|a| {
+                                if let Some(field) = a.view.dialog.prompt_input.as_mut() {
+                                    field.delete_selection();
+                                }
+                            });
+                        }
+                    }
+                }
+                2 => {
+                    if let Some(text) = paste_text(h) {
+                        with_app(|a| {
+                            if let Some(field) = a.view.dialog.prompt_input.as_mut() {
+                                field.insert_str(&text);
+                            }
+                        });
+                    }
+                }
+                3 => with_app(|a| {
+                    if let Some(field) = a.view.dialog.prompt_input.as_mut() {
+                        field.select_all();
+                    }
+                }),
+                4 => with_app(|a| {
+                    if let Some(field) = a.view.dialog.prompt_input.as_mut() {
+                        field.clear();
+                    }
+                }),
+                5 => with_app(|a| {
+                    if let Some(field) = a.view.dialog.prompt_input.as_mut() {
+                        field.undo();
+                    }
+                }),
+                6 => with_app(|a| {
+                    if let Some(field) = a.view.dialog.prompt_input.as_mut() {
+                        field.redo();
+                    }
+                }),
+                _ => {}
+            }
+            with_app(|a| a.invalidate(h));
+        }
         Action::DetailSearch => with_app(|a| {
             if let Some(s) = &mut a.view.sheet {
                 s.filter.set_focused(true);
@@ -1600,12 +1764,22 @@ fn act(h: HWND, action: Action) {
             });
         }
         Action::DialogConfirm => {
-            let state = with_app(|a| {
+            let (state, run_cmd) = with_app(|a| {
                 if !a.view.dialog.confirm_allowed() {
-                    return None;
+                    return (None, String::new());
                 }
+                let run_cmd = if matches!(a.view.dialog_state, Some(DialogState::RunNewTask)) {
+                    a.view
+                        .dialog
+                        .prompt_input
+                        .as_ref()
+                        .map(|f| f.text.trim().to_string())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 a.view.dialog.close();
-                a.view.dialog_state.take()
+                (a.view.dialog_state.take(), run_cmd)
             });
             if let Some(st) = state {
                 match st {
@@ -1649,7 +1823,7 @@ fn act(h: HWND, action: Action) {
                         }
                     }
                     DialogState::RunNewTask => {
-                        let cmd = with_app(|a| a.view.dialog.input_value.trim().to_string());
+                        let cmd = run_cmd;
                         if !cmd.is_empty() {
                             let mut parts = cmd.splitn(2, char::is_whitespace);
                             let exe = parts.next().unwrap_or("");
@@ -1930,13 +2104,33 @@ extern "system" fn wnd(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 with_app(|a| {
                     let (x, y) = point(lp, a.dpi);
                     a.view.hover(Some((x, y)));
-                    if a.view.pressed == Some(Action::Scroll) && a.view.drag(y) {
+                    if a.prompt_drag {
+                        if a.run_prompt_drag_to(x) {
+                            a.invalidate(h);
+                        }
+                    } else if a.view.pressed == Some(Action::Scroll) && a.view.drag(y) {
                         a.animate(h);
                     }
                 });
             }
             LEAVE => with_app(|a| a.view.hover(None)),
             WM_LBUTTONDBLCLK => {
+                let prompt_handled = with_app(|a| {
+                    let (x, y) = point(lp, a.dpi);
+                    let Some(idx) = a.run_prompt_hit_index(x, y) else {
+                        return false;
+                    };
+                    let Some(field) = a.view.dialog.prompt_input.as_mut() else {
+                        return false;
+                    };
+                    field.select_word_at(idx);
+                    a.prompt_drag = false;
+                    a.invalidate(h);
+                    true
+                });
+                if prompt_handled {
+                    return LRESULT(0);
+                }
                 let maybe = with_app(|a| {
                     let (x, y) = point(lp, a.dpi);
                     a.view.action_at((x, y))
@@ -1951,6 +2145,15 @@ extern "system" fn wnd(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
             }
             WM_RBUTTONUP => {
+                let prompt_pt = with_app(|a| {
+                    let (x, y) = point(lp, a.dpi);
+                    a.run_prompt_hit_index(x, y).map(|_| (x, y))
+                });
+                if let Some(pt) = prompt_pt {
+                    let has_clip = paste_text(h).is_some();
+                    with_app(|a| a.view.open_run_context_menu(pt, has_clip));
+                    return LRESULT(0);
+                }
                 let (pt, hit) = with_app(|a| {
                     let (x, y) = point(lp, a.dpi);
                     ((x, y), a.view.action_at((x, y)))
@@ -2064,6 +2267,11 @@ extern "system" fn wnd(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                             }
                         }
                     }
+                    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    if a.run_prompt_press(x, y, shift) {
+                        let _ = SetCapture(h);
+                        return Some(None);
+                    }
                     a.view.press((x, y));
                     if a.view.pressed == Some(Action::TitleDrag) {
                         a.view.pressed = None;
@@ -2080,6 +2288,18 @@ extern "system" fn wnd(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
             }
             WM_LBUTTONUP => {
+                let prompt_drag = with_app(|a| {
+                    let drag = a.prompt_drag;
+                    a.prompt_drag = false;
+                    drag
+                });
+                if prompt_drag {
+                    if GetCapture() == h {
+                        let _ = ReleaseCapture();
+                    }
+                    with_app(|a| a.invalidate(h));
+                    return LRESULT(0);
+                }
                 let clicked = with_app(|a| {
                     let was_resize = matches!(a.view.pressed, Some(Action::ResizeColumn(_)));
                     let (x, y) = point(lp, a.dpi);
@@ -2096,8 +2316,12 @@ extern "system" fn wnd(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     act(h, a);
                 }
             }
-            WM_CAPTURECHANGED | WM_CANCELMODE => with_app(|a| a.view.cancel()),
+            WM_CAPTURECHANGED | WM_CANCELMODE => with_app(|a| {
+                a.prompt_drag = false;
+                a.view.cancel();
+            }),
             WM_KILLFOCUS => with_app(|a| {
+                a.prompt_drag = false;
                 a.view.luma_menu.close();
                 a.view.cancel();
                 a.view.search.set_focused(false);
@@ -2123,6 +2347,7 @@ extern "system" fn wnd(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
             }
             WM_CHAR => with_app(|a| a.input(wp.0 as u16)),
+            WM_IME_CHAR => with_app(|a| a.input(wp.0 as u16)),
             WM_DESTROY => {
                 for id in [AUTO, ANIM] {
                     let _ = KillTimer(Some(h), id);
@@ -2275,6 +2500,7 @@ mod tests {
             modal: false,
             minimized: false,
             high: None,
+            prompt_drag: false,
         };
         app.view.paused = true;
         results

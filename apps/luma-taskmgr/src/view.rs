@@ -24,6 +24,7 @@ pub enum Action {
     Pause,
     Search,
     SearchTextOp(u8),
+    RunTextOp(u8),
     Clear,
     DetailSearch,
     Tree,
@@ -283,7 +284,6 @@ pub struct View {
     pub menu_target_key: Option<Key>,
     pub dialog: LumaDialog,
     pub dialog_state: Option<DialogState>,
-    pub dialog_input: TextFieldState,
     pub affinity: Option<AffinityModal>,
     pub toasts: LumaToastStack,
     pub sheet: Option<Sheet>,
@@ -518,7 +518,6 @@ impl Default for View {
             menu_target_key: None,
             dialog: LumaDialog::default(),
             dialog_state: None,
-            dialog_input: TextFieldState::new(260),
             affinity: None,
             toasts: LumaToastStack::default(),
             sheet: None,
@@ -658,8 +657,7 @@ impl View {
     }
 
     pub fn open_run_dialog(&mut self) {
-        self.dialog_input.clear();
-        self.dialog_input.set_focused(true);
+        self.luma_menu.close();
         self.dialog_state = Some(DialogState::RunNewTask);
         self.dialog.open_prompt(
             "运行新任务",
@@ -667,6 +665,23 @@ impl View {
             "例如 notepad.exe",
             "",
             "运行",
+        );
+        self.dialog.enable_prompt_editing_limit(32767);
+    }
+
+    pub fn open_run_context_menu(&mut self, origin: (f32, f32), has_clipboard: bool) {
+        let items = self
+            .dialog
+            .prompt_input
+            .as_ref()
+            .map(|f| f.context_menu_items_with_undo("run_tf", has_clipboard))
+            .unwrap_or_default();
+        self.luma_menu.show(
+            origin.0,
+            origin.1,
+            R::new(0., 0., self.last_w, self.last_h),
+            "编辑",
+            items,
         );
     }
 
@@ -1170,6 +1185,20 @@ impl View {
         } else if let Some(rest) = id.strip_prefix("gpu_slot:") {
             let parts: Vec<usize> = rest.split(':').filter_map(|s| s.parse().ok()).collect();
             (parts.len() == 3).then(|| Action::GpuSlotSet(parts[0], parts[1], parts[2]))
+        } else if id == "run_tf:cut" {
+            Some(Action::RunTextOp(0))
+        } else if id == "run_tf:copy" {
+            Some(Action::RunTextOp(1))
+        } else if id == "run_tf:paste" {
+            Some(Action::RunTextOp(2))
+        } else if id == "run_tf:select_all" {
+            Some(Action::RunTextOp(3))
+        } else if id == "run_tf:clear" {
+            Some(Action::RunTextOp(4))
+        } else if id == "run_tf:undo" {
+            Some(Action::RunTextOp(5))
+        } else if id == "run_tf:redo" {
+            Some(Action::RunTextOp(6))
         } else if id == "search_tf:cut" {
             Some(Action::SearchTextOp(0))
         } else if id == "search_tf:copy" {
@@ -2301,11 +2330,6 @@ impl View {
             self.hits.push((cancel_r, Action::Dismiss));
         }
 
-        // 6. 统一右键菜单 (LumaMenu)
-        if self.luma_menu.is_visible() {
-            c.draw_luma_menu(&self.luma_menu, 10.0, &p);
-        }
-
         // 7. 统一模态对话框 (LumaDialog)
         if self.dialog.is_visible() {
             let vp = R::new(0., 0., w, h);
@@ -2324,6 +2348,11 @@ impl View {
                 self.hits.push((confirm_r, Action::DialogConfirm));
             }
             self.hits.push((cancel_r, Action::DialogCancel));
+        }
+
+        // 6. 统一右键菜单 (LumaMenu)，输入框菜单需盖在对话框之上。
+        if self.luma_menu.is_visible() {
+            c.draw_luma_menu(&self.luma_menu, 10.0, &p);
         }
 
         // 7.5 统一点击水波纹与粒子反馈 (crates/luma-ui RipplePool + ParticleBurst)
