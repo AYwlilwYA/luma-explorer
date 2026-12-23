@@ -337,7 +337,7 @@ impl Default for View {
         let mut nav_rail = LumaNavRail::new(nav_items);
         nav_rail.expanded = true;
 
-        let details_cols: [(&str, &str, f32, f32, bool, bool); 43] = [
+        let details_cols: [(&str, &str, f32, f32, bool, bool); 44] = [
             // 基础与身份 (0..=4)
             ("name", "名称", 160., 110., true, false),
             ("pid", "PID", 64., 50., true, true),
@@ -388,6 +388,8 @@ impl Default for View {
             ("integrity", "完整性级别", 82., 66., false, false),
             ("protected", "受保护", 66., 54., false, false),
             ("path", "映像路径", 220., 120., false, false),
+            // 命令行 (43)
+            ("cmdline", "命令行", 260., 120., false, false),
         ];
         let mut details_list = LumaListView::new(
             details_cols
@@ -619,6 +621,21 @@ impl View {
         self.luma_menu.close();
         self.search.set_focused(false);
         self.rebuild_active_page_rows();
+    }
+
+    /// 仅当前页面显示命令行列时才采集进程命令行，避免无谓读取参数。
+    pub fn wants_cmdline(&self) -> bool {
+        let visible = |lv: &LumaListView| {
+            lv.columns
+                .iter()
+                .find(|c| c.id == "cmdline")
+                .is_some_and(|c| c.visible)
+        };
+        match self.page {
+            TaskmgrPage::Processes => visible(&self.table.list),
+            TaskmgrPage::Details => visible(&self.details_list),
+            _ => false,
+        }
     }
 
     pub fn push_toast(&mut self, title: &str, body: &str, tone: ToastTone) {
@@ -1038,9 +1055,9 @@ impl View {
         let Some(lv) = self.active_list_mut() else {
             return;
         };
-        let is_details = is_details_page && lv.columns.len() >= 43;
+        let is_details = is_details_page && lv.columns.len() >= 44;
         let mut items: Vec<LumaMenuItem> = if is_details {
-            let groups: [(&str, std::ops::Range<usize>); 7] = [
+            let groups: [(&str, std::ops::Range<usize>); 8] = [
                 ("基础与身份", 1..5),
                 ("CPU 与电源", 5..10),
                 ("内存与页面", 10..18),
@@ -1048,6 +1065,7 @@ impl View {
                 ("GPU 与图形", 25..29),
                 ("句柄与优先级", 29..37),
                 ("安全与映像", 37..43),
+                ("命令行", 43..44),
             ];
             groups
                 .into_iter()
@@ -1567,7 +1585,7 @@ impl View {
                 .collect();
         }
 
-        // Details page rows (43 real-data columns)
+        // Details page rows (44 real-data columns)
         self.details_order = (0..self.table.data.tasks.len())
             .filter(|&i| self.table.data.tasks[i].matches(&q))
             .collect();
@@ -1623,6 +1641,7 @@ impl View {
                 40 => ta.integrity_level.cmp(&tb.integrity_level),
                 41 => ta.protected.cmp(&tb.protected),
                 42 => ta.path.as_deref().cmp(&tb.path.as_deref()),
+                43 => ta.cmdline_sort_key().cmp(&tb.cmdline_sort_key()),
                 _ => ta.key.pid.cmp(&tb.key.pid),
             };
             let primary = if d_asc { ord } else { ord.reverse() };
@@ -1690,6 +1709,13 @@ impl View {
                     Some(p) => LumaListCell::text(p.display().to_string()).with_tone(ListCellTone::Muted),
                     None => LumaListCell::text("—").with_tone(ListCellTone::Muted),
                 };
+                let cmd_cell = match &t.cmdline {
+                    CmdLine::Available(s) if !s.trim().is_empty() => {
+                        LumaListCell::text(s).with_tone(ListCellTone::Secondary)
+                    }
+                    CmdLine::Unavailable => LumaListCell::text("不可用").with_tone(ListCellTone::Muted),
+                    _ => LumaListCell::text("—").with_tone(ListCellTone::Muted),
+                };
                 LumaListRow::new(
                     format!("det-{}", t.key.pid),
                     vec![
@@ -1747,6 +1773,8 @@ impl View {
                         LumaListCell::text(integrity_label(t.integrity_level)).with_tone(ListCellTone::Secondary),
                         opt_bool(t.protected, "是", "否"),
                         path_cell,
+                        // 43 命令行
+                        cmd_cell,
                     ],
                 )
                 .with_icon(if t.allowed { ListRowIcon::App } else { ListRowIcon::Service })
@@ -3411,6 +3439,29 @@ mod tests {
             assert_eq!(ch.vram_shared.samples, vec![0.015625]);
             assert_eq!(v.gpu_charts[0].vram_shared.samples, vec![0.]);
         }
+    }
+
+    #[test]
+    fn details_cmdline_column_uses_real_command_line() {
+        let mut v = View::default();
+        let mut t = Task::default();
+        t.key = Key { pid: 88, born: 9 };
+        t.name = "LumaCmdAlpha.exe".into();
+        t.path = Some(std::path::PathBuf::from(r"C:\样例\LumaCmdAlpha.exe"));
+        t.cmdline = CmdLine::Available(r#""C:\样例\LumaCmdAlpha.exe" --who alpha "两 个""#.into());
+        v.receive(Sample { tasks: vec![t], ..Default::default() });
+        assert!(v.wants_cmdline() == false);
+        v.page = TaskmgrPage::Details;
+        let ci = v.details_list.columns.iter().position(|c| c.id == "cmdline").expect("cmdline column");
+        assert_eq!(ci, 43);
+        v.details_list.columns[ci].visible = true;
+        assert!(v.wants_cmdline());
+        v.rebuild_active_page_rows();
+        assert_eq!(v.details_list.rows[0].cells[43].text, r#""C:\样例\LumaCmdAlpha.exe" --who alpha "两 个""#);
+        v.details_list.sort_col_idx = Some(43);
+        v.details_list.sort_asc = true;
+        v.rebuild_active_page_rows();
+        assert_eq!(v.details_list.rows[0].cells[43].text, r#""C:\样例\LumaCmdAlpha.exe" --who alpha "两 个""#);
     }
 
     #[test]

@@ -13,6 +13,15 @@ pub struct Key {
     pub born: u64,
 }
 
+/// 进程命令行采集状态，解析失败（含权限不足）统一标记为不可用。
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub enum CmdLine {
+    #[default]
+    Pending,
+    Available(String),
+    Unavailable,
+}
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProcessGroup {
     App,
@@ -38,6 +47,7 @@ pub struct Task {
     pub parent: u32,
     pub threads: u32,
     pub path: Option<PathBuf>,
+    pub cmdline: CmdLine,
     pub cpu: Option<f64>,
     pub ram: Option<u64>,
     pub commit_bytes: Option<u64>,
@@ -289,9 +299,22 @@ pub fn power_label(cpu: Option<f64>, io: f64) -> (&'static str, Tone) {
 }
 
 impl Task {
+    /// 命令行显示文本：完整保留引号与参数，不可读时明确标记。
+    pub fn cmdline_display(&self) -> String {
+        match &self.cmdline {
+            CmdLine::Available(s) if !s.trim().is_empty() => s.clone(),
+            CmdLine::Available(_) | CmdLine::Pending => "—".into(),
+            CmdLine::Unavailable => "不可用".into(),
+        }
+    }
+
+    pub fn cmdline_sort_key(&self) -> String {
+        self.cmdline_display().to_lowercase()
+    }
+
     pub fn info(&self) -> String {
         format!(
-            "{}\r\nPID {}\t父 PID {}\t线程 {}\t句柄 {}\r\nCPU {}\t工作集 {}\t读取 {}\t写入 {}\r\n{}",
+            "{}\r\nPID {}\t父 PID {}\t线程 {}\t句柄 {}\r\nCPU {}\t工作集 {}\t读取 {}\t写入 {}\r\n{}\r\n命令行: {}",
             self.name,
             self.key.pid,
             self.parent,
@@ -303,7 +326,8 @@ impl Task {
             speed(self.write),
             self.path
                 .as_deref()
-                .map_or_else(|| "路径不可用".into(), |p| p.display().to_string())
+                .map_or_else(|| "路径不可用".into(), |p| p.display().to_string()),
+            self.cmdline_display()
         )
     }
 
@@ -316,6 +340,10 @@ impl Task {
                 .path
                 .as_ref()
                 .is_some_and(|p| p.to_string_lossy().to_lowercase().contains(q))
+            || match &self.cmdline {
+                CmdLine::Available(s) => s.to_lowercase().contains(q),
+                _ => false,
+            }
     }
 
     pub fn row_with_mode(&self, total_ram: u64, show_percent: bool) -> Row {
@@ -368,11 +396,11 @@ impl Task {
         } else {
             "—".into()
         };
-        let cmd_txt = self
-            .path
-            .as_deref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "—".into());
+        let cmd_cell = match &self.cmdline {
+            CmdLine::Available(s) if !s.trim().is_empty() => Cell::text(s).with_tone(Tone::Secondary),
+            CmdLine::Unavailable => Cell::text("不可用").with_tone(Tone::Muted),
+            _ => Cell::text("—").with_tone(Tone::Muted),
+        };
         let publisher_txt = if self.group == ProcessGroup::Windows {
             "Microsoft Windows"
         } else {
@@ -387,7 +415,7 @@ impl Task {
                 Cell::text(publisher_txt).with_tone(Tone::Muted),
                 Cell::text(self.key.pid.to_string()).with_tone(Tone::Secondary),
                 Cell::text(&self.name).with_tone(Tone::Secondary),
-                cell(cmd_txt).with_tone(Tone::Muted),
+                cmd_cell,
                 Cell::text(percent(self.cpu)).with_tone(cpu_tone),
                 cell(mem_txt),
                 cell(disk_txt),
@@ -519,7 +547,7 @@ impl Table {
                 1 => cmp(Some(a.group), Some(b.group), asc),
                 2 => cmp(Some(a.efficiency_mode), Some(b.efficiency_mode), asc),
                 4 => cmp(Some(a.key.pid), Some(b.key.pid), asc),
-                6 => cmp(a.path.as_deref(), b.path.as_deref(), asc),
+                6 => cmp(Some(a.cmdline_sort_key()), Some(b.cmdline_sort_key()), asc),
                 7 => cmp(a.cpu, b.cpu, asc),
                 8 => cmp(a.ram, b.ram, asc),
                 9 => cmp(io_a, io_b, asc),
@@ -900,6 +928,42 @@ mod tests {
         assert_eq!(h.0[2].peak(), 20.);
         assert_eq!(h.0[2].samples.len(), 60);
     }
+}
+
+#[test]
+fn cmdline_column_displays_full_command_line_and_sorts_as_shown() {
+    let task = |pid: u32, born: u64| Task {
+        key: Key { pid, born },
+        name: "LumaCmdAlpha.exe".into(),
+        ..Task::default()
+    };
+    let mut zeta = task(10, 1);
+    zeta.cmdline = CmdLine::Available(r#"C:\样例\工具.exe --who zeta "两 个""#.into());
+    let mut alpha = task(20, 1);
+    alpha.cmdline = CmdLine::Available(r#"C:\样例\工具.exe --who alpha "两 个""#.into());
+    let mut denied = task(30, 1);
+    denied.cmdline = CmdLine::Unavailable;
+    let mut t = Table::default();
+    t.data.tasks = vec![zeta, alpha, denied];
+    t.list.sort_col_idx = Some(6);
+    t.list.sort_asc = true;
+    t.refresh("");
+    let shown: Vec<&str> = t.list.rows.iter().map(|r| r.cells[6].text.as_str()).collect();
+    assert_eq!(
+        shown,
+        vec![
+            r#"C:\样例\工具.exe --who alpha "两 个""#,
+            r#"C:\样例\工具.exe --who zeta "两 个""#,
+            "不可用",
+        ]
+    );
+    assert_eq!(t.data.tasks[0].cmdline_display(), r#"C:\样例\工具.exe --who zeta "两 个""#);
+    assert!(t.data.tasks[0].matches("--who"));
+    assert!(t.data.tasks[2].info().contains("命令行: 不可用"));
+    t.list.sort_asc = false;
+    t.refresh("");
+    assert_eq!(t.list.rows[0].cells[6].text, "不可用");
+    assert_eq!(t.list.rows[1].cells[6].text, r#"C:\样例\工具.exe --who zeta "两 个""#);
 }
 
 #[test]

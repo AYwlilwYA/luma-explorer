@@ -15,7 +15,11 @@ use luma_ui::{DialogHit, LumaCanvas, LumaCheckGrid, TitleBarButton, ToastTone};
 use std::{
     cell::RefCell,
     os::windows::ffi::OsStrExt,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+        mpsc::{self, Receiver, SyncSender},
+    },
     time::Instant,
 };
 use windows::{
@@ -69,6 +73,7 @@ struct App {
     minimized: bool,
     high: Option<u16>,
     prompt_drag: bool,
+    cmdline_flag: Arc<AtomicBool>,
 }
 
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
@@ -90,11 +95,13 @@ impl App {
         let canvas = LumaCanvas::new(hwnd, size.0, size.1, dpi)?;
         let (tx, requests) = mpsc::sync_channel(1);
         let (results, rx) = mpsc::sync_channel(1);
+        let cmdline_flag = Arc::new(AtomicBool::new(false));
+        let sampler_cmdline = cmdline_flag.clone();
         let raw = hwnd.0 as usize;
         std::thread::Builder::new()
             .name("luma-task-sampler".into())
             .spawn(move || {
-                let mut sampler = Sampler::default();
+                let mut sampler = Sampler::default().with_cmdline_wanted(sampler_cmdline);
                 while let Ok(epoch) = requests.recv() {
                     let data = sampler
                         .read()
@@ -162,6 +169,7 @@ impl App {
             minimized: false,
             high: None,
             prompt_drag: false,
+            cmdline_flag,
         })
     }
 
@@ -182,6 +190,8 @@ impl App {
     }
 
     fn request(&self) {
+        self.cmdline_flag
+            .store(self.view.wants_cmdline(), AtomicOrdering::Relaxed);
         let _ = self.tx.try_send(self.epoch);
     }
 
@@ -1051,6 +1061,7 @@ fn act(h: HWND, action: Action) {
                         a.view.rebuild_active_page_rows();
                     }
                 }
+                a.request();
             });
         }
         Action::Theme => {
@@ -1247,6 +1258,7 @@ fn act(h: HWND, action: Action) {
                 lv.toggle_column_visible(ci);
             }
             save_column_prefs(&a.view);
+            a.request();
         }),
         Action::ResetColumnWidths => with_app(|a| {
             if let Some(lv) = a.view.active_list_mut() {
@@ -2501,6 +2513,7 @@ mod tests {
             minimized: false,
             high: None,
             prompt_drag: false,
+            cmdline_flag: Arc::new(AtomicBool::new(false)),
         };
         app.view.paused = true;
         results

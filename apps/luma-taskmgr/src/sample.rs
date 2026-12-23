@@ -5,6 +5,10 @@ use std::{
     mem::{size_of, size_of_val},
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
     time::Instant,
 };
 use windows::{
@@ -241,6 +245,69 @@ fn nt_query_info_proc() -> Option<FnNtQueryInfoProc> {
     })
 }
 
+
+// ProcessCommandLineInformation 仅在已有 QUERY_LIMITED 句柄上读取，不提权，不记录内容。
+fn nt_query_process_command_line(handle: HANDLE) -> Option<String> {
+    let f = nt_query_info_proc()?;
+    let mut need = 0u32;
+    let first = unsafe { f(handle, 60, std::ptr::null_mut(), 0, &mut need) };
+    if first >= 0 {
+        return Some(String::new());
+    }
+    if need == 0 {
+        return None;
+    }
+    for _ in 0..2 {
+        let words = ((need as usize + 7) / 8).max(1);
+        let mut buf = vec![0u64; words];
+        let mut ret = 0u32;
+        let status = unsafe {
+            f(
+                handle,
+                60,
+                buf.as_mut_ptr().cast(),
+                (words * 8) as u32,
+                &mut ret,
+            )
+        };
+        if status >= 0 {
+            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), words * 8) };
+            if bytes.len() < 16 {
+                return Some(String::new());
+            }
+            let len = u16::from_ne_bytes([bytes[0], bytes[1]]) as usize;
+            let ptr = usize::from_ne_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+            ]) as *const u16;
+            if len == 0 || ptr.is_null() {
+                return Some(String::new());
+            }
+            let start = buf.as_ptr() as usize;
+            let end = start + words * 8;
+            let addr = ptr as usize;
+            if addr < start || addr.saturating_add(len) > end {
+                return None;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len / 2) };
+            return Some(String::from_utf16_lossy(slice).trim_end_matches('\0').to_string());
+        }
+        if ret == 0 {
+            return None;
+        }
+        need = ret;
+    }
+    None
+}
+
+fn simulated_cmd_denied(pid: u32) -> bool {
+    std::env::var("LUMA_TASKMGR_CMD_SIM_DENIED_PIDS")
+        .ok()
+        .is_some_and(|v| {
+            v.split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+                .any(|p| p == pid)
+        })
+}
 
 fn query_gui_resources(handle: HANDLE, flags: u32) -> u32 {
     type FnGetGui = unsafe extern "system" fn(HANDLE, u32) -> u32;
@@ -1743,6 +1810,8 @@ pub struct Sampler {
     gpu_drivers: HashMap<String, (String, String)>,
     cpu_static: (String, f32),
     cpu_topo: CpuTopology,
+    cmd_cache: HashMap<Key, CmdLine>,
+    cmd_wanted: Arc<AtomicBool>,
 }
 
 impl Default for Sampler {
@@ -1760,11 +1829,47 @@ impl Default for Sampler {
             gpu_drivers: HashMap::new(),
             cpu_static: read_cpu_model_and_mhz(),
             cpu_topo: read_cpu_topology(),
+            cmd_cache: HashMap::new(),
+            cmd_wanted: Arc::new(AtomicBool::new(false)),
         }
     }
 }
 
 impl Sampler {
+    pub fn with_cmdline_wanted(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cmd_wanted = flag;
+        self
+    }
+
+    fn fill_cmdline(&mut self, task: &mut Task, handle: Option<HANDLE>) {
+        if let Some(cached) = self.cmd_cache.get(&task.key) {
+            task.cmdline = cached.clone();
+            return;
+        }
+        if task.key.pid == 0 {
+            task.cmdline = CmdLine::Available(String::new());
+            return;
+        }
+        if !self.cmd_wanted.load(AtomicOrdering::Relaxed) {
+            task.cmdline = CmdLine::Pending;
+            return;
+        }
+        let state = if simulated_cmd_denied(task.key.pid) {
+            CmdLine::Unavailable
+        } else {
+            match handle {
+                Some(h) => nt_query_process_command_line(h)
+                    .map(CmdLine::Available)
+                    .unwrap_or(CmdLine::Unavailable),
+                None => CmdLine::Unavailable,
+            }
+        };
+        if task.key.born != 0 {
+            self.cmd_cache.insert(task.key, state.clone());
+        }
+        task.cmdline = state;
+    }
+
     pub fn read(&mut self) -> windows::core::Result<Sample> {
         let snapshot = Owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)? });
         let mut row = PROCESSENTRY32W {
@@ -1810,9 +1915,11 @@ impl Sampler {
                 ..Default::default()
             };
 
+            let mut opened = false;
             if pid != 0
                 && let Ok(h) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
             {
+                opened = true;
                 let h = Owned(h);
                 task.path = image(h.0, &mut buf);
                 let tok_info = process_token_info(h.0);
@@ -1933,6 +2040,10 @@ impl Sampler {
                             && guard.permits(h.0, task.key, p)
                     });
                 }
+                self.fill_cmdline(&mut task, Some(h.0));
+            }
+            if !opened {
+                self.fill_cmdline(&mut task, None);
             }
 
             task.group = classify_group(
@@ -1962,6 +2073,8 @@ impl Sampler {
         }
         self.prev = next;
         self.prev_mem = next_mem;
+        let alive: HashSet<Key> = data.tasks.iter().map(|t| t.key).collect();
+        self.cmd_cache.retain(|k, _| alive.contains(k));
 
         let now = system_times();
         data.cpu = self.system.zip(now).and_then(|(a, b)| system_load(a, b));
@@ -2907,6 +3020,26 @@ pub fn details(key: Key, tab: crate::inspect::Tab) -> Details {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cmdline_is_lazy_and_cached_by_pid_and_birth() {
+        let mut s = Sampler::default();
+        let key = Key { pid: 4242, born: 77 };
+        let mut t = Task { key, ..Default::default() };
+        s.fill_cmdline(&mut t, None);
+        assert_eq!(t.cmdline, CmdLine::Pending);
+        assert!(s.cmd_cache.is_empty());
+        s.cmd_wanted = Arc::new(AtomicBool::new(true));
+        s.fill_cmdline(&mut t, None);
+        assert_eq!(t.cmdline, CmdLine::Unavailable);
+        assert!(s.cmd_cache.contains_key(&key));
+        s.cmd_wanted = Arc::new(AtomicBool::new(false));
+        let mut same = Task { key, ..Default::default() };
+        s.fill_cmdline(&mut same, None);
+        assert_eq!(same.cmdline, CmdLine::Unavailable);
+        let mut reused = Task { key: Key { pid: 4242, born: 78 }, ..Default::default() };
+        s.fill_cmdline(&mut reused, None);
+        assert_eq!(reused.cmdline, CmdLine::Pending);
+    }
     #[test]
     fn self_snapshots_and_stale_process_identity() {
         use crate::inspect::Tab;
