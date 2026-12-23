@@ -1064,7 +1064,7 @@ mod win_app {
         pane: PaneId,
         source_count: usize,
         started: Instant,
-        rx: std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>,
+        rx: std::sync::mpsc::Receiver<Result<Vec<(PathBuf, Option<PathBuf>)>, String>>,
     }
 
     struct AppContext {
@@ -5758,8 +5758,13 @@ mod win_app {
         hwnd: HWND,
         ext_src_pane: PaneId,
         ext_srcs: Vec<PathBuf>,
+        cache_dirs: Vec<PathBuf>,
         category: &'static str,
     ) {
+        let is_archive = category == "archive";
+        let allow_move = !is_archive;
+        let allow_link = !is_archive;
+        let allowed_label = if is_archive { "copy" } else { "copy,move,link" };
         let ext_effect = crate::drag_effect(is_ctrl_down(), is_shift_down(), is_alt_down(), true);
         let (ext_copy, ext_lbl) =
             crate::format_drag_capsule_feedback_effect(ext_srcs.len(), ext_effect, None);
@@ -5770,18 +5775,18 @@ mod win_app {
         }
         let drag_out_started = Instant::now();
         let drag_out_count = ext_srcs.len();
-        let archive_cache_paths: Vec<PathBuf> = if category == "archive" {
-            ext_srcs.clone()
-        } else {
-            Vec::new()
-        };
         let locs: Vec<file_engine::shell::ShellLocation> = ext_srcs
             .into_iter()
             .map(file_engine::shell::ShellLocation::Path)
             .collect();
         let drop_source: IDropSource = LumaDropSource.into();
-        let drag_res = file_engine::interop::start_drag(&locs, &drop_source, true, true);
-        let (drag_out_effect, drag_out_ok) = match &drag_res {
+        let drag_res = file_engine::interop::start_drag(
+            &locs,
+            &drop_source,
+            allow_move,
+            allow_link,
+        );
+        let (drag_out_effect, drag_out_ok, drag_out_code) = match &drag_res {
             Ok(effect) => {
                 let name = if effect.0 & 4 != 0 {
                     "link"
@@ -5792,13 +5797,22 @@ mod win_app {
                 } else {
                     "none"
                 };
-                (name, "true")
+                if is_archive {
+                    if effect.0 == 1 {
+                        (name, "true", "0")
+                    } else if effect.0 == 0 {
+                        (name, "false", "-4")
+                    } else {
+                        (name, "false", "-3")
+                    }
+                } else {
+                    (name, "true", "0")
+                }
             }
-            Err(_) => ("none", "false"),
+            Err(_) => ("none", "false", "-1"),
         };
         tracing::info!(
-            "drag_out category={category} count={drag_out_count} allowed=copy,move,link effect={drag_out_effect} accepted={drag_out_ok} code={} elapsed_ms={}",
-            if drag_res.is_ok() { 0 } else { -1 },
+            "drag_out category={category} count={drag_out_count} allowed={allowed_label} effect={drag_out_effect} accepted={drag_out_ok} code={drag_out_code} elapsed_ms={}",
             drag_out_started.elapsed().as_millis() as u64
         );
         unsafe {
@@ -5806,28 +5820,36 @@ mod win_app {
         }
         set_ole_drag_capsule_guard(false, PaneId::Left, Vec::new());
         hide_global_drag_capsule_force(true);
-        if !archive_cache_paths.is_empty() {
-            // 归档拖出走真实缓存路径，目标可能异步复制，短暂保留后再清理派生缓存。
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(10));
+        if !cache_dirs.is_empty() {
+            if is_archive && drag_out_ok == "true" {
+                for dir in &cache_dirs {
+                    tracing::info!(
+                        "archive_cache_keep reason=accepted_copy dir={}",
+                        dir.display()
+                    );
+                }
+            } else {
+                let reason = if is_archive && drag_out_effect != "none" {
+                    "disallowed_effect"
+                } else {
+                    "cancel_or_none"
+                };
                 let mut cleaned = 0usize;
                 let mut remaining = 0usize;
-                for path in &archive_cache_paths {
-                    let _ = std::fs::remove_file(path);
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::remove_dir(parent);
-                    }
-                    if path.exists() {
-                        remaining += 1;
-                    } else {
+                for dir in &cache_dirs {
+                    let (_, removed) =
+                        crate::engine_worker::release_archive_cache_dir(dir, reason);
+                    if removed {
                         cleaned += 1;
+                    } else {
+                        remaining += 1;
                     }
                 }
                 tracing::info!(
-                    "drag_out_cache_cleanup category=archive count={} cleaned={cleaned} remaining={remaining}",
-                    archive_cache_paths.len()
+                    "drag_out_cache_cleanup category={category} count={} cleaned={cleaned} remaining={remaining} reason={reason}",
+                    cache_dirs.len()
                 );
-            });
+            }
         }
         if let Ok(effect) = drag_res
             && (effect.0 & DROPEFFECT_MOVE.0) != 0
@@ -5858,7 +5880,7 @@ mod win_app {
             .collect();
         let source_count = srcs.len();
         std::thread::spawn(move || {
-            let mut out = Vec::new();
+            let mut out: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
             for raw in &archive_paths {
                 let Some((arch, inner)) = crate::state::parse_archive_virtual_path(raw) else {
                     continue;
@@ -5866,15 +5888,27 @@ mod win_app {
                 if inner.is_empty() {
                     continue;
                 }
-                match crate::engine_worker::extract_archive_member_to_cache(&arch, &inner) {
-                    Ok(path) => out.push(path),
+                match crate::engine_worker::extract_archive_member_to_new_cache(
+                    &arch,
+                    &inner,
+                    "drag",
+                ) {
+                    Ok((path, cache_dir)) => out.push((path, Some(cache_dir))),
                     Err(msg) => {
+                        for (_, dir) in out.drain(..) {
+                            if let Some(dir) = dir {
+                                crate::engine_worker::release_archive_cache_dir(
+                                    &dir,
+                                    "prep_failed",
+                                );
+                            }
+                        }
                         let _ = tx.send(Err(msg));
                         return;
                     }
                 }
             }
-            out.extend(plain);
+            out.extend(plain.into_iter().map(|p| (p, None)));
             let _ = tx.send(Ok(out));
         });
         ctx.archive_drag = Some(ArchiveDragPrep {
@@ -6186,7 +6220,11 @@ mod win_app {
                 }
                 if tid == TIMER_OLE_DRAG_CAPSULE {
                     update_ole_drag_capsule_live();
-                    let mut finished: Option<(PaneId, usize, Result<Vec<PathBuf>, String>)> = None;
+                    let mut finished: Option<(
+                        PaneId,
+                        usize,
+                        Result<Vec<(PathBuf, Option<PathBuf>)>, String>,
+                    )> = None;
                     APP.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
                             let mut take = false;
@@ -6223,23 +6261,66 @@ mod win_app {
                     });
                     if let Some((pane, count, result)) = finished {
                         match result {
-                            Ok(paths) if !paths.is_empty() => {
+                            Ok(items) if !items.is_empty() => {
                                 let ldown = unsafe { GetKeyState(1) } < 0;
                                 if ldown {
                                     tracing::info!(
                                         "drag_out_prep category=archive count={count} ok=true elapsed_ms=0"
                                     );
-                                    run_external_drag_out(hwnd, pane, paths, "archive");
+                                    let mut paths = Vec::with_capacity(items.len());
+                                    let mut cache_dirs = Vec::new();
+                                    for (path, dir) in items {
+                                        paths.push(path);
+                                        if let Some(dir) = dir {
+                                            cache_dirs.push(dir);
+                                        }
+                                    }
+                                    run_external_drag_out(
+                                        hwnd,
+                                        pane,
+                                        paths,
+                                        cache_dirs,
+                                        "archive",
+                                    );
                                 } else {
+                                    let mut cleaned = 0usize;
+                                    let mut remaining = 0usize;
+                                    let mut count_dirs = 0usize;
+                                    for (_, dir) in items {
+                                        if let Some(dir) = dir {
+                                            count_dirs += 1;
+                                            let (_, removed) =
+                                                crate::engine_worker::release_archive_cache_dir(
+                                                    &dir,
+                                                    "drag_canceled",
+                                                );
+                                            if removed {
+                                                cleaned += 1;
+                                            } else {
+                                                remaining += 1;
+                                            }
+                                        }
+                                    }
                                     unsafe {
                                         let _ = KillTimer(Some(hwnd), TIMER_OLE_DRAG_CAPSULE);
                                     }
                                     tracing::info!(
-                                        "drag_out category=archive count={count} allowed=copy,move,link effect=none accepted=false code=-2 elapsed_ms=0"
+                                        "drag_out category=archive count={count} allowed=copy effect=none accepted=false code=-2 elapsed_ms=0"
+                                    );
+                                    tracing::info!(
+                                        "drag_out_cache_cleanup category=archive count={count_dirs} cleaned={cleaned} remaining={remaining} reason=drag_canceled"
                                     );
                                 }
                             }
-                            Ok(_) => {
+                            Ok(items) => {
+                                for (_, dir) in items {
+                                    if let Some(dir) = dir {
+                                        crate::engine_worker::release_archive_cache_dir(
+                                            &dir,
+                                            "empty_prep",
+                                        );
+                                    }
+                                }
                                 unsafe {
                                     let _ = KillTimer(Some(hwnd), TIMER_OLE_DRAG_CAPSULE);
                                 }
@@ -7983,7 +8064,7 @@ mod win_app {
                     repaint(hwnd);
                 }
                 if let Some((ext_src_pane, ext_srcs)) = external_drag_sources {
-                    run_external_drag_out(hwnd, ext_src_pane, ext_srcs, "external");
+                    run_external_drag_out(hwnd, ext_src_pane, ext_srcs, Vec::new(), "external");
                 }
                 LRESULT(0)
             }
@@ -9297,6 +9378,7 @@ mod win_app {
                 let revoke = unsafe { RevokeDragDrop(hwnd) }.is_ok();
                 let flushed = file_engine::interop::flush_clipboard().is_ok();
                 tracing::info!("ole_drop_target revoked={revoke} clipboard_flushed={flushed}");
+                let _ = crate::engine_worker::cleanup_owned_archive_caches("exit");
                 let tw = TRANSFER_WIN_HWND.with(|c| c.replace(0));
                 if tw != 0 {
                     unsafe { let _ = DestroyWindow(HWND(tw as *mut std::ffi::c_void)); }

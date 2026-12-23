@@ -727,6 +727,8 @@ struct TargetState {
     accept: DROPEFFECT,
     dropped: AtomicBool,
     enter_formats: Mutex<String>,
+    delay_ms: u64,
+    delayed: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 fn detect_formats(data: &IDataObject) -> String {
@@ -918,6 +920,53 @@ impl IDropTarget_Impl for LabTarget_Impl {
                 effect_name(self.0.accept)
             ),
         );
+        if self.0.delay_ms > 0 {
+            let f = fmt(CF_HDROP.0, -1, TYMED_HGLOBAL.0 as u32);
+            let mut paths: Vec<PathBuf> = Vec::new();
+            if unsafe { data.QueryGetData(&f) } == S_OK
+                && let Ok(mut medium) = unsafe { data.GetData(&f) }
+            {
+                let bytes = read_hglobal(&mut medium);
+                unsafe { ReleaseStgMedium(&mut medium) };
+                paths = parse_hdrop_bytes(&bytes).into_iter().map(PathBuf::from).collect();
+            }
+            let delay_ms = self.0.delay_ms;
+            let log = self.0.log.clone();
+            let handle = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                for p in &paths {
+                    match std::fs::read(p) {
+                        Ok(bytes) => {
+                            let mut hash: u64 = 0xcbf29ce484222325;
+                            for b in &bytes {
+                                hash ^= *b as u64;
+                                hash = hash.wrapping_mul(0x100000001b3);
+                            }
+                            let content = String::from_utf8_lossy(&bytes)
+                                .replace(['\r', '\n'], " ")
+                                .trim()
+                                .to_string();
+                            log_line(
+                                &log,
+                                &format!(
+                                    "target_delayed_read delay_ms={delay_ms} path={} ok=true size={} hash={hash:016x} content={content}",
+                                    p.display(),
+                                    bytes.len()
+                                ),
+                            );
+                        }
+                        Err(e) => log_line(
+                            &log,
+                            &format!(
+                                "target_delayed_read delay_ms={delay_ms} path={} ok=false err={e}",
+                                p.display()
+                            ),
+                        ),
+                    }
+                }
+            });
+            self.0.delayed.lock().unwrap().push(handle);
+        }
         if !pdweffect.is_null() {
             unsafe { *pdweffect = self.0.accept };
         }
@@ -938,11 +987,18 @@ fn run_target(opts: &HashMap<String, Vec<String>>, log: &str) {
     let timeout: u64 = opts.get("timeout-ms").and_then(|v| v.first()).and_then(|s| s.parse().ok()).unwrap_or(15000);
     let accept_label = opts.get("accept").and_then(|v| v.first()).map(|s| s.as_str()).unwrap_or("copy");
     let accept = if accept_label == "none" { DROPEFFECT_NONE } else { effect_mask(accept_label) };
+    let delay_ms: u64 = opts
+        .get("drop-delay-ms")
+        .and_then(|v| v.first())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let state = Arc::new(TargetState {
         log: log.to_string(),
         accept,
         dropped: AtomicBool::new(false),
         enter_formats: Mutex::new(String::new()),
+        delay_ms,
+        delayed: Mutex::new(Vec::new()),
     });
     unsafe {
         let cls = w!("OleLabDropTarget");
@@ -986,6 +1042,11 @@ fn run_target(opts: &HashMap<String, Vec<String>>, log: &str) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+        let handles: Vec<std::thread::JoinHandle<()>> =
+            state.delayed.lock().unwrap().drain(..).collect();
+        for handle in handles {
+            let _ = handle.join();
         }
         let _ = RevokeDragDrop(hwnd);
         let _ = DestroyWindow(hwnd);

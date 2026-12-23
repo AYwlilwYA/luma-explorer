@@ -5072,8 +5072,19 @@ pub mod win {
                         if inner_member.is_empty() {
                             std::path::PathBuf::from(&arch_path)
                         } else {
-                            match super::extract_archive_member_to_cache(&arch_path, &inner_member) {
-                                Ok(extracted) => extracted,
+                            match super::extract_archive_member_to_new_cache(
+                                &arch_path,
+                                &inner_member,
+                                "open",
+                            ) {
+                                Ok((extracted, cache_dir)) => {
+                                    tracing::info!(
+                                        "archive_open_cache archive={arch_path} member={inner_member} path={} dir={}",
+                                        extracted.display(),
+                                        cache_dir.display()
+                                    );
+                                    extracted
+                                }
                                 Err(msg) => {
                                     emit(&events, hwnd_raw, WorkerEvent::Toast(msg));
                                     continue;
@@ -6677,52 +6688,185 @@ pub(crate) fn list_archive_virtual_dir(archive_path: &str, inner_dir: &str) -> R
     ))
 }
 
-pub(crate) fn extract_archive_member_to_cache(
-    archive_path: &str,
-    inner_member: &str,
-) -> Result<std::path::PathBuf, String> {
-    let norm_member = crate::state::normalize_archive_inner_path(inner_member);
-    if norm_member.is_empty() {
-        return Err("无效的压缩包内部路径".to_string());
-    }
+static ARCHIVE_CACHE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ARCHIVE_CACHE_OWNED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn archive_cache_hash(archive_path: &str, inner_member: &str) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
-    for b in archive_path.as_bytes() {
+    for b in archive_path
+        .as_bytes()
+        .iter()
+        .chain(b"\0")
+        .chain(inner_member.as_bytes())
+    {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    let cache_dir = std::env::temp_dir()
-        .join("LumaFilesArchiveCache")
-        .join(format!("{hash:016x}"));
-    let _ = std::fs::create_dir_all(&cache_dir);
-    let out_str = cache_dir.to_string_lossy().into_owned();
-    let expected = cache_dir.join(norm_member.replace('/', std::path::MAIN_SEPARATOR_STR));
+    hash
+}
 
+fn archive_cache_root() -> std::path::PathBuf {
+    std::env::temp_dir().join("LumaFilesArchiveCache")
+}
+
+fn safe_archive_cache_member(norm_member: &str) -> Result<std::path::PathBuf, String> {
+    if norm_member.is_empty() {
+        return Err("无效的压缩包内部路径".to_string());
+    }
+    let mut rel = std::path::PathBuf::new();
+    for seg in norm_member.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.contains(':')
+            || seg.contains('\\')
+            || seg.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
+        {
+            return Err("无效的压缩包内部路径".to_string());
+        }
+        rel.push(seg);
+    }
+    Ok(rel)
+}
+
+fn new_archive_cache_dir(
+    purpose: &str,
+    archive_path: &str,
+    inner_member: &str,
+) -> Result<std::path::PathBuf, String> {
+    let seq = ARCHIVE_CACHE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let hash = archive_cache_hash(archive_path, inner_member);
+    let dir = archive_cache_root().join(format!(
+        "{purpose}-{}-{seq}-{stamp:x}-{hash:016x}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建归档缓存目录失败：{e}"))?;
+    Ok(dir)
+}
+
+pub(crate) fn register_archive_cache_dir(dir: &std::path::Path) {
+    if let Ok(mut owned) = ARCHIVE_CACHE_OWNED.lock()
+        && !owned.iter().any(|p| p == dir)
+    {
+        owned.push(dir.to_path_buf());
+    }
+}
+
+fn archive_cache_file_count(dir: &std::path::Path) -> usize {
+    fn walk(dir: &std::path::Path, n: &mut usize) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, n);
+                } else {
+                    *n += 1;
+                }
+            }
+        }
+    }
+    let mut n = 0;
+    walk(dir, &mut n);
+    n
+}
+
+pub(crate) fn release_archive_cache_dir(dir: &std::path::Path, reason: &str) -> (usize, bool) {
+    let files = archive_cache_file_count(dir);
+    let removed = std::fs::remove_dir_all(dir).is_ok();
+    if let Ok(mut owned) = ARCHIVE_CACHE_OWNED.lock() {
+        owned.retain(|p| p != dir);
+    }
+    tracing::info!(
+        "archive_cache_release reason={reason} dir={} files={files} removed={removed} remaining={}",
+        dir.display(),
+        usize::from(dir.exists())
+    );
+    (files, removed)
+}
+
+pub(crate) fn cleanup_owned_archive_caches(reason: &str) -> (usize, usize, usize) {
+    let dirs: Vec<std::path::PathBuf> = match ARCHIVE_CACHE_OWNED.lock() {
+        Ok(mut owned) => owned.drain(..).collect(),
+        Err(_) => Vec::new(),
+    };
+    let mut cleaned = 0usize;
+    let mut remaining = 0usize;
+    let mut files = 0usize;
+    for dir in &dirs {
+        files += archive_cache_file_count(dir);
+        let _ = std::fs::remove_dir_all(dir);
+        if dir.exists() {
+            remaining += 1;
+        } else {
+            cleaned += 1;
+        }
+    }
+    tracing::info!(
+        "archive_cache_cleanup_all reason={reason} dirs={} files={files} cleaned={cleaned} remaining={remaining}",
+        dirs.len()
+    );
+    (dirs.len(), cleaned, remaining)
+}
+
+pub(crate) fn extract_archive_member_to_new_cache(
+    archive_path: &str,
+    inner_member: &str,
+    purpose: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let norm_member = crate::state::normalize_archive_inner_path(inner_member);
+    let rel = safe_archive_cache_member(&norm_member)?;
+    let cache_dir = new_archive_cache_dir(purpose, archive_path, &norm_member)?;
+    let out_str = cache_dir.to_string_lossy().into_owned();
+    let expected = cache_dir.join(&rel);
+    tracing::info!(
+        "archive_cache_alloc purpose={purpose} archive={archive_path} member={norm_member} dir={} expected={}",
+        cache_dir.display(),
+        expected.display()
+    );
+    let mut extracted = false;
     if let Some(z7) = find_7z_executable() {
         let o_arg = format!("-o{out_str}");
         if run_hidden_cli(&z7, &["x", "-y", &o_arg, archive_path, &norm_member]).is_some()
             && expected.is_file()
         {
-            return Ok(expected);
+            extracted = true;
         }
     }
-    if archive_path.to_ascii_lowercase().ends_with(".rar")
+    if !extracted
+        && archive_path.to_ascii_lowercase().ends_with(".rar")
         && let Some(unrar) = find_unrar_executable()
     {
         let dest_slash = format!("{out_str}\\");
-        if run_hidden_cli(&unrar, &["x", "-y", archive_path, &norm_member, &dest_slash]).is_some()
+        if run_hidden_cli(&unrar, &["x", "-y", archive_path, &norm_member, &dest_slash])
+            .is_some()
             && expected.is_file()
         {
-            return Ok(expected);
+            extracted = true;
         }
     }
-    let tar_exe = find_tar_executable();
-    if run_hidden_cli(&tar_exe, &["-xf", archive_path, "-C", &out_str, &norm_member]).is_some()
-        && expected.is_file()
-    {
-        return Ok(expected);
+    if !extracted {
+        let tar_exe = find_tar_executable();
+        if run_hidden_cli(&tar_exe, &["-xf", archive_path, "-C", &out_str, &norm_member])
+            .is_some()
+            && expected.is_file()
+        {
+            extracted = true;
+        }
     }
-
-    Err(format!("无法解压预览压缩包内文件：{norm_member}"))
+    if !extracted {
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        tracing::info!(
+            "archive_cache_alloc_fail purpose={purpose} archive={archive_path} member={norm_member} dir={}",
+            cache_dir.display()
+        );
+        return Err(format!("无法解压预览压缩包内文件：{norm_member}"));
+    }
+    register_archive_cache_dir(&cache_dir);
+    Ok((expected, cache_dir))
 }
 
 /// Parses Windows Vista/7/10/11 Recycle Bin `$I*` binary metadata file.
