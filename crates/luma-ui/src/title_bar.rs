@@ -25,11 +25,19 @@ pub struct TitleBarLayout {
     pub close_rect: RectF,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TitleBarEmblem {
+    #[default]
+    Badge,
+    Terminal,
+}
+
 pub struct LumaTitleBar {
     pub title: String,
     pub subtitle: Option<String>,
     pub maximized: bool,
     pub accent_badge_text: String,
+    pub emblem: TitleBarEmblem,
 }
 
 impl LumaTitleBar {
@@ -39,7 +47,13 @@ impl LumaTitleBar {
             subtitle: None,
             maximized: false,
             accent_badge_text: badge.into(),
+            emblem: TitleBarEmblem::Badge,
         }
+    }
+
+    pub fn with_terminal_emblem(mut self) -> Self {
+        self.emblem = TitleBarEmblem::Terminal;
+        self
     }
 
     pub fn with_subtitle(mut self, subtitle: impl Into<String>) -> Self {
@@ -106,14 +120,31 @@ impl crate::widgets::d2d::LumaCanvas {
 
         // Left app icon emblem
         let badge = RectF::new(bar_rect.x + 10.0, bar_rect.y + (bar_rect.h - 22.0) * 0.5, 22.0, 22.0);
-        self.fill_rounded(badge, 6.0, palette.accent.mul_alpha(0.22 * alpha));
-        self.stroke_rounded(badge, 6.0, 1.0, palette.accent.mul_alpha(0.5 * alpha));
-        self.draw_text_centered(
-            &bar.accent_badge_text,
-            badge,
-            TextStyle::Caption,
-            palette.accent.mul_alpha(alpha),
-        );
+        match bar.emblem {
+            TitleBarEmblem::Badge => {
+                self.fill_rounded(badge, 6.0, palette.accent.mul_alpha(0.22 * alpha));
+                self.stroke_rounded(badge, 6.0, 1.0, palette.accent.mul_alpha(0.5 * alpha));
+                self.draw_text_centered(
+                    &bar.accent_badge_text,
+                    badge,
+                    TextStyle::Caption,
+                    palette.accent.mul_alpha(alpha),
+                );
+            }
+            TitleBarEmblem::Terminal => {
+                // 与 Dock 终端图标同构的扁平版式：无底板、无高光，只有终端框与 >_。
+                let frame = RectF::new(badge.x + 1.5, badge.y + 2.5, badge.w - 3.0, badge.h - 5.0);
+                self.stroke_rounded(frame, 4.0, 1.5, palette.text_primary.mul_alpha(0.92 * alpha));
+                let glyph = palette.text_primary.mul_alpha(alpha);
+                let cy = badge.y + 11.0;
+                let chevron_l = badge.x + 4.7;
+                let chevron_m = chevron_l + 4.6;
+                self.draw_line(chevron_l, cy - 4.2, chevron_m, cy, 1.6, glyph);
+                self.draw_line(chevron_m, cy, chevron_l, cy + 4.2, 1.6, glyph);
+                self.draw_line(chevron_m + 1.3, cy + 4.0, chevron_m + 5.9, cy + 4.0, 1.6,
+                    palette.accent.mul_alpha(alpha));
+            }
+        }
 
         // Title
         self.draw_text(

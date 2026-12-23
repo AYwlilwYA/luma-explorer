@@ -137,7 +137,7 @@ impl App {
             synced_styles: HashMap::new(),
             hwnd,
             surface: None,
-            title: LumaTitleBar::new("Luma 终端", ">_"),
+            title: LumaTitleBar::new("Luma 终端", ">_").with_terminal_emblem(),
             tabs,
             single_tab_drag: None,
             hits: vec![],
