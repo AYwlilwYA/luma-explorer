@@ -353,7 +353,13 @@ impl LumaDialog {
 
     pub fn panel_rect(&self, viewport: RectF) -> RectF {
         let w = 400.0_f32.min((viewport.w - 32.0).max(260.0));
-        let h = if self.conflict.is_some() { 224. } else if self.show_input { 210.0 } else { 172.0 };
+        // 普通提示超过两行时按行扩展面板，避免逐项失败清单被裁掉。
+        let extra_lines = if self.conflict.is_some() || self.show_input {
+            0
+        } else {
+            self.message.lines().count().saturating_sub(2).min(7)
+        };
+        let h = if self.conflict.is_some() { 224. } else if self.show_input { 210.0 } else { 172.0 + extra_lines as f32 * 22.0 };
         let t = self.anim.value.clamp(0.0, 1.0);
         let scale = 0.92 + 0.08 * t;
         let sw = w * scale;
@@ -516,7 +522,8 @@ impl crate::widgets::d2d::LumaCanvas {
             TextStyle::Heading,
             palette.text_primary.mul_alpha(t),
         );
-        for (i, line) in dialog.message.lines().take(2).enumerate() {
+        let max_lines = if dialog.conflict.is_some() || dialog.show_input { 2 } else { 9 };
+        for (i, line) in dialog.message.lines().take(max_lines).enumerate() {
             self.draw_text(
                 line,
                 RectF::new(
@@ -688,6 +695,22 @@ mod tests {
         d.open_guarded("删除", "", "确定");
         assert!(d.prompt_input.is_none());
         assert_eq!(d.key(13, false), Some(DialogHit::Cancel));
+    }
+
+    #[test]
+    fn warning_dialog_grows_for_multi_line_failure_lists() {
+        let vp = RectF::new(0., 0., 900., 700.);
+        let mut d = LumaDialog::default();
+        d.open_warning("失败", "一\n二", "知道了");
+        d.anim.snap(1.);
+        let two = d.panel_rect(vp);
+        assert_eq!(two.h, 172.);
+        d.open_warning("失败", "一\n二\n三\n四", "知道了");
+        d.anim.snap(1.);
+        let four = d.panel_rect(vp);
+        assert_eq!(four.h, 216.);
+        assert_eq!(d.key(13, false), Some(DialogHit::Confirm));
+        assert_eq!(d.key(27, false), Some(DialogHit::Cancel));
     }
 
     #[test]

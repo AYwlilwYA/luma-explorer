@@ -909,6 +909,110 @@ pub struct AddressPending {
     pub request_id: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteIdentity {
+    pub volume: Option<u32>,
+    pub index: Option<u64>,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: u64,
+}
+
+impl DeleteIdentity {
+    // 优先以卷序列号与文件索引确认同一对象，缺失时退回类型、大小与修改时间。
+    pub fn same_object(&self, other: &Self) -> bool {
+        if self.is_dir != other.is_dir {
+            return false;
+        }
+        match (self.volume, self.index, other.volume, other.index) {
+            (Some(v1), Some(i1), Some(v2), Some(i2)) => v1 == v2 && i1 == i2,
+            _ => self.volume == other.volume && self.size == other.size && self.modified == other.modified,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteTarget {
+    pub path: std::path::PathBuf,
+    pub identity: DeleteIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletePrepare {
+    pub tab_id: u64,
+    pub pane: PaneId,
+    pub path: String,
+    pub seq: u64,
+    pub in_recycle: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeletePending {
+    pub tab_id: u64,
+    pub pane: PaneId,
+    pub path: String,
+    pub seq: u64,
+    pub targets: Vec<DeleteTarget>,
+    pub in_recycle: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteFailure {
+    pub name: String,
+    pub reason: String,
+    pub code: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteReport {
+    pub permanent: bool,
+    pub total: usize,
+    pub failures: Vec<DeleteFailure>,
+}
+
+// 截取名称到限定字符数，超长时保留前段并加省略号。
+fn shorten_name(name: &str, max_chars: usize) -> String {
+    let count = name.chars().count();
+    if count <= max_chars {
+        return name.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = name.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+// 生成永久删除确认框正文：不可恢复提示、数量与代表项，另一行留给缺失说明。
+pub fn delete_confirm_message(targets: &[DeleteTarget], missing: usize, in_recycle: bool) -> String {
+    let names: Vec<String> = targets
+        .iter()
+        .map(|t| {
+            let raw = t
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| t.path.to_string_lossy().into_owned());
+            shorten_name(&raw, 14)
+        })
+        .collect();
+    let list = match names.len() {
+        0 => String::new(),
+        1 => names[0].clone(),
+        2 => format!("{}、{}", names[0], names[1]),
+        _ => format!("{}、{} 等", names[0], names[1]),
+    };
+    let list = shorten_name(&list, 34);
+    let mut first = if in_recycle {
+        "此操作不可恢复，将从回收站彻底删除。".to_string()
+    } else {
+        "此操作不可恢复，项目不会进入回收站。".to_string()
+    };
+    if missing > 0 {
+        first.push_str(&format!("另有 {missing} 项已不存在。"));
+    }
+    format!("{first}\n共 {} 项：{list}", targets.len())
+}
+
 // 地址栏输入只做字符串解析：虚拟位置与归档虚拟路径直接导航，相对路径按任务窗格目录展开，其余交给工作线程探测。
 pub fn resolve_address_input(raw: &str, base_dir: &str) -> AddressTarget {
     let text = raw.trim().trim_matches('"').trim();
@@ -1924,6 +2028,10 @@ pub struct LumaFilesState {
     pub next_req_gen: u64,
     pub address_submit_seq: u64,
     pub address_pending: Option<AddressPending>,
+    pub delete_confirm_seq: u64,
+    pub delete_prepare: Option<DeletePrepare>,
+    pub delete_pending: Option<DeletePending>,
+    pub delete_report: Option<DeleteReport>,
     pub preview_pdf_page: u16,
     pub preview_scroll_y: f32,
     pub preview_scroll_target_y: f32,
@@ -2109,6 +2217,10 @@ impl LumaFilesState {
             next_req_gen: 1,
             address_submit_seq: 0,
             address_pending: None,
+            delete_confirm_seq: 0,
+            delete_prepare: None,
+            delete_pending: None,
+            delete_report: None,
             preview_pdf_page: 0,
             preview_scroll_y: 0.0,
             preview_scroll_target_y: 0.0,
@@ -2974,6 +3086,20 @@ impl LumaFilesState {
         self.address_pending = None;
     }
 
+    /// 让在途身份快照和待确认的永久删除失效，用于切页、切窗格和后续请求。
+    pub fn invalidate_delete_confirm(&mut self) {
+        self.delete_confirm_seq = self.delete_confirm_seq.wrapping_add(1);
+        self.delete_prepare = None;
+        let pending = self.delete_pending.take().is_some();
+        let report = self.delete_report.take().is_some();
+        if (pending || report) && self.conflict_dialog.open {
+            self.conflict_dialog.close();
+            if self.active_popup == ActivePopup::ConflictModal {
+                self.active_popup = ActivePopup::None;
+            }
+        }
+    }
+
     /// Returns current horizontal shake offset in DIP (`0.0` when settled or `level == 0`).
     #[inline]
     pub fn addr_shake_offset_x(&self) -> f32 {
@@ -3263,6 +3389,7 @@ impl LumaFilesState {
 
     pub fn add_tab(&mut self, path: String) {
         self.invalidate_address_submit();
+        self.invalidate_delete_confirm();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let dual = self.current_tab().dual_pane;
@@ -3280,6 +3407,7 @@ impl LumaFilesState {
         active_pane: PaneId,
     ) -> usize {
         self.invalidate_address_submit();
+        self.invalidate_delete_confirm();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let mut tab = TabState::new(id, left_path, right_path, dual_pane);
@@ -3292,6 +3420,7 @@ impl LumaFilesState {
 
     pub fn close_tab(&mut self, idx: usize) {
         self.invalidate_address_submit();
+        self.invalidate_delete_confirm();
         if self.tabs.len() <= 1 || idx >= self.tabs.len() {
             return;
         }
@@ -3330,6 +3459,7 @@ impl LumaFilesState {
     /// MT Manager behavior: clicking either pane binds top address bar & actions to it.
     pub fn activate_pane(&mut self, pane: PaneId) {
         self.invalidate_address_submit();
+        self.invalidate_delete_confirm();
         let tab = self.current_tab_mut();
         if tab.dual_pane {
             tab.active_pane = pane;
@@ -3340,6 +3470,7 @@ impl LumaFilesState {
 
     pub fn swap_panes(&mut self) {
         self.invalidate_address_submit();
+        self.invalidate_delete_confirm();
         let tab = self.current_tab_mut();
         if !tab.dual_pane {
             return;
@@ -4171,6 +4302,53 @@ mod tests {
         st.activate_pane(PaneId::Right);
         assert!(st.address_pending.is_none());
         assert!(st.address_submit_seq > seq);
+    }
+
+    #[test]
+    fn delete_identity_detects_replacement_and_falls_back_without_index() {
+        let a = DeleteIdentity { volume: Some(1), index: Some(10), is_dir: false, size: 5, modified: 100 };
+        let same = DeleteIdentity { volume: Some(1), index: Some(10), is_dir: false, size: 9, modified: 200 };
+        assert!(a.same_object(&same));
+        let replaced = DeleteIdentity { volume: Some(1), index: Some(11), is_dir: false, size: 5, modified: 100 };
+        assert!(!a.same_object(&replaced));
+        let fallback = DeleteIdentity { volume: Some(1), index: None, is_dir: false, size: 5, modified: 100 };
+        assert!(fallback.same_object(&DeleteIdentity { volume: Some(1), index: None, is_dir: false, size: 5, modified: 100 }));
+        assert!(!fallback.same_object(&DeleteIdentity { volume: Some(1), index: None, is_dir: false, size: 6, modified: 100 }));
+        assert!(!a.same_object(&DeleteIdentity { volume: Some(1), index: Some(10), is_dir: true, size: 5, modified: 100 }));
+    }
+
+    #[test]
+    fn delete_confirm_message_lists_count_and_representatives() {
+        let mk = |name: &str| DeleteTarget {
+            path: std::path::PathBuf::from(format!(r"F:\test\{name}")),
+            identity: DeleteIdentity { volume: None, index: None, is_dir: false, size: 0, modified: 0 },
+        };
+        let one = delete_confirm_message(&[mk("报告.txt")], 0, false);
+        assert!(one.starts_with("此操作不可恢复，项目不会进入回收站。\n共 1 项：报告.txt"));
+        let many = delete_confirm_message(&[mk("a.txt"), mk("b.txt"), mk("c.txt")], 2, true);
+        assert!(many.contains("将从回收站彻底删除"));
+        assert!(many.contains("另有 2 项已不存在"));
+        assert!(many.contains("共 3 项：a.txt、b.txt 等"));
+        let long = delete_confirm_message(&[mk(&"长".repeat(40))], 0, false);
+        assert!(long.contains('…'));
+    }
+
+    #[test]
+    fn delete_confirm_is_invalidated_by_tab_and_pane_switch() {
+        let mut st = LumaFilesState::new(r"F:\test".into());
+        let tab = st.current_tab().id;
+        let pane = st.current_tab().active_pane;
+        st.delete_confirm_seq = 3;
+        st.delete_prepare = Some(DeletePrepare { tab_id: tab, pane, path: r"F:\test".into(), seq: 3, in_recycle: false });
+        st.add_tab(r"F:\test".into());
+        assert!(st.delete_prepare.is_none());
+        assert!(st.delete_confirm_seq > 3);
+        let tab = st.current_tab().id;
+        let seq = st.delete_confirm_seq;
+        st.delete_pending = Some(DeletePending { tab_id: tab, pane, path: r"F:\test".into(), seq, targets: Vec::new(), in_recycle: false });
+        st.activate_pane(PaneId::Right);
+        assert!(st.delete_pending.is_none());
+        assert!(st.delete_confirm_seq > seq);
     }
 
     #[test]

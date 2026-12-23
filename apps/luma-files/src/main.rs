@@ -238,7 +238,7 @@ mod win_app {
     };
     use crate::renderer::win::{FilesRenderer, HitTarget};
     use crate::state::{
-        format_bytes_adaptive, normalize_path_key, ActivePopup, BatchProgressUi, BlankSubmenu, FileCtxSubmenu, DragVisualState,
+        format_bytes_adaptive, normalize_path_key, ActivePopup, BatchProgressUi, BlankSubmenu, FileCtxSubmenu, DragVisualState, DeletePrepare, DeleteReport,
         step_inertial_scroll, DetailsColKind, DetailsColumnWidths, InputFocus, LumaFilesState, MotionLevel, PaneId, PreviewContentUi, detect_folder_template, FolderTemplate, PropertiesModalState, PropsTab, ViewStyle,
     };
     use crate::tags;
@@ -2991,21 +2991,6 @@ mod win_app {
             return;
         }
         let pane_id = ctx.state.current_tab().active_pane;
-        let mut rects: Vec<(f32, f32, f32, f32)> = Vec::new();
-        {
-            let pane = ctx.state.current_tab().pane(pane_id);
-            for (idx, row) in pane.entries.iter().enumerate() {
-                if paths.iter().any(|p| p == &row.full_path)
-                    && let Some(rc) = ctx.renderer.rect_for_file_row(pane_id, idx)
-                {
-                    rects.push(rc);
-                }
-            }
-        }
-        ctx.state.spawn_delete_dissolve(&rects, permanent);
-        if !rects.is_empty() {
-            kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
-        }
         let in_recycle_bin = ctx
             .state
             .current_tab()
@@ -3014,18 +2999,156 @@ mod win_app {
             .eq_ignore_ascii_case("shell:RecycleBinFolder");
         let is_perm = permanent || in_recycle_bin;
         let cnt = paths.len();
-        if in_recycle_bin {
-            set_toast(ctx, format!("正在从回收站永久删除 {cnt} 项…"));
-        } else if is_perm {
-            set_toast(ctx, format!("正在永久删除 {cnt} 项…"));
-        } else {
+        if !is_perm {
+            let mut rects: Vec<(f32, f32, f32, f32)> = Vec::new();
+            {
+                let pane = ctx.state.current_tab().pane(pane_id);
+                for (idx, row) in pane.entries.iter().enumerate() {
+                    if paths.iter().any(|p| p == &row.full_path)
+                        && let Some(rc) = ctx.renderer.rect_for_file_row(pane_id, idx)
+                    {
+                        rects.push(rc);
+                    }
+                }
+            }
+            ctx.state.spawn_delete_dissolve(&rects, false);
+            if !rects.is_empty() {
+                kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
+            }
             set_toast(ctx, format!("正在移至回收站（{cnt} 项）…"));
-        }
-        if is_perm {
-            ctx.engine.send(WorkerCmd::DeletePermanent { targets: paths });
-        } else {
             ctx.engine.send(WorkerCmd::Recycle { targets: paths });
+            return;
         }
+        // 永久删除先由工作线程取对象身份快照，用户确认前不发送删除命令、不隐藏条目、不启动动画。
+        let tab_id = ctx.state.current_tab().id;
+        let path = ctx.state.current_tab().pane(pane_id).current_path.clone();
+        ctx.state.invalidate_delete_confirm();
+        let seq = ctx.state.delete_confirm_seq;
+        ctx.state.delete_prepare = Some(DeletePrepare { tab_id, pane: pane_id, path, seq, in_recycle: in_recycle_bin });
+        tracing::info!(
+            "delete_confirm request seq={seq} category={} count={cnt}",
+            if in_recycle_bin { "recycle_permanent" } else { "shift_permanent" }
+        );
+        ctx.engine.send(WorkerCmd::PrepareDeleteConfirm { tab_id, pane: pane_id, seq, paths, in_recycle: in_recycle_bin });
+    }
+
+    // 用统一确认框展示永久删除的数量与代表项，默认焦点留在取消。
+    fn open_delete_confirm_dialog(ctx: &mut AppContext, seq: u64, targets: &[crate::state::DeleteTarget], missing: usize, in_recycle: bool) {
+        let title = if in_recycle {
+            format!("从回收站永久删除 {} 项？", targets.len())
+        } else if targets.len() == 1 {
+            "永久删除此项目？".to_string()
+        } else {
+            format!("永久删除 {} 个项目？", targets.len())
+        };
+        let message = crate::state::delete_confirm_message(targets, missing, in_recycle);
+        cancel_all_pointer_drags(ctx);
+        let progress = TRANSFER_WIN_HWND.with(|slot| slot.get());
+        if progress != 0 {
+            unsafe { let _ = ShowWindow(HWND(progress as _), SW_HIDE); }
+        }
+        cancel_menu_request(ctx);
+        ctx.state.closing_ctx_menu = false;
+        ctx.state.active_popup = ActivePopup::None;
+        sync_floating_ctx_menu(ctx);
+        if ctx.state.main_hidden_for_transfer {
+            ctx.state.main_hidden_for_transfer = false;
+            unsafe { let _ = ShowWindow(ctx.hwnd, SW_RESTORE); }
+        }
+        ctx.state.clear_input_focus();
+        ctx.state.active_popup = ActivePopup::ConflictModal;
+        ctx.state.conflict_dialog.open_guarded(title, message, "永久删除");
+        if motion_timer_ms(ctx.state.motion_level).is_none() {
+            ctx.state.conflict_dialog.anim.snap(1.);
+        }
+        kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
+        tracing::info!("delete_confirm shown seq={seq} count={} missing={missing} recycle={in_recycle}", targets.len());
+    }
+
+    // 处理确认框答复：取消直接收尾；确认时再次校验标签、窗格与目录，且只发送一次删除命令。
+    fn finish_delete_confirm(ctx: &mut AppContext, choice: luma_ui::DialogHit) {
+        let Some(pending) = ctx.state.delete_pending.take() else { return };
+        let confirmed = choice == luma_ui::DialogHit::Confirm;
+        let still_current = ctx.state.delete_confirm_seq == pending.seq && {
+            let tab = ctx.state.current_tab();
+            tab.id == pending.tab_id
+                && tab.active_pane == pending.pane
+                && tab.pane(pending.pane).current_path == pending.path
+        };
+        ctx.state.conflict_dialog.close();
+        if ctx.state.active_popup == ActivePopup::ConflictModal {
+            ctx.state.active_popup = ActivePopup::None;
+        }
+        if confirmed && still_current {
+            let mut rects: Vec<(f32, f32, f32, f32)> = Vec::new();
+            {
+                let pane = ctx.state.current_tab().pane(pending.pane);
+                for (idx, row) in pane.entries.iter().enumerate() {
+                    if pending.targets.iter().any(|t| t.path == row.full_path)
+                        && let Some(rc) = ctx.renderer.rect_for_file_row(pending.pane, idx)
+                    {
+                        rects.push(rc);
+                    }
+                }
+            }
+            ctx.state.spawn_delete_dissolve(&rects, true);
+            if !rects.is_empty() {
+                kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
+            }
+            set_toast(ctx, format!("正在永久删除 {} 项…", pending.targets.len()));
+            tracing::info!("delete_confirm confirmed seq={} count={}", pending.seq, pending.targets.len());
+            ctx.engine.send(WorkerCmd::DeletePermanentVerified {
+                request: pending.seq,
+                targets: pending.targets,
+                in_recycle: pending.in_recycle,
+            });
+        } else if confirmed {
+            tracing::info!("delete_confirm stale seq={} stage=confirm", pending.seq);
+        } else {
+            tracing::info!("delete_confirm cancelled seq={}", pending.seq);
+        }
+        if ctx.state.conflicts.front().is_some() {
+            show_next_conflict(ctx);
+        } else {
+            kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
+        }
+    }
+
+    // 展示逐项失败清单；已有模态占用时留到下一次空档。
+    fn maybe_show_delete_report(ctx: &mut AppContext) {
+        if ctx.tag_edit.is_some() || ctx.state.delete_pending.is_some() || ctx.state.conflict_dialog.open {
+            return;
+        }
+        let Some(report) = ctx.state.delete_report.clone() else { return };
+        let failed = report.failures.len();
+        let mut lines: Vec<String> = report
+            .failures
+            .iter()
+            .take(8)
+            .map(|f| format!("{}：{}", f.name, f.reason))
+            .collect();
+        if failed > 8 {
+            lines.push(format!("…另有 {} 项失败", failed - 8));
+        }
+        lines.push("未删除的项目仍保留在列表中。".to_string());
+        let verb = if report.permanent { "永久删除" } else { "移至回收站" };
+        let title = format!("{verb}部分失败（成功 {} / 共 {} 项）", report.total.saturating_sub(failed), report.total);
+        // 独立进度窗会盖住主窗上的失败清单，展示前先收起并恢复主窗。
+        let progress = TRANSFER_WIN_HWND.with(|slot| slot.get());
+        if progress != 0 {
+            unsafe { let _ = ShowWindow(HWND(progress as _), SW_HIDE); }
+        }
+        if ctx.state.main_hidden_for_transfer {
+            ctx.state.main_hidden_for_transfer = false;
+            unsafe { let _ = ShowWindow(ctx.hwnd, SW_RESTORE); }
+        }
+        ctx.state.clear_input_focus();
+        ctx.state.active_popup = ActivePopup::ConflictModal;
+        ctx.state.conflict_dialog.open_warning(title, lines.join("\n"), "知道了");
+        if motion_timer_ms(ctx.state.motion_level).is_none() {
+            ctx.state.conflict_dialog.anim.snap(1.0);
+        }
+        kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
     }
 
     fn missing_volume(path: &str, mask: u32) -> bool {
@@ -4343,7 +4466,7 @@ mod win_app {
     }
 
     fn show_next_conflict(ctx: &mut AppContext) {
-        if ctx.tag_edit.is_some() { return; }
+        if ctx.tag_edit.is_some() || ctx.state.delete_pending.is_some() || ctx.state.delete_report.is_some() { return; }
         if let Some(next) = ctx.state.conflicts.front() {
             let name = &next.file_name;
             let folder = &next.folder;
@@ -4462,6 +4585,17 @@ mod win_app {
             };
             if let Some(choice) = answer && editing {
                 finish_tag_prompt(ctx, choice);
+            } else if let Some(choice) = answer && ctx.state.delete_pending.is_some() {
+                finish_delete_confirm(ctx, choice);
+            } else if answer.is_some() && ctx.state.delete_report.is_some() {
+                ctx.state.delete_report = None;
+                ctx.state.conflict_dialog.close();
+                if ctx.state.active_popup == ActivePopup::ConflictModal {
+                    ctx.state.active_popup = ActivePopup::None;
+                }
+                if ctx.state.conflicts.front().is_some() {
+                    show_next_conflict(ctx);
+                }
             } else if let Some(choice) = answer && let Some(prompt) = ctx.state.conflicts.pop_front() {
                 let _ = prompt.send.send(choice);
                 show_next_conflict(ctx);
@@ -5348,6 +5482,56 @@ mod win_app {
                                 }
                                 WorkerEvent::Toast(t) => {
                                     set_toast(ctx, t);
+                                }
+                                WorkerEvent::DeleteConfirmReady { tab_id, pane, seq, targets, missing, in_recycle } => {
+                                    let prepared = ctx.state.delete_prepare.clone().filter(|p| {
+                                        p.tab_id == tab_id && p.pane == pane && p.seq == seq
+                                    });
+                                    let Some(prep) = prepared else {
+                                        tracing::info!("delete_confirm stale seq={seq} stage=prepare");
+                                        continue;
+                                    };
+                                    let still_current = ctx.state.delete_confirm_seq == seq && {
+                                        let tab = ctx.state.current_tab();
+                                        tab.id == tab_id
+                                            && tab.active_pane == pane
+                                            && tab.pane(pane).current_path == prep.path
+                                    };
+                                    ctx.state.delete_prepare = None;
+                                    if !still_current {
+                                        tracing::info!("delete_confirm stale seq={seq} stage=view");
+                                        continue;
+                                    }
+                                    if targets.is_empty() {
+                                        let reason = missing
+                                            .first()
+                                            .map(|(_, r)| r.clone())
+                                            .unwrap_or_else(|| "目标已不存在".to_string());
+                                        tracing::info!("delete_confirm empty seq={seq} missing={}", missing.len());
+                                        set_toast(ctx, format!("没有可永久删除的项目：{reason}"));
+                                        continue;
+                                    }
+                                    let missing_count = missing.len();
+                                    ctx.state.delete_pending = Some(crate::state::DeletePending {
+                                        tab_id,
+                                        pane,
+                                        path: prep.path,
+                                        seq,
+                                        targets: targets.clone(),
+                                        in_recycle,
+                                    });
+                                    open_delete_confirm_dialog(ctx, seq, &targets, missing_count, in_recycle);
+                                }
+                                WorkerEvent::DeleteFailures { request, permanent, total, failures } => {
+                                    tracing::info!(
+                                        "delete_confirm result seq={request} permanent={permanent} total={total} failed={} codes={:?}",
+                                        failures.len(),
+                                        failures.iter().map(|f| f.code).collect::<Vec<_>>()
+                                    );
+                                    if !failures.is_empty() {
+                                        ctx.state.delete_report = Some(DeleteReport { permanent, total, failures });
+                                        maybe_show_delete_report(ctx);
+                                    }
                                 }
                                 WorkerEvent::AddressResolved { tab_id, pane, seq, outcome } => {
                                     let probe = std::env::var_os("LUMA_LOCATION_PROBE").is_some();
@@ -8397,6 +8581,7 @@ mod win_app {
             },
             HitTarget::Tab(i) => {
                 ctx.state.invalidate_address_submit();
+                ctx.state.invalidate_delete_confirm();
                 ctx.state.active_tab_idx = i;
                 ensure_active_tab_visible(ctx);
                 ctx.state.breadcrumb_scroll_x = f32::INFINITY;
@@ -9642,6 +9827,11 @@ URL=https://
                             let shift_held = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
                             let in_recycle = ctx.state.current_tab().active().current_path.eq_ignore_ascii_case("shell:RecycleBinFolder");
                             dispatch_delete_selected(ctx, paths, shift_held || in_recycle);
+                        }
+                    }
+                    "delete_permanent" => {
+                        if !paths.is_empty() {
+                            dispatch_delete_selected(ctx, paths, true);
                         }
                     }
                     "open_new_tab" => {

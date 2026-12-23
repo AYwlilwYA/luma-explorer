@@ -97,8 +97,9 @@ pub(crate) use win::{is_local_fixed_non_cloud_drive, mft_db_path};
 pub mod win {
     use crate::transfer_sources::TransferSources;
     use crate::state::{
-        BatchProgressUi, CrossVolumeBackupStateUi, CrossVolumeBackupUi, FileRow,
-        OpenWithModalState, OpenWithRowUi, PaneId, PreviewContentUi, SidebarPlace,
+        BatchProgressUi, CrossVolumeBackupStateUi, CrossVolumeBackupUi, DeleteFailure, DeleteIdentity,
+        DeleteTarget, FileRow, OpenWithModalState, OpenWithRowUi, PaneId, PreviewContentUi,
+        SidebarPlace,
     };
     use file_engine::open::OpenWithToken;
     use file_engine::operations::{Collision, CrossVolumeState, FileAction, ItemResult, UndoAction};
@@ -191,8 +192,17 @@ pub mod win {
         Recycle {
             targets: Vec<PathBuf>,
         },
-        DeletePermanent {
-            targets: Vec<PathBuf>,
+        PrepareDeleteConfirm {
+            tab_id: u64,
+            pane: PaneId,
+            seq: u64,
+            paths: Vec<PathBuf>,
+            in_recycle: bool,
+        },
+        DeletePermanentVerified {
+            request: u64,
+            targets: Vec<DeleteTarget>,
+            in_recycle: bool,
         },
         ZipCreate {
             sources: Vec<PathBuf>,
@@ -339,6 +349,20 @@ pub mod win {
             pane: PaneId,
             seq: u64,
             outcome: AddressOutcome,
+        },
+        DeleteConfirmReady {
+            tab_id: u64,
+            pane: PaneId,
+            seq: u64,
+            targets: Vec<DeleteTarget>,
+            missing: Vec<(String, String)>,
+            in_recycle: bool,
+        },
+        DeleteFailures {
+            request: u64,
+            permanent: bool,
+            total: usize,
+            failures: Vec<DeleteFailure>,
         },
         RefreshPane(PaneId),
         UndoSummary(Option<String>),
@@ -2201,33 +2225,91 @@ pub mod win {
         (items, bytes)
     }
 
+    fn describe_io_error(e: std::io::Error) -> (String, i32) {
+        let code = e.raw_os_error().unwrap_or(0);
+        (format!("{e}（错误码 {code}）"), code)
+    }
+
+    // 读取删除目标的卷序列号与文件索引，作为执行前身份复核的依据。
+    fn capture_delete_identity(path: &Path) -> Result<DeleteIdentity, (String, i32)> {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+            OPEN_EXISTING,
+        };
+        let wide = HSTRING::from(path.as_os_str());
+        let fail = |e: windows::core::Error| {
+            let code = (e.code().0 & 0xFFFF) as i32;
+            if code == 2 || code == 3 {
+                ("目标已不存在".to_string(), code)
+            } else {
+                (format!("无法访问目标（错误码 {code}）"), code)
+            }
+        };
+        let handle = unsafe {
+            CreateFileW(
+                &wide,
+                FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }
+        .map_err(fail)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let queried = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        unsafe { let _ = CloseHandle(handle); }
+        queried.map_err(fail)?;
+        Ok(DeleteIdentity {
+            volume: Some(info.dwVolumeSerialNumber),
+            index: Some((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)),
+            is_dir: info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+            size: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+            modified: (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+                | u64::from(info.ftLastWriteTime.dwLowDateTime),
+        })
+    }
+
+    fn verify_delete_identity(path: &Path, expected: &DeleteIdentity) -> Result<(), (String, i32)> {
+        let actual = capture_delete_identity(path)?;
+        if actual.same_object(expected) {
+            Ok(())
+        } else {
+            Err(("目标已被替换或修改，未删除".to_string(), -1))
+        }
+    }
+
     fn force_remove_tree(
         root: &Path,
         done_items: &Arc<std::sync::atomic::AtomicU64>,
         bytes_done: &Arc<std::sync::atomic::AtomicU64>,
         cancel_flag: &Flag,
         pause_flag: &Flag,
-    ) -> Result<(), String> {
+    ) -> Result<(), (String, i32)> {
         use std::os::windows::fs::MetadataExt;
         use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
         let mut stack = vec![(root.to_owned(), false)];
         while let Some((path, visited)) = stack.pop() {
-            wait_transfer(cancel_flag, pause_flag)?;
-            let describe = |e| format!("{}：{e}", path.display());
-            let meta = std::fs::symlink_metadata(&path).map_err(describe)?;
+            wait_transfer(cancel_flag, pause_flag).map_err(|e| (e, -4))?;
+            let meta = std::fs::symlink_metadata(&path).map_err(describe_io_error)?;
             let dir = meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
             if dir && !is_reparse(&meta) && !visited {
                 stack.push((path.clone(), true));
-                for entry in std::fs::read_dir(&path).map_err(describe)? {
-                    wait_transfer(cancel_flag, pause_flag)?;
-                    stack.push((entry.map_err(describe)?.path(), false));
+                for entry in std::fs::read_dir(&path).map_err(describe_io_error)? {
+                    wait_transfer(cancel_flag, pause_flag).map_err(|e| (e, -4))?;
+                    stack.push((entry.map_err(describe_io_error)?.path(), false));
                 }
                 continue;
             }
             if dir {
-                std::fs::remove_dir(&path).map_err(describe)?;
+                std::fs::remove_dir(&path).map_err(describe_io_error)?;
             } else {
-                std::fs::remove_file(&path).map_err(describe)?;
+                std::fs::remove_file(&path).map_err(describe_io_error)?;
                 bytes_done.fetch_add(meta.len(), std::sync::atomic::Ordering::Relaxed);
             }
             done_items.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2506,7 +2588,7 @@ pub mod win {
     }
 
     fn spawn_decoupled_delete(
-        targets: Vec<PathBuf>,
+        targets: Vec<(PathBuf, Option<DeleteIdentity>)>,
         permanent: bool,
         events: Arc<Mutex<Vec<WorkerEvent>>>,
         hwnd_raw: isize,
@@ -2516,7 +2598,7 @@ pub mod win {
         transfer_agg: TransferAggMap,
         undo_log: UndoLog,
     ) {
-        let touches_recycle = targets.iter().any(|p| is_recycle_bin_path(p));
+        let touches_recycle = targets.iter().any(|(p, _)| is_recycle_bin_path(p));
         let recycle_guard = if touches_recycle {
             match RecycleOpGuard::try_acquire() {
                 Some(g) => Some(g),
@@ -2532,7 +2614,7 @@ pub mod win {
         } else {
             None
         };
-        if touches_recycle && (!permanent || targets.iter().any(|t| !is_recycle_bin_path(t))) {
+        if touches_recycle && (!permanent || targets.iter().any(|(t, _)| !is_recycle_bin_path(t))) {
             emit(&events, hwnd_raw, WorkerEvent::Toast("请分开处理回收站与普通位置的项目，并确认删除方式".into()));
             return;
         }
@@ -2559,7 +2641,7 @@ pub mod win {
                 let mut total_items = 0u64;
                 let mut total_bytes = 0u64;
                 let mut touched_drives: Vec<char> = Vec::new();
-                for t in &targets {
+                for (t, _) in &targets {
                     let (ci, cb) = count_tree_items_and_bytes(t, &cancel_flag, &pause_flag);
                     total_items = total_items.saturating_add(ci);
                     total_bytes = total_bytes.saturating_add(cb);
@@ -2578,9 +2660,10 @@ pub mod win {
                 let verb = if permanent { "永久删除" } else { "移至回收站" };
                 let source_dest_label = if targets.len() == 1 {
                     let sname = targets[0]
+                        .0
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| targets[0].to_string_lossy().into_owned());
+                        .unwrap_or_else(|| targets[0].0.to_string_lossy().into_owned());
                     if permanent {
                         format!("{sname} → 永久删除")
                     } else {
@@ -2596,13 +2679,13 @@ pub mod win {
                 let bytes_done = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let finished_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let failed_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
-                let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+                let failures: Arc<Mutex<Vec<DeleteFailure>>> = Arc::new(Mutex::new(Vec::new()));
 
                 let di_w = Arc::clone(&done_items);
                 let bd_w = Arc::clone(&bytes_done);
                 let ff_w = Arc::clone(&finished_flag);
                 let fc_w = Arc::clone(&failed_count);
-                let fe_w = Arc::clone(&first_err);
+                let fl_w = Arc::clone(&failures);
                 let cf_w = Arc::clone(&cancel_flag);
                 let pf_w = Arc::clone(&pause_flag);
                 let targets_w = targets.clone();
@@ -2610,7 +2693,7 @@ pub mod win {
                 let io_handle = std::thread::Builder::new()
                     .name("luma-delete-io".to_string())
                     .spawn(move || {
-                        for t in targets_w {
+                        for (t, expected) in targets_w {
                             if cf_w.load(std::sync::atomic::Ordering::Acquire) {
                                 break;
                             }
@@ -2622,36 +2705,47 @@ pub mod win {
                             if cf_w.load(std::sync::atomic::Ordering::Acquire) {
                                 break;
                             }
-                            let res = if permanent {
-                                force_remove_tree(&t, &di_w, &bd_w, &cf_w, &pf_w).and_then(|()| {
-                                    if touches_recycle
-                                        && let (Some(parent), Some(name)) = (t.parent(), t.file_name().and_then(|n| n.to_str()))
-                                        && (name.starts_with("$R") || name.starts_with("$r")) && name.len() > 2
-                                    {
-                                        let metadata = parent.join(format!("$I{}", &name[2..]));
-                                        if let Err(e) = std::fs::remove_file(&metadata)
-                                            && e.kind() != std::io::ErrorKind::NotFound
-                                        {
-                                            return Err(format!("回收信息未清理：{e}"));
-                                        }
-                                    }
-                                    Ok(())
-                                })
-                            } else {
-                                let (ci, cb) = count_tree_items_and_bytes(&t, &cf_w, &pf_w);
-                                let r = wait_transfer(&cf_w, &pf_w).and_then(|_| recycle_path_win32(&t));
-                                if r.is_ok() {
-                                    di_w.fetch_add(ci.max(1), std::sync::atomic::Ordering::Relaxed);
-                                    bd_w.fetch_add(cb, std::sync::atomic::Ordering::Relaxed);
-                                }
-                                r
+                            // 确认后的永久删除在执行前复核对象身份，替换件不删除。
+                            let guard = match expected.as_ref() {
+                                Some(identity) => verify_delete_identity(&t, identity),
+                                None => Ok(()),
                             };
-                            if let Err(err) = res {
+                            let res = guard.and_then(|()| {
+                                if permanent {
+                                    force_remove_tree(&t, &di_w, &bd_w, &cf_w, &pf_w).and_then(|()| {
+                                        if touches_recycle
+                                            && let (Some(parent), Some(name)) = (t.parent(), t.file_name().and_then(|n| n.to_str()))
+                                            && (name.starts_with("$R") || name.starts_with("$r")) && name.len() > 2
+                                        {
+                                            let metadata = parent.join(format!("$I{}", &name[2..]));
+                                            if let Err(e) = std::fs::remove_file(&metadata)
+                                                && e.kind() != std::io::ErrorKind::NotFound
+                                            {
+                                                return Err((format!("回收信息未清理：{e}"), e.raw_os_error().unwrap_or(0)));
+                                            }
+                                        }
+                                        Ok(())
+                                    })
+                                } else {
+                                    let (ci, cb) = count_tree_items_and_bytes(&t, &cf_w, &pf_w);
+                                    let r = wait_transfer(&cf_w, &pf_w)
+                                        .and_then(|_| recycle_path_win32(&t))
+                                        .map_err(|e| (e, -3));
+                                    if r.is_ok() {
+                                        di_w.fetch_add(ci.max(1), std::sync::atomic::Ordering::Relaxed);
+                                        bd_w.fetch_add(cb, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    r
+                                }
+                            });
+                            if let Err((reason, code)) = res {
                                 fc_w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if let Ok(mut g) = fe_w.lock()
-                                    && g.is_none()
-                                {
-                                    *g = Some(err);
+                                let name = t
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| t.to_string_lossy().into_owned());
+                                if let Ok(mut g) = fl_w.lock() {
+                                    g.push(DeleteFailure { name, reason, code });
                                 }
                             }
                         }
@@ -2726,14 +2820,24 @@ pub mod win {
 
                 if !io_handle.is_ok_and(|h| h.join().is_ok()) {
                     failed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    *first_err.lock().unwrap_or_else(|e| e.into_inner()) = Some("删除任务中断，请核对结果".into());
+                    if let Ok(mut g) = failures.lock() {
+                        g.push(DeleteFailure { name: "删除任务".to_string(), reason: "删除任务中断，请核对结果".to_string(), code: -5 });
+                    }
                 }
 
                 let was_cancelled = cancel_flag.load(std::sync::atomic::Ordering::Acquire);
                 let final_done = done_items.load(std::sync::atomic::Ordering::Relaxed);
                 let final_bytes = bytes_done.load(std::sync::atomic::Ordering::Relaxed);
                 let fails = failed_count.load(std::sync::atomic::Ordering::Relaxed);
-                let err_msg = first_err.lock().ok().and_then(|g| g.clone());
+                let final_failures = failures.lock().map(|g| g.clone()).unwrap_or_default();
+                let err_msg = final_failures.first().map(|f| f.reason.clone());
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                tracing::info!(
+                    "delete_job request={job_id} permanent={permanent} targets={total_targets} failed={fails} cancelled={was_cancelled} elapsed_ms={elapsed_ms}"
+                );
+                for f in &final_failures {
+                    tracing::info!("delete_job_fail request={job_id} code={} reason={}", f.code, f.reason);
+                }
 
                 if let Ok(mut g) = transfer_agg.lock() {
                     g.remove(&job_id);
@@ -2794,6 +2898,18 @@ pub mod win {
                 } else {
                     let detail = err_msg.unwrap_or_else(|| "文件可能正被占用或权限不足".to_string());
                     emit(&events, hwnd_raw, WorkerEvent::Toast(format!("{verb}失败（失败 {fails} 项）：{detail}")));
+                }
+                if !final_failures.is_empty() {
+                    emit(
+                        &events,
+                        hwnd_raw,
+                        WorkerEvent::DeleteFailures {
+                            request: job_id,
+                            permanent,
+                            total: total_targets,
+                            failures: final_failures,
+                        },
+                    );
                 }
             }) {
             reserve.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -5177,11 +5293,44 @@ pub mod win {
                     emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Left));
                     emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Right));
                 }
-                Ok(WorkerCmd::DeletePermanent { targets }) => {
+                Ok(WorkerCmd::PrepareDeleteConfirm { tab_id, pane, seq, paths, in_recycle }) => {
+                    let mut targets = Vec::new();
+                    let mut missing = Vec::new();
+                    for p in paths {
+                        match capture_delete_identity(&p) {
+                            Ok(identity) => targets.push(DeleteTarget { path: p, identity }),
+                            Err((reason, _)) => {
+                                let name = p
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                                missing.push((name, reason));
+                            }
+                        }
+                    }
+                    if let Ok(ms) = std::env::var("LUMA_TEST_DELETE_DELAY_MS") {
+                        if let Ok(ms) = ms.parse::<u64>() {
+                            std::thread::sleep(Duration::from_millis(ms.min(30_000)));
+                        }
+                    }
+                    tracing::info!(
+                        "delete_confirm prepared seq={seq} count={} missing={} recycle={in_recycle}",
+                        targets.len(),
+                        missing.len()
+                    );
+                    emit(
+                        &events,
+                        hwnd_raw,
+                        WorkerEvent::DeleteConfirmReady { tab_id, pane, seq, targets, missing, in_recycle },
+                    );
+                }
+                Ok(WorkerCmd::DeletePermanentVerified { request, targets, in_recycle: _ }) => {
+                    tracing::info!("delete_confirm accepted request={request} count={}", targets.len());
                     if !targets.is_empty() {
                         let flags = next_transfer();
+                        let items = targets.into_iter().map(|t| (t.path, Some(t.identity))).collect();
                         spawn_decoupled_delete(
-                            targets,
+                            items,
                             true,
                             Arc::clone(&events),
                             hwnd_raw,
@@ -5196,8 +5345,9 @@ pub mod win {
                 Ok(WorkerCmd::Recycle { targets }) => {
                     if !targets.is_empty() {
                         let flags = next_transfer();
+                        let items = targets.into_iter().map(|p| (p, None)).collect();
                         spawn_decoupled_delete(
-                            targets,
+                            items,
                             false,
                             Arc::clone(&events),
                             hwnd_raw,

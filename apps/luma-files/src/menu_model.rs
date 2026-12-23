@@ -69,6 +69,10 @@ fn is_virtual_target_path(path: &str) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("shell:"))
 }
 
+fn is_recycle_item_path(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("\\$recycle.bin\\")
+}
+
 fn path_eq(left: &str, right: &str) -> bool {
     left == right || normalize_path_key(left) == normalize_path_key(right)
 }
@@ -275,7 +279,8 @@ impl MenuTarget {
             if meta.is_dir() != item.is_dir {
                 return false;
             }
-            if item.is_dir {
+            // 回收站行显示删除时间与原始大小，不能与 $R 实际元数据直接比较。
+            if item.is_dir || is_recycle_item_path(&item.path) {
                 continue;
             }
             if item.size_bytes != Some(meta.len()) {
@@ -789,7 +794,7 @@ pub fn build_item_menu(
                     "删除".into()
                 };
                 let hint = if force_del { "Shift+Del" } else { "Del" };
-                push("delete", label, hint, true, CommandSource::Core);
+                push(if force_del { "delete_permanent" } else { "delete" }, label, hint, true, CommandSource::Core);
             }
             "properties" => push("properties", "属性".into(), "Alt+Enter", true, CommandSource::Core),
             _ => {}
@@ -1620,5 +1625,30 @@ mod tests {
         std::fs::write(&file, b"changed content").expect("rewrite");
         assert!(!target.files_match_disk());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn recycle_item_ignores_displayed_deletion_time_in_disk_check() {
+        let root = std::env::temp_dir().join(format!(
+            "luma-menu-recycle-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        let sb = root.join("$Recycle.Bin").join("S-1-5-21-test");
+        std::fs::create_dir_all(&sb).expect("recycle dir");
+        let file = sb.join("$Rabcde.txt");
+        std::fs::write(&file, b"bin sample").expect("write fixture");
+        let path = file.to_string_lossy().into_owned();
+        let mut st = LumaFilesState::new("shell:RecycleBinFolder".into());
+        let pane = PaneId::Left;
+        let p = &mut st.current_tab_mut().left;
+        p.current_path = "shell:RecycleBinFolder".into();
+        p.entries = vec![mk_row_named(&path, false, 10, 1)];
+        p.selected_paths.insert(path.clone());
+        p.primary_selected = Some(path.clone());
+        st.ctx_menu_session_id = 3;
+        st.active_popup = ActivePopup::ContextMenu { x: 1, y: 2, pane, submenu: None };
+        let target = st.capture_menu_target(pane, false, 0).expect("recycle snapshot");
+        assert!(target.files_match_disk());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

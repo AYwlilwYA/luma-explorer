@@ -4208,7 +4208,7 @@ pub mod win {
                     HitTarget::CtxAction("cut") => (Some(LumaIcon::Cut), ""),
                     HitTarget::CtxAction("copy" | "copy_path") => (Some(LumaIcon::Copy), ""),
                     HitTarget::CtxAction("rename") => (Some(LumaIcon::Rename), ""),
-                    HitTarget::CtxAction("delete") => (Some(LumaIcon::Delete), ""),
+                    HitTarget::CtxAction("delete" | "delete_permanent") => (Some(LumaIcon::Delete), ""),
                     HitTarget::CtxAction("zip" | "unzip_here") => (Some(LumaIcon::Zip), ""),
                     HitTarget::CtxAction("open_new_tab") => (Some(LumaIcon::Plus), ""),
                     HitTarget::CtxAction("open") => (None, "↗"),
@@ -4239,6 +4239,7 @@ pub mod win {
                     } else { None }
                 });
                 let danger = command.danger
+                    || matches!(target, HitTarget::CtxAction("delete_permanent"))
                     || (matches!(target, HitTarget::CtxAction("delete")) && command.label.starts_with("永久删除"));
                 menu.rows.push(FileRow {
                     label: command.label.clone(),
