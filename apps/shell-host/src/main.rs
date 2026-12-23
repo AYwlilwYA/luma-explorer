@@ -94,6 +94,33 @@ fn start_session(visible: bool, closing: bool) -> bool {
     !visible && !closing
 }
 
+// 同一屏的代理 Dock 与本地 Dock 共用一份逻辑顺序；滚动、缩放与动画仍由各 Dock 自己维护。
+#[derive(Clone, Debug, Default, PartialEq)]
+struct DockOrderBook {
+    order: Vec<String>,
+    intra: std::collections::HashMap<String, Vec<shell_protocol::WindowId>>,
+}
+
+impl DockOrderBook {
+    // 只保留当前存在的项，新项按首次出现顺序追加，返回完整逻辑顺序。
+    fn reconcile(&mut self, keys: &[String]) -> Vec<String> {
+        self.order.retain(|key| keys.iter().any(|live| live == key));
+        for key in keys {
+            if !self.order.iter().any(|existing| existing == key) {
+                self.order.push(key.clone());
+            }
+        }
+        self.order.clone()
+    }
+}
+
+// 按逻辑顺序排序一组并列键，未知键保持原相对顺序排在末尾。
+fn sort_indices_by_order(keys: &[String], order: &[String]) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..keys.len()).collect();
+    indices.sort_by_key(|&idx| order.iter().position(|k| k == &keys[idx]).unwrap_or(usize::MAX));
+    indices
+}
+
 // 能读回单窗转场状态时按原值恢复；读不回时只有系统已关闭最小化/还原动画才可无副作用飞行。
 fn flight_transition_decision(
     original: Option<bool>,
@@ -103,6 +130,54 @@ fn flight_transition_decision(
         Some(orig) => Ok(Some(orig)),
         None if min_anim() == Some(false) => Ok(None),
         None => Err("transitions_unreadable"),
+    }
+}
+
+#[cfg(test)]
+mod dock_order_book_tests {
+    use super::{sort_indices_by_order, DockOrderBook};
+
+    fn keys(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn reconcile_keeps_existing_order_and_appends_new_items() {
+        let mut book = DockOrderBook::default();
+        assert_eq!(book.reconcile(&keys(&["g:a", "g:b", "g:c"])), keys(&["g:a", "g:b", "g:c"]));
+        // 拖拽重排后写入新顺序，下一个 Dock 用同一集合必须保持该顺序。
+        book.order = keys(&["g:c", "g:a", "g:b"]);
+        assert_eq!(book.reconcile(&keys(&["g:a", "g:b", "g:c"])), keys(&["g:c", "g:a", "g:b"]));
+        // 新窗口追加到末尾，关闭的窗口被移除，不会把其他项挤回 (0,0) 或重排。
+        assert_eq!(book.reconcile(&keys(&["g:a", "g:b", "g:c", "g:d"])), keys(&["g:c", "g:a", "g:b", "g:d"]));
+        assert_eq!(book.reconcile(&keys(&["g:a", "g:d"])), keys(&["g:a", "g:d"]));
+    }
+
+    #[test]
+    fn intra_group_order_is_shared_across_docks_and_survives_group_moves() {
+        let mut book = DockOrderBook::default();
+        let a = shell_protocol::WindowId { hwnd: 10, generation: 1 };
+        let b = shell_protocol::WindowId { hwnd: 20, generation: 1 };
+        book.intra.insert("g:app".into(), vec![b, a]);
+        // 代理 Dock 与本地 Dock 都读到同一份组内顺序。
+        assert_eq!(book.intra.get("g:app"), Some(&vec![b, a]));
+        // 组间重排只改 order，不改组内顺序。
+        book.order = vec!["g:other".into(), "g:app".into()];
+        assert_eq!(book.intra.get("g:app"), Some(&vec![b, a]));
+    }
+
+    #[test]
+    fn sort_indices_follows_shared_order_and_is_stable_for_equal_keys() {
+        let listed = keys(&["w:10", "w:20", "w:30", "w:40"]);
+        let order = keys(&["w:30", "w:10", "w:40"]);
+        assert_eq!(sort_indices_by_order(&listed, &order), vec![2, 0, 3, 1]);
+        // 展开合并组时多个子项共用 g:key，必须保持组内顺序（稳定性）。
+        let same = keys(&["g:a", "g:a", "g:b"]);
+        let order = keys(&["g:b", "g:a"]);
+        assert_eq!(sort_indices_by_order(&same, &order), vec![2, 0, 1]);
+        // 负坐标/零坐标只是合法窗口键的数值，不参与缺失判定。
+        let negative = keys(&["w:-1920", "w:0"]);
+        assert_eq!(sort_indices_by_order(&negative, &keys(&["w:0", "w:-1920"])), vec![1, 0]);
     }
 }
 
@@ -3660,6 +3735,7 @@ fn run_windows_host() {
         gpu: SharedGpuEngine,
         bars: Vec<MonitorBarInstance>,
         docks: Vec<DockInstance>,
+        dock_order_book: std::collections::HashMap<shell_protocol::MonitorId, DockOrderBook>,
         emerged_primary: Option<EmergedPrimaryDock>,
         drag: Option<DockDragState>,
         drop_outline: Option<DropOutlineOverlay>,
@@ -4393,6 +4469,8 @@ fn run_windows_host() {
             self.gpu.set_open_from_bottom(next.topbar_bottom);
             if let Some(primary) = self.docks.first_mut() {
                 primary.custom_order = next.dock_order.clone();
+                let owner = primary.owner_monitor.id;
+                self.dock_order_book.entry(owner).or_default().order = next.dock_order.clone();
             }
             let use_light = resolve_effective_light_theme(next.theme_mode, is_system_light_theme());
             let zones_changed = next.hot_corners != self.config.hot_corners || next.snap_zones != self.config.snap_zones
@@ -6274,7 +6352,7 @@ fn run_windows_host() {
             if let Some(rc) = self.dock_target_impl(hwnd, None, true) {
                 return Some((rc, "live"));
             }
-            self.dock_fallback_target(hwnd).map(|rc| (rc, "fallback"))
+            self.dock_fallback_target(hwnd, None).map(|rc| (rc, "fallback"))
         }
 
         fn dock_target(&self, hwnd: HWND, preferred: Option<usize>) -> Option<Rect> {
@@ -6356,8 +6434,61 @@ fn run_windows_host() {
             }).min_by_key(|(rank, _)| *rank).map(|(_, rc)| rc)
         }
 
-        // 布局尚未生成时，按该屏 Dock 的窗口顺序与静止区域估算图标位置。
-        fn dock_fallback_target(&self, hwnd: HWND) -> Option<Rect> {
+        // 按共享顺序簿与合并/展开规则求某窗口在所属屏 Dock 里的逻辑槽位（合并图标按组计数）。
+        fn dock_fallback_slot(&self, dock: &DockInstance, wid: WindowId) -> Option<(usize, usize)> {
+            let order = self.dock_order_book.get(&dock.owner_monitor.id).map(|b| b.order.as_slice()).unwrap_or(&[]);
+            let wins: Vec<_> = self.state.dock_windows()
+                .filter(|w| w.monitor == dock.owner_monitor.id && !w.title.trim().is_empty())
+                .collect();
+            match self.config.dock_style {
+                DockStyle::MergedCompact => {
+                    let intra = self.dock_order_book.get(&dock.owner_monitor.id).map(|b| &b.intra);
+                    let mut groups: Vec<(String, Vec<WindowId>)> = Vec::new();
+                    for w in &wins {
+                        let gk = window_group_key(w, &self.window_app_groups);
+                        if let Some(g) = groups.iter_mut().find(|(k, _)| *k == gk) {
+                            g.1.push(w.id);
+                        } else {
+                            groups.push((gk, vec![w.id]));
+                        }
+                    }
+                    let keys: Vec<String> = groups.iter().map(|(gk, _)| format!("g:{gk}")).collect();
+                    let perm = sort_indices_by_order(&keys, order);
+                    let mut pos = 0usize;
+                    for &gi in &perm {
+                        let (gk, ids) = &groups[gi];
+                        let expanded = ids.len() > 1 && dock.expanded_group_keys.iter().any(|k| k == gk);
+                        if expanded {
+                            let ordered: Vec<WindowId> = if let Some(ord) = intra.and_then(|m| m.get(gk)) {
+                                let mut v = ids.clone();
+                                v.sort_by_key(|id| ord.iter().position(|x| x == id).unwrap_or(usize::MAX));
+                                v
+                            } else { ids.clone() };
+                            if let Some(offset) = ordered.iter().position(|id| *id == wid) {
+                                return Some((pos + offset, pos + ordered.len()));
+                            }
+                            pos += ordered.len();
+                        } else {
+                            if ids.contains(&wid) {
+                                return Some((pos, pos + 1));
+                            }
+                            pos += 1;
+                        }
+                    }
+                    None
+                }
+                DockStyle::ExpandedCompact | DockStyle::DetailedPill => {
+                    let keys: Vec<String> = wins.iter().map(|w| format!("w:{}", w.id.hwnd)).collect();
+                    let perm = sort_indices_by_order(&keys, order);
+                    let total = perm.len().min(MAX_DOCK_ITEMS);
+                    let pos = perm.iter().take(total).position(|&i| wins[i].id == wid)?;
+                    Some((pos, total))
+                }
+            }
+        }
+
+        // 布局尚未生成时，按该屏 Dock 的逻辑槽位与静止区域估算图标位置；优先用户点击的 Dock。
+        fn dock_fallback_target(&self, hwnd: HWND, preferred: Option<usize>) -> Option<Rect> {
             let owner = read_window_pid_tid(hwnd);
             if owner.0 == 0 { return None; }
             let wid = self.registry.get(hwnd.0 as isize)?;
@@ -6371,15 +6502,12 @@ fn run_windows_host() {
             let mut best: Option<((bool, bool, bool), usize, usize, usize)> = None;
             for (di, dock) in self.docks.iter().enumerate() {
                 if dock.is_dwell() { continue; }
-                let wins: Vec<WindowId> = self.state.dock_windows()
-                    .filter(|w| w.monitor == dock.owner_monitor.id && !w.title.trim().is_empty())
-                    .map(|w| w.id)
-                    .collect();
-                let Some(pos) = wins.iter().position(|id| *id == wid) else { continue; };
+                if dock.owner_monitor.id.0 != entry.monitor.0 { continue; }
+                let Some((pos, count)) = self.dock_fallback_slot(dock, wid) else { continue; };
                 let local = window_monitor == dock.host_monitor.id;
-                let rank = desktop_effects::dock_rank(di, None, local, dock.is_remote_proxy);
+                let rank = desktop_effects::dock_rank(di, preferred, local, dock.is_remote_proxy);
                 if best.is_none_or(|(best_rank, _, _, _)| rank < best_rank) {
-                    best = Some((rank, di, pos, wins.len()));
+                    best = Some((rank, di, pos, count));
                 }
             }
             let (_, di, pos, count) = best?;
@@ -6391,6 +6519,26 @@ fn run_windows_host() {
                 pos,
                 dock.surface.dpi.max(96.0),
             )
+        }
+
+        // 图标 rect 无法由布局求出时，以点击所在 Dock 的可见矩形中心作为最小化锚点，绝不落到 (0,0)。
+        fn dock_click_anchor(&self, preferred: Option<usize>, cursor: Option<(i32, i32)>) -> Option<Rect> {
+            let use_cursor = cursor.zip(preferred.and_then(|di| self.docks.get(di))).and_then(|((cx, cy), dock)| {
+                let r = dock.screen_rect;
+                (!r.is_empty() && cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom).then_some((cx, cy, r))
+            });
+            let (cx, cy, r, dpi) = if let Some((cx, cy, r)) = use_cursor {
+                (cx, cy, r, self.docks.get(preferred.unwrap()).map(|d| d.surface.dpi).unwrap_or(96.0))
+            } else if let Some(dock) = preferred.and_then(|di| self.docks.get(di)) {
+                let r = dock.screen_rect;
+                if r.is_empty() { return None; }
+                ((r.left + r.right) / 2, (r.top + r.bottom) / 2, r, dock.surface.dpi)
+            } else {
+                return None;
+            };
+            let half = ((12.0 * dpi.max(96.0) / 96.0).round() as i32).max(6);
+            let rect = Rect { left: cx - half, top: cy - half, right: cx + half, bottom: cy + half };
+            (!rect.is_empty() && rect.left >= r.left - 48 && rect.right <= r.right + 48).then_some(rect)
         }
 
         fn ensure_minimize_layout_for_foreground(&mut self) {
@@ -10408,7 +10556,7 @@ fn run_windows_host() {
                     let thwnd = HWND(wid.hwnd as *mut c_void);
                     log_input_event("dock", &format!("window_menu row={i} action={action:?} count={}", group_wids.len()));
                     match action {
-                        DockWindowAction::ToggleMinimized => self.dock_toggle_window(thwnd, !minimized, self.dock_item_screen_rect_for_hwnd(thwnd)),
+                        DockWindowAction::ToggleMinimized => self.dock_toggle_window(thwnd, !minimized, self.dock_item_screen_rect_for_hwnd(thwnd), None),
                         DockWindowAction::TogglePinned => {
                             let (pid, _) = read_window_pid_tid(thwnd);
                             let app_key = self
@@ -11768,6 +11916,19 @@ fn run_windows_host() {
             healed_any
         }
 
+        // 拖拽重排或跨 Dock 投放后，把该屏顺序簿同步为操作结果，供同屏其它 Dock 立即跟随。
+        fn sync_order_book_from_dock(&mut self, dock_idx: usize) {
+            let Some(dock) = self.docks.get(dock_idx) else { return };
+            let owner = dock.owner_monitor.id;
+            let order = dock.custom_order.clone();
+            let intra = dock.intra_group_order.clone();
+            let book = self.dock_order_book.entry(owner).or_default();
+            book.order = order;
+            if !intra.is_empty() {
+                book.intra = intra;
+            }
+        }
+
         fn render_all_docks(&mut self) -> Result<(), GpuError> {
             let mut missing = Vec::new();
             for pin in &self.config.pinned_dock_apps {
@@ -11808,8 +11969,14 @@ fn run_windows_host() {
             // Compute desired items & widths for each dock (primary spatial + secondary local).
             let mut per_dock_items: Vec<(Vec<DockItemVisual>, Vec<WindowId>, Vec<Vec<WindowId>>, Vec<String>, i32, i32, usize, usize)> =
                 Vec::with_capacity(self.docks.len());
+            // 按 owner_monitor 取共享顺序簿，渲染结束再写回，避免迭代中可变借用冲突。
+            let mut order_book = std::mem::take(&mut self.dock_order_book);
 
             for (di, dock) in self.docks.iter().enumerate() {
+                let book_entry = order_book.entry(dock.owner_monitor.id).or_insert_with(|| DockOrderBook {
+                    order: dock.custom_order.clone(),
+                    intra: dock.intra_group_order.clone(),
+                });
                 let h_scale = (dock.host_monitor.dpi as f32) / 96.0;
                 let max_w_dip = if dock.is_remote_proxy {
                     let base = ((primary_mon.bounds.width() as f32) / scale * 0.28).max(160.0);
@@ -11876,7 +12043,7 @@ fn run_windows_host() {
                         }
                         for (gkey, mut bwins) in bucket_keys.into_iter().zip(bucket_wins.into_iter()) {
                             if bwins.len() > 1
-                                && let Some(ord) = dock.intra_group_order.get(&gkey)
+                                && let Some(ord) = book_entry.intra.get(&gkey)
                             {
                                 bwins.sort_by_key(|w| {
                                     ord.iter().position(|&id| id == w.id).unwrap_or(usize::MAX)
@@ -12106,6 +12273,45 @@ fn run_windows_host() {
                     }
                 }
 
+                // 同一 owner 的代理与本地 Dock 共用逻辑顺序；在滚动截断前按完整项集合同步。
+                let order_keys: Vec<String> = gkeys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, gk)| {
+                        if let Some(pin_key) = gk.strip_prefix("pin:") {
+                            format!("g:{pin_key}")
+                        } else if is_compact && matches!(style, DockStyle::MergedCompact) {
+                            format!("g:{gk}")
+                        } else {
+                            format!("w:{}", ids.get(i).map(|w| w.hwnd).unwrap_or(0))
+                        }
+                    })
+                    .collect();
+                // 详细模式在构建项时已按滚动截断，顺序簿仍须看到全部窗口，避免滚出视野的项被丢弃。
+                let full_keys: Vec<String> = if matches!(style, DockStyle::DetailedPill) {
+                    all_wins.iter().map(|w| format!("w:{}", w.id.hwnd)).collect()
+                } else {
+                    order_keys.clone()
+                };
+                if !full_keys.is_empty() {
+                    let resolved = book_entry.reconcile(&full_keys);
+                    let perm = sort_indices_by_order(&order_keys, &resolved);
+                    let mut old_items: Vec<Option<DockItemVisual>> = items.into_iter().map(Some).collect();
+                    let mut old_ids: Vec<Option<WindowId>> = ids.into_iter().map(Some).collect();
+                    let mut old_groups: Vec<Option<Vec<WindowId>>> = groups.into_iter().map(Some).collect();
+                    let mut old_gkeys: Vec<Option<String>> = gkeys.into_iter().map(Some).collect();
+                    items = Vec::with_capacity(perm.len());
+                    ids = Vec::with_capacity(perm.len());
+                    groups = Vec::with_capacity(perm.len());
+                    gkeys = Vec::with_capacity(perm.len());
+                    for i in perm {
+                        items.push(old_items[i].take().expect("permutation covers all items"));
+                        ids.push(old_ids[i].take().unwrap_or(WindowId { hwnd: 0, generation: 0 }));
+                        groups.push(old_groups[i].take().unwrap_or_default());
+                        gkeys.push(old_gkeys[i].take().unwrap_or_default());
+                    }
+                }
+
                 if items.is_empty() {
                     let label = if dock.owner_monitor.is_primary {
                         "主屏 (空)".to_string()
@@ -12163,6 +12369,15 @@ fn run_windows_host() {
                     .round() as i32;
                 let h_px = (dock_height_dip_for_mode(is_compact, self.config.topbar_bottom) * h_scale).round() as i32;
                 per_dock_items.push((items, ids, groups, gkeys, w_px, h_px, ov_left, ov_right));
+            }
+
+            // 写回共享顺序，并把同一 owner 的完整逻辑顺序同步给各 Dock 实例。
+            self.dock_order_book = order_book;
+            for dock in self.docks.iter_mut() {
+                if let Some(book) = self.dock_order_book.get(&dock.owner_monitor.id) {
+                    dock.custom_order = book.order.clone();
+                    dock.intra_group_order = book.intra.clone();
+                }
             }
 
             let mut proxy_indices = Vec::new();
@@ -12236,7 +12451,7 @@ fn run_windows_host() {
                         dock.custom_order.push(ok.clone());
                     }
                 }
-                dock.custom_order.retain(|ck| combined.iter().any(|(_, ok, _, _, _, _)| ok == ck));
+                // 完整逻辑顺序已在第一轮按共享顺序簿解析，这里不因滚动截断而丢弃屏外项。
                 combined.sort_by_key(|(_, ok, _, _, _, _)| {
                     dock.custom_order.iter().position(|ck| ck == ok).unwrap_or(usize::MAX)
                 });
@@ -14066,7 +14281,7 @@ fn run_windows_host() {
             self.ensure_anim_running();
         }
 
-        fn dock_toggle_window(&mut self, hwnd: HWND, toggle: bool, icon: Option<Rect>) {
+        fn dock_toggle_window(&mut self, hwnd: HWND, toggle: bool, icon: Option<Rect>, preferred: Option<usize>) {
             let owner = read_window_pid_tid(hwnd);
             if owner.0 == 0 || owner.1 == 0 {
                 return;
@@ -14103,29 +14318,42 @@ fn run_windows_host() {
                 window_actions::dock_action(hwnd, toggle, icon);
                 return;
             }
-            let icon_rect = icon.or_else(|| self.dock_target(hwnd, None)).or_else(|| self.dock_fallback_target(hwnd));
+            // 以点击所在 Dock 为准依次求图标；布局未就绪时退回同屏近似槽位，最后用点击 Dock 锚点。
+            let icon_rect = icon
+                .or_else(|| self.dock_target(hwnd, preferred))
+                .or_else(|| self.dock_fallback_target(hwnd, preferred))
+                .or_else(|| self.dock_target(hwnd, None))
+                .or_else(|| self.dock_fallback_target(hwnd, None))
+                .or_else(|| self.dock_click_anchor(preferred, None));
             let Some(icon_rect) = icon_rect else {
-                Self::flight_log("fallback", hwnd, owner, if minimize_intent { "minimize" } else { "restore" }, Rect::default(), Rect::default(), 0.0, 0, "reason=no_icon_rect");
+                log_input_event("dock", &format!(
+                    "toggle_fallback hwnd=0x{:X} minimize={minimize_intent} preferred={preferred:?} reason=no_icon_rect",
+                    hwnd.0 as usize
+                ));
                 window_actions::dock_action(hwnd, toggle, icon);
                 return;
             };
+            log_input_event("dock", &format!(
+                "toggle hwnd=0x{:X} toggle={toggle} minimize={minimize_intent} restore={restore_intent} preferred={preferred:?} icon={},{},{},{}",
+                hwnd.0 as usize, icon_rect.left, icon_rect.top, icon_rect.right, icon_rect.bottom
+            ));
             let Some(ov) = &mut self.fly_overlay else {
-                Self::flight_log("fallback", hwnd, owner, if minimize_intent { "minimize" } else { "restore" }, Rect::default(), icon_rect, 0.0, 0, "reason=no_overlay");
-                window_actions::dock_action(hwnd, toggle, icon);
+                Self::flight_log("fallback", hwnd, owner, if minimize_intent { "minimize" } else { "restore" }, icon_rect, icon_rect, 0.0, 0, "reason=no_overlay");
+                window_actions::dock_action(hwnd, toggle, Some(icon_rect));
                 return;
             };
             if minimize_intent {
                 let from = read_window_visible_bounds(hwnd);
                 if from.width() <= 0 || from.height() <= 0 {
                     Self::flight_log("fallback", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, "reason=empty_bounds");
-                    window_actions::dock_action(hwnd, toggle, icon);
+                    window_actions::dock_action(hwnd, toggle, Some(icon_rect));
                     return;
                 }
                 let ok = ov.update_rect(hwnd, from.left, from.top, from.width(), from.height(), 235);
                 if !ok {
                     Self::flight_log("fallback", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, "reason=thumbnail_unavailable");
                     ov.hide();
-                    window_actions::dock_action(hwnd, toggle, icon);
+                    window_actions::dock_action(hwnd, toggle, Some(icon_rect));
                     return;
                 }
                 let original_transitions = match Self::begin_flight_transitions(hwnd) {
@@ -14135,7 +14363,7 @@ fn run_windows_host() {
                             ov.hide();
                         }
                         Self::flight_log("fallback", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, &format!("reason={reason}"));
-                        window_actions::dock_action(hwnd, toggle, icon);
+                        window_actions::dock_action(hwnd, toggle, Some(icon_rect));
                         return;
                     }
                 };
@@ -14158,36 +14386,43 @@ fn run_windows_host() {
                     self.restore_flight_transitions(wid, hwnd, owner, original_transitions);
                     self.dock_restore_bounds.remove(&wid);
                     Self::flight_log("fallback", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, "reason=handoff_unavailable");
-                    window_actions::dock_action(hwnd, toggle, icon);
+                    window_actions::dock_action(hwnd, toggle, Some(icon_rect));
                     return;
                 }
                 Self::flight_log("handoff_request", hwnd, owner, "minimize", from, icon_rect, 0.0, 0, &format!("original_transitions={original_transitions:?}"));
                 self.ensure_anim_running();
             } else {
                 let restore_max = platform_win32::is_window_maximized_or_restore_max(hwnd);
-                let restore_to = self.dock_restore_bounds.get(&wid)
+                let stored_restore = self.dock_restore_bounds.get(&wid)
                     .filter(|((pid, tid), _)| (*pid, *tid) == owner)
-                    .map(|(_, r)| *r)
-                    .unwrap_or_else(|| {
-                        if restore_max {
-                            monitor_id_for_hwnd(hwnd)
-                                .and_then(|id| self.state.monitors.iter().find(|m| m.id == id))
-                                .map(|m| m.work_area)
-                                .unwrap_or_else(|| read_window_restore_bounds(hwnd))
-                        } else {
-                            read_window_restore_bounds(hwnd)
-                        }
-                    });
+                    .map(|(_, r)| *r);
+                let restore_to = stored_restore.unwrap_or_else(|| {
+                    let normal = read_window_restore_bounds(hwnd);
+                    if restore_max {
+                        // 最大化窗口按原属屏取工作区，不用最小化后临时停在代理 Dock 所在屏。
+                        let mon_id = self.state.windows.get(&wid)
+                            .map(|e| e.monitor)
+                            .filter(|id| self.state.monitors.iter().any(|m| m.id == *id))
+                            .or_else(|| monitor_id_for_hwnd(hwnd));
+                        mon_id
+                            .and_then(|id| self.state.monitors.iter().find(|m| m.id == id))
+                            .map(|m| m.work_area)
+                            .filter(|r| r.width() > 0 && r.height() > 0)
+                            .unwrap_or(normal)
+                    } else {
+                        normal
+                    }
+                });
                 if restore_to.width() <= 0 || restore_to.height() <= 0 {
                     Self::flight_log("fallback", hwnd, owner, "restore", icon_rect, restore_to, 0.0, 0, "reason=empty_restore_bounds");
-                    window_actions::dock_action(hwnd, toggle, icon);
+                    window_actions::dock_action(hwnd, toggle, Some(icon_rect));
                     return;
                 }
                 let ok = ov.update_rect(hwnd, icon_rect.left, icon_rect.top, icon_rect.width(), icon_rect.height(), 235);
                 if !ok {
                     Self::flight_log("fallback", hwnd, owner, "restore", icon_rect, restore_to, 0.0, 0, "reason=thumbnail_unavailable");
                     ov.hide();
-                    window_actions::dock_action(hwnd, toggle, icon);
+                    window_actions::dock_action(hwnd, toggle, Some(icon_rect));
                     return;
                 }
                 let original_transitions = match Self::begin_flight_transitions(hwnd) {
@@ -14197,7 +14432,7 @@ fn run_windows_host() {
                             ov.hide();
                         }
                         Self::flight_log("fallback", hwnd, owner, "restore", icon_rect, restore_to, 0.0, 0, &format!("reason={reason}"));
-                        window_actions::dock_action(hwnd, toggle, icon);
+                        window_actions::dock_action(hwnd, toggle, Some(icon_rect));
                         return;
                     }
                 };
@@ -16805,7 +17040,9 @@ fn run_windows_host() {
                         if let Some((dst_di, slot_pos)) = insert_slot {
                             let is_merged = matches!(self.config.dock_style, DockStyle::MergedCompact);
                             let key = if is_merged {
-                                format!("g:{}", done.wid.hwnd)
+                                self.state.windows.get(&done.wid)
+                                    .map(|w| format!("g:{}", window_group_key(w, &self.window_app_groups)))
+                                    .unwrap_or_else(|| format!("g:{}", done.wid.hwnd))
                             } else {
                                 format!("w:{}", done.wid.hwnd)
                             };
@@ -16814,6 +17051,7 @@ fn run_windows_host() {
                                 let pos = slot_pos.min(dst_dock.custom_order.len());
                                 dst_dock.custom_order.insert(pos, key);
                             }
+                            self.sync_order_book_from_dock(dst_di);
                             let _ = self.render_all_docks();
                         }
                         self.state.apply_event(SystemEvent::FocusChanged(Some(done.wid)));
@@ -18428,6 +18666,7 @@ fn run_windows_host() {
             gpu,
             bars,
             docks,
+            dock_order_book: std::collections::HashMap::new(),
             emerged_primary,
             drag: None,
             drop_outline,
@@ -20731,6 +20970,8 @@ fn run_windows_host() {
                                             app.docks = build_spatial_docks(&app.gpu, &new_monitors, &app.state);
                                             if let Some(d0) = app.docks.first_mut() {
                                                 d0.custom_order = app.config.dock_order.clone();
+                                                let owner = d0.owner_monitor.id;
+                                                app.dock_order_book.entry(owner).or_default().order = d0.custom_order.clone();
                                             }
                                             app.sync_dock_bottom_appbars();
                                         }
@@ -22254,6 +22495,9 @@ fn run_windows_host() {
                                                 }
                                             }
                                         }
+                                        if reordered_wid.is_some() {
+                                            app.sync_order_book_from_dock(drag.source_dock_idx);
+                                        }
                                         if let Some(rwid) = reordered_wid {
                                             let _ = app.render_all_docks();
                                             if let Some(src_dock) = app.docks.get(drag.source_dock_idx)
@@ -22357,7 +22601,7 @@ fn run_windows_host() {
                     let (sx, sy) = cursor_screen_pos();
                     enum UpAction {
                         None,
-                        Click(HWND, bool, Option<Rect>),
+                        Click(HWND, bool, Option<Rect>, Option<usize>),
                         Bring(HWND, (u32, u32)),
                     }
                     let action = UI_APP.with(|cell| {
@@ -22402,7 +22646,11 @@ fn run_windows_host() {
                                     || fg_root == target_hwnd;
                                 let minimize = is_active && !is_window_minimized(target_hwnd);
                                 app.hide_drag_visuals();
-                                return UpAction::Click(target_hwnd, minimize, app.dock_target(target_hwnd, Some(drag.source_dock_idx)));
+                                let source_dock = Some(drag.source_dock_idx);
+                                let icon = app.dock_target(target_hwnd, source_dock)
+                                    .or_else(|| app.dock_fallback_target(target_hwnd, source_dock))
+                                    .or_else(|| app.dock_click_anchor(source_dock, Some((sx, sy))));
+                                return UpAction::Click(target_hwnd, minimize, icon, source_dock);
                             }
 
                             let (resolved_dock, resolved_emerged) =
@@ -22652,12 +22900,12 @@ fn run_windows_host() {
 
                     match action {
                         UpAction::Bring(target, owner) => launch_placement::bring_here(target, owner),
-                        UpAction::Click(target_hwnd, is_active, icon) => {
+                        UpAction::Click(target_hwnd, is_active, icon, source_dock) => {
                             UI_APP.with(|cell| {
                                 if let Ok(mut guard) = cell.try_borrow_mut()
                                     && let Some(app) = guard.as_mut()
                                 {
-                                    app.dock_toggle_window(target_hwnd, is_active, icon);
+                                    app.dock_toggle_window(target_hwnd, is_active, icon, source_dock);
                                 }
                             });
                         }
@@ -26360,6 +26608,7 @@ fn run_windows_host() {
                                 }
                                 SettingsWinAction::ResetDockOrder => {
                                     for d in &mut app.docks { d.scroll_offset = 0; d.custom_order.clear(); }
+                                    for book in app.dock_order_book.values_mut() { book.order.clear(); }
                                     app.config.dock_order.clear();
                                     let _ = app.render_all_docks();
                                     let _ = app.config_store.save(&app.config);

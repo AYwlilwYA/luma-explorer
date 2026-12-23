@@ -470,8 +470,8 @@ pub fn read_window_restore_bounds(hwnd: HWND) -> Rect {
         if GetWindowPlacement(hwnd, &mut wp).is_ok() {
             let r = wp.rcNormalPosition;
             if r.right > r.left && r.bottom > r.top {
-                // rcNormalPosition is in workspace coords relative to monitor work_area origin
-                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                // rcNormalPosition 是工作区坐标，原点始终跟随主屏工作区（不是窗口当前所在屏）。
+                let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
                 let mut mi = MONITORINFO {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                     ..Default::default()
