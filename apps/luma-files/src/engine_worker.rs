@@ -5079,9 +5079,10 @@ pub mod win {
                             ) {
                                 Ok((extracted, cache_dir)) => {
                                     tracing::info!(
-                                        "archive_open_cache archive={arch_path} member={inner_member} path={} dir={}",
-                                        extracted.display(),
-                                        cache_dir.display()
+                                        "archive_open_cache cache={} archive_len={} member_len={}",
+                                        super::archive_cache_label(&cache_dir),
+                                        arch_path.len(),
+                                        inner_member.len()
                                     );
                                     extracted
                                 }
@@ -6690,6 +6691,16 @@ pub(crate) fn list_archive_virtual_dir(archive_path: &str, inner_dir: &str) -> R
 
 static ARCHIVE_CACHE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ARCHIVE_CACHE_OWNED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+static ARCHIVE_CACHE_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static ARCHIVE_CACHE_OWNER_READY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+static ARCHIVE_CACHE_OWNER_LOCK: std::sync::Mutex<Option<std::fs::File>> =
+    std::sync::Mutex::new(None);
+static ARCHIVE_CACHE_EXIT_WAIT: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+const ARCHIVE_CACHE_EXIT_WAIT_MS: u64 = 3000;
+const ARCHIVE_CACHE_REPARSE_POINT: u32 = 0x400;
+const ARCHIVE_CACHE_WALK_MAX_DEPTH: usize = 64;
+const ARCHIVE_CACHE_WALK_MAX_ENTRIES: usize = 100_000;
 
 fn archive_cache_hash(archive_path: &str, inner_member: &str) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -6707,6 +6718,158 @@ fn archive_cache_hash(archive_path: &str, inner_member: &str) -> u64 {
 
 fn archive_cache_root() -> std::path::PathBuf {
     std::env::temp_dir().join("LumaFilesArchiveCache")
+}
+
+fn archive_cache_token() -> &'static str {
+    ARCHIVE_CACHE_TOKEN.get_or_init(|| {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{:x}{:x}", std::process::id(), stamp)
+    })
+}
+
+pub(crate) fn archive_cache_label(dir: &std::path::Path) -> String {
+    dir.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn archive_cache_dir_token(name: &str) -> Option<&str> {
+    let mut parts = name.split('-');
+    let purpose = parts.next()?;
+    if purpose != "open" && purpose != "drag" {
+        return None;
+    }
+    let owner = parts.next()?.strip_prefix('o')?;
+    if owner.is_empty() || !owner.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    for _ in 0..3 {
+        let p = parts.next()?;
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(owner)
+}
+
+fn archive_cache_owner_lock_path(root: &std::path::Path, token: &str) -> std::path::PathBuf {
+    root.join(format!("owner-{token}.lock"))
+}
+
+fn open_archive_cache_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0);
+    }
+    opts.open(path)
+}
+
+fn create_archive_cache_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0);
+    }
+    opts.open(path)
+}
+
+fn ensure_archive_cache_owner() {
+    ARCHIVE_CACHE_OWNER_READY.get_or_init(|| {
+        let root = archive_cache_root();
+        if let Err(e) = std::fs::create_dir_all(&root) {
+            tracing::warn!("archive_cache_owner_root_fail err={e}");
+            return;
+        }
+        let path = archive_cache_owner_lock_path(&root, archive_cache_token());
+        match create_archive_cache_lock(&path) {
+            Ok(f) => {
+                if let Ok(mut slot) = ARCHIVE_CACHE_OWNER_LOCK.lock() {
+                    *slot = Some(f);
+                }
+            }
+            Err(e) => tracing::warn!("archive_cache_owner_lock_fail err={e}"),
+        }
+    });
+}
+
+fn archive_cache_meta_is_link(md: &std::fs::Metadata) -> bool {
+    if md.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if md.file_attributes() & ARCHIVE_CACHE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn archive_cache_file_in_use(path: &std::path::Path) -> bool {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0);
+    }
+    match opts.open(path) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+fn archive_cache_dir_in_use(dir: &std::path::Path) -> bool {
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    let mut seen = 0usize;
+    while let Some((d, depth)) = stack.pop() {
+        if depth > ARCHIVE_CACHE_WALK_MAX_DEPTH {
+            return true;
+        }
+        let rd = match std::fs::read_dir(&d) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        };
+        for entry in rd {
+            seen += 1;
+            if seen > ARCHIVE_CACHE_WALK_MAX_ENTRIES {
+                return true;
+            }
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => return true,
+            };
+            let p = entry.path();
+            let md = match std::fs::symlink_metadata(&p) {
+                Ok(md) => md,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return true,
+            };
+            if archive_cache_meta_is_link(&md) {
+                continue;
+            }
+            if md.is_dir() {
+                stack.push((p, depth + 1));
+            } else if archive_cache_file_in_use(&p) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn safe_archive_cache_member(norm_member: &str) -> Result<std::path::PathBuf, String> {
@@ -6734,6 +6897,7 @@ fn new_archive_cache_dir(
     archive_path: &str,
     inner_member: &str,
 ) -> Result<std::path::PathBuf, String> {
+    ensure_archive_cache_owner();
     let seq = ARCHIVE_CACHE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6741,8 +6905,8 @@ fn new_archive_cache_dir(
         .unwrap_or(0);
     let hash = archive_cache_hash(archive_path, inner_member);
     let dir = archive_cache_root().join(format!(
-        "{purpose}-{}-{seq}-{stamp:x}-{hash:016x}",
-        std::process::id()
+        "{purpose}-o{}-{seq}-{stamp:x}-{hash:016x}",
+        archive_cache_token()
     ));
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建归档缓存目录失败：{e}"))?;
     Ok(dir)
@@ -6757,59 +6921,246 @@ pub(crate) fn register_archive_cache_dir(dir: &std::path::Path) {
 }
 
 fn archive_cache_file_count(dir: &std::path::Path) -> usize {
-    fn walk(dir: &std::path::Path, n: &mut usize) {
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    walk(&p, n);
-                } else {
-                    *n += 1;
-                }
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    let mut seen = 0usize;
+    let mut n = 0usize;
+    while let Some((d, depth)) = stack.pop() {
+        if depth > ARCHIVE_CACHE_WALK_MAX_DEPTH {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            seen += 1;
+            if seen > ARCHIVE_CACHE_WALK_MAX_ENTRIES {
+                return n;
+            }
+            let p = entry.path();
+            let Ok(md) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if archive_cache_meta_is_link(&md) {
+                continue;
+            }
+            if md.is_dir() {
+                stack.push((p, depth + 1));
+            } else {
+                n += 1;
             }
         }
     }
-    let mut n = 0;
-    walk(dir, &mut n);
     n
 }
 
 pub(crate) fn release_archive_cache_dir(dir: &std::path::Path, reason: &str) -> (usize, bool) {
     let files = archive_cache_file_count(dir);
-    let removed = std::fs::remove_dir_all(dir).is_ok();
+    let active = dir.exists() && archive_cache_dir_in_use(dir);
+    if !active && dir.exists() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    let gone = !dir.exists();
+    if gone && let Ok(mut owned) = ARCHIVE_CACHE_OWNED.lock() {
+        owned.retain(|p| p != dir);
+    }
+    let retained = if let Ok(owned) = ARCHIVE_CACHE_OWNED.lock() {
+        owned.iter().any(|p| p == dir)
+    } else {
+        !gone
+    };
+    tracing::info!(
+        "archive_cache_release reason={reason} cache={} files={files} active={} removed={} retained={retained}",
+        archive_cache_label(dir),
+        usize::from(active),
+        usize::from(gone)
+    );
+    (files, gone)
+}
+
+fn archive_cache_drop_registration(dir: &std::path::Path) {
     if let Ok(mut owned) = ARCHIVE_CACHE_OWNED.lock() {
         owned.retain(|p| p != dir);
     }
-    tracing::info!(
-        "archive_cache_release reason={reason} dir={} files={files} removed={removed} remaining={}",
-        dir.display(),
-        usize::from(dir.exists())
-    );
-    (files, removed)
 }
 
 pub(crate) fn cleanup_owned_archive_caches(reason: &str) -> (usize, usize, usize) {
     let dirs: Vec<std::path::PathBuf> = match ARCHIVE_CACHE_OWNED.lock() {
-        Ok(mut owned) => owned.drain(..).collect(),
+        Ok(owned) => owned.clone(),
         Err(_) => Vec::new(),
     };
     let mut cleaned = 0usize;
     let mut remaining = 0usize;
+    let mut active = 0usize;
+    let mut deferred = 0usize;
     let mut files = 0usize;
     for dir in &dirs {
         files += archive_cache_file_count(dir);
+        if !dir.exists() {
+            archive_cache_drop_registration(dir);
+            cleaned += 1;
+            continue;
+        }
+        if archive_cache_dir_in_use(dir) {
+            active += 1;
+            remaining += 1;
+            continue;
+        }
+        let drag_handoff = reason == "exit"
+            && dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("drag-o"));
+        if drag_handoff {
+            deferred += 1;
+            remaining += 1;
+            continue;
+        }
         let _ = std::fs::remove_dir_all(dir);
         if dir.exists() {
             remaining += 1;
         } else {
+            archive_cache_drop_registration(dir);
             cleaned += 1;
         }
     }
     tracing::info!(
-        "archive_cache_cleanup_all reason={reason} dirs={} files={files} cleaned={cleaned} remaining={remaining}",
+        "archive_cache_cleanup_all reason={reason} dirs={} files={files} cleaned={cleaned} remaining={remaining} active={active} deferred={deferred}",
         dirs.len()
     );
     (dirs.len(), cleaned, remaining)
+}
+
+fn release_archive_cache_owner_if_clean() {
+    let clean = match ARCHIVE_CACHE_OWNED.lock() {
+        Ok(owned) => owned.is_empty(),
+        Err(_) => false,
+    };
+    if !clean {
+        return;
+    }
+    let path = archive_cache_owner_lock_path(&archive_cache_root(), archive_cache_token());
+    if let Ok(mut slot) = ARCHIVE_CACHE_OWNER_LOCK.lock() {
+        slot.take();
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+pub(crate) fn begin_exit_archive_cache_cleanup(reason: &'static str) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Ok(mut slot) = ARCHIVE_CACHE_EXIT_WAIT.lock() {
+        if slot.is_some() {
+            return;
+        }
+        *slot = Some(rx);
+    } else {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("luma-archive-cache-exit".to_string())
+        .spawn(move || {
+            let _ = cleanup_owned_archive_caches(reason);
+            release_archive_cache_owner_if_clean();
+            let _ = tx.send(());
+        });
+    if spawned.is_err() {
+        if let Ok(mut slot) = ARCHIVE_CACHE_EXIT_WAIT.lock() {
+            *slot = None;
+        }
+        tracing::warn!("archive_cache_exit_spawn_fail");
+    }
+}
+
+pub(crate) fn wait_exit_archive_cache_cleanup() {
+    let rx = match ARCHIVE_CACHE_EXIT_WAIT.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(_) => None,
+    };
+    let Some(rx) = rx else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    let done = rx
+        .recv_timeout(std::time::Duration::from_millis(ARCHIVE_CACHE_EXIT_WAIT_MS))
+        .is_ok();
+    tracing::info!(
+        "archive_cache_exit_wait done={done} waited_ms={}",
+        started.elapsed().as_millis() as u64
+    );
+}
+
+fn sweep_stale_archive_caches(root: &std::path::Path) {
+    let mut lock_paths: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(token) = name
+            .strip_prefix("owner-")
+            .and_then(|s| s.strip_suffix(".lock"))
+        {
+            if token != archive_cache_token() {
+                lock_paths.push((token.to_string(), p));
+            }
+            continue;
+        }
+        if archive_cache_dir_token(name).is_some() {
+            dirs.push(p);
+        }
+    }
+    let mut dead_locks = 0usize;
+    let mut dir_count = 0usize;
+    let mut files = 0usize;
+    let mut cleaned = 0usize;
+    let mut retained = 0usize;
+    let mut active = 0usize;
+    for (token, lock_path) in lock_paths {
+        let Ok(lock) = open_archive_cache_lock(&lock_path) else {
+            continue;
+        };
+        dead_locks += 1;
+        let mut token_retained = false;
+        for dir in &dirs {
+            let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if archive_cache_dir_token(name) != Some(token.as_str()) {
+                continue;
+            }
+            dir_count += 1;
+            files += archive_cache_file_count(dir);
+            if dir.exists() && archive_cache_dir_in_use(dir) {
+                active += 1;
+                retained += 1;
+                token_retained = true;
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(dir);
+            if dir.exists() {
+                retained += 1;
+                token_retained = true;
+            } else {
+                cleaned += 1;
+            }
+        }
+        if !token_retained {
+            drop(lock);
+            let _ = std::fs::remove_file(&lock_path);
+        }
+    }
+    tracing::info!(
+        "archive_cache_stale_cleanup dead_locks={dead_locks} dirs={dir_count} files={files} cleaned={cleaned} retained={retained} active={active}"
+    );
+}
+
+pub(crate) fn init_archive_cache_lifecycle() {
+    ensure_archive_cache_owner();
+    let root = archive_cache_root();
+    let _ = std::thread::Builder::new()
+        .name("luma-archive-cache-sweep".to_string())
+        .spawn(move || sweep_stale_archive_caches(&root));
 }
 
 pub(crate) fn extract_archive_member_to_new_cache(
@@ -6823,9 +7174,9 @@ pub(crate) fn extract_archive_member_to_new_cache(
     let out_str = cache_dir.to_string_lossy().into_owned();
     let expected = cache_dir.join(&rel);
     tracing::info!(
-        "archive_cache_alloc purpose={purpose} archive={archive_path} member={norm_member} dir={} expected={}",
-        cache_dir.display(),
-        expected.display()
+        "archive_cache_alloc purpose={purpose} cache={} member_len={}",
+        archive_cache_label(&cache_dir),
+        norm_member.len()
     );
     let mut extracted = false;
     if let Some(z7) = find_7z_executable() {
@@ -6860,10 +7211,11 @@ pub(crate) fn extract_archive_member_to_new_cache(
     if !extracted {
         let _ = std::fs::remove_dir_all(&cache_dir);
         tracing::info!(
-            "archive_cache_alloc_fail purpose={purpose} archive={archive_path} member={norm_member} dir={}",
-            cache_dir.display()
+            "archive_cache_alloc_fail purpose={purpose} cache={} member_len={}",
+            archive_cache_label(&cache_dir),
+            norm_member.len()
         );
-        return Err(format!("无法解压预览压缩包内文件：{norm_member}"));
+        return Err("无法解压预览压缩包内文件".to_string());
     }
     register_archive_cache_dir(&cache_dir);
     Ok((expected, cache_dir))
@@ -7093,5 +7445,187 @@ mod tests {
             32
         );
         assert_eq!(super::win::shortcut_error_code(&Error::InvalidInput), -1);
+    }
+
+    fn archive_cache_test_dir(tag: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "luma-ac-unit-{}-{tag}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        dir
+    }
+
+    #[test]
+    fn archive_cache_release_retains_when_file_in_use_then_retries() {
+        let dir = archive_cache_test_dir("release");
+        let sub = dir.join("nested");
+        std::fs::create_dir_all(&sub).expect("sub dir");
+        let member = sub.join("m.txt");
+        std::fs::write(&member, b"payload").expect("member");
+        super::register_archive_cache_dir(&dir);
+        let held = std::fs::File::open(&member).expect("hold open");
+        let (files, removed) = super::release_archive_cache_dir(&dir, "unit_busy");
+        assert_eq!(files, 1);
+        assert!(!removed, "busy cache must not be removed");
+        assert!(dir.exists());
+        let registered = super::ARCHIVE_CACHE_OWNED
+            .lock()
+            .map(|o| o.iter().any(|p| p == &dir))
+            .unwrap_or(false);
+        assert!(registered, "failed release must keep registration");
+        drop(held);
+        let (_, removed2) = super::release_archive_cache_dir(&dir, "unit_retry");
+        assert!(removed2, "retry after close must remove");
+        assert!(!dir.exists());
+        let registered2 = super::ARCHIVE_CACHE_OWNED
+            .lock()
+            .map(|o| o.iter().any(|p| p == &dir))
+            .unwrap_or(true);
+        assert!(!registered2, "successful release must drop registration");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_cache_walk_skips_junction_and_keeps_target() {
+        let base = archive_cache_test_dir("junction");
+        let cache = base.join("cache");
+        let target = base.join("target");
+        std::fs::create_dir_all(&cache).expect("cache");
+        std::fs::create_dir_all(&target).expect("target");
+        std::fs::write(cache.join("real.txt"), b"real").expect("real");
+        std::fs::write(target.join("keep.txt"), b"keep").expect("keep");
+        #[cfg(windows)]
+        {
+            let link = cache.join("link");
+            let out = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(&link)
+                .arg(&target)
+                .output();
+            let made = out.map(|o| o.status.success()).unwrap_or(false);
+            if made {
+                assert_eq!(super::archive_cache_file_count(&cache), 1);
+                assert!(!super::archive_cache_dir_in_use(&cache));
+                let (_, removed) = super::release_archive_cache_dir(&cache, "unit_junction");
+                assert!(removed);
+                assert!(target.join("keep.txt").is_file(), "target must survive");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn archive_cache_stale_sweep_only_dead_tokens_and_inactive_dirs() {
+        let root = archive_cache_test_dir("sweep");
+        let dead = "1a2b3c";
+        let live = "4d5e6f";
+        let self_token = super::archive_cache_token();
+        let dead_dir = root.join(format!("open-o{dead}-0-1-abc"));
+        let busy_dir = root.join(format!("drag-o{dead}-1-2-def"));
+        let live_dir = root.join(format!("open-o{live}-0-1-abc"));
+        let self_dir = root.join(format!("open-o{self_token}-0-1-abc"));
+        let unknown_dir = root.join("open-123-0-1-abc");
+        for d in [&dead_dir, &busy_dir, &live_dir, &self_dir, &unknown_dir] {
+            std::fs::create_dir_all(d).expect("dir");
+            std::fs::write(d.join("f.txt"), b"x").expect("file");
+        }
+        let dead_lock = root.join(format!("owner-{dead}.lock"));
+        let live_lock = root.join(format!("owner-{live}.lock"));
+        let self_lock = root.join(format!("owner-{self_token}.lock"));
+        std::fs::write(&dead_lock, b"").expect("dead lock");
+        std::fs::write(&live_lock, b"").expect("live lock");
+        std::fs::write(&self_lock, b"").expect("self lock");
+        let live_held = super::open_archive_cache_lock(&live_lock).expect("live owner lock");
+        let busy_held = std::fs::File::open(busy_dir.join("f.txt")).expect("busy file");
+        super::sweep_stale_archive_caches(&root);
+        assert!(!dead_dir.exists(), "dead inactive dir removed");
+        assert!(busy_dir.exists(), "busy dir retained");
+        assert!(dead_lock.exists(), "lock kept while busy dir remains");
+        assert!(live_dir.exists(), "live owner dir untouched");
+        assert!(live_lock.exists());
+        assert!(self_dir.exists(), "self token untouched");
+        assert!(self_lock.exists());
+        assert!(unknown_dir.exists(), "unknown legacy dir untouched");
+        drop(busy_held);
+        super::sweep_stale_archive_caches(&root);
+        assert!(!busy_dir.exists(), "busy dir cleaned after close");
+        assert!(!dead_lock.exists());
+        drop(live_held);
+        super::sweep_stale_archive_caches(&root);
+        assert!(!live_dir.exists(), "dead owner cleaned after release");
+        assert!(!live_lock.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archive_cache_exit_defers_drag_handoff_but_cleans_open_and_busy_open() {
+        let base = archive_cache_test_dir("exit");
+        let drag = base.join(format!("drag-o{}-0-1-abc", super::archive_cache_token()));
+        let open = base.join(format!("open-o{}-1-2-def", super::archive_cache_token()));
+        let busy = base.join(format!("open-o{}-2-3-456", super::archive_cache_token()));
+        for d in [&drag, &open, &busy] {
+            std::fs::create_dir_all(d).expect("dir");
+            std::fs::write(d.join("f.txt"), b"x").expect("file");
+            super::register_archive_cache_dir(d);
+        }
+        let held = std::fs::File::open(busy.join("f.txt")).expect("busy");
+        let (dirs, cleaned, remaining) = super::cleanup_owned_archive_caches("exit");
+        assert_eq!(dirs, 3);
+        assert_eq!(cleaned, 1);
+        assert_eq!(remaining, 2);
+        assert!(drag.exists(), "drag handoff deferred for slow target");
+        assert!(!open.exists(), "open cache cleaned");
+        assert!(busy.exists(), "busy cache retained");
+        drop(held);
+        for d in [&drag, &open, &busy] {
+            super::archive_cache_drop_registration(d);
+            let _ = std::fs::remove_dir_all(d);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn archive_cache_logs_do_not_leak_archive_or_member_paths() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        #[derive(Clone)]
+        struct Buf(Arc<StdMutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Buf {
+                self.clone()
+            }
+        }
+        let buf = Buf(Arc::new(StdMutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .without_time()
+            .with_ansi(false)
+            .finish();
+        let dir = archive_cache_test_dir("logs");
+        let member = dir.join("secret_member_name.txt");
+        std::fs::write(&member, b"x").expect("member");
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = super::release_archive_cache_dir(&dir, "unit_logs");
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap_or_default();
+        assert!(text.contains("archive_cache_release"));
+        assert!(!text.contains("secret_member_name.txt"));
+        assert!(!text.contains(&dir.to_string_lossy().into_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

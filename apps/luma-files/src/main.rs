@@ -2388,6 +2388,7 @@ mod win_app {
         } else {
             let _ = tracing_subscriber::fmt().with_target(false).try_init();
         }
+        crate::engine_worker::init_archive_cache_lifecycle();
         // Ensure resident background MFT+USN index daemon is active even when launched standalone.
         std::thread::spawn(crate::index_daemon::ensure_daemon_running);
         let (initial_path, select_file, init_pos, dual_right) = parse_initial_args();
@@ -2794,6 +2795,7 @@ mod win_app {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            crate::engine_worker::wait_exit_archive_cache_cleanup();
             if !drag_capsule_hwnd.0.is_null() {
                 let _ = DestroyWindow(drag_capsule_hwnd);
             }
@@ -5824,8 +5826,8 @@ mod win_app {
             if is_archive && drag_out_ok == "true" {
                 for dir in &cache_dirs {
                     tracing::info!(
-                        "archive_cache_keep reason=accepted_copy dir={}",
-                        dir.display()
+                        "archive_cache_keep reason=accepted_copy cache={}",
+                        crate::engine_worker::archive_cache_label(dir)
                     );
                 }
             } else {
@@ -9378,7 +9380,7 @@ mod win_app {
                 let revoke = unsafe { RevokeDragDrop(hwnd) }.is_ok();
                 let flushed = file_engine::interop::flush_clipboard().is_ok();
                 tracing::info!("ole_drop_target revoked={revoke} clipboard_flushed={flushed}");
-                let _ = crate::engine_worker::cleanup_owned_archive_caches("exit");
+                crate::engine_worker::begin_exit_archive_cache_cleanup("exit");
                 let tw = TRANSFER_WIN_HWND.with(|c| c.replace(0));
                 if tw != 0 {
                     unsafe { let _ = DestroyWindow(HWND(tw as *mut std::ffi::c_void)); }

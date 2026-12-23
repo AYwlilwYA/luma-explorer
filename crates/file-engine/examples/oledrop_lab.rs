@@ -728,6 +728,7 @@ struct TargetState {
     dropped: AtomicBool,
     enter_formats: Mutex<String>,
     delay_ms: u64,
+    hold_open_ms: u64,
     delayed: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
@@ -967,6 +968,83 @@ impl IDropTarget_Impl for LabTarget_Impl {
             });
             self.0.delayed.lock().unwrap().push(handle);
         }
+        if self.0.hold_open_ms > 0 {
+            let f = fmt(CF_HDROP.0, -1, TYMED_HGLOBAL.0 as u32);
+            let mut paths: Vec<PathBuf> = Vec::new();
+            if unsafe { data.QueryGetData(&f) } == S_OK
+                && let Ok(mut medium) = unsafe { data.GetData(&f) }
+            {
+                let bytes = read_hglobal(&mut medium);
+                unsafe { ReleaseStgMedium(&mut medium) };
+                paths = parse_hdrop_bytes(&bytes).into_iter().map(PathBuf::from).collect();
+            }
+            let hold_ms = self.0.hold_open_ms;
+            let log = self.0.log.clone();
+            let handle = std::thread::spawn(move || {
+                let mut held: Vec<(PathBuf, std::fs::File)> = Vec::new();
+                for p in paths {
+                    match std::fs::File::open(&p) {
+                        Ok(file) => {
+                            log_line(
+                                &log,
+                                &format!(
+                                    "target_hold_open hold_ms={hold_ms} path={} ok=true",
+                                    p.display()
+                                ),
+                            );
+                            held.push((p, file));
+                        }
+                        Err(e) => log_line(
+                            &log,
+                            &format!(
+                                "target_hold_open hold_ms={hold_ms} path={} ok=false err={e}",
+                                p.display()
+                            ),
+                        ),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(hold_ms));
+                for (p, mut file) in held {
+                    let mut bytes = Vec::new();
+                    let res = std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))
+                        .and_then(|_| std::io::Read::read_to_end(&mut file, &mut bytes));
+                    match res {
+                        Ok(_) => {
+                            let mut hash: u64 = 0xcbf29ce484222325;
+                            for b in &bytes {
+                                hash ^= *b as u64;
+                                hash = hash.wrapping_mul(0x100000001b3);
+                            }
+                            let content = String::from_utf8_lossy(&bytes)
+                                .replace(['\r', '\n'], " ")
+                                .trim()
+                                .to_string();
+                            log_line(
+                                &log,
+                                &format!(
+                                    "target_hold_read hold_ms={hold_ms} path={} ok=true size={} hash={hash:016x} content={content}",
+                                    p.display(),
+                                    bytes.len()
+                                ),
+                            );
+                        }
+                        Err(e) => log_line(
+                            &log,
+                            &format!(
+                                "target_hold_read hold_ms={hold_ms} path={} ok=false err={e}",
+                                p.display()
+                            ),
+                        ),
+                    }
+                    drop(file);
+                    log_line(
+                        &log,
+                        &format!("target_hold_closed hold_ms={hold_ms} path={}", p.display()),
+                    );
+                }
+            });
+            self.0.delayed.lock().unwrap().push(handle);
+        }
         if !pdweffect.is_null() {
             unsafe { *pdweffect = self.0.accept };
         }
@@ -992,12 +1070,18 @@ fn run_target(opts: &HashMap<String, Vec<String>>, log: &str) {
         .and_then(|v| v.first())
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    let hold_open_ms: u64 = opts
+        .get("hold-open-ms")
+        .and_then(|v| v.first())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let state = Arc::new(TargetState {
         log: log.to_string(),
         accept,
         dropped: AtomicBool::new(false),
         enter_formats: Mutex::new(String::new()),
         delay_ms,
+        hold_open_ms,
         delayed: Mutex::new(Vec::new()),
     });
     unsafe {
@@ -1039,7 +1123,14 @@ fn run_target(opts: &HashMap<String, Vec<String>>, log: &str) {
             }
             if state.dropped.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(250));
-                break;
+                let pending = state
+                    .delayed
+                    .lock()
+                    .map(|h| h.iter().any(|h| !h.is_finished()))
+                    .unwrap_or(false);
+                if !pending {
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
