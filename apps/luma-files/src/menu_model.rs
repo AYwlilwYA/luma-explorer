@@ -1009,7 +1009,7 @@ pub fn build_background_menu(
         && !archive
         && !shell_virtual
         && std::path::Path::new(&path).is_absolute();
-    let has_clip = !state.clipboard_paths.is_empty();
+    let has_clip = !state.clipboard_paths.is_empty() || state.system_clipboard_has_files;
     let cfg = &state.ctx_menu_cfg;
     let allow_extensions = state.background_supports_extensions(pane);
 
@@ -1053,6 +1053,7 @@ pub fn build_background_menu(
     } else {
         push("new_menu", "新建".into(), "▸", true, true);
         push("paste", "粘贴".into(), "Ctrl+V", false, has_clip);
+        push("paste_shortcut", "粘贴快捷方式".into(), "", false, has_clip);
         push("open_terminal", "在终端中打开".into(), "", false, true);
         push("select_all", "全选".into(), "Ctrl+A", true, true);
         push("invert_sel", "反选".into(), "", false, true);

@@ -260,8 +260,11 @@ impl Browser {
             let save: IPersistFile = shell_link.cast().map_err(browse_error)?;
             let link = extended_path(&link);
             std::fs::File::create_new(&link)?;
-            unsafe { save.Save(PCWSTR(wide(&link).as_ptr()), true) }
-                .map_err(|_| Error::OutcomeUnknown)
+            if unsafe { save.Save(PCWSTR(wide(&link).as_ptr()), true) }.is_err() {
+                let _ = std::fs::remove_file(&link);
+                return Err(Error::OutcomeUnknown);
+            }
+            Ok(())
         })
     }
 

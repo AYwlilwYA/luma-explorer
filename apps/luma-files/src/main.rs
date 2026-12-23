@@ -147,21 +147,50 @@ pub(crate) fn should_trigger_external_ole_drag(
 /// Decides whether pressing LMB on a file row (filename zone OR blank columns) should preserve
 /// the existing selection and arm drag immediately, deferring single-item collapse until LMB up.
 /// Returns `(preserve_and_arm_drag, defer_collapse_on_up)`.
+pub(crate) fn drag_effect(
+    ctrl_down: bool,
+    shift_down: bool,
+    alt_down: bool,
+    same_drive_target: bool,
+) -> crate::state::DragEffect {
+    if alt_down || (ctrl_down && shift_down) {
+        crate::state::DragEffect::Link
+    } else if shift_down {
+        crate::state::DragEffect::Move
+    } else if ctrl_down {
+        crate::state::DragEffect::Copy
+    } else if same_drive_target {
+        crate::state::DragEffect::Move
+    } else {
+        crate::state::DragEffect::Copy
+    }
+}
+
+pub(crate) fn format_drag_capsule_feedback_effect(
+    count: usize,
+    effect: crate::state::DragEffect,
+    target_label: Option<&str>,
+) -> (bool, String) {
+    let is_copy = effect != crate::state::DragEffect::Move;
+    let verb = effect.verb();
+    let label = match target_label {
+        Some(t) if !t.is_empty() => format!("{verb} {count} 项 → {t}"),
+        _ => format!("{verb} {count} 项"),
+    };
+    (is_copy, label)
+}
+
 /// Computes `(is_copy, capsule_label)` for drag feedback strictly from Ctrl key +
 /// same-drive check (never overridden by default Win32 `DROPEFFECT_COPY`).
+#[cfg(test)]
 pub(crate) fn format_drag_capsule_feedback(
     count: usize,
     ctrl_down: bool,
     same_drive_target: bool,
     target_label: Option<&str>,
 ) -> (bool, String) {
-    let is_copy = ctrl_down || !same_drive_target;
-    let verb = if is_copy { "复制" } else { "移动" };
-    let label = match target_label {
-        Some(t) if !t.is_empty() => format!("{verb} {count} 项 → {t}"),
-        _ => format!("{verb} {count} 项"),
-    };
-    (is_copy, label)
+    let effect = drag_effect(ctrl_down, false, false, same_drive_target);
+    format_drag_capsule_feedback_effect(count, effect, target_label)
 }
 
 pub(crate) fn should_defer_multiselect_collapse_and_drag(
@@ -238,7 +267,7 @@ mod win_app {
     };
     use crate::renderer::win::{FilesRenderer, HitTarget};
     use crate::state::{
-        format_bytes_adaptive, normalize_path_key, ActivePopup, BatchProgressUi, BlankSubmenu, FileCtxSubmenu, DragVisualState, DeletePrepare, DeleteReport,
+        format_bytes_adaptive, normalize_path_key, ActivePopup, BatchProgressUi, BlankSubmenu, FileCtxSubmenu, DragEffect, DragVisualState, DeletePrepare, DeleteReport,
         step_inertial_scroll, DetailsColKind, DetailsColumnWidths, InputFocus, LumaFilesState, MotionLevel, PaneId, PreviewContentUi, detect_folder_template, FolderTemplate, PropertiesModalState, PropsTab, ViewStyle,
     };
     use crate::tags;
@@ -318,7 +347,7 @@ mod win_app {
         SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DROPFILES,
         WM_DEVICECHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
         WindowFromPoint, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSW,
         WS_OVERLAPPEDWINDOW,
     };
@@ -628,10 +657,12 @@ mod win_app {
                 .zip(srcs.first())
                 .map(|(d, s)| same_drive(s, d))
                 .unwrap_or(true);
-            Some(crate::format_drag_capsule_feedback(
+            let effect = crate::drag_effect(
+                is_ctrl_down(), is_shift_down(), is_alt_down(), same_drv,
+            );
+            Some(crate::format_drag_capsule_feedback_effect(
                 srcs.len(),
-                is_ctrl_down(),
-                same_drv,
+                effect,
                 dest_lbl.as_deref(),
             ))
         } else {
@@ -751,6 +782,17 @@ mod win_app {
     }
 
     fn cancel_all_pointer_drags(ctx: &mut AppContext) -> bool {
+        let right_drag = ctx.right_press.take().filter(|_| ctx.state.drag_visual.is_some());
+        if let Some(press) = right_drag {
+            let count = ctx.state.drag_visual.as_ref().map(|d| d.sources.len()).unwrap_or(press.sources.len());
+            let elapsed_ms = ctx.right_drag_started.take().map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+            tracing::info!(
+                "drag_drop request={} category=right_drag effect=cancelled count={count} allowed=copy,move,link elapsed_ms={elapsed_ms}",
+                ctx.state.ctx_menu_session_id
+            );
+        } else {
+            ctx.right_drag_started = None;
+        }
         let canceled = ctx.state.header.cancel();
         if canceled {ctx.pressed_button=None;}
         let resized = if let Some(widths) = ctx.before_resize.take() {
@@ -1009,6 +1051,14 @@ mod win_app {
         }
     }
 
+    struct RightPress {
+        pane: PaneId,
+        x: f32,
+        y: f32,
+        is_dir: bool,
+        sources: Vec<PathBuf>,
+    }
+
     struct AppContext {
         pending_menu: Option<PendingMenu>,
         tag_job: Option<std::sync::mpsc::Receiver<tags::Reply>>,
@@ -1023,6 +1073,9 @@ mod win_app {
         space_down_at: Option<Instant>,
         space_hold_triggered: bool,
         drag_start: Option<(f32, f32, PaneId, Vec<PathBuf>)>,
+        right_press: Option<RightPress>,
+        right_drag_started: Option<Instant>,
+        suppress_right_drag_cancel_log: bool,
         pending_collapse_click: Option<(PaneId, String, usize)>,
         marquee_start: Option<MarqueeDrag>,
         scrollbar_drag: Option<(PaneId, f32, f32)>,
@@ -1338,6 +1391,150 @@ mod win_app {
             }
         }
         true
+    }
+
+    pub(crate) fn is_valid_right_drag_destination(sources: &[PathBuf], dest_dir: &std::path::Path) -> bool {
+        if !dest_dir.is_absolute() || !dest_dir.is_dir() {
+            return false;
+        }
+        let dest_norm = normalize_path_key(&dest_dir.to_string_lossy());
+        if dest_norm.is_empty() {
+            return false;
+        }
+        if matches!(
+            dest_norm.as_str(),
+            "shell:thispc"
+                | "shell:networkplacesfolder"
+                | "shell:wsl"
+                | "shell:recyclebinfolder"
+                | "shell:quickaccess"
+                | "shell:home"
+        ) {
+            return false;
+        }
+        for src in sources {
+            let src_norm = normalize_path_key(&src.to_string_lossy());
+            if src_norm.is_empty() || src_norm == dest_norm {
+                return false;
+            }
+            if dest_norm.starts_with(&format!("{src_norm}\\")) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn resolve_right_drag_target(
+        ctx: &AppContext,
+        x: f32,
+        y: f32,
+        src_pane: PaneId,
+        sources: &[PathBuf],
+    ) -> (Option<PathBuf>, Option<String>) {
+        let candidate = match ctx.renderer.hit_test(x, y) {
+            Some(HitTarget::FileRow { pane, idx } | HitTarget::FileNameZone { pane, idx }) => {
+                if let Some(row) = ctx.state.current_tab().pane(pane).entries.get(idx) {
+                    if row.is_dir {
+                        Some((row.full_path.clone(), row.name.clone()))
+                    } else if pane != src_pane {
+                        let p = ctx.state.current_tab().pane(pane);
+                        Some((PathBuf::from(&p.current_path), p.display_title()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Some(HitTarget::PaneBlank(pane)) | Some(HitTarget::PaneBar(pane)) => {
+                let p = ctx.state.current_tab().pane(pane);
+                Some((PathBuf::from(&p.current_path), p.display_title()))
+            }
+            Some(HitTarget::SidebarPlace(path) | HitTarget::Breadcrumb(path)) if !path.starts_with("shell:") => {
+                let lbl = PathBuf::from(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| path.clone());
+                Some((PathBuf::from(path), lbl))
+            }
+            Some(HitTarget::AddressBar) => {
+                if ctx.state.editing_address() {
+                    let raw = ctx.state.address_input.text.trim().trim_matches('"');
+                    let path = PathBuf::from(raw);
+                    (path.is_absolute() && path.is_dir()).then(|| {
+                        let lbl = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| raw.to_string());
+                        (path, lbl)
+                    })
+                } else {
+                    let p = ctx.state.current_tab().active();
+                    let path = PathBuf::from(&p.current_path);
+                    (!p.current_path.to_ascii_lowercase().starts_with("shell:") && path.is_dir())
+                        .then(|| (path, p.display_title()))
+                }
+            }
+            _ => None,
+        };
+        if let Some((dest, lbl)) = candidate
+            && is_valid_right_drag_destination(sources, &dest)
+        {
+            (Some(dest), Some(lbl))
+        } else {
+            (None, None)
+        }
+    }
+
+    fn open_right_drag_menu(
+        ctx: &mut AppContext,
+        x: i32,
+        y: i32,
+        pane: PaneId,
+        dest_dir: String,
+        dest_label: String,
+        sources: Vec<PathBuf>,
+        default: DragEffect,
+        allow_move: bool,
+    ) {
+        cancel_menu_request(ctx);
+        reset_overlay(ctx);
+        let session = ctx.state.ctx_menu_session_id.wrapping_add(1).max(1);
+        ctx.state.ctx_menu_session_id = session;
+        ctx.state.active_popup = ActivePopup::RightDragMenu {
+            x,
+            y,
+            pane,
+            dest_dir,
+            dest_label,
+            sources,
+            default,
+            allow_move,
+        };
+        ctx.state.closing_ctx_menu = false;
+        ctx.menu_opened_at = Some(Instant::now());
+        ctx.menu_first_frame_logged = false;
+        ctx.menu_core_logged = false;
+        ctx.menu_ext_logged = false;
+        ctx.menu_first_rows = 0;
+        ctx.menu_source = "right_drag";
+        ctx.state.ctx_menu_anim.open_from(x as f32, y as f32);
+        if let Some(ms) = motion_timer_ms(ctx.state.motion_level) {
+            ctx.state.ctx_menu_anim.step(ms as f32 / 1000.);
+        }
+        ctx.last_anim_tick = Some(Instant::now());
+        kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
+        let count = match &ctx.state.active_popup {
+            ActivePopup::RightDragMenu { sources, .. } => sources.len(),
+            _ => 0,
+        };
+        let elapsed_ms = ctx.right_drag_started.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+        tracing::info!(
+            "right_drag_menu request={session} count={count} default={} allow_move={allow_move} elapsed_ms={elapsed_ms}",
+            default.as_str()
+        );
     }
 
     fn parse_initial_args() -> (String, Option<String>, Option<(i32, i32)>, Option<String>) {
@@ -1684,6 +1881,9 @@ mod win_app {
                     space_down_at: None,
                     space_hold_triggered: false,
                     drag_start: None,
+                    right_press: None,
+                    right_drag_started: None,
+                    suppress_right_drag_cancel_log: false,
                     pending_collapse_click: None,
                     marquee_start: None,
                     scrollbar_drag: None,
@@ -1966,6 +2166,8 @@ mod win_app {
             crate::shell_ext::invalidate_live_context_menu_cache();
         }
         crate::shell_ext::set_menu_modifiers(0);
+        ctx.state.system_clipboard_has_files = read_files_from_system_clipboard(ctx.hwnd)
+            .is_some_and(|(sources, _)| !sources.is_empty());
         ctx.state.activate_pane(pane);
         ctx.state.current_tab_mut().pane_mut(pane).clear_selection();
         trigger_preview_for_primary(ctx);
@@ -4172,6 +4374,84 @@ mod win_app {
         }
     }
 
+    fn clipboard_file_sources(ctx: &AppContext) -> Option<Vec<PathBuf>> {
+        if let Some((sources, _)) = read_files_from_system_clipboard(ctx.hwnd)
+            && !sources.is_empty()
+        {
+            return Some(sources);
+        }
+        (!ctx.state.clipboard_paths.is_empty()).then(|| ctx.state.clipboard_paths.clone())
+    }
+
+    fn start_create_shortcuts(
+        ctx: &mut AppContext,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        category: &'static str,
+    ) -> bool {
+        if sources.is_empty() {
+            return false;
+        }
+        let started = Instant::now();
+        let count = sources.len();
+        let dest_ok = dest_dir.is_dir()
+            && dest_dir.is_absolute()
+            && !dest_dir.to_string_lossy().to_ascii_lowercase().starts_with("shell:");
+        if !dest_ok {
+            tracing::info!(
+                "shortcut_request category={category} count={count} allowed=link accepted=false code=3 elapsed_ms={}",
+                started.elapsed().as_millis() as u64
+            );
+            reject_transfer(ctx, "当前位置不支持创建快捷方式。");
+            return false;
+        }
+        set_toast(ctx, format!("正在创建快捷方式（{count} 项）…"));
+        tracing::info!(
+            "shortcut_request category={category} count={count} allowed=link accepted=true elapsed_ms={}",
+            started.elapsed().as_millis() as u64
+        );
+        ctx.engine.send(WorkerCmd::CreateShortcuts {
+            category,
+            sources,
+            dest_dir,
+        });
+        true
+    }
+
+    fn paste_shortcuts(ctx: &mut AppContext, category: &'static str) {
+        let dest_dir = PathBuf::from(&ctx.state.current_tab().active().current_path);
+        let Some(sources) = clipboard_file_sources(ctx) else {
+            set_toast(ctx, "剪贴板中没有可创建快捷方式的文件");
+            tracing::info!("shortcut_request category={category} count=0 allowed=link accepted=false code=-1");
+            return;
+        };
+        start_create_shortcuts(ctx, sources, dest_dir, category);
+    }
+
+    fn start_copy_or_move_effect(
+        ctx: &mut AppContext,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        effect: DragEffect,
+        category: &'static str,
+    ) -> bool {
+        let started = Instant::now();
+        let count = sources.len();
+        let result = match effect {
+            DragEffect::Link => start_create_shortcuts(ctx, sources, dest_dir, category),
+            DragEffect::Copy | DragEffect::Move => {
+                let moved = effect == DragEffect::Move;
+                start_copy_or_move(ctx, sources, dest_dir, moved)
+            }
+        };
+        tracing::info!(
+            "drag_drop category={category} count={count} allowed=copy,move,link effect={} accepted={result} elapsed_ms={}",
+            effect.as_str(),
+            started.elapsed().as_millis() as u64
+        );
+        result
+    }
+
     fn start_copy_or_move(ctx: &mut AppContext, sources: Vec<PathBuf>, dest_dir: PathBuf, is_move: bool) -> bool {
         if sources.is_empty() {
             return false;
@@ -5533,6 +5813,27 @@ mod win_app {
                                         maybe_show_delete_report(ctx);
                                     }
                                 }
+                                WorkerEvent::ShortcutsCreated { request: _, category: _, created, failed, elapsed_ms: _ } => {
+                                    if failed.is_empty() {
+                                        if created > 0 {
+                                            set_toast(ctx, format!("已创建 {created} 个快捷方式"));
+                                        }
+                                    } else {
+                                        let detail = failed.iter().take(3)
+                                            .map(|(name, reason, _)| format!("{name}：{reason}"))
+                                            .collect::<Vec<_>>()
+                                            .join("；");
+                                        let more = if failed.len() > 3 {
+                                            format!(" 等 {} 项", failed.len())
+                                        } else {
+                                            String::new()
+                                        };
+                                        set_toast(
+                                            ctx,
+                                            format!("已创建 {created} 个快捷方式，{} 个失败：{detail}{more}", failed.len()),
+                                        );
+                                    }
+                                }
                                 WorkerEvent::AddressResolved { tab_id, pane, seq, outcome } => {
                                     let probe = std::env::var_os("LUMA_LOCATION_PROBE").is_some();
                                     let Some(request_id) = ctx.state.address_pending.as_ref().filter(|p| {
@@ -6163,6 +6464,7 @@ mod win_app {
                 let mut external_drag_sources: Option<(PaneId, Vec<PathBuf>)> = None;
                 let mut pending_win_move: Option<(POINT, (i32, i32), bool)> = None;
                 let lbtn_down = (wparam.0 & 0x0001) != 0;
+                let rbtn_down = (wparam.0 & 0x0002) != 0;
                 let mut client_rc = RECT::default();
                 let _ = unsafe { GetClientRect(hwnd, &mut client_rc) };
                 let cw = (client_rc.right - client_rc.left).max(0) as f32;
@@ -6184,6 +6486,47 @@ mod win_app {
                         } else {
                             let _ = ctx.state.pressed_pos.take();
                             ctx.pressed_button = None;
+                        }
+                        if rbtn_down
+                            && let Some((press_pane, press_x, press_y, srcs)) = ctx.right_press.as_ref()
+                                .map(|p| (p.pane, p.x, p.y, p.sources.clone()))
+                        {
+                            let dist = (x - press_x).hypot(y - press_y);
+                            if dist >= 6.0 || ctx.state.drag_visual.is_some() {
+                                if ctx.state.drag_visual.is_none()
+                                    && let Err(reason) = TransferSources::validate(&srcs)
+                                {
+                                    let _ = cancel_all_pointer_drags(ctx);
+                                    reject_transfer(ctx, reason);
+                                    need_paint = true;
+                                    return;
+                                }
+                                ctx.right_drag_started.get_or_insert_with(Instant::now);
+                                let (dest_path, dest_lbl) =
+                                    resolve_right_drag_target(ctx, x, y, press_pane, &srcs);
+                                let same_drv = dest_path
+                                    .as_ref()
+                                    .zip(srcs.first())
+                                    .map(|(d, s)| same_drive(s, d))
+                                    .unwrap_or(true);
+                                let effect = crate::drag_effect(
+                                    is_ctrl_down(), is_shift_down(), is_alt_down(), same_drv,
+                                );
+                                let (is_copy, label) =
+                                    crate::format_drag_capsule_feedback_effect(srcs.len(), effect, dest_lbl.as_deref());
+                                show_global_drag_capsule(&label, is_copy);
+                                ctx.state.drag_visual = Some(DragVisualState {
+                                    sources: srcs,
+                                    source_pane: press_pane,
+                                    cur_x: x,
+                                    cur_y: y,
+                                    is_copy,
+                                    effect,
+                                    target_label: dest_lbl,
+                                });
+                                need_paint = true;
+                            }
+                            return;
                         }
                         if ctx.state.active_popup == ActivePopup::OpenWithModal
                             && let Some(m) = ctx.state.open_with.as_mut() {
@@ -6245,7 +6588,7 @@ mod win_app {
                         {
                             need_paint = true;
                         }
-                        if !lbtn_down {
+                        if !lbtn_down && !(rbtn_down && ctx.right_press.is_some()) {
                             if cancel_all_pointer_drags(ctx) {
                                 need_paint = true;
                                 release_cap = true;
@@ -6414,16 +6757,17 @@ mod win_app {
                                     need_paint = true;
                                 } else {
                                     let (dest_path, dest_lbl) = resolve_drop_target(ctx, x, y, src_pane, &srcs);
-                                    let is_copy = is_ctrl_down()
-                                        || dest_path
-                                            .as_ref()
-                                            .zip(srcs.first())
-                                            .map(|(d, s)| !same_drive(s, d))
-                                            .unwrap_or(false);
-                                    let cap_lbl = match &dest_lbl {
-                                        Some(t) => format!("{} {} 项 → {t}", if is_copy { "复制" } else { "移动" }, srcs.len()),
-                                        None => format!("{} {} 项", if is_copy { "复制" } else { "移动" }, srcs.len()),
-                                    };
+                                    let same_drv = dest_path
+                                        .as_ref()
+                                        .zip(srcs.first())
+                                        .map(|(d, s)| same_drive(s, d))
+                                        .unwrap_or(true);
+                                    let effect = crate::drag_effect(
+                                        is_ctrl_down(), is_shift_down(), is_alt_down(), same_drv,
+                                    );
+                                    let (is_copy, cap_lbl) = crate::format_drag_capsule_feedback_effect(
+                                        srcs.len(), effect, dest_lbl.as_deref(),
+                                    );
                                     show_global_drag_capsule(&cap_lbl, is_copy);
                                     let prev_dx = ctx.state.drag_visual.as_ref().map(|d| d.cur_x).unwrap_or(sx);
                                     ctx.state.drag_pendulum.apply_velocity((x - prev_dx) * 60.0);
@@ -6433,6 +6777,7 @@ mod win_app {
                                         cur_x: x,
                                         cur_y: y,
                                         is_copy,
+                                        effect,
                                         target_label: dest_lbl,
                                     });
                                     need_paint = true;
@@ -6515,19 +6860,44 @@ mod win_app {
                     repaint(hwnd);
                 }
                 if let Some((ext_src_pane, ext_srcs)) = external_drag_sources {
+                    let ext_effect = crate::drag_effect(
+                        is_ctrl_down(), is_shift_down(), is_alt_down(), true,
+                    );
                     let (ext_copy, ext_lbl) =
-                        crate::format_drag_capsule_feedback(ext_srcs.len(), is_ctrl_down(), true, None);
+                        crate::format_drag_capsule_feedback_effect(ext_srcs.len(), ext_effect, None);
                     set_ole_drag_capsule_guard(true, ext_src_pane, ext_srcs.clone());
                     show_global_drag_capsule(&ext_lbl, ext_copy);
                     unsafe {
                         let _ = SetTimer(Some(hwnd), TIMER_OLE_DRAG_CAPSULE, 8, None);
                     }
+                    let drag_out_started = Instant::now();
+                    let drag_out_count = ext_srcs.len();
                     let locs: Vec<file_engine::shell::ShellLocation> = ext_srcs
                         .into_iter()
                         .map(file_engine::shell::ShellLocation::Path)
                         .collect();
                     let drop_source: IDropSource = LumaDropSource.into();
                     let drag_res = file_engine::interop::start_drag(&locs, &drop_source, true, true);
+                    let (drag_out_effect, drag_out_ok) = match &drag_res {
+                        Ok(effect) => {
+                            let name = if effect.0 & 4 != 0 {
+                                "link"
+                            } else if effect.0 & 2 != 0 {
+                                "move"
+                            } else if effect.0 & 1 != 0 {
+                                "copy"
+                            } else {
+                                "none"
+                            };
+                            (name, "true")
+                        }
+                        Err(_) => ("none", "false"),
+                    };
+                    tracing::info!(
+                        "drag_out category=external count={drag_out_count} allowed=copy,move,link effect={drag_out_effect} accepted={drag_out_ok} code={} elapsed_ms={}",
+                        if drag_res.is_ok() { 0 } else { -1 },
+                        drag_out_started.elapsed().as_millis() as u64
+                    );
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_OLE_DRAG_CAPSULE);
                     }
@@ -6643,20 +7013,27 @@ mod win_app {
                                         .filter(|s| s != &dest && s.parent() != Some(dest.as_path()))
                                         .collect();
                                     if !filtered.is_empty() {
-                                        let is_move = !is_ctrl_down()
-                                            && filtered
-                                                .first()
-                                                .map(|s| same_drive(s, &dest))
-                                                .unwrap_or(false);
+                                        let same_drv = filtered
+                                            .first()
+                                            .map(|s| same_drive(s, &dest))
+                                            .unwrap_or(false);
+                                        let effect = crate::drag_effect(
+                                            is_ctrl_down(), is_shift_down(), is_alt_down(), same_drv,
+                                        );
                                         let cnt = filtered.len();
-                                        if !start_copy_or_move(ctx, filtered, dest, is_move) {
+                                        let category = match effect {
+                                            DragEffect::Link => "external_drop_link",
+                                            DragEffect::Copy => "external_drop_copy",
+                                            DragEffect::Move => "external_drop_move",
+                                        };
+                                        if !start_copy_or_move_effect(ctx, filtered, dest, effect, category) {
                                             return;
                                         }
                                         set_toast(
                                             ctx,
                                             format!(
                                                 "正在{} {} 个外部项目到 {}",
-                                                if is_move { "移动" } else { "复制" },
+                                                effect.verb(),
                                                 cnt,
                                                 dest_lbl
                                             ),
@@ -6791,22 +7168,25 @@ mod win_app {
                         }
                         if let Some(drag) = ctx.state.drag_visual.take() {
                             need_paint = true;
-                            if let (Some(dest_dir), Some(lbl)) =
+                            if ctx.right_press.is_some() {
+                                // 右键拖动由 WM_RBUTTONUP 决定落点菜单，左键抬起不处理。
+                            } else if let (Some(dest_dir), Some(lbl)) =
                                 resolve_drop_target(ctx, x, y, drag.source_pane, &drag.sources)
                             {
-                                let is_move = !drag.is_copy;
+                                let same_drv = drag.sources.first()
+                                    .map(|s| same_drive(s, &dest_dir))
+                                    .unwrap_or(false);
+                                let effect = crate::drag_effect(
+                                    is_ctrl_down(), is_shift_down(), is_alt_down(), same_drv,
+                                );
                                 let cnt = drag.sources.len();
-                                if !start_copy_or_move(ctx, drag.sources, dest_dir, is_move) {
+                                let category = if effect == DragEffect::Link { "alt_drag" } else { "left_drag" };
+                                if !start_copy_or_move_effect(ctx, drag.sources, dest_dir, effect, category) {
                                     return;
                                 }
                                 set_toast(
                                     ctx,
-                                    format!(
-                                        "正在{} {} 个项目到 {}",
-                                        if is_move { "移动" } else { "复制" },
-                                        cnt,
-                                        lbl
-                                    ),
+                                    format!("正在{} {} 个项目到 {}", effect.verb(), cnt, lbl),
                                 );
                             }
                         } else if let Some((armed_pane, armed_idx)) = pending_row {
@@ -6993,6 +7373,9 @@ mod win_app {
                         ctx.renderer.embedded_menus = Default::default();
                         ctx.state.reset_submenu();
                         cancel_menu_request(ctx);
+                        ctx.right_press = None;
+                        ctx.right_drag_started = None;
+                        ctx.suppress_right_drag_cancel_log = false;
                         let hit = ctx.renderer.hit_test(x as f32, y as f32).map(|target| {
                             target.context_target(|pane, idx| {
                                 let p = ctx.state.current_tab().pane(pane);
@@ -7045,17 +7428,30 @@ mod win_app {
                             }
                             Some(HitTarget::FileNameZone { pane, idx } | HitTarget::FileRow { pane, idx }) => {
                                 ctx.state.activate_pane(pane);
-                                let p = ctx.state.current_tab_mut().pane_mut(pane);
-                                let Some(row) = p.entries.get(idx) else { return };
-                                let full = row.full_path.to_string_lossy().into_owned();
-                                let is_dir = row.is_dir;
-                                if !p.selected_paths.contains(&full) {
-                                    p.selected_paths.clear();
-                                    p.selected_paths.insert(full.clone());
-                                }
-                                p.primary_selected = Some(full);
+                                let info = {
+                                    let p = ctx.state.current_tab_mut().pane_mut(pane);
+                                    let Some(row) = p.entries.get(idx) else { return };
+                                    let full = row.full_path.to_string_lossy().into_owned();
+                                    let is_dir = row.is_dir;
+                                    if !p.selected_paths.contains(&full) {
+                                        p.selected_paths.clear();
+                                        p.selected_paths.insert(full.clone());
+                                    }
+                                    p.primary_selected = Some(full);
+                                    let sources = p.selected_paths.iter().map(PathBuf::from).collect::<Vec<_>>();
+                                    (is_dir, sources)
+                                };
                                 request_primary_preview(ctx);
-                                open_file_menu(ctx, pane, x, y, is_dir);
+                                close_popup_animated(ctx);
+                                ctx.state.clear_input_focus();
+                                ctx.right_press = Some(RightPress {
+                                    pane,
+                                    x: x as f32,
+                                    y: y as f32,
+                                    is_dir: info.0,
+                                    sources: info.1,
+                                });
+                                unsafe { let _ = SetCapture(hwnd); }
                             }
                             Some(HitTarget::PaneBlank(pane)) => {
                                 open_background_menu(ctx, pane, x, y);
@@ -7090,6 +7486,80 @@ mod win_app {
                 });
                 repaint(hwnd);
                 LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut need_paint = false;
+                let mut handled = false;
+                APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
+                        let Some(press) = ctx.right_press.take() else { return };
+                        handled = true;
+                        hide_global_drag_capsule();
+                        if let Some(drag) = ctx.state.drag_visual.take() {
+                            need_paint = true;
+                            let (dest_dir, dest_label) =
+                                resolve_right_drag_target(ctx, x as f32, y as f32, press.pane, &drag.sources);
+                            if let (Some(dest), Some(label)) = (dest_dir, dest_label) {
+                                let same_dir = drag.sources.first()
+                                    .and_then(|s| s.parent())
+                                    .map(|p| normalize_path_key(&p.to_string_lossy())
+                                        == normalize_path_key(&dest.to_string_lossy()))
+                                    .unwrap_or(false);
+                                let same_drv = drag.sources.first()
+                                    .map(|s| same_drive(s, &dest))
+                                    .unwrap_or(false);
+                                let mut default = crate::drag_effect(
+                                    is_ctrl_down(), is_shift_down(), is_alt_down(), same_drv,
+                                );
+                                let allow_move = !same_dir;
+                                if !allow_move && default == DragEffect::Move {
+                                    default = DragEffect::Copy;
+                                }
+                                open_right_drag_menu(
+                                    ctx,
+                                    x,
+                                    y,
+                                    press.pane,
+                                    dest.to_string_lossy().into_owned(),
+                                    label,
+                                    drag.sources,
+                                    default,
+                                    allow_move,
+                                );
+                            } else {
+                                let elapsed_ms = ctx.right_drag_started.take()
+                                    .map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+                                tracing::info!(
+                                    "drag_drop request={} category=right_drag effect=rejected count={} allowed=copy,move,link elapsed_ms={elapsed_ms}",
+                                    ctx.state.ctx_menu_session_id, drag.sources.len()
+                                );
+                            }
+                        } else {
+                            let elapsed_ms = ctx.right_drag_started.take()
+                                .map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+                            if elapsed_ms > 0 {
+                                tracing::info!(
+                                    "drag_drop request={} category=right_drag effect=cancelled count={} allowed=copy,move,link elapsed_ms={elapsed_ms}",
+                                    ctx.state.ctx_menu_session_id, press.sources.len()
+                                );
+                            }
+                            open_file_menu(ctx, press.pane, x, y, press.is_dir);
+                        }
+                    }
+                });
+                if need_paint {
+                    repaint(hwnd);
+                }
+                if handled && unsafe { GetCapture() } == hwnd {
+                    unsafe { let _ = ReleaseCapture(); }
+                }
+                if handled {
+                    LRESULT(0)
+                } else {
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
             }
             WM_SYSKEYDOWN => {
                 if handle_preview_shortcut(hwnd, wparam, lparam) { return LRESULT(0); }
@@ -8206,6 +8676,16 @@ mod win_app {
     }
 
     fn close_popup_animated(ctx: &mut AppContext) {
+        if let ActivePopup::RightDragMenu { sources, .. } = &ctx.state.active_popup {
+            if !ctx.suppress_right_drag_cancel_log && !ctx.state.closing_ctx_menu {
+                let elapsed_ms = ctx.right_drag_started.take()
+                    .map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+                tracing::info!(
+                    "drag_drop request={} category=right_drag effect=cancelled count={} allowed=copy,move,link elapsed_ms={elapsed_ms}",
+                    ctx.state.ctx_menu_session_id, sources.len()
+                );
+            }
+        }
         if ctx.state.active_popup == ActivePopup::PropertiesModal {
             ctx.state.property_summary = None;
             if let Some(pm) = &mut ctx.state.properties_modal { pm.scan_token = None; }
@@ -9387,6 +9867,56 @@ URL=https://
                     change_submenu(ctx, Some(MenuChild::Blank(BlankSubmenu::Extension(i))));
                 }
             }
+            HitTarget::RightDragAction(act) => {
+                let popup = match &ctx.state.active_popup {
+                    ActivePopup::RightDragMenu { pane: _, dest_dir, dest_label, sources, default, allow_move, .. } => Some((
+                        dest_dir.clone(), dest_label.clone(), sources.clone(), *default, *allow_move,
+                    )),
+                    _ => None,
+                };
+                let Some((dest_dir, dest_label, sources, default, allow_move)) = popup else {
+                    close_popup_animated(ctx);
+                    return;
+                };
+                let elapsed_ms = ctx.right_drag_started.take()
+                    .map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+                let count = sources.len();
+                let request = ctx.state.ctx_menu_session_id;
+                ctx.suppress_right_drag_cancel_log = true;
+                close_popup_animated(ctx);
+                ctx.suppress_right_drag_cancel_log = false;
+                match act {
+                    "cancel" => {
+                        tracing::info!(
+                            "drag_drop request={request} category=right_drag effect=cancelled count={count} allowed=copy,move,link elapsed_ms={elapsed_ms}"
+                        );
+                    }
+                    "copy" => {
+                        tracing::info!(
+                            "drag_drop request={request} category=right_drag effect=copy count={count} allowed=copy,move,link elapsed_ms={elapsed_ms}"
+                        );
+                        if start_copy_or_move_effect(ctx, sources, PathBuf::from(dest_dir), DragEffect::Copy, "right_drag_copy") {
+                            set_toast(ctx, format!("正在复制 {count} 个项目到 {dest_label}"));
+                        }
+                    }
+                    "move" if allow_move => {
+                        tracing::info!(
+                            "drag_drop request={request} category=right_drag effect=move count={count} allowed=copy,move,link elapsed_ms={elapsed_ms}"
+                        );
+                        if start_copy_or_move_effect(ctx, sources, PathBuf::from(dest_dir), DragEffect::Move, "right_drag_move") {
+                            set_toast(ctx, format!("正在移动 {count} 个项目到 {dest_label}"));
+                        }
+                    }
+                    "link" => {
+                        tracing::info!(
+                            "drag_drop request={request} category=right_drag effect=link count={count} allowed=copy,move,link elapsed_ms={elapsed_ms}"
+                        );
+                        start_create_shortcuts(ctx, sources, PathBuf::from(dest_dir), "right_drag_link");
+                    }
+                    _ => {}
+                }
+                let _ = default;
+            }
             HitTarget::BlankAction(act) => {
                 let pane = ctx.state.current_tab().active_pane;
                 if matches!(ctx.state.active_popup, ActivePopup::BlankContextMenu { .. })
@@ -9418,6 +9948,7 @@ URL=https://
                         }
                     }
                     "paste" => paste_files(ctx),
+                    "paste_shortcut" => paste_shortcuts(ctx, "paste_shortcut"),
                     "select_all" => {
                         let tf = ctx.state.tag_filter;
                         let tags_snap = ctx.state.tags.clone();
@@ -10115,6 +10646,21 @@ mod tests {
             format_drag_capsule_feedback(3, false, true, None),
             (false, "移动 3 项".to_string())
         );
+        use crate::state::DragEffect;
+        assert_eq!(drag_effect(false, false, false, true), DragEffect::Move);
+        assert_eq!(drag_effect(false, false, false, false), DragEffect::Copy);
+        assert_eq!(drag_effect(true, false, false, true), DragEffect::Copy);
+        assert_eq!(drag_effect(false, true, false, false), DragEffect::Move);
+        assert_eq!(drag_effect(false, false, true, true), DragEffect::Link);
+        assert_eq!(drag_effect(true, true, false, true), DragEffect::Link);
+        assert_eq!(
+            format_drag_capsule_feedback_effect(2, DragEffect::Link, Some("目标")),
+            (true, "创建快捷方式 2 项 → 目标".to_string())
+        );
+        assert_eq!(
+            format_drag_capsule_feedback_effect(1, DragEffect::Move, None),
+            (false, "移动 1 项".to_string())
+        );
     }
     #[test]
     fn normalize_cli_shell_path_strips_quotes_and_fixes_drive_roots() {
@@ -10230,5 +10776,22 @@ mod tests {
         assert!(!point_in_tab_bar_strip(200, 164, 100, 100, 1100, 900, 96));
         assert!(point_in_tab_bar_strip(200, 195, 100, 100, 1100, 900, 144));
         assert!(!point_in_tab_bar_strip(200, 196, 100, 100, 1100, 900, 144));
+    }
+
+    #[test]
+    fn right_drag_destination_rejects_self_descendant_and_missing_dir() {
+        let root = std::env::temp_dir().join(format!("luma-rd-{}", std::process::id()));
+        let src = root.join("outer");
+        let inside = src.join("inner");
+        let sibling = root.join("sibling");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sources = vec![src.clone()];
+        assert!(!super::win_app::is_valid_right_drag_destination(&sources, &src));
+        assert!(!super::win_app::is_valid_right_drag_destination(&sources, &inside));
+        assert!(super::win_app::is_valid_right_drag_destination(&sources, &sibling));
+        assert!(!super::win_app::is_valid_right_drag_destination(&sources, &root.join("missing")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

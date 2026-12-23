@@ -188,6 +188,7 @@ pub mod win {
         ResetColWidths,
         MoreAction(&'static str),
         BlankAction(&'static str),
+        RightDragAction(&'static str),
         CtxAction(&'static str),
         CtxSetTag(Option<FileTag>),
         OpenWith(luma_ui::open_with::Action),
@@ -4378,7 +4379,7 @@ pub mod win {
                     let archive = crate::state::is_archive_virtual_path(current);
                     let shell_root = current.starts_with("shell:");
                     let drive_root = crate::shell_ext::is_drive_root(current);
-                    let has_clip = !state.clipboard_paths.is_empty();
+                    let has_clip = !state.clipboard_paths.is_empty() || state.system_clipboard_has_files;
                     let mut menu_items: Vec<(String, &'static str, bool, bool, bool, HitTarget)> = vec![
                         ("查看".into(), "▸", false, true, submenu == Some(BlankSubmenu::View), HitTarget::BlankAction("view")),
                         ("排序方式".into(), "▸", false, true, submenu == Some(BlankSubmenu::Sort), HitTarget::BlankAction("sort")),
@@ -4402,6 +4403,7 @@ pub mod win {
                             menu_items.push(("新建".into(), "▸", true, true, submenu == Some(BlankSubmenu::New), HitTarget::BlankAction("new_menu")));
                         }
                         menu_items.push(("粘贴".into(), "Ctrl+V", false, has_clip, false, HitTarget::BlankAction("paste")));
+                        menu_items.push(("粘贴快捷方式".into(), "", false, has_clip, false, HitTarget::BlankAction("paste_shortcut")));
                         menu_items.push(("在终端中打开".into(), "", false, true, false, HitTarget::BlankAction("open_terminal")));
                         menu_items.push(("全选".into(), "Ctrl+A", true, true, false, HitTarget::BlankAction("select_all")));
                         menu_items.push(("反选".into(), "", false, true, false, HitTarget::BlankAction("invert_sel")));
@@ -4454,6 +4456,21 @@ pub mod win {
                         }
                     }
                     (248., menu_items)
+                }
+                ActivePopup::RightDragMenu { default, allow_move, .. } => {
+                    let hint = |effect: crate::state::DragEffect| {
+                        if *default == effect { "默认" } else { "" }
+                    };
+                    let rows = vec![
+                        ("复制到此处".to_string(), hint(crate::state::DragEffect::Copy), false, true,
+                            *default == crate::state::DragEffect::Copy, HitTarget::RightDragAction("copy")),
+                        ("移动到此处".to_string(), hint(crate::state::DragEffect::Move), false, *allow_move,
+                            *default == crate::state::DragEffect::Move, HitTarget::RightDragAction("move")),
+                        ("在当前位置创建快捷方式".to_string(), hint(crate::state::DragEffect::Link), false, true,
+                            *default == crate::state::DragEffect::Link, HitTarget::RightDragAction("link")),
+                        ("取消".to_string(), "", true, true, false, HitTarget::RightDragAction("cancel")),
+                    ];
+                    (300., rows)
                 }
                 ActivePopup::NewMenu { .. } => (218., new_items.into_iter().map(|(label, kind)|
                     (label.to_string(), "", false, true, false, HitTarget::NewItem(kind))).collect()),
@@ -4565,7 +4582,7 @@ pub mod win {
             let accent = file_accent(1.0);
 
             match &state.active_popup {
-                ActivePopup::None => {}
+                ActivePopup::None | ActivePopup::RightDragMenu { .. } => {}
                 ActivePopup::ViewMenu => {
                     let mw = 204.0;
                     let mh = 376.0;
@@ -4718,13 +4735,11 @@ pub mod win {
                     let bounds = luma_ui::RectF::new(0.,0.,width,height);
                     self.col_chooser_height = luma_ui::column_chooser::viewport(bounds).1.h;
                     let focused = state.input_focus == InputFocus::ColumnChooserSearch;
-                    let mut search = luma_ui::TextFieldState {
-                        text: state.col_chooser_search.text.clone(),
-                        anchor: state.col_chooser_search.anchor,
-                        caret: state.col_chooser_search.caret,
-                        focused,
-                        ..Default::default()
-                    };
+                    let mut search = luma_ui::TextFieldState::default();
+                    search.text = state.col_chooser_search.text.clone();
+                    search.anchor = state.col_chooser_search.anchor;
+                    search.caret = state.col_chooser_search.caret;
+                    search.focused = focused;
                     search.focus_spring.value = if focused { 1. } else { 0. };
                     if let Some(canvas) = &self.menu_canvas {
                         let (hits, max) = canvas.draw_column_chooser(bounds, &state.col_chooser, &search,

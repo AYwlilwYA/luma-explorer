@@ -1101,6 +1101,31 @@ pub fn path_breadcrumbs(raw: &str) -> Vec<(String, String)> {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragEffect {
+    Copy,
+    Move,
+    Link,
+}
+
+impl DragEffect {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Move => "move",
+            Self::Link => "link",
+        }
+    }
+
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Copy => "复制",
+            Self::Move => "移动",
+            Self::Link => "创建快捷方式",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DragVisualState {
     pub sources: Vec<PathBuf>,
@@ -1108,6 +1133,7 @@ pub struct DragVisualState {
     pub cur_x: f32,
     pub cur_y: f32,
     pub is_copy: bool,
+    pub effect: DragEffect,
     pub target_label: Option<String>,
 }
 
@@ -1882,6 +1908,16 @@ pub enum ActivePopup {
     TabContextMenu { x: i32, y: i32, tab_idx: usize },
     ContextMenu { x: i32, y: i32, pane: PaneId, submenu: Option<FileCtxSubmenu> },
     BlankContextMenu { x: i32, y: i32, pane: PaneId, submenu: Option<BlankSubmenu> },
+    RightDragMenu {
+        x: i32,
+        y: i32,
+        pane: PaneId,
+        dest_dir: String,
+        dest_label: String,
+        sources: Vec<PathBuf>,
+        default: DragEffect,
+        allow_move: bool,
+    },
     EditContextMenu { x: i32, y: i32 },
     NewMenu { x: i32, y: i32 },
     SidebarContextMenu { x: i32, y: i32, path: String, label: String },
@@ -1899,6 +1935,7 @@ impl ActivePopup {
         match *self {
             Self::ContextMenu { x, y, .. } | Self::BlankContextMenu { x, y, .. }
             | Self::TabContextMenu { x, y, .. } | Self::SidebarContextMenu { x, y, .. }
+            | Self::RightDragMenu { x, y, .. }
             | Self::EditContextMenu { x, y } | Self::ColumnMenu { x, y }
             | Self::NewMenu { x, y } => Some((x, y)),
             _ => None,
@@ -1915,6 +1952,7 @@ impl ActivePopup {
                 | ActivePopup::ColumnMenu { .. }
                 | ActivePopup::ContextMenu { .. }
                 | ActivePopup::BlankContextMenu { .. }
+                | ActivePopup::RightDragMenu { .. }
                 | ActivePopup::SidebarContextMenu { .. }
                 | ActivePopup::TabContextMenu { .. }
                 | ActivePopup::EditContextMenu { .. }
@@ -2152,6 +2190,7 @@ pub struct LumaFilesState {
     pub marquee_box: Option<(PaneId, f32, f32, f32, f32)>,
     pub clipboard_paths: Vec<PathBuf>,
     pub clipboard_cut: bool,
+    pub system_clipboard_has_files: bool,
     pub last_undo_label: Option<String>,
     pub is_maximized: bool,
     pub breadcrumb_scroll_x: f32,
@@ -2311,6 +2350,7 @@ impl LumaFilesState {
             marquee_box: None,
             clipboard_paths: Vec::new(),
             clipboard_cut: false,
+            system_clipboard_has_files: false,
             last_undo_label: None,
             is_maximized: false,
             breadcrumb_scroll_x: f32::INFINITY,

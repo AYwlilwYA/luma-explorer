@@ -215,6 +215,11 @@ pub mod win {
         CopyClipboard {
             paths: Vec<PathBuf>,
         },
+        CreateShortcuts {
+            category: &'static str,
+            sources: Vec<PathBuf>,
+            dest_dir: PathBuf,
+        },
         Rename {
             path: PathBuf,
             new_name: String,
@@ -363,6 +368,13 @@ pub mod win {
             permanent: bool,
             total: usize,
             failures: Vec<DeleteFailure>,
+        },
+        ShortcutsCreated {
+            request: u64,
+            category: &'static str,
+            created: usize,
+            failed: Vec<(String, String, i32)>,
+            elapsed_ms: u64,
         },
         RefreshPane(PaneId),
         UndoSummary(Option<String>),
@@ -3700,6 +3712,88 @@ pub mod win {
         }
     }
 
+    pub(super) fn shortcut_link_name(source: &Path, index: u32) -> Option<String> {
+        let name = source.file_name()?.to_string_lossy();
+        if name.is_empty() {
+            return None;
+        }
+        let suffix = if index <= 1 { String::new() } else { format!(" ({index})") };
+        Some(format!("{name} - 快捷方式{suffix}.lnk"))
+    }
+
+    pub(super) fn shortcut_error_code(error: &Error) -> i32 {
+        match error {
+            Error::Io(io) => io.raw_os_error().unwrap_or(-1),
+            Error::AccessDenied => 5,
+            Error::Conflict => 80,
+            Error::Windows(code) => *code as i32,
+            _ => -1,
+        }
+    }
+
+    fn create_shortcuts_batch(
+        browser: &Browser,
+        sources: &[PathBuf],
+        dest_dir: &Path,
+    ) -> (usize, Vec<(String, String, i32)>) {
+        let mut created = 0usize;
+        let mut failed = Vec::new();
+        if !dest_dir.is_dir() {
+            failed.push(("目标文件夹".to_string(), "目标位置不是可用文件夹。".to_string(), 3));
+            return (created, failed);
+        }
+        for source in sources {
+            let display = source
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| source.display().to_string());
+            if !source.is_absolute() || std::fs::symlink_metadata(source).is_err() {
+                failed.push((display, "源文件或文件夹不存在。".to_string(), 2));
+                continue;
+            }
+            let mut link_created = false;
+            let mut last_error: Option<Error> = None;
+            for index in 1..=999u32 {
+                let Some(link_name) = shortcut_link_name(source, index) else {
+                    failed.push((display.clone(), "无法为该项目创建快捷方式。".to_string(), -1));
+                    link_created = true;
+                    break;
+                };
+                let link = dest_dir.join(&link_name);
+                match browser
+                    .create_shortcut(link, source.clone())
+                    .and_then(wait_result)
+                {
+                    Ok(()) => {
+                        created += 1;
+                        link_created = true;
+                        break;
+                    }
+                    Err(Error::Io(io)) if io.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        last_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            if !link_created {
+                let reason = last_error
+                    .as_ref()
+                    .map(|e| {
+                        if matches!(e, Error::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists) {
+                            "同名快捷方式过多，未覆盖已有项目。".to_string()
+                        } else {
+                            friendly_error(e)
+                        }
+                    })
+                    .unwrap_or_else(|| "创建快捷方式失败。".to_string());
+                let code = last_error.as_ref().map(shortcut_error_code).unwrap_or(-1);
+                failed.push((display, reason, code));
+            }
+        }
+        (created, failed)
+    }
+
     fn summarize_batch_results(results: &[ItemResult]) -> (usize, usize, usize, Option<String>) {
         let mut done = 0usize;
         let mut skipped = 0usize;
@@ -5373,6 +5467,35 @@ pub mod win {
                         emit(&events, hwnd_raw, WorkerEvent::Toast("已复制到剪贴板".to_string()));
                     }
                 }
+                Ok(WorkerCmd::CreateShortcuts { category, sources, dest_dir }) => {
+                    let request = TRANSFER_JOB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let started = std::time::Instant::now();
+                    let count = sources.len();
+                    let (created, failed) = create_shortcuts_batch(&browser, &sources, &dest_dir);
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    tracing::info!(
+                        "shortcut_job request={request} category={category} count={count} allowed=link created={created} failed={} elapsed_ms={elapsed_ms}",
+                        failed.len()
+                    );
+                    for (_, _, code) in &failed {
+                        tracing::info!(
+                            "shortcut_job_fail request={request} category={category} code={code}"
+                        );
+                    }
+                    emit(
+                        &events,
+                        hwnd_raw,
+                        WorkerEvent::ShortcutsCreated {
+                            request,
+                            category,
+                            created,
+                            failed,
+                            elapsed_ms,
+                        },
+                    );
+                    emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Left));
+                    emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Right));
+                }
                 Ok(WorkerCmd::Rename { path, new_name, pane }) => {
                     let trimmed = new_name.trim();
                     if trimmed.is_empty() {
@@ -6774,5 +6897,31 @@ mod tests {
         assert_eq!(z_entries.len(), 1);
         assert_eq!(z_entries[0].path, "hello/world.txt");
         assert_eq!(z_entries[0].size_bytes, 42);
+    }
+
+    #[test]
+    fn shortcut_link_name_avoids_overwrite_and_maps_failure_codes() {
+        let src = std::path::Path::new(r"C:\work\报告.txt");
+        let suffix = "快捷方式";
+        assert_eq!(
+            super::win::shortcut_link_name(src, 1).as_deref(),
+            Some(format!("报告.txt - {suffix}.lnk").as_str())
+        );
+        assert_eq!(
+            super::win::shortcut_link_name(src, 2).as_deref(),
+            Some(format!("报告.txt - {suffix} (2).lnk").as_str())
+        );
+        assert_eq!(
+            super::win::shortcut_link_name(src, 3).as_deref(),
+            Some(format!("报告.txt - {suffix} (3).lnk").as_str())
+        );
+        use file_engine::Error;
+        assert_eq!(super::win::shortcut_error_code(&Error::AccessDenied), 5);
+        assert_eq!(super::win::shortcut_error_code(&Error::Conflict), 80);
+        assert_eq!(
+            super::win::shortcut_error_code(&Error::Io(std::io::Error::from_raw_os_error(32))),
+            32
+        );
+        assert_eq!(super::win::shortcut_error_code(&Error::InvalidInput), -1);
     }
 }
