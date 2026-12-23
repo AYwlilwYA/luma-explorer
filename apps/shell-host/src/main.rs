@@ -121,6 +121,101 @@ fn sort_indices_by_order(keys: &[String], order: &[String]) -> Vec<usize> {
     indices
 }
 
+// 用完整项集合同步顺序簿，返回当前实例可见项的重排索引。
+fn resolve_shared_order(
+    book: &mut DockOrderBook,
+    order_keys: &[String],
+    full_keys: &[String],
+) -> Option<Vec<usize>> {
+    if full_keys.is_empty() {
+        return None;
+    }
+    let resolved = book.reconcile(full_keys);
+    Some(sort_indices_by_order(order_keys, &resolved))
+}
+
+// 把某个 Dock 实例的顺序写回共享顺序簿；组内顺序为空时不覆盖已有组内顺序。
+fn publish_dock_order(
+    book: &mut DockOrderBook,
+    order: &[String],
+    intra: &std::collections::HashMap<String, Vec<shell_protocol::WindowId>>,
+) {
+    book.order = order.to_vec();
+    if !intra.is_empty() {
+        book.intra = intra.clone();
+    }
+}
+
+// 组间拖动：把 from_key 移到 to_key 的位置，任一键缺失时不改动。
+fn move_in_order(order: &mut Vec<String>, from_key: &str, to_key: &str) -> bool {
+    let (Some(from), Some(to)) = (
+        order.iter().position(|k| k == from_key),
+        order.iter().position(|k| k == to_key),
+    ) else {
+        return false;
+    };
+    let moved = order.remove(from);
+    order.insert(to, moved);
+    true
+}
+
+// 合并组内拖动：把 wid_a 移到 wid_b 的位置，组内其他项保持相对顺序。
+fn move_in_group(
+    intra: &mut std::collections::HashMap<String, Vec<shell_protocol::WindowId>>,
+    gk: &str,
+    cur_group_wids: &[shell_protocol::WindowId],
+    wid_a: shell_protocol::WindowId,
+    wid_b: shell_protocol::WindowId,
+) -> bool {
+    let ord = intra.entry(gk.to_string()).or_insert_with(|| cur_group_wids.to_vec());
+    for &id in cur_group_wids {
+        if !ord.contains(&id) {
+            ord.push(id);
+        }
+    }
+    ord.retain(|id| cur_group_wids.contains(id));
+    let (Some(pa), Some(pb)) = (
+        ord.iter().position(|&id| id == wid_a),
+        ord.iter().position(|&id| id == wid_b),
+    ) else {
+        return false;
+    };
+    let mv = ord.remove(pa);
+    ord.insert(pb, mv);
+    true
+}
+
+// 可见切片：按容量和滚动偏移给出起止；容量为 0 或未超出时返回全部。
+fn dock_visible_slice(total: usize, cap: usize, scroll_offset: usize) -> (usize, usize) {
+    if cap == 0 || total <= cap {
+        return (0, total);
+    }
+    let start = scroll_offset.min(total - cap);
+    (start, (start + cap).min(total))
+}
+
+// 还原落点：本次最小化有记录时用记录；最大化窗口按原属屏工作区；其余用还原矩形。
+fn resolve_restore_target(
+    stored: Option<shell_protocol::Rect>,
+    normal: shell_protocol::Rect,
+    restore_max: bool,
+    origin_monitor: Option<shell_protocol::MonitorId>,
+    monitors: &[shell_protocol::MonitorInfo],
+) -> shell_protocol::Rect {
+    if let Some(r) = stored {
+        return r;
+    }
+    if restore_max
+        && let Some(work) = origin_monitor
+            .and_then(|id| monitors.iter().find(|m| m.id == id))
+            .map(|m| m.work_area)
+            .filter(|r| r.width() > 0 && r.height() > 0)
+    {
+        return work;
+    }
+    normal
+}
+
 // 能读回单窗转场状态时按原值恢复；读不回时只有系统已关闭最小化/还原动画才可无副作用飞行。
 fn flight_transition_decision(
     original: Option<bool>,
@@ -178,6 +273,253 @@ mod dock_order_book_tests {
         // 负坐标/零坐标只是合法窗口键的数值，不参与缺失判定。
         let negative = keys(&["w:-1920", "w:0"]);
         assert_eq!(sort_indices_by_order(&negative, &keys(&["w:0", "w:-1920"])), vec![1, 0]);
+    }
+}
+
+// 同 owner 代理/本地双实例的夹具：实例只保留顺序、宽度、滚动与画布状态，
+// 排序/同步/截断/命中都调用生产纯函数；不能替代真实双屏实测。
+#[cfg(test)]
+mod dock_dual_instance_tests {
+    use super::{
+        dock_visible_slice, move_in_group, move_in_order, publish_dock_order, resolve_restore_target,
+        resolve_shared_order, DockOrderBook,
+    };
+    use shell_protocol::{MonitorId, MonitorInfo, Rect, WindowId};
+    use std::collections::HashMap;
+
+    struct FixtureDock {
+        max_width_dip: f32,
+        scroll_offset: usize,
+        custom_order: Vec<String>,
+        intra: HashMap<String, Vec<WindowId>>,
+    }
+
+    struct Fixture {
+        book: DockOrderBook,
+        docks: Vec<FixtureDock>,
+        groups: Vec<(String, Vec<WindowId>)>,
+    }
+
+    fn prefixed(items: &[&str]) -> Vec<String> {
+        items.iter().map(|k| format!("g:{k}")).collect()
+    }
+
+    fn single_groups(items: &[&str]) -> Vec<(String, Vec<WindowId>)> {
+        items.iter().enumerate().map(|(i, k)| {
+            (k.to_string(), vec![WindowId { hwnd: 100 + i as isize, generation: 1 }])
+        }).collect()
+    }
+
+    fn render_view(
+        book: &mut DockOrderBook,
+        dock: &FixtureDock,
+        groups: &[(String, Vec<WindowId>)],
+    ) -> (Vec<String>, usize, usize) {
+        let order_keys: Vec<String> = groups.iter().map(|(gk, _)| format!("g:{gk}")).collect();
+        let full_keys = order_keys.clone();
+        let mut keys = order_keys.clone();
+        if let Some(perm) = resolve_shared_order(book, &order_keys, &full_keys) {
+            keys = perm.into_iter().map(|i| order_keys[i].clone()).collect();
+        }
+        let cap = gpu_raw::max_compact_items_for_width(dock.max_width_dip).min(32);
+        let (start, end) = dock_visible_slice(keys.len(), cap, dock.scroll_offset);
+        (keys[start..end].to_vec(), start, keys.len().saturating_sub(end))
+    }
+
+    impl Fixture {
+        fn new(groups: Vec<(String, Vec<WindowId>)>) -> Self {
+            Self {
+                book: DockOrderBook::default(),
+                docks: vec![
+                    // 主屏代理 Dock：宽度取主屏 28%，容量比本地 Dock 小。
+                    FixtureDock { max_width_dip: 996.0 * 0.28, scroll_offset: 0,
+                        custom_order: Vec::new(), intra: HashMap::new() },
+                    // 副屏本地 Dock：宽度取副屏宽度减 96。
+                    FixtureDock { max_width_dip: 1920.0 - 96.0, scroll_offset: 0,
+                        custom_order: Vec::new(), intra: HashMap::new() },
+                ],
+                groups,
+            }
+        }
+
+        // 对应 render_all_docks 的两轮：先各自解析共享顺序，再把完整顺序写回两个实例。
+        fn render_all(&mut self) -> Vec<(Vec<String>, usize, usize)> {
+            let mut book = std::mem::take(&mut self.book);
+            let out: Vec<_> = self.docks.iter_mut()
+                .map(|dock| render_view(&mut book, dock, &self.groups))
+                .collect();
+            self.book = book;
+            for dock in self.docks.iter_mut() {
+                dock.custom_order = self.book.order.clone();
+                dock.intra = self.book.intra.clone();
+            }
+            out
+        }
+
+        fn drag(&mut self, dock_idx: usize, from_key: &str, to_key: &str) {
+            let dock = &mut self.docks[dock_idx];
+            assert!(move_in_order(&mut dock.custom_order, from_key, to_key));
+            publish_dock_order(&mut self.book, &dock.custom_order, &dock.intra);
+        }
+    }
+
+    #[test]
+    fn same_owner_dual_instances_sync_both_drag_directions_and_truncate_by_width() {
+        let mut fx = Fixture::new(single_groups(&["exe:a", "exe:b", "exe:c", "exe:d", "exe:e", "exe:f", "exe:g"]));
+        let first = fx.render_all();
+        assert_eq!(first[0].0, prefixed(&["exe:a", "exe:b", "exe:c", "exe:d", "exe:e"]));
+        assert_eq!(first[0].2, 2, "窄代理 Dock 截断两项");
+        assert_eq!(first[1].0.len(), 7, "宽本地 Dock 显示全部");
+        assert_eq!(first[0].0, first[1].0[..5].to_vec());
+
+        // 在窄代理 Dock 拖动：把 d 拖到 a 前，宽本地 Dock 同步同一顺序且保留被截断的 f/g。
+        let from = first[0].0[3].clone();
+        let to = first[0].0[0].clone();
+        fx.drag(0, &from, &to);
+        let second = fx.render_all();
+        assert_eq!(fx.book.order, prefixed(&["exe:d", "exe:a", "exe:b", "exe:c", "exe:e", "exe:f", "exe:g"]));
+        assert_eq!(second[0].0, prefixed(&["exe:d", "exe:a", "exe:b", "exe:c", "exe:e"]));
+        assert_eq!(second[1].0, fx.book.order);
+        assert_eq!(fx.docks[1].custom_order, fx.book.order);
+        assert_eq!(second[0].2, 2);
+
+        // 反向：在宽本地 Dock 拖动仅在自己可见的 g 到 d 前，窄代理 Dock 立即跟随且不丢尾部。
+        let from = second[1].0[6].clone();
+        let to = second[1].0[0].clone();
+        fx.drag(1, &from, &to);
+        let third = fx.render_all();
+        assert_eq!(fx.book.order, prefixed(&["exe:g", "exe:d", "exe:a", "exe:b", "exe:c", "exe:e", "exe:f"]));
+        assert_eq!(third[0].0, prefixed(&["exe:g", "exe:d", "exe:a", "exe:b", "exe:c"]));
+        assert_eq!(third[1].0, fx.book.order);
+        assert_eq!(third[0].2, 2);
+
+        // 新窗口追加在完整顺序末尾：窄 Dock 只截断显示，宽 Dock 与顺序簿都保留。
+        fx.groups.push(("exe:h".to_string(), vec![WindowId { hwnd: 200, generation: 1 }]));
+        let fourth = fx.render_all();
+        assert_eq!(fx.book.order.last().map(String::as_str), Some("g:exe:h"));
+        assert_eq!(fx.book.order.len(), 8);
+        assert_eq!(fourth[0].0.len(), 5);
+        assert_eq!(fourth[1].0.last().map(String::as_str), Some("g:exe:h"));
+        // 关闭 c 后移除，其余相对顺序不变。
+        fx.groups.retain(|(gk, _)| gk != "exe:c");
+        fx.render_all();
+        assert_eq!(fx.book.order, prefixed(&["exe:g", "exe:d", "exe:a", "exe:b", "exe:e", "exe:f", "exe:h"]));
+        // 窄 Dock 滚动到末尾后看到的是完整顺序的后半段，而不是被截断后的重排结果。
+        fx.docks[0].scroll_offset = 3;
+        let scrolled = fx.render_all();
+        assert_eq!(scrolled[0].0, prefixed(&["exe:a", "exe:b", "exe:e", "exe:f", "exe:h"]));
+        assert_eq!(scrolled[0].1, 2);
+        assert_eq!(scrolled[0].2, 0);
+
+        // 组内顺序：宽实例拖动后发布到共享簿；随后只发布组间顺序不会清空组内顺序。
+        let a = WindowId { hwnd: 301, generation: 1 };
+        let b = WindowId { hwnd: 302, generation: 1 };
+        let mut intra = HashMap::new();
+        assert!(move_in_group(&mut intra, "g:exe:multi", &[a, b], b, a));
+        assert_eq!(intra.get("g:exe:multi"), Some(&vec![b, a]));
+        publish_dock_order(&mut fx.book, &fx.docks[1].custom_order, &intra);
+        publish_dock_order(&mut fx.book, &fx.docks[1].custom_order, &HashMap::new());
+        assert_eq!(fx.book.intra.get("g:exe:multi"), Some(&vec![b, a]));
+    }
+
+    #[test]
+    fn clicked_proxy_wins_on_negative_monitor_and_mixed_dpi() {
+        use super::desktop_effects::{dock_rank, fallback_slot_target, native_dock_rect};
+        let primary = MonitorInfo { id: MonitorId(1), device_name: "P".into(), is_primary: true, dpi: 96,
+            bounds: Rect { left: 0, top: 0, right: 1920, bottom: 1080 },
+            work_area: Rect { left: 0, top: 0, right: 1920, bottom: 1040 } };
+        let secondary = MonitorInfo { id: MonitorId(2), device_name: "S".into(), is_primary: false, dpi: 144,
+            bounds: Rect { left: -2560, top: 0, right: 0, bottom: 1440 },
+            work_area: Rect { left: -2560, top: 0, right: 0, bottom: 1400 } };
+        // 同 owner 双实例：代理画布在主屏正坐标 96 DPI，本地画布在副屏负坐标 144 DPI。
+        let proxy_canvas = Rect { left: 1300, top: 980, right: 1700, bottom: 1068 };
+        let sec_w_dip = gpu_raw::compute_dock_width_dip_styled(2, 1920.0 - 96.0, true);
+        let sec_h_dip = 66.0f32;
+        let sec_w_px = (sec_w_dip * 1.5).round() as i32;
+        let sec_h_px = (sec_h_dip * 1.5).round() as i32;
+        let sec_left = -2560 + (2560 - sec_w_px) / 2;
+        let sec_top = 1440 - sec_h_px - 12;
+        let local_canvas = Rect { left: sec_left, top: sec_top, right: sec_left + sec_w_px, bottom: sec_top + sec_h_px };
+        assert!(local_canvas.left < 0 && local_canvas.right < 0);
+
+        let proxy_slot = gpu_raw::compute_dock_visual_slots_dip(
+            &[1.0, 1.0], &[0., 0.], &[0., 0.], 400., 360., 88., true)[0];
+        let local_slot = gpu_raw::compute_dock_visual_slots_dip(
+            &[1.0, 1.0], &[0., 0.], &[0., 0.], sec_w_dip, sec_w_dip, sec_h_dip, true)[0];
+        let proxy_target = native_dock_rect(proxy_canvas, primary.bounds, proxy_slot, 96., 0., false).unwrap();
+        let local_target = native_dock_rect(local_canvas, secondary.bounds, local_slot, 144., 0., false).unwrap();
+        assert!(proxy_target.left > 0 && proxy_target.right <= proxy_canvas.right && proxy_target.bottom <= proxy_canvas.bottom);
+        assert!(local_target.left >= -2560 && local_target.right <= 0 && local_target.left < 0);
+        assert_ne!((proxy_target.left, proxy_target.top), (0, 0));
+        assert_ne!((local_target.left, local_target.top), (0, 0));
+
+        // 复现 dock_target_impl 的候选排序：点击的 Dock 优先，其次窗口所在屏本地 Dock。
+        let pick = |preferred: Option<usize>, window_monitor: MonitorId| -> Rect {
+            let candidates = [(true, primary.id, true, proxy_target), (false, secondary.id, false, local_target)];
+            candidates.iter()
+                .map(|&(host_is_primary, host, proxy, rect)| {
+                    let local = window_monitor == host;
+                    (dock_rank(if host_is_primary { 0 } else { 1 }, preferred, local, proxy), rect)
+                })
+                .min_by_key(|(rank, _)| *rank)
+                .unwrap().1
+        };
+        // 窗口处在副屏负坐标：点代理 Dock 就落到主屏代理画布，不因本地 Dock 同屏而改道。
+        assert_eq!(pick(Some(0), secondary.id), proxy_target);
+        // 窗口最小化后临时停在主屏：点代理仍用代理画布。
+        assert_eq!(pick(Some(0), primary.id), proxy_target);
+        // 未指定点击 Dock 时，按窗口所属屏优先本地 Dock（负坐标画布）。
+        assert_eq!(pick(None, secondary.id), local_target);
+        assert_eq!(pick(None, primary.id), proxy_target);
+
+        // 布局未生成时的同屏估算：负坐标 144 DPI 落在副屏内且图标为 36 px，不落 (0,0)。
+        let local_fb = fallback_slot_target(local_canvas, secondary.bounds, 2, 0, 144.).unwrap();
+        let local_fb1 = fallback_slot_target(local_canvas, secondary.bounds, 2, 1, 144.).unwrap();
+        let proxy_fb = fallback_slot_target(proxy_canvas, primary.bounds, 2, 0, 96.).unwrap();
+        assert_eq!(local_fb.width(), 36);
+        assert_eq!(proxy_fb.width(), 24);
+        assert!(local_fb.left >= -2560 && local_fb.right <= 0 && local_fb1.right <= local_canvas.right);
+        assert!(local_fb.left >= local_canvas.left && local_fb.right <= local_canvas.right);
+        assert!(local_fb.top >= secondary.bounds.top && local_fb.bottom <= secondary.bounds.bottom);
+        assert_ne!((local_fb.left, local_fb.top), (0, 0));
+        let pick_fb = |preferred: Option<usize>, window_monitor: MonitorId| -> Rect {
+            let candidates = [
+                (0usize, primary.id, true, proxy_fb),
+                (1usize, secondary.id, false, local_fb),
+            ];
+            candidates.iter()
+                .map(|&(i, host, proxy, rect)| {
+                    let local = window_monitor == host;
+                    (dock_rank(i, preferred, local, proxy), rect)
+                })
+                .min_by_key(|(rank, _)| *rank)
+                .unwrap().1
+        };
+        assert_eq!(pick_fb(Some(0), secondary.id), proxy_fb);
+        assert_eq!(pick_fb(None, secondary.id), local_fb);
+    }
+
+    #[test]
+    fn maximized_restore_uses_origin_monitor_work_area_not_proxy_host() {
+        let primary = MonitorInfo { id: MonitorId(1), device_name: "P".into(), is_primary: true, dpi: 96,
+            bounds: Rect { left: 0, top: 0, right: 1920, bottom: 1080 },
+            work_area: Rect { left: 0, top: 0, right: 1920, bottom: 1040 } };
+        let secondary = MonitorInfo { id: MonitorId(2), device_name: "S".into(), is_primary: false, dpi: 144,
+            bounds: Rect { left: -2560, top: 0, right: 0, bottom: 1440 },
+            work_area: Rect { left: -2560, top: 0, right: 0, bottom: 1400 } };
+        let monitors = vec![primary.clone(), secondary.clone()];
+        let normal = Rect { left: -1800, top: 150, right: -500, bottom: 800 };
+        // 副屏最大化窗口从主屏代理 Dock 还原：用原属副屏工作区，不用代理宿主主屏或原点。
+        assert_eq!(resolve_restore_target(None, normal, true, Some(secondary.id), &monitors), secondary.work_area);
+        assert_eq!(resolve_restore_target(None, normal, true, Some(primary.id), &monitors), primary.work_area);
+        // 本次最小化记录优先于原属屏工作区。
+        let stored = Rect { left: 120, top: 140, right: 580, bottom: 460 };
+        assert_eq!(resolve_restore_target(Some(stored), normal, true, Some(secondary.id), &monitors), stored);
+        // 非最大化窗口还原自身矩形。
+        assert_eq!(resolve_restore_target(None, normal, false, Some(secondary.id), &monitors), normal);
+        // 原属屏已消失或无记录时回落到还原矩形，不落到 (0,0)。
+        assert_eq!(resolve_restore_target(None, normal, true, Some(secondary.id), &[primary.clone()]), normal);
+        assert_eq!(resolve_restore_target(None, normal, true, None, &monitors), normal);
     }
 }
 
@@ -11918,15 +12260,12 @@ fn run_windows_host() {
 
         // 拖拽重排或跨 Dock 投放后，把该屏顺序簿同步为操作结果，供同屏其它 Dock 立即跟随。
         fn sync_order_book_from_dock(&mut self, dock_idx: usize) {
-            let Some(dock) = self.docks.get(dock_idx) else { return };
-            let owner = dock.owner_monitor.id;
-            let order = dock.custom_order.clone();
-            let intra = dock.intra_group_order.clone();
-            let book = self.dock_order_book.entry(owner).or_default();
-            book.order = order;
-            if !intra.is_empty() {
-                book.intra = intra;
-            }
+            let Some((owner, order, intra)) = self.docks.get(dock_idx).map(|dock| {
+                (dock.owner_monitor.id, dock.custom_order.clone(), dock.intra_group_order.clone())
+            }) else {
+                return;
+            };
+            publish_dock_order(self.dock_order_book.entry(owner).or_default(), &order, &intra);
         }
 
         fn render_all_docks(&mut self) -> Result<(), GpuError> {
@@ -12293,9 +12632,7 @@ fn run_windows_host() {
                 } else {
                     order_keys.clone()
                 };
-                if !full_keys.is_empty() {
-                    let resolved = book_entry.reconcile(&full_keys);
-                    let perm = sort_indices_by_order(&order_keys, &resolved);
+                if let Some(perm) = resolve_shared_order(book_entry, &order_keys, &full_keys) {
                     let mut old_items: Vec<Option<DockItemVisual>> = items.into_iter().map(Some).collect();
                     let mut old_ids: Vec<Option<WindowId>> = ids.into_iter().map(Some).collect();
                     let mut old_groups: Vec<Option<Vec<WindowId>>> = groups.into_iter().map(Some).collect();
@@ -12339,29 +12676,29 @@ fn run_windows_host() {
                 if is_compact {
                     let cap = max_compact_items_for_width(max_w_dip).min(MAX_DOCK_ITEMS);
                     let total = items.len();
-                    if total > cap && cap > 0 {
-                        let start = dock.scroll_offset.min(total - cap);
-                        let end = (start + cap).min(total);
+                    let (start, end) = dock_visible_slice(total, cap, dock.scroll_offset);
+                    if start > 0 || end < total {
                         ov_left = start;
                         ov_right = total.saturating_sub(end);
-                        items = items.into_iter().skip(start).take(cap).collect();
+                        let (take, skip) = (end - start, start);
+                        items = items.into_iter().skip(skip).take(take).collect();
                         if ids.len() >= end {
-                            ids = ids.into_iter().skip(start).take(cap).collect();
+                            ids = ids.into_iter().skip(skip).take(take).collect();
                         }
                         if groups.len() >= end {
-                            groups = groups.into_iter().skip(start).take(cap).collect();
+                            groups = groups.into_iter().skip(skip).take(take).collect();
                         }
                         if gkeys.len() >= end {
-                            gkeys = gkeys.into_iter().skip(start).take(cap).collect();
+                            gkeys = gkeys.into_iter().skip(skip).take(take).collect();
                         }
                     }
                 } else {
                     let cap = max_detailed_items_for_width(max_w_dip).min(MAX_DOCK_ITEMS);
                     let total = all_wins.len();
-                    if total > cap && cap > 0 {
-                        let start = dock.scroll_offset.min(total - cap);
+                    let (start, end) = dock_visible_slice(total, cap, dock.scroll_offset);
+                    if start > 0 || end < total {
                         ov_left = start;
-                        ov_right = total.saturating_sub(start + cap);
+                        ov_right = total.saturating_sub(end);
                     }
                 }
 
@@ -14398,20 +14735,12 @@ fn run_windows_host() {
                     .map(|(_, r)| *r);
                 let restore_to = stored_restore.unwrap_or_else(|| {
                     let normal = read_window_restore_bounds(hwnd);
-                    if restore_max {
-                        // 最大化窗口按原属屏取工作区，不用最小化后临时停在代理 Dock 所在屏。
-                        let mon_id = self.state.windows.get(&wid)
-                            .map(|e| e.monitor)
-                            .filter(|id| self.state.monitors.iter().any(|m| m.id == *id))
-                            .or_else(|| monitor_id_for_hwnd(hwnd));
-                        mon_id
-                            .and_then(|id| self.state.monitors.iter().find(|m| m.id == id))
-                            .map(|m| m.work_area)
-                            .filter(|r| r.width() > 0 && r.height() > 0)
-                            .unwrap_or(normal)
-                    } else {
-                        normal
-                    }
+                    // 最大化窗口按原属屏取工作区，不用最小化后临时停在代理 Dock 所在屏。
+                    let origin = self.state.windows.get(&wid)
+                        .map(|e| e.monitor)
+                        .filter(|id| self.state.monitors.iter().any(|m| m.id == *id))
+                        .or_else(|| monitor_id_for_hwnd(hwnd));
+                    resolve_restore_target(None, normal, restore_max, origin, &self.state.monitors)
                 });
                 if restore_to.width() <= 0 || restore_to.height() <= 0 {
                     Self::flight_log("fallback", hwnd, owner, "restore", icon_rect, restore_to, 0.0, 0, "reason=empty_restore_bounds");
@@ -22449,22 +22778,13 @@ fn run_windows_host() {
                                                             .zip(src_dock.rendered_group_keys.iter())
                                                             .filter_map(|(&id, k)| if *k == gk_a { Some(id) } else { None })
                                                             .collect();
-                                                        let ord = src_dock
-                                                            .intra_group_order
-                                                            .entry(gk_a)
-                                                            .or_insert_with(|| cur_group_wids.clone());
-                                                        for &id in &cur_group_wids {
-                                                            if !ord.contains(&id) {
-                                                                ord.push(id);
-                                                            }
-                                                        }
-                                                        ord.retain(|id| cur_group_wids.contains(id));
-                                                        if let (Some(pa), Some(pb)) = (
-                                                            ord.iter().position(|&id| id == wid_a),
-                                                            ord.iter().position(|&id| id == wid_b),
+                                                        if move_in_group(
+                                                            &mut src_dock.intra_group_order,
+                                                            &gk_a,
+                                                            &cur_group_wids,
+                                                            wid_a,
+                                                            wid_b,
                                                         ) {
-                                                            let mv = ord.remove(pa);
-                                                            ord.insert(pb, mv);
                                                             reordered_wid = Some(wid_a);
                                                         }
                                                     } else {
@@ -22479,12 +22799,7 @@ fn run_windows_host() {
                                                         } else {
                                                             src_dock.rendered_keys[target_idx].clone()
                                                         };
-                                                        if let (Some(pa), Some(pb)) = (
-                                                            src_dock.custom_order.iter().position(|k| k == &order_a),
-                                                            src_dock.custom_order.iter().position(|k| k == &order_b),
-                                                        ) {
-                                                            let moved = src_dock.custom_order.remove(pa);
-                                                            src_dock.custom_order.insert(pb, moved);
+                                                        if move_in_order(&mut src_dock.custom_order, &order_a, &order_b) {
                                                             if drag.source_dock_idx == 0 {
                                                                 app.config.dock_order = src_dock.custom_order.clone();
                                                                 let _ = app.config_store.save(&app.config);
