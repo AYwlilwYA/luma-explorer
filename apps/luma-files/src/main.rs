@@ -322,7 +322,8 @@ mod win_app {
         CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM,
     };
     use windows::Win32::System::Ole::{
-        IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize, DROPEFFECT_MOVE,
+        IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize,
+        RegisterDragDrop, RevokeDragDrop, DROPEFFECT_MOVE,
     };
     use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -1059,6 +1060,13 @@ mod win_app {
         sources: Vec<PathBuf>,
     }
 
+    struct ArchiveDragPrep {
+        pane: PaneId,
+        source_count: usize,
+        started: Instant,
+        rx: std::sync::mpsc::Receiver<Result<Vec<PathBuf>, String>>,
+    }
+
     struct AppContext {
         pending_menu: Option<PendingMenu>,
         tag_job: Option<std::sync::mpsc::Receiver<tags::Reply>>,
@@ -1073,6 +1081,7 @@ mod win_app {
         space_down_at: Option<Instant>,
         space_hold_triggered: bool,
         drag_start: Option<(f32, f32, PaneId, Vec<PathBuf>)>,
+        archive_drag: Option<ArchiveDragPrep>,
         right_press: Option<RightPress>,
         right_drag_started: Option<Instant>,
         suppress_right_drag_cancel_log: bool,
@@ -1188,6 +1197,38 @@ mod win_app {
         if paths.is_empty() {
             return;
         }
+        let request = NEXT_OLE_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let started = Instant::now();
+        let selection: Vec<file_engine::shell::ShellLocation> = paths
+            .iter()
+            .cloned()
+            .map(file_engine::shell::ShellLocation::Path)
+            .collect();
+        let ole_ok = file_engine::interop::set_clipboard_files(&selection, is_cut).is_ok();
+        if ole_ok {
+            tracing::info!(
+                "clipboard_set request={} count={} cut={} formats=cf_hdrop,shell_idlist,file_group_descriptor_w,file_contents,preferred_dropeffect ok=true elapsed_ms={}",
+                request,
+                paths.len(),
+                is_cut,
+                started.elapsed().as_millis() as u64
+            );
+            return;
+        }
+        tracing::info!(
+            "clipboard_set request={} count={} cut={} formats=cf_hdrop,shell_idlist,file_group_descriptor_w,file_contents,preferred_dropeffect ok=false fallback=legacy elapsed_ms={}",
+            request,
+            paths.len(),
+            is_cut,
+            started.elapsed().as_millis() as u64
+        );
+        write_files_to_system_clipboard_legacy(hwnd, paths, is_cut);
+    }
+
+    fn write_files_to_system_clipboard_legacy(hwnd: HWND, paths: &[PathBuf], is_cut: bool) {
+        if paths.is_empty() {
+            return;
+        }
         let mut wide_list: Vec<u16> = Vec::new();
         for p in paths {
             wide_list.extend(p.to_string_lossy().encode_utf16());
@@ -1291,6 +1332,789 @@ mod win_app {
             }
             let _ = CloseClipboard();
             result
+        }
+    }
+
+    static NEXT_OLE_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    fn system_clipboard_has_files(hwnd: HWND) -> bool {
+        if read_files_from_system_clipboard(hwnd).is_some() {
+            return true;
+        }
+        file_engine::interop::inspect_clipboard()
+            .map(|inspection| !inspection.real_paths.is_empty() || inspection.has_virtual)
+            .unwrap_or(false)
+    }
+
+    struct DropSession {
+        request: u64,
+        inspection: file_engine::interop::DropInspection,
+        real: Vec<PathBuf>,
+        dest: Option<(PathBuf, String)>,
+        allowed: u32,
+        category: &'static str,
+        effect: u32,
+    }
+
+    #[derive(Default)]
+    struct DropTargetState {
+        session: Option<DropSession>,
+    }
+
+    #[implement(IDropTarget)]
+    struct LumaDropTarget {
+        state: std::sync::Arc<std::sync::Mutex<DropTargetState>>,
+        hwnd: isize,
+    }
+
+    impl LumaDropTarget {
+        fn new(hwnd: HWND) -> Self {
+            Self {
+                state: std::sync::Arc::new(std::sync::Mutex::new(DropTargetState::default())),
+                hwnd: hwnd.0 as isize,
+            }
+        }
+    }
+
+    thread_local! {
+        static OLE_DROP_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn ole_drop_client_point(hwnd: isize, pt: &windows::Win32::Foundation::POINTL) -> Option<(f32, f32)> {
+        let mut client = POINT { x: pt.x, y: pt.y };
+        if unsafe { ScreenToClient(HWND(hwnd as *mut std::ffi::c_void), &mut client) }.as_bool() {
+            Some((client.x as f32, client.y as f32))
+        } else {
+            None
+        }
+    }
+
+    fn drop_destination_from_hit(ctx: &AppContext, fx: f32, fy: f32) -> Option<(PathBuf, String)> {
+        if fx < 0.0 || fy < 0.0 || fx > ctx.width || fy > ctx.height {
+            return None;
+        }
+        let hit = ctx.renderer.hit_test(fx, fy);
+        let (dest, label) = match hit {
+            Some(HitTarget::FileRow { pane, idx } | HitTarget::FileNameZone { pane, idx }) => {
+                let p = ctx.state.current_tab().pane(pane);
+                if let Some(row) = p.entries.get(idx)
+                    && row.is_dir
+                {
+                    (row.full_path.clone(), row.name.clone())
+                } else {
+                    (PathBuf::from(&p.current_path), p.display_title())
+                }
+            }
+            Some(HitTarget::PaneBlank(pane) | HitTarget::PaneBar(pane)) => {
+                let p = ctx.state.current_tab().pane(pane);
+                (PathBuf::from(&p.current_path), p.display_title())
+            }
+            Some(HitTarget::Breadcrumb(path) | HitTarget::SidebarPlace(path))
+                if !path.starts_with("shell:") =>
+            {
+                let lbl = PathBuf::from(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| path.clone());
+                (PathBuf::from(path), lbl)
+            }
+            _ => {
+                let p = ctx.state.current_tab().active();
+                (PathBuf::from(&p.current_path), p.display_title())
+            }
+        };
+        let lower = dest.to_string_lossy().to_ascii_lowercase();
+        if lower.starts_with("shell:") || !dest.is_absolute() || !dest.is_dir() {
+            return None;
+        }
+        Some((dest, label))
+    }
+
+    fn drop_filter_sources(mut paths: Vec<PathBuf>, dest_dir: &std::path::Path) -> Vec<PathBuf> {
+        paths.retain(|path| {
+            if !path.is_absolute() || path.as_os_str().is_empty() {
+                return false;
+            }
+            if path == dest_dir || path.parent() == Some(dest_dir) {
+                return false;
+            }
+            if dest_dir.starts_with(path) {
+                return false;
+            }
+            true
+        });
+        paths
+    }
+
+    fn effect_mask_label(mask: u32) -> String {
+        let mut parts = Vec::new();
+        if (mask & 1) != 0 {
+            parts.push("copy");
+        }
+        if (mask & 2) != 0 {
+            parts.push("move");
+        }
+        if (mask & 4) != 0 {
+            parts.push("link");
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(",")
+        }
+    }
+
+    fn effect_label(effect: u32) -> &'static str {
+        match effect & 7 {
+            1 => "copy",
+            2 => "move",
+            4 => "link",
+            _ => "none",
+        }
+    }
+
+    fn drop_category_label(
+        inspection: &file_engine::interop::DropInspection,
+        real: &[PathBuf],
+    ) -> &'static str {
+        if !real.is_empty() {
+            "real"
+        } else if inspection.has_virtual {
+            "virtual"
+        } else if inspection.has_url {
+            "url"
+        } else if inspection.unbacked_shell {
+            "unbacked"
+        } else if !inspection.real_paths.is_empty() {
+            "same_dest"
+        } else {
+            "empty"
+        }
+    }
+
+    fn drop_allowed_mask(category: &str, real: &[PathBuf], dest_dir: &std::path::Path) -> u32 {
+        match category {
+            "real" => {
+                let mut mask = 1u32;
+                let all_exist = real.iter().all(|s| std::fs::symlink_metadata(s).is_ok());
+                if all_exist && !real.is_empty() && real.iter().all(|s| same_drive(s, dest_dir)) {
+                    mask |= 2;
+                }
+                if all_exist {
+                    mask |= 4;
+                }
+                mask
+            }
+            "virtual" => 1,
+            _ => 0,
+        }
+    }
+
+    fn drop_effect_for_keys(allowed: u32, keys: MODIFIERKEYS_FLAGS) -> u32 {
+        if allowed == 0 {
+            return 0;
+        }
+        let ctrl = (keys.0 & 8) != 0;
+        let shift = (keys.0 & 4) != 0;
+        let alt = (keys.0 & 0x20) != 0;
+        let desired = match crate::drag_effect(ctrl, shift, alt, (allowed & 2) != 0) {
+            DragEffect::Copy => 1u32,
+            DragEffect::Move => 2u32,
+            DragEffect::Link => 4u32,
+        };
+        if (allowed & desired) != 0 {
+            desired
+        } else if (allowed & 1) != 0 {
+            1
+        } else if (allowed & 2) != 0 {
+            2
+        } else if (allowed & 4) != 0 {
+            4
+        } else {
+            0
+        }
+    }
+
+    fn evaluate_drop(
+        data: &windows::Win32::System::Com::IDataObject,
+        screen_pt: &windows::Win32::Foundation::POINTL,
+        keys: MODIFIERKEYS_FLAGS,
+        request: u64,
+    ) -> DropSession {
+        let inspection = file_engine::interop::inspect_drop_data(data);
+        let hwnd = OLE_DROP_HWND.with(|c| c.get());
+        let dest = ole_drop_client_point(hwnd, screen_pt).and_then(|(x, y)| {
+            APP.with(|cell| {
+                let guard = cell.try_borrow().ok()?;
+                let ctx = guard.as_ref()?;
+                drop_destination_from_hit(ctx, x, y)
+            })
+        });
+        let real = dest
+            .as_ref()
+            .map(|(dir, _)| drop_filter_sources(inspection.real_paths.clone(), dir))
+            .unwrap_or_default();
+        let category = drop_category_label(&inspection, &real);
+        let allowed = dest
+            .as_ref()
+            .map(|(dir, _)| drop_allowed_mask(category, &real, dir))
+            .unwrap_or(0);
+        let effect = drop_effect_for_keys(allowed, keys);
+        DropSession {
+            request,
+            inspection,
+            real,
+            dest,
+            allowed,
+            category,
+            effect,
+        }
+    }
+
+    fn unique_move_target(source: &std::path::Path, dest_dir: &std::path::Path) -> Option<PathBuf> {
+        let name = source.file_name()?.to_string_lossy().into_owned();
+        let is_dir = source.is_dir();
+        let (stem, ext) = if is_dir || !name.contains('.') || name.ends_with('.') {
+            (name.clone(), String::new())
+        } else {
+            let pos = name.rfind('.').unwrap_or(0);
+            if pos == 0 {
+                (name.clone(), String::new())
+            } else {
+                (name[..pos].to_string(), name[pos..].to_string())
+            }
+        };
+        for i in 1..=9999u32 {
+            let candidate = if i == 1 {
+                name.clone()
+            } else {
+                format!("{stem} ({i}){ext}")
+            };
+            let path = dest_dir.join(candidate);
+            if !path.exists() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn unique_link_target(source: &std::path::Path, dest_dir: &std::path::Path) -> Option<PathBuf> {
+        let name = source.file_name()?.to_string_lossy();
+        if name.is_empty() {
+            return None;
+        }
+        for i in 1..=999u32 {
+            let file_name = if i <= 1 {
+                format!("{name} - 快捷方式.lnk")
+            } else {
+                format!("{name} - 快捷方式 ({i}).lnk")
+            };
+            let path = dest_dir.join(file_name);
+            if !path.exists() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn create_link_file(source: &std::path::Path, link: &std::path::Path) -> Result<(), i32> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::Interface as _;
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        let wide = |p: &std::path::Path| -> Vec<u16> {
+            p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+        };
+        let shell_link: IShellLinkW =
+            unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| e.code().0)?;
+        let source_w = wide(source);
+        unsafe { shell_link.SetPath(PCWSTR(source_w.as_ptr())) }
+            .map_err(|e| e.code().0)?;
+        let save: IPersistFile = shell_link.cast().map_err(|e| e.code().0)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(link)
+            .map_err(|e| e.raw_os_error().unwrap_or(-1))?;
+        let link_w = wide(link);
+        if let Err(e) = unsafe { save.Save(PCWSTR(link_w.as_ptr()), true) } {
+            let _ = std::fs::remove_file(link);
+            return Err(e.code().0);
+        }
+        Ok(())
+    }
+
+    fn sync_move_files(sources: &[PathBuf], dest_dir: &std::path::Path) -> (usize, usize, i32) {
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut code = 0i32;
+        for source in sources {
+            let Some(dst) = unique_move_target(source, dest_dir) else {
+                code = 80;
+                break;
+            };
+            match std::fs::rename(source, &dst) {
+                Ok(()) => moved.push((source.clone(), dst)),
+                Err(e) => {
+                    code = e.raw_os_error().unwrap_or(-1);
+                    break;
+                }
+            }
+        }
+        if code == 0 {
+            return (moved.len(), 0, 0);
+        }
+        let count = moved.len();
+        let mut rollback_fail = 0usize;
+        for (from, to) in moved.iter().rev() {
+            if std::fs::rename(to, from).is_err() {
+                rollback_fail += 1;
+            }
+        }
+        (count - rollback_fail, rollback_fail, code)
+    }
+
+    fn sync_create_links(sources: &[PathBuf], dest_dir: &std::path::Path) -> (usize, usize, i32) {
+        let mut created = 0usize;
+        let mut failed = 0usize;
+        let mut code = 0i32;
+        for source in sources {
+            let Some(link) = unique_link_target(source, dest_dir) else {
+                failed += 1;
+                code = 80;
+                continue;
+            };
+            match create_link_file(source, &link) {
+                Ok(()) => created += 1,
+                Err(c) => {
+                    failed += 1;
+                    code = c;
+                }
+            }
+        }
+        (created, failed, code)
+    }
+
+    fn refresh_panes_at_dir(ctx: &mut AppContext, target: &std::path::Path) {
+        let key = normalize_path_key(&target.to_string_lossy());
+        let mut jobs: Vec<(u64, PaneId, String)> = Vec::new();
+        for tab in &ctx.state.tabs {
+            for pane in [PaneId::Left, PaneId::Right] {
+                if pane == PaneId::Right && !tab.dual_pane {
+                    continue;
+                }
+                let current = &tab.pane(pane).current_path;
+                if normalize_path_key(current) == key {
+                    jobs.push((tab.id, pane, current.clone()));
+                }
+            }
+        }
+        for (tab_id, pane, path) in jobs {
+            let req_gen = ctx.state.next_req_gen;
+            ctx.state.next_req_gen += 1;
+            if let Some(tab) = ctx.state.tabs.iter_mut().find(|t| t.id == tab_id) {
+                let p = tab.pane_mut(pane);
+                p.active_request_id = req_gen;
+                p.size_requests.clear();
+            }
+            ctx.engine.send(WorkerCmd::Navigate {
+                tab_id,
+                req_gen,
+                pane,
+                path,
+                select_file: None,
+            });
+        }
+    }
+
+    fn spawn_virtual_import(
+        ctx: &mut AppContext,
+        handle: file_engine::interop::DropDataHandle,
+        dest: PathBuf,
+        request: u64,
+        category: &'static str,
+    ) -> bool {
+        if !dest.is_absolute() || !dest.is_dir() {
+            tracing::info!(
+                "virtual_import_schedule request={request} category={category} ok=false code=3"
+            );
+            return false;
+        }
+        let sink = ctx.engine.event_handle();
+        let dest_for_thread = dest.clone();
+        tracing::info!("virtual_import_schedule request={request} category={category} ok=true");
+        let spawned = std::thread::Builder::new()
+            .name("luma-files-ole-import".to_string())
+            .spawn(move || {
+                let report = handle.import_virtual_files(dest_for_thread.clone(), request);
+                sink.send(WorkerEvent::VirtualImportDone {
+                    request,
+                    dest_dir: dest_for_thread,
+                    report,
+                });
+            });
+        if spawned.is_err() {
+            tracing::info!(
+                "virtual_import_schedule request={request} category={category} ok=false code=4"
+            );
+            return false;
+        }
+        true
+    }
+
+    fn paste_virtual_clipboard(ctx: &mut AppContext, dest_dir: PathBuf) -> bool {
+        let request = NEXT_OLE_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let started = Instant::now();
+        match file_engine::interop::marshal_clipboard_data() {
+            Ok(handle) => {
+                let ok = spawn_virtual_import(ctx, handle, dest_dir, request, "clipboard_virtual");
+                tracing::info!(
+                    "clipboard_paste request={request} category=virtual ok={ok} elapsed_ms={}",
+                    started.elapsed().as_millis() as u64
+                );
+                if ok {
+                    set_toast(ctx, "正在导入剪贴板中的虚拟文件…");
+                } else {
+                    set_toast(ctx, "剪贴板虚拟文件无法导入。");
+                }
+                ok
+            }
+            Err(_) => {
+                tracing::info!(
+                    "clipboard_paste request={request} category=virtual ok=false elapsed_ms={}",
+                    started.elapsed().as_millis() as u64
+                );
+                set_toast(ctx, "无法读取剪贴板中的虚拟文件。");
+                false
+            }
+        }
+    }
+
+    impl IDropTarget_Impl for LumaDropTarget_Impl {
+        fn DragEnter(
+            &self,
+            pdataobj: windows::core::Ref<windows::Win32::System::Com::IDataObject>,
+            grfkeystate: MODIFIERKEYS_FLAGS,
+            pt: &windows::Win32::Foundation::POINTL,
+            pdweffect: *mut windows::Win32::System::Ole::DROPEFFECT,
+        ) -> windows::core::Result<()> {
+            let request = NEXT_OLE_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(data) = pdataobj.as_ref() else {
+                if !pdweffect.is_null() {
+                    unsafe { *pdweffect = windows::Win32::System::Ole::DROPEFFECT_NONE };
+                }
+                return Ok(());
+            };
+            OLE_DROP_HWND.with(|c| c.set(self.hwnd));
+            let session = evaluate_drop(data, pt, grfkeystate, request);
+            if !pdweffect.is_null() {
+                unsafe { *pdweffect = windows::Win32::System::Ole::DROPEFFECT(session.effect) };
+            }
+            tracing::info!(
+                "ole_drag request={request} category={} count={} allowed={} effect={}",
+                session.category,
+                session.real.len().max(if session.inspection.has_virtual { 1 } else { 0 }),
+                effect_mask_label(session.allowed),
+                effect_label(session.effect)
+            );
+            if let Ok(mut state) = self.state.lock() {
+                state.session = Some(session);
+            }
+            Ok(())
+        }
+
+        fn DragOver(
+            &self,
+            grfkeystate: MODIFIERKEYS_FLAGS,
+            pt: &windows::Win32::Foundation::POINTL,
+            pdweffect: *mut windows::Win32::System::Ole::DROPEFFECT,
+        ) -> windows::core::Result<()> {
+            let mut effect = 0u32;
+            if let Ok(mut state) = self.state.lock()
+                && let Some(session) = state.session.as_mut()
+            {
+                OLE_DROP_HWND.with(|c| c.set(self.hwnd));
+                let dest = ole_drop_client_point(self.hwnd, pt).and_then(|(x, y)| {
+                    APP.with(|cell| {
+                        let guard = cell.try_borrow().ok()?;
+                        let ctx = guard.as_ref()?;
+                        drop_destination_from_hit(ctx, x, y)
+                    })
+                });
+                let real = dest
+                    .as_ref()
+                    .map(|(dir, _)| drop_filter_sources(session.inspection.real_paths.clone(), dir))
+                    .unwrap_or_default();
+                let category = drop_category_label(&session.inspection, &real);
+                let allowed = dest
+                    .as_ref()
+                    .map(|(dir, _)| drop_allowed_mask(category, &real, dir))
+                    .unwrap_or(0);
+                session.real = real;
+                session.dest = dest;
+                session.category = category;
+                session.allowed = allowed;
+                session.effect = drop_effect_for_keys(allowed, grfkeystate);
+                effect = session.effect;
+                tracing::info!(
+                    "ole_drag_over request={} dest={:?} category={} allowed={} effect={}",
+                    session.request,
+                    session.dest.as_ref().map(|(d, _)| d.to_string_lossy().into_owned()),
+                    session.category,
+                    effect_mask_label(session.allowed),
+                    effect_label(effect)
+                );
+            }
+            if !pdweffect.is_null() {
+                unsafe { *pdweffect = windows::Win32::System::Ole::DROPEFFECT(effect) };
+            }
+            Ok(())
+        }
+
+        fn DragLeave(&self) -> windows::core::Result<()> {
+            if let Ok(mut state) = self.state.lock()
+                && let Some(session) = state.session.take()
+            {
+                tracing::info!(
+                    "ole_drag_leave request={} category={} effect={}",
+                    session.request,
+                    session.category,
+                    effect_label(session.effect)
+                );
+            }
+            Ok(())
+        }
+
+        fn Drop(
+            &self,
+            pdataobj: windows::core::Ref<windows::Win32::System::Com::IDataObject>,
+            grfkeystate: MODIFIERKEYS_FLAGS,
+            pt: &windows::Win32::Foundation::POINTL,
+            pdweffect: *mut windows::Win32::System::Ole::DROPEFFECT,
+        ) -> windows::core::Result<()> {
+            let started = Instant::now();
+            if !pdweffect.is_null() {
+                unsafe { *pdweffect = windows::Win32::System::Ole::DROPEFFECT_NONE };
+            }
+            let Some(data) = pdataobj.as_ref() else {
+                tracing::info!(
+                    "ole_drop request=0 category=empty count=0 allowed=none effect=none accepted=false code=-1 elapsed_ms={}",
+                    started.elapsed().as_millis() as u64
+                );
+                return Ok(());
+            };
+            OLE_DROP_HWND.with(|c| c.set(self.hwnd));
+            let stored = self.state.lock().ok().and_then(|mut state| state.session.take());
+            let session = match stored {
+                Some(session) => session,
+                None => {
+                    let request =
+                        NEXT_OLE_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    evaluate_drop(data, pt, grfkeystate, request)
+                }
+            };
+            let dest = session.dest.clone();
+            let effect = session.effect;
+            let real = session.real.clone();
+            let count = real.len().max(if session.inspection.has_virtual { 1 } else { 0 });
+            let allowed_label = effect_mask_label(session.allowed);
+            let category = session.category;
+            let request = session.request;
+            if dest.is_none() || effect == 0 {
+                tracing::info!(
+                    "ole_drop request={request} category={category} count={count} allowed={allowed_label} effect=none accepted=false code=3 elapsed_ms={}",
+                    started.elapsed().as_millis() as u64
+                );
+                APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
+                        if category == "url" {
+                            set_toast(ctx, "暂不支持拖入网页链接，请先下载或复制文件。");
+                        } else if category == "unbacked" || category == "empty" {
+                            set_toast(ctx, "拖放内容不包含可导入的本地文件。");
+                        }
+                    }
+                });
+                return Ok(());
+            }
+            let (dest_dir, dest_label) = dest.unwrap();
+            match (category, effect) {
+                ("real", 2) => {
+                    let (moved, rollback_fail, code) = sync_move_files(&real, &dest_dir);
+                    let mut reported = 0u32;
+                    let accepted;
+                    let mut degraded_copy = false;
+                    if rollback_fail == 0 && code == 0 && moved == real.len() {
+                        reported = 2;
+                        accepted = true;
+                        tracing::info!(
+                            "ole_move request={request} count={} moved={moved} rolled_back=0 code=0 elapsed_ms={}",
+                            real.len(),
+                            started.elapsed().as_millis() as u64
+                        );
+                        APP.with(|cell| {
+                            if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
+                                set_toast(ctx, format!("已移动 {moved} 个项目到 {dest_label}"));
+                                refresh_panes_at_dir(ctx, &dest_dir);
+                            }
+                        });
+                    } else if rollback_fail == 0 {
+                        tracing::info!(
+                            "ole_move request={request} count={} moved=0 rolled_back={moved} code={code} elapsed_ms={} fallback=copy",
+                            real.len(),
+                            started.elapsed().as_millis() as u64
+                        );
+                        degraded_copy = true;
+                        accepted = false;
+                    } else {
+                        tracing::info!(
+                            "ole_move request={request} count={} moved={moved} rolled_back={rollback_fail} code={code} elapsed_ms={}",
+                            real.len(),
+                            started.elapsed().as_millis() as u64
+                        );
+                        accepted = false;
+                        APP.with(|cell| {
+                            if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
+                                set_toast(ctx, format!("移动失败，且有 {rollback_fail} 项无法回滚，请检查目标文件夹。"));
+                                refresh_panes_at_dir(ctx, &dest_dir);
+                            }
+                        });
+                    }
+                    if degraded_copy {
+                        let ok = APP.with(|cell| {
+                            let Ok(mut guard) = cell.try_borrow_mut() else { return false };
+                            let Some(ctx) = guard.as_mut() else { return false };
+                            start_copy_or_move(ctx, real.clone(), dest_dir.clone(), false)
+                        });
+                        if ok {
+                            reported = 1;
+                            tracing::info!(
+                                "ole_drop request={request} category=real count={} allowed={allowed_label} effect=copy accepted=true code=0 elapsed_ms={}",
+                                real.len(),
+                                started.elapsed().as_millis() as u64
+                            );
+                        } else {
+                            tracing::info!(
+                                "ole_drop request={request} category=real count={} allowed={allowed_label} effect=none accepted=false code=1 elapsed_ms={}",
+                                real.len(),
+                                started.elapsed().as_millis() as u64
+                            );
+                        }
+                    } else {
+                        tracing::info!(
+                            "ole_drop request={request} category=real count={} allowed={allowed_label} effect={} accepted={accepted} code={} elapsed_ms={}",
+                            real.len(),
+                            effect_label(reported),
+                            if accepted { 0 } else { code },
+                            started.elapsed().as_millis() as u64
+                        );
+                    }
+                    if !pdweffect.is_null() {
+                        unsafe { *pdweffect = windows::Win32::System::Ole::DROPEFFECT(reported) };
+                    }
+                }
+                ("real", 4) => {
+                    let (created, failed, code) = sync_create_links(&real, &dest_dir);
+                    let reported = if created > 0 { 4u32 } else { 0u32 };
+                    let accepted = created > 0;
+                    tracing::info!(
+                        "ole_drop request={request} category=real count={} allowed={allowed_label} effect=link created={created} failed={failed} accepted={accepted} code={code} elapsed_ms={}",
+                        real.len(),
+                        started.elapsed().as_millis() as u64
+                    );
+                    if !pdweffect.is_null() {
+                        unsafe { *pdweffect = windows::Win32::System::Ole::DROPEFFECT(reported) };
+                    }
+                    APP.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
+                            if failed == 0 {
+                                set_toast(ctx, format!("已在 {dest_label} 创建 {created} 个快捷方式"));
+                            } else {
+                                set_toast(ctx, format!("已创建 {created} 个快捷方式，{failed} 个失败"));
+                            }
+                            refresh_panes_at_dir(ctx, &dest_dir);
+                        }
+                    });
+                }
+                ("real", 1) => {
+                    let ok = APP.with(|cell| {
+                        let Ok(mut guard) = cell.try_borrow_mut() else { return false };
+                        let Some(ctx) = guard.as_mut() else { return false };
+                        let ok = start_copy_or_move(ctx, real.clone(), dest_dir.clone(), false);
+                        if ok {
+                            set_toast(
+                                ctx,
+                                format!("正在复制 {} 个外部项目到 {dest_label}", real.len()),
+                            );
+                        }
+                        ok
+                    });
+                    let reported = if ok { 1u32 } else { 0u32 };
+                    tracing::info!(
+                        "ole_drop request={request} category=real count={} allowed={allowed_label} effect=copy accepted={ok} code={} elapsed_ms={}",
+                        real.len(),
+                        if ok { 0 } else { 1 },
+                        started.elapsed().as_millis() as u64
+                    );
+                    if !pdweffect.is_null() {
+                        unsafe { *pdweffect = windows::Win32::System::Ole::DROPEFFECT(reported) };
+                    }
+                }
+                ("virtual", 1) => {
+                    let handle = file_engine::interop::marshal_drop_data(data);
+                    let mut accepted = false;
+                    let mut code = 0i32;
+                    match handle {
+                        Ok(handle) => {
+                            accepted = APP.with(|cell| {
+                                let Ok(mut guard) = cell.try_borrow_mut() else { return false };
+                                let Some(ctx) = guard.as_mut() else { return false };
+                                let ok = spawn_virtual_import(
+                                    ctx,
+                                    handle,
+                                    dest_dir.clone(),
+                                    request,
+                                    "attachment",
+                                );
+                                if ok {
+                                    set_toast(ctx, "正在导入外部附件…");
+                                } else {
+                                    set_toast(ctx, "无法启动附件导入。");
+                                }
+                                ok
+                            });
+                            if !accepted {
+                                code = 4;
+                            }
+                        }
+                        Err(_) => {
+                            code = 1;
+                            APP.with(|cell| {
+                                if let Ok(mut guard) = cell.try_borrow_mut()
+                                    && let Some(ctx) = guard.as_mut()
+                                {
+                                    set_toast(ctx, "无法读取外部附件数据。");
+                                }
+                            });
+                        }
+                    }
+                    let reported = if accepted { 1u32 } else { 0u32 };
+                    tracing::info!(
+                        "ole_drop request={request} category=virtual count=1 allowed=copy effect=copy accepted={accepted} code={code} elapsed_ms={}",
+                        started.elapsed().as_millis() as u64
+                    );
+                    if !pdweffect.is_null() {
+                        unsafe { *pdweffect = windows::Win32::System::Ole::DROPEFFECT(reported) };
+                    }
+                }
+                _ => {
+                    tracing::info!(
+                        "ole_drop request={request} category={category} count={count} allowed={allowed_label} effect=none accepted=false code=3 elapsed_ms={}",
+                        started.elapsed().as_millis() as u64
+                    );
+                }
+            }
+            Ok(())
         }
     }
 
@@ -1613,6 +2437,9 @@ mod win_app {
             )
             .expect("create luma-files window");
             DragAcceptFiles(hwnd, true);
+            let drop_target: IDropTarget = LumaDropTarget::new(hwnd).into();
+            let drag_drop_ok = RegisterDragDrop(hwnd, &drop_target).is_ok();
+            tracing::info!("ole_drop_target registered={drag_drop_ok}");
 
             let drag_cls = w!("LumaFilesDragCapsuleOverlay");
             let wc_drag = WNDCLASSW {
@@ -1881,6 +2708,7 @@ mod win_app {
                     space_down_at: None,
                     space_hold_triggered: false,
                     drag_start: None,
+                    archive_drag: None,
                     right_press: None,
                     right_drag_started: None,
                     suppress_right_drag_cancel_log: false,
@@ -2166,8 +2994,7 @@ mod win_app {
             crate::shell_ext::invalidate_live_context_menu_cache();
         }
         crate::shell_ext::set_menu_modifiers(0);
-        ctx.state.system_clipboard_has_files = read_files_from_system_clipboard(ctx.hwnd)
-            .is_some_and(|(sources, _)| !sources.is_empty());
+        ctx.state.system_clipboard_has_files = system_clipboard_has_files(ctx.hwnd);
         ctx.state.activate_pane(pane);
         ctx.state.current_tab_mut().pane_mut(pane).clear_selection();
         trigger_preview_for_primary(ctx);
@@ -4364,7 +5191,39 @@ mod win_app {
         let dest_dir = PathBuf::from(&ctx.state.current_tab().active().current_path);
         if let Some((sources, is_move)) = read_files_from_system_clipboard(ctx.hwnd) {
             start_copy_or_move(ctx, sources, dest_dir, is_move);
-        } else if !ctx.state.clipboard_paths.is_empty() {
+            return;
+        }
+        if let Ok(inspection) = file_engine::interop::inspect_clipboard() {
+            if !inspection.real_paths.is_empty() {
+                let dest_ok = dest_dir.is_absolute()
+                    && dest_dir.is_dir()
+                    && !dest_dir.to_string_lossy().to_ascii_lowercase().starts_with("shell:");
+                if dest_ok {
+                    let filtered: Vec<PathBuf> = inspection
+                        .real_paths
+                        .into_iter()
+                        .filter(|s| {
+                            s.is_absolute()
+                                && s.parent() != Some(dest_dir.as_path())
+                                && !dest_dir.starts_with(s)
+                        })
+                        .collect();
+                    if !filtered.is_empty() {
+                        start_copy_or_move(ctx, filtered, dest_dir, false);
+                    }
+                    return;
+                }
+            }
+            if inspection.has_virtual
+                && dest_dir.is_absolute()
+                && dest_dir.is_dir()
+                && !dest_dir.to_string_lossy().to_ascii_lowercase().starts_with("shell:")
+            {
+                paste_virtual_clipboard(ctx, dest_dir);
+                return;
+            }
+        }
+        if !ctx.state.clipboard_paths.is_empty() {
             let sources = ctx.state.clipboard_paths.clone();
             let is_move = ctx.state.clipboard_cut;
             if start_copy_or_move(ctx, sources, dest_dir, is_move) && is_move {
@@ -4379,6 +5238,11 @@ mod win_app {
             && !sources.is_empty()
         {
             return Some(sources);
+        }
+        if let Ok(inspection) = file_engine::interop::inspect_clipboard()
+            && !inspection.real_paths.is_empty()
+        {
+            return Some(inspection.real_paths);
         }
         (!ctx.state.clipboard_paths.is_empty()).then(|| ctx.state.clipboard_paths.clone())
     }
@@ -4757,6 +5621,7 @@ mod win_app {
             };
             let message = format!("{}\n目标：{}", compact(name), compact(folder));
             use crate::state::ConflictKind;
+            tracing::info!("conflict_prompt file={} folder={}", next.file_name, next.folder);
             let dialog = &mut ctx.state.conflict_dialog;
             match next.kind {
                 ConflictKind::Copy { can_replace } => dialog.open_conflict("目标位置已有同名项目", &message, can_replace),
@@ -4887,6 +5752,140 @@ mod win_app {
         if release { unsafe { let _ = ReleaseCapture(); } }
         if handled { repaint(hwnd); }
         handled
+    }
+
+    fn run_external_drag_out(
+        hwnd: HWND,
+        ext_src_pane: PaneId,
+        ext_srcs: Vec<PathBuf>,
+        category: &'static str,
+    ) {
+        let ext_effect = crate::drag_effect(is_ctrl_down(), is_shift_down(), is_alt_down(), true);
+        let (ext_copy, ext_lbl) =
+            crate::format_drag_capsule_feedback_effect(ext_srcs.len(), ext_effect, None);
+        set_ole_drag_capsule_guard(true, ext_src_pane, ext_srcs.clone());
+        show_global_drag_capsule(&ext_lbl, ext_copy);
+        unsafe {
+            let _ = SetTimer(Some(hwnd), TIMER_OLE_DRAG_CAPSULE, 8, None);
+        }
+        let drag_out_started = Instant::now();
+        let drag_out_count = ext_srcs.len();
+        let archive_cache_paths: Vec<PathBuf> = if category == "archive" {
+            ext_srcs.clone()
+        } else {
+            Vec::new()
+        };
+        let locs: Vec<file_engine::shell::ShellLocation> = ext_srcs
+            .into_iter()
+            .map(file_engine::shell::ShellLocation::Path)
+            .collect();
+        let drop_source: IDropSource = LumaDropSource.into();
+        let drag_res = file_engine::interop::start_drag(&locs, &drop_source, true, true);
+        let (drag_out_effect, drag_out_ok) = match &drag_res {
+            Ok(effect) => {
+                let name = if effect.0 & 4 != 0 {
+                    "link"
+                } else if effect.0 & 2 != 0 {
+                    "move"
+                } else if effect.0 & 1 != 0 {
+                    "copy"
+                } else {
+                    "none"
+                };
+                (name, "true")
+            }
+            Err(_) => ("none", "false"),
+        };
+        tracing::info!(
+            "drag_out category={category} count={drag_out_count} allowed=copy,move,link effect={drag_out_effect} accepted={drag_out_ok} code={} elapsed_ms={}",
+            if drag_res.is_ok() { 0 } else { -1 },
+            drag_out_started.elapsed().as_millis() as u64
+        );
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_OLE_DRAG_CAPSULE);
+        }
+        set_ole_drag_capsule_guard(false, PaneId::Left, Vec::new());
+        hide_global_drag_capsule_force(true);
+        if !archive_cache_paths.is_empty() {
+            // 归档拖出走真实缓存路径，目标可能异步复制，短暂保留后再清理派生缓存。
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                let mut cleaned = 0usize;
+                let mut remaining = 0usize;
+                for path in &archive_cache_paths {
+                    let _ = std::fs::remove_file(path);
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::remove_dir(parent);
+                    }
+                    if path.exists() {
+                        remaining += 1;
+                    } else {
+                        cleaned += 1;
+                    }
+                }
+                tracing::info!(
+                    "drag_out_cache_cleanup category=archive count={} cleaned={cleaned} remaining={remaining}",
+                    archive_cache_paths.len()
+                );
+            });
+        }
+        if let Ok(effect) = drag_res
+            && (effect.0 & DROPEFFECT_MOVE.0) != 0
+        {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
+                    let pane = ctx.state.current_tab().active_pane;
+                    let p = ctx.state.current_tab().pane(pane).current_path.clone();
+                    send_navigate(ctx, pane, p, None);
+                }
+            });
+        }
+        repaint(hwnd);
+    }
+
+    fn start_archive_drag_prep(
+        ctx: &mut AppContext,
+        pane: PaneId,
+        srcs: &[PathBuf],
+        archive_paths: Vec<String>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let archive_set: std::collections::HashSet<String> = archive_paths.iter().cloned().collect();
+        let plain: Vec<PathBuf> = srcs
+            .iter()
+            .filter(|p| !archive_set.contains(&p.to_string_lossy().into_owned()))
+            .cloned()
+            .collect();
+        let source_count = srcs.len();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            for raw in &archive_paths {
+                let Some((arch, inner)) = crate::state::parse_archive_virtual_path(raw) else {
+                    continue;
+                };
+                if inner.is_empty() {
+                    continue;
+                }
+                match crate::engine_worker::extract_archive_member_to_cache(&arch, &inner) {
+                    Ok(path) => out.push(path),
+                    Err(msg) => {
+                        let _ = tx.send(Err(msg));
+                        return;
+                    }
+                }
+            }
+            out.extend(plain);
+            let _ = tx.send(Ok(out));
+        });
+        ctx.archive_drag = Some(ArchiveDragPrep {
+            pane,
+            source_count,
+            started: Instant::now(),
+            rx,
+        });
+        unsafe {
+            let _ = SetTimer(Some(ctx.hwnd), TIMER_OLE_DRAG_CAPSULE, 8, None);
+        }
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -5187,6 +6186,82 @@ mod win_app {
                 }
                 if tid == TIMER_OLE_DRAG_CAPSULE {
                     update_ole_drag_capsule_live();
+                    let mut finished: Option<(PaneId, usize, Result<Vec<PathBuf>, String>)> = None;
+                    APP.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
+                            let mut take = false;
+                            if let Some(prep) = ctx.archive_drag.as_ref() {
+                                match prep.rx.try_recv() {
+                                    Ok(result) => {
+                                        finished = Some((prep.pane, prep.source_count, result));
+                                        take = true;
+                                    }
+                                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                        finished = Some((
+                                            prep.pane,
+                                            prep.source_count,
+                                            Err("归档拖出准备线程中断".to_string()),
+                                        ));
+                                        take = true;
+                                    }
+                                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                        if prep.started.elapsed().as_secs() > 30 {
+                                            finished = Some((
+                                                prep.pane,
+                                                prep.source_count,
+                                                Err("归档拖出准备超时".to_string()),
+                                            ));
+                                            take = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if take {
+                                ctx.archive_drag = None;
+                            }
+                        }
+                    });
+                    if let Some((pane, count, result)) = finished {
+                        match result {
+                            Ok(paths) if !paths.is_empty() => {
+                                let ldown = unsafe { GetKeyState(1) } < 0;
+                                if ldown {
+                                    tracing::info!(
+                                        "drag_out_prep category=archive count={count} ok=true elapsed_ms=0"
+                                    );
+                                    run_external_drag_out(hwnd, pane, paths, "archive");
+                                } else {
+                                    unsafe {
+                                        let _ = KillTimer(Some(hwnd), TIMER_OLE_DRAG_CAPSULE);
+                                    }
+                                    tracing::info!(
+                                        "drag_out category=archive count={count} allowed=copy,move,link effect=none accepted=false code=-2 elapsed_ms=0"
+                                    );
+                                }
+                            }
+                            Ok(_) => {
+                                unsafe {
+                                    let _ = KillTimer(Some(hwnd), TIMER_OLE_DRAG_CAPSULE);
+                                }
+                            }
+                            Err(message) => {
+                                unsafe {
+                                    let _ = KillTimer(Some(hwnd), TIMER_OLE_DRAG_CAPSULE);
+                                }
+                                tracing::info!(
+                                    "drag_out_prep category=archive count={count} ok=false reason={message}"
+                                );
+                                APP.with(|cell| {
+                                    if let Ok(mut guard) = cell.try_borrow_mut()
+                                        && let Some(ctx) = guard.as_mut()
+                                    {
+                                        set_toast(ctx, format!("无法拖出归档项目：{message}"));
+                                        repaint(hwnd);
+                                    }
+                                });
+                            }
+                        }
+                    }
                     return LRESULT(0);
                 }
                 if tid == TIMER_LOADING_WATCHDOG {
@@ -5811,6 +6886,43 @@ mod win_app {
                                     if !failures.is_empty() {
                                         ctx.state.delete_report = Some(DeleteReport { permanent, total, failures });
                                         maybe_show_delete_report(ctx);
+                                    }
+                                }
+                                WorkerEvent::VirtualImportDone { request, dest_dir, report } => {
+                                    refresh_panes_at_dir(ctx, &dest_dir);
+                                    tracing::info!(
+                                        "virtual_import_done request={request} created={} failed={} renamed={} bytes={} elapsed_ms={}",
+                                        report.created,
+                                        report.failed,
+                                        report.renamed,
+                                        report.bytes,
+                                        report.elapsed_ms
+                                    );
+                                    if report.failed == 0 {
+                                        set_toast(
+                                            ctx,
+                                            format!(
+                                                "已导入 {} 个项目（{}）",
+                                                report.created,
+                                                format_bytes_adaptive(report.bytes)
+                                            ),
+                                        );
+                                    } else {
+                                        let stages: Vec<String> = report
+                                            .failures
+                                            .iter()
+                                            .take(3)
+                                            .map(|f| format!("第{}项 {} 错误 {}", f.index + 1, f.stage, f.code))
+                                            .collect();
+                                        set_toast(
+                                            ctx,
+                                            format!(
+                                                "已导入 {} 项，{} 项失败：{}",
+                                                report.created,
+                                                report.failed,
+                                                stages.join("；")
+                                            ),
+                                        );
                                     }
                                 }
                                 WorkerEvent::ShortcutsCreated { request: _, category: _, created, failed, elapsed_ms: _ } => {
@@ -6751,7 +7863,18 @@ mod win_app {
                                     release_cap = true;
                                     need_paint = true;
                                 } else if crate::should_trigger_external_ole_drag(true, lbtn_down, x, y, cw, ch) {
-                                    external_drag_sources = Some((src_pane, srcs));
+                                    let archive_paths: Vec<String> = srcs
+                                        .iter()
+                                        .filter_map(|p| {
+                                            let raw = p.to_string_lossy().into_owned();
+                                            crate::state::is_archive_virtual_path(&raw).then_some(raw)
+                                        })
+                                        .collect();
+                                    if archive_paths.is_empty() {
+                                        external_drag_sources = Some((src_pane, srcs));
+                                    } else {
+                                        start_archive_drag_prep(ctx, src_pane, &srcs, archive_paths);
+                                    }
                                     let _ = cancel_all_pointer_drags(ctx);
                                     release_cap = true;
                                     need_paint = true;
@@ -6860,61 +7983,7 @@ mod win_app {
                     repaint(hwnd);
                 }
                 if let Some((ext_src_pane, ext_srcs)) = external_drag_sources {
-                    let ext_effect = crate::drag_effect(
-                        is_ctrl_down(), is_shift_down(), is_alt_down(), true,
-                    );
-                    let (ext_copy, ext_lbl) =
-                        crate::format_drag_capsule_feedback_effect(ext_srcs.len(), ext_effect, None);
-                    set_ole_drag_capsule_guard(true, ext_src_pane, ext_srcs.clone());
-                    show_global_drag_capsule(&ext_lbl, ext_copy);
-                    unsafe {
-                        let _ = SetTimer(Some(hwnd), TIMER_OLE_DRAG_CAPSULE, 8, None);
-                    }
-                    let drag_out_started = Instant::now();
-                    let drag_out_count = ext_srcs.len();
-                    let locs: Vec<file_engine::shell::ShellLocation> = ext_srcs
-                        .into_iter()
-                        .map(file_engine::shell::ShellLocation::Path)
-                        .collect();
-                    let drop_source: IDropSource = LumaDropSource.into();
-                    let drag_res = file_engine::interop::start_drag(&locs, &drop_source, true, true);
-                    let (drag_out_effect, drag_out_ok) = match &drag_res {
-                        Ok(effect) => {
-                            let name = if effect.0 & 4 != 0 {
-                                "link"
-                            } else if effect.0 & 2 != 0 {
-                                "move"
-                            } else if effect.0 & 1 != 0 {
-                                "copy"
-                            } else {
-                                "none"
-                            };
-                            (name, "true")
-                        }
-                        Err(_) => ("none", "false"),
-                    };
-                    tracing::info!(
-                        "drag_out category=external count={drag_out_count} allowed=copy,move,link effect={drag_out_effect} accepted={drag_out_ok} code={} elapsed_ms={}",
-                        if drag_res.is_ok() { 0 } else { -1 },
-                        drag_out_started.elapsed().as_millis() as u64
-                    );
-                    unsafe {
-                        let _ = KillTimer(Some(hwnd), TIMER_OLE_DRAG_CAPSULE);
-                    }
-                    set_ole_drag_capsule_guard(false, PaneId::Left, Vec::new());
-                    hide_global_drag_capsule_force(true);
-                    if let Ok(effect) = drag_res
-                        && (effect.0 & DROPEFFECT_MOVE.0) != 0
-                    {
-                        APP.with(|cell| {
-                            if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
-                                let pane = ctx.state.current_tab().active_pane;
-                                let p = ctx.state.current_tab().pane(pane).current_path.clone();
-                                send_navigate(ctx, pane, p, None);
-                            }
-                        });
-                    }
-                    repaint(hwnd);
+                    run_external_drag_out(hwnd, ext_src_pane, ext_srcs, "external");
                 }
                 LRESULT(0)
             }
@@ -8225,6 +9294,9 @@ mod win_app {
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let revoke = unsafe { RevokeDragDrop(hwnd) }.is_ok();
+                let flushed = file_engine::interop::flush_clipboard().is_ok();
+                tracing::info!("ole_drop_target revoked={revoke} clipboard_flushed={flushed}");
                 let tw = TRANSFER_WIN_HWND.with(|c| c.replace(0));
                 if tw != 0 {
                     unsafe { let _ = DestroyWindow(HWND(tw as *mut std::ffi::c_void)); }

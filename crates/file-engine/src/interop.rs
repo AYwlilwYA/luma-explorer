@@ -40,10 +40,38 @@ fn data_object(selection: &[ShellLocation]) -> Result<IDataObject, Error> {
     unsafe { array.BindToHandler(None::<&IBindCtx>, &BHID_DataObject) }.map_err(browse_error)
 }
 
+pub use crate::ole_files::{
+    DropDataHandle, DropInspection, VirtualImportFailure, VirtualImportReport, inspect_drop_data,
+    marshal_drop_data,
+};
+
+pub fn inspect_clipboard() -> Result<DropInspection, Error> {
+    let _sta = Sta::enter()?;
+    let data = unsafe { OleGetClipboard() }.map_err(browse_error)?;
+    Ok(inspect_drop_data(&data))
+}
+
+pub fn marshal_clipboard_data() -> Result<DropDataHandle, Error> {
+    let _sta = Sta::enter()?;
+    let data = unsafe { OleGetClipboard() }.map_err(browse_error)?;
+    marshal_drop_data(&data)
+}
+
 pub fn copy_to_clipboard(selection: &[ShellLocation]) -> Result<(), Error> {
+    set_clipboard_files(selection, false)
+}
+
+pub fn set_clipboard_files(selection: &[ShellLocation], is_move: bool) -> Result<(), Error> {
     let _sta = Sta::enter()?;
     let data = data_object(selection)?;
-    unsafe { OleSetClipboard(&data).and_then(|()| OleFlushClipboard()) }.map_err(browse_error)
+    crate::ole_files::add_preferred_drop_effect(&data, is_move)?;
+    crate::ole_files::add_clipboard_virtual_formats(&data, selection)?;
+    unsafe { OleSetClipboard(&data) }.map_err(browse_error)
+}
+
+pub fn flush_clipboard() -> Result<(), Error> {
+    let _sta = Sta::enter()?;
+    unsafe { OleFlushClipboard() }.map_err(browse_error)
 }
 
 pub fn with_transfer_data<T>(

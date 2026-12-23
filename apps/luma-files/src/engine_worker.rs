@@ -376,6 +376,11 @@ pub mod win {
             failed: Vec<(String, String, i32)>,
             elapsed_ms: u64,
         },
+        VirtualImportDone {
+            request: u64,
+            dest_dir: PathBuf,
+            report: file_engine::interop::VirtualImportReport,
+        },
         RefreshPane(PaneId),
         UndoSummary(Option<String>),
         CrossVolumeBackupsLoaded(Vec<CrossVolumeBackupUi>),
@@ -470,6 +475,18 @@ pub mod win {
         dirs: Vec<PathBuf>,
     }
 
+    #[derive(Clone)]
+    pub struct EventHandle {
+        events: Arc<Mutex<Vec<WorkerEvent>>>,
+        hwnd_raw: isize,
+    }
+
+    impl EventHandle {
+        pub fn send(&self, ev: WorkerEvent) {
+            emit(&self.events, self.hwnd_raw, ev);
+        }
+    }
+
     pub struct EngineController {
         pub registered: crate::registered_preview::Controller,
         tx: Sender<WorkerCmd>,
@@ -481,6 +498,7 @@ pub mod win {
         active_transfers: Arc<std::sync::atomic::AtomicUsize>,
         transfer_flags: Arc<Mutex<TransferFlags>>,
         transfer_agg: TransferAggMap,
+        hwnd_raw: isize,
     }
 
     impl EngineController {
@@ -526,9 +544,17 @@ pub mod win {
                 active_transfers,
                 transfer_flags,
                 transfer_agg,
+                hwnd_raw,
             };
             ctrl.send(WorkerCmd::InitPlaces);
             ctrl
+        }
+
+        pub fn event_handle(&self) -> EventHandle {
+            EventHandle {
+                events: Arc::clone(&self.events),
+                hwnd_raw: self.hwnd_raw,
+            }
         }
 
         pub fn has_active_transfer(&self) -> bool {

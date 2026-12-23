@@ -14,6 +14,8 @@ mod ntfs;
 #[cfg(windows)]
 pub mod open;
 #[cfg(windows)]
+mod ole_files;
+#[cfg(windows)]
 pub mod operations;
 #[cfg(windows)]
 pub mod preview;
