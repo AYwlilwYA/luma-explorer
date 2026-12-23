@@ -1,8 +1,13 @@
 use std::{env, fs, path::{Path, PathBuf}, process::Command};
 
+#[allow(dead_code)]
+#[path = "../../crates/luma-ui/src/terminal_emblem.rs"]
+mod terminal_emblem;
+
 fn main() {
     println!("cargo:rerun-if-changed=../../assets/icons/embed.rs");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../crates/luma-ui/src/terminal_emblem.rs");
     println!("cargo:rerun-if-env-changed=RC_EXE");
     println!("cargo:rerun-if-env-changed=WindowsSdkDir");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") { return; }
@@ -20,7 +25,11 @@ fn main() {
     for bin in bins {
         let ico = manifest.join("../../assets/icons").join(format!("{bin}.ico"));
         println!("cargo:rerun-if-changed={}", ico.display());
-        let bytes = fs::read(&ico).unwrap_or_else(|e| panic!("无法读取 {bin}.ico：{e}"));
+        let bytes = if bin == "luma-terminal" {
+            terminal_emblem::ico_bytes()
+        } else {
+            fs::read(&ico).unwrap_or_else(|e| panic!("无法读取 {bin}.ico：{e}"))
+        };
         let valid = bytes.starts_with(&[0, 0, 1, 0]) && bytes.len() >= 38;
         assert!(valid, "{bin}.ico 缺少有效图标目录");
         let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;

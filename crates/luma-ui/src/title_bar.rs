@@ -132,17 +132,62 @@ impl crate::widgets::d2d::LumaCanvas {
                 );
             }
             TitleBarEmblem::Terminal => {
-                // 与 Dock 终端图标同构的扁平版式：无底板、无高光，只有终端框与 >_。
-                let frame = RectF::new(badge.x + 1.5, badge.y + 2.5, badge.w - 3.0, badge.h - 5.0);
-                self.stroke_rounded(frame, 4.0, 1.5, palette.text_primary.mul_alpha(0.92 * alpha));
-                let glyph = palette.text_primary.mul_alpha(alpha);
-                let cy = badge.y + 11.0;
-                let chevron_l = badge.x + 4.7;
-                let chevron_m = chevron_l + 4.6;
-                self.draw_line(chevron_l, cy - 4.2, chevron_m, cy, 1.6, glyph);
-                self.draw_line(chevron_m, cy, chevron_l, cy + 4.2, 1.6, glyph);
-                self.draw_line(chevron_m + 1.3, cy + 4.0, chevron_m + 5.9, cy + 4.0, 1.6,
-                    palette.accent.mul_alpha(alpha));
+                // 与 exe 图标共用 terminal_emblem 的几何与配色：白色笔画加深色描边，浅色背景也清晰。
+                use crate::terminal_emblem as te;
+                let unit = badge.w / te::VIEWBOX;
+                let at = |x: f32, y: f32| (badge.x + x * unit, badge.y + y * unit);
+                let frame = RectF::new(
+                    badge.x + te::FRAME.x * unit,
+                    badge.y + te::FRAME.y * unit,
+                    te::FRAME.w * unit,
+                    te::FRAME.h * unit,
+                );
+                let edge = Rgba::new(
+                    te::EDGE[0] as f32 / 255.0,
+                    te::EDGE[1] as f32 / 255.0,
+                    te::EDGE[2] as f32 / 255.0,
+                    te::EDGE[3] as f32 / 255.0 * alpha,
+                );
+                let ink = Rgba::new(
+                    te::INK[0] as f32 / 255.0,
+                    te::INK[1] as f32 / 255.0,
+                    te::INK[2] as f32 / 255.0,
+                    alpha,
+                );
+                let accent = Rgba::new(
+                    te::ACCENT[0] as f32 / 255.0,
+                    te::ACCENT[1] as f32 / 255.0,
+                    te::ACCENT[2] as f32 / 255.0,
+                    alpha,
+                );
+                let pad = te::EDGE_EXTRA * 2.0 * unit;
+                let draw_marks = |frame_w: f32, glyph_w: f32, frame_c: Rgba, glyph_c: Rgba, accent_c: Rgba| {
+                    self.stroke_rounded(frame, te::FRAME.radius * unit, frame_w, frame_c);
+                    for seg in te::CHEVRON.windows(2) {
+                        let (x0, y0) = at(seg[0].0, seg[0].1);
+                        let (x1, y1) = at(seg[1].0, seg[1].1);
+                        self.draw_line(x0, y0, x1, y1, glyph_w, glyph_c);
+                    }
+                    for seg in te::UNDERSCORE.windows(2) {
+                        let (x0, y0) = at(seg[0].0, seg[0].1);
+                        let (x1, y1) = at(seg[1].0, seg[1].1);
+                        self.draw_line(x0, y0, x1, y1, glyph_w, accent_c);
+                    }
+                };
+                draw_marks(
+                    te::FRAME.stroke * unit + pad,
+                    te::GLYPH_STROKE * unit + pad,
+                    edge,
+                    edge,
+                    edge,
+                );
+                draw_marks(
+                    te::FRAME.stroke * unit,
+                    te::GLYPH_STROKE * unit,
+                    ink,
+                    ink,
+                    accent,
+                );
             }
         }
 

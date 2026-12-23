@@ -62,10 +62,16 @@ def icon(name, size):
             x = 12 + i * 36
             box(x, top, x + 28, 111, 5, tone)
     elif name == 'luma-terminal':
-        box(6, 17, 122, 111, 11, '#70849f')
-        box(11, 22, 117, 106, 7, '#243045')
-        line([(32, 44), (53, 64), (32, 84)], 10 if small else 8, '#ffffff')
-        line([(66, 85), (94, 85)], 9 if small else 7, '#8acbff')
+        # 与 luma-ui terminal_emblem 同坐标；透明底白色终端框，深色细边兼顾浅色背景。
+        frame_d = [(9, 15), (119, 15), (119, 113), (9, 113)]
+        chevron = [(27, 40), (54, 64), (27, 88)]
+        under = [(62, 88), (88, 88)]
+        line(frame_d + [frame_d[0]], 9, '#080e16')
+        for a, b in zip(frame_d, frame_d[1:] + [frame_d[0]]):
+            line([a, b], 5, '#ffffff')
+        for pts, tone in [(chevron, '#ffffff'), (under, '#8acbff')]:
+            line(pts, 12, '#080e16')
+            line(pts, 8, tone)
     elif name in ('luma', 'shell-host'):
         shape([(12, 87), (46, 15), (79, 15), (43, 101), (32, 108)], '#388ddd')
         shape([(12, 87), (34, 111), (100, 111), (117, 78), (56, 78)], '#39bdc1')
