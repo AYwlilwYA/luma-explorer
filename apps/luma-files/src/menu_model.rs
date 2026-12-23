@@ -11,6 +11,8 @@ use crate::state::{
 use shell_protocol::menu_policy::MenuOption;
 use std::collections::HashSet;
 
+const EXT_PAGE_SIZE: usize = 24;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetItem {
     pub path: String,
@@ -641,6 +643,7 @@ pub fn build_item_menu(
     let active_path = state.current_tab().active().current_path.as_str();
     let in_recycle = is_recycle_path(active_path);
     let shift = shift_is_held(state);
+    let classic = target.is_some_and(|target| target.modifiers & 2 != 0);
 
     let sendto_children: Vec<MenuCommand> = state
         .shell_ext_catalog
@@ -839,34 +842,26 @@ pub fn build_item_menu(
     }
 
     if !drives && !in_recycle && sel_cnt == 1 {
-        let special = if primary_is_dir {
-            Some((
-                "open_in_terminal",
-                "在终端中打开",
-                CommandSource::Object,
-            ))
+        let mut specials: Vec<(&'static str, &'static str, CommandSource)> = Vec::new();
+        if primary_is_dir {
+            specials.push(("open_in_terminal", "在终端中打开", CommandSource::Object));
+            specials.push(("new_window", "在新窗口中打开", CommandSource::Object));
         } else if matches!(primary_ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp") {
-            Some(("set_wallpaper", "设置为桌面背景", CommandSource::Object))
+            specials.push(("set_wallpaper", "设置为桌面背景", CommandSource::Object));
         } else if primary_ext == "zip" {
-            Some(("unzip_here", "全部提取到当前目录", CommandSource::Object))
-        } else if matches!(primary_ext.as_str(), "exe" | "msi" | "bat" | "cmd" | "ps1") {
-            Some(("run_as_admin", "以管理员身份运行", CommandSource::Object))
-        } else {
-            None
-        };
-        if let Some((action, label, source)) = special {
-            let pos = 1.min(core.len());
+            specials.push(("unzip_here", "全部提取到当前目录", CommandSource::Object));
+        } else if matches!(primary_ext.as_str(), "exe" | "msi" | "bat" | "cmd" | "ps1" | "lnk") {
+            specials.push(("run_as_admin", "以管理员身份运行", CommandSource::Object));
+            if shift {
+                specials.push(("run_as_user", "以其他用户身份运行", CommandSource::Object));
+            }
+        }
+        for (offset, (action, label, source)) in specials.into_iter().enumerate() {
+            let pos = (1 + offset).min(core.len());
             builtin_keys.insert(pos, (action, false));
             core.insert(
                 pos,
-                core_command(
-                    action,
-                    label,
-                    "",
-                    false,
-                    source,
-                    HitTarget::CtxAction(action),
-                ),
+                core_command(action, label, "", false, source, HitTarget::CtxAction(action)),
             );
         }
     }
@@ -885,8 +880,10 @@ pub fn build_item_menu(
     let builtin_rows: Vec<(&str, bool)> = builtin_keys.iter().map(|(key, sep)| (*key, *sep)).collect();
     let (order, fixed_rows) = state.arranged_menu(&builtin_rows);
     let mut ordered: Vec<MenuCommand> = Vec::with_capacity(order.len());
+    let mut all_ext: Vec<MenuCommand> = Vec::new();
     let mut ext_ids: Vec<(usize, String)> = Vec::new();
     let mut seen_ext: HashSet<usize> = HashSet::new();
+    let mut shown_ext = 0usize;
 
     for (is_ext, index, separator) in order {
         if is_ext {
@@ -902,7 +899,11 @@ pub fn build_item_menu(
             {
                 command.separator_before = separator;
                 ext_ids.push((index, id));
-                ordered.push(command);
+                if shown_ext < EXT_PAGE_SIZE {
+                    shown_ext += 1;
+                    ordered.push(command.clone());
+                }
+                all_ext.push(command);
             }
         } else if let Some(mut command) = core.get(index).cloned() {
             command.separator_before = separator;
@@ -921,8 +922,35 @@ pub fn build_item_menu(
             {
                 command.separator_before = !ordered.is_empty();
                 ext_ids.push((index, id));
-                ordered.push(command);
+                if shown_ext < EXT_PAGE_SIZE {
+                    shown_ext += 1;
+                    ordered.push(command.clone());
+                }
+                all_ext.push(command);
             }
+        }
+    }
+
+    if cfg.load_shell_extensions && !drives && !in_recycle {
+        if all_ext.len() > EXT_PAGE_SIZE {
+            ordered.push(core_command(
+                "more_ext",
+                "显示更多扩展",
+                "▸",
+                true,
+                CommandSource::Core,
+                HitTarget::CtxAction("more_ext"),
+            ));
+        }
+        if !classic {
+            ordered.push(core_command(
+                "show_more_options",
+                "显示更多选项",
+                "",
+                true,
+                CommandSource::Core,
+                HitTarget::CtxAction("show_more_options"),
+            ));
         }
     }
 
@@ -939,12 +967,29 @@ pub fn build_item_menu(
                 menu.children = command.children.clone();
             }
         }
+        Some(FileCtxSubmenu::MoreExt) => {
+            let start = EXT_PAGE_SIZE.saturating_mul(state.ctx_more_ext_page.saturating_add(1));
+            if start < all_ext.len() {
+                let end = (start + EXT_PAGE_SIZE).min(all_ext.len());
+                menu.children.extend_from_slice(&all_ext[start..end]);
+                if end < all_ext.len() {
+                    menu.children.push(core_command(
+                        "more_ext_next_page",
+                        "下一页",
+                        "▸",
+                        true,
+                        CommandSource::Core,
+                        HitTarget::CtxAction("more_ext_next_page"),
+                    ));
+                }
+            }
+        }
         Some(FileCtxSubmenu::ExtSub(index)) => {
             if let Some(id) = ext_ids
                 .iter()
                 .find(|(active, _)| *active == index)
                 .map(|(_, id)| id.clone())
-                && let Some(command) = menu.find_by_id(&id)
+                && let Some(command) = all_ext.iter().find(|command| command.id == id)
             {
                 menu.children = command.children.clone();
             }
@@ -952,6 +997,45 @@ pub fn build_item_menu(
         _ => {}
     }
     sanitize_commands(&mut menu.children);
+    if std::env::var_os("LUMA_MENU_DIAG").is_some() {
+        let has_label = |needles: &[&str]| {
+            menu.commands.iter().any(|command| {
+                let label = command.label.to_ascii_lowercase();
+                needles.iter().any(|needle| {
+                    if !needle.is_ascii() {
+                        return label.contains(needle);
+                    }
+                    label.match_indices(needle).any(|(start, _)| {
+                        let before = label[..start].chars().next_back();
+                        let after = label[start + needle.len()..].chars().next();
+                        before.is_none_or(|c| !c.is_ascii_alphabetic())
+                            && after.is_none_or(|c| !c.is_ascii_alphabetic())
+                    })
+                })
+            })
+        };
+        tracing::info!(
+            target: "luma_files::menu",
+            context = if submenu.is_some() { "sub" } else { "main" },
+            classic,
+            total = menu.commands.len(),
+            children = menu.children.len(),
+            ext_total = all_ext.len(),
+            show_more = menu.commands.iter().any(|command| command.id == "core:show_more_options"),
+            more_ext = menu.commands.iter().any(|command| command.id == "core:more_ext"),
+            more_next = menu.children.iter().any(|command| command.id == "core:more_ext_next_page"),
+            run_admin = menu.commands.iter().any(|command| command.id == "core:run_as_admin"),
+            run_user = menu.commands.iter().any(|command| command.id == "core:run_as_user"),
+            new_window = menu.commands.iter().any(|command| command.id == "core:new_window"),
+            wallpaper = menu.commands.iter().any(|command| command.id == "core:set_wallpaper"),
+            print = has_label(&["print", "打印"]),
+            rotate = has_label(&["rotate", "旋转"]),
+            edit = has_label(&["edit", "编辑"]),
+            play = has_label(&["play", "播放"]),
+            cast = has_label(&["cast", "投送", "投射"]),
+            "menu diag"
+        );
+    }
     menu
 }
 
@@ -1453,7 +1537,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {id}: {:?}", ids(&menu)))
         };
         assert_eq!(pos("ext:top"), 0);
-        assert_eq!(pos("ext:bottom"), menu.commands.len() - 1);
+        assert_eq!(pos("ext:bottom"), menu.commands.len() - 2);
+        assert_eq!(menu.commands.last().map(|command| command.id.as_str()), Some("core:show_more_options"));
         assert_eq!(pos("ext:beforecopy") + 1, pos("core:copy"));
         assert!(menu.commands[pos("ext:beforecopy")].separator_before);
         assert_eq!(pos("ext:aftercut") + 1, pos("core:cut"));
@@ -1651,5 +1736,89 @@ mod tests {
         let target = st.capture_menu_target(pane, false, 0).expect("recycle snapshot");
         assert!(target.files_match_disk());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn show_more_options_only_in_modern_menu() {
+        let mut st = item_state();
+        let modern = build_item_menu(&st, PaneId::Left, None);
+        assert!(modern.find_by_id("core:show_more_options").is_some());
+        let target = st.capture_menu_target(PaneId::Left, false, 2).expect("classic target");
+        assert_eq!(target.modifiers, 2);
+        let classic = build_item_menu(&st, PaneId::Left, None);
+        assert!(classic.find_by_id("core:show_more_options").is_none());
+        st.ctx_menu_target.as_mut().unwrap().modifiers = 3;
+        let shift_classic = build_item_menu(&st, PaneId::Left, None);
+        assert!(shift_classic.find_by_id("core:show_more_options").is_none());
+    }
+
+    #[test]
+    fn classic_menu_still_pages_when_extensions_exceed_limit() {
+        let mut st = item_state();
+        st.ctx_menu_cfg.load_shell_extensions = true;
+        st.active_ext_verbs = (0..30)
+            .map(|i| ext_entry(&format!("c{i}"), &format!("Ext{i}"), &format!("cmdc{i}")))
+            .collect();
+        st.capture_menu_target(PaneId::Left, false, 2).expect("classic target");
+        let menu = build_item_menu(&st, PaneId::Left, None);
+        assert!(menu.find_by_id("core:more_ext").is_some());
+        assert!(menu.find_by_id("core:show_more_options").is_none());
+    }
+
+    #[test]
+    fn more_extensions_pages_and_keeps_remaining_entries_reachable() {
+        let mut st = item_state();
+        st.ctx_menu_cfg.load_shell_extensions = true;
+        st.active_ext_verbs = (0..55)
+            .map(|i| ext_entry(&format!("e{i}"), &format!("Ext{i}"), &format!("cmd{i}")))
+            .collect();
+        let main = build_item_menu(&st, PaneId::Left, None);
+        let shown = main.commands.iter().filter(|c| c.id.starts_with("ext:")).count();
+        assert_eq!(shown, EXT_PAGE_SIZE);
+        assert!(main.find_by_id("core:more_ext").is_some());
+        assert!(main.find_by_id("core:show_more_options").is_some());
+        st.ctx_more_ext_page = 0;
+        let page0 = build_item_menu(&st, PaneId::Left, Some(FileCtxSubmenu::MoreExt));
+        assert_eq!(page0.children.len(), EXT_PAGE_SIZE + 1);
+        assert_eq!(page0.children[0].id, format!("ext:e{EXT_PAGE_SIZE}"));
+        assert_eq!(page0.children.last().unwrap().id, "core:more_ext_next_page");
+        st.ctx_more_ext_page = 1;
+        let page1 = build_item_menu(&st, PaneId::Left, Some(FileCtxSubmenu::MoreExt));
+        assert_eq!(page1.children.len(), 55 - EXT_PAGE_SIZE * 2);
+        assert!(page1.children.iter().all(|c| c.id != "core:more_ext_next_page"));
+    }
+
+    #[test]
+    fn shortcut_launchers_offer_admin_and_other_user_only_with_shift() {
+        let mut st = item_state();
+        let lnk = r"F:\test\app.lnk";
+        let p = &mut st.current_tab_mut().left;
+        p.entries = vec![mk_row_named(lnk, false, 10, 100)];
+        p.selected_paths.clear();
+        p.selected_paths.insert(lnk.into());
+        p.primary_selected = Some(lnk.into());
+        let menu = build_item_menu(&st, PaneId::Left, None);
+        assert!(menu.find_by_id("core:run_as_admin").is_some());
+        assert!(menu.find_by_id("core:run_as_user").is_none());
+        st.capture_menu_target(PaneId::Left, false, 3).expect("shift target");
+        let shifted = build_item_menu(&st, PaneId::Left, None);
+        assert!(shifted.find_by_id("core:run_as_admin").is_some());
+        assert!(shifted.find_by_id("core:run_as_user").is_some());
+        assert!(shifted.find_by_id("core:show_more_options").is_none());
+    }
+
+    #[test]
+    fn directory_menu_offers_terminal_and_new_window() {
+        let mut st = item_state();
+        let dir = r"F:\test\dir";
+        let p = &mut st.current_tab_mut().left;
+        p.selected_paths.clear();
+        p.selected_paths.insert(dir.into());
+        p.primary_selected = Some(dir.into());
+        st.ctx_menu_primary_is_dir = true;
+        let menu = build_item_menu(&st, PaneId::Left, None);
+        assert!(menu.find_by_id("core:open_in_terminal").is_some());
+        assert!(menu.find_by_id("core:new_window").is_some());
+        assert!(menu.find_by_id("core:set_wallpaper").is_none());
     }
 }

@@ -2889,7 +2889,7 @@ mod win_app {
         }
     }
 
-    fn open_file_menu(ctx: &mut AppContext, pane: PaneId, x: i32, y: i32, primary_dir: bool) {
+    fn open_file_menu(ctx: &mut AppContext, pane: PaneId, x: i32, y: i32, primary_dir: bool, classic_menu: bool) {
         let started = Instant::now();
         // 测试环境可逐次清空上下文缓存以采集冷缓存首帧数据。
         if std::env::var("LUMA_MENU_BENCH_COLD").ok().as_deref() == Some("1") {
@@ -2924,9 +2924,11 @@ mod win_app {
                 windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
             ) as u16 & 0x8000) != 0
         } as u8;
-        crate::shell_ext::set_menu_modifiers(shift);
+        let modifiers = shift | if classic_menu { 2 } else { 0 };
+        crate::shell_ext::set_menu_modifiers(modifiers);
         // 先冻结目标，再判断是否请求扩展；超过扩展上限或虚拟目录时仍保留完整快照。
-        ctx.state.capture_menu_target(pane, primary_dir, shift);
+        ctx.state.capture_menu_target(pane, primary_dir, modifiers);
+        tracing::debug!(target: "luma_files::menu", session, modifiers, classic = classic_menu, x, y, "files menu open");
         let Some((paths, dirs)) = ctx.state.menu_selection(Some(primary_dir)) else {
             let selected = ctx.state.current_tab().pane(pane).selected_paths.len();
             tracing::debug!(target: "luma_files::menu", session, selected, "files menu core only");
@@ -2981,9 +2983,9 @@ mod win_app {
             let (x, y) = anchor
                 .map(|r| (r.0.round() as i32, (r.1 + 12.0).round() as i32))
                 .unwrap_or((180, 200));
-            open_file_menu(ctx, pane, x, y, is_dir);
+            open_file_menu(ctx, pane, x, y, is_dir, false);
         } else if primary.is_some() {
-            open_file_menu(ctx, pane, 180, 200, false);
+            open_file_menu(ctx, pane, 180, 200, false, false);
         } else {
             let y = if current_path.eq_ignore_ascii_case("shell:ThisPc") { 180 } else { 200 };
             open_background_menu(ctx, pane, 180, y);
@@ -8697,7 +8699,7 @@ mod win_app {
                                     ctx.state.ctx_menu_session_id, press.sources.len()
                                 );
                             }
-                            open_file_menu(ctx, press.pane, x, y, press.is_dir);
+                            open_file_menu(ctx, press.pane, x, y, press.is_dir, is_shift_down());
                         }
                     }
                 });
@@ -11335,6 +11337,15 @@ URL=https://
                     sync_floating_ctx_menu(ctx);
                     return;
                 }
+                if act == "show_more_options"
+                    && let ActivePopup::ContextMenu { x, y, pane, .. } = &ctx.state.active_popup
+                {
+                    let (x, y, pane) = (*x, *y, *pane);
+                    let primary_dir = ctx.state.ctx_menu_primary_is_dir;
+                    open_file_menu(ctx, pane, x, y, primary_dir, true);
+                    sync_floating_ctx_menu(ctx);
+                    return;
+                }
                 if let Some(target) = ctx.state.menu_target_snapshot()
                     && (!target.matches_state(&ctx.state) || !target.files_match_disk())
                 {
@@ -11426,6 +11437,19 @@ URL=https://
                             }
                         }
                     }
+                    "new_window" => {
+                        if let Some(sel) = sel_opt {
+                            match std::env::current_exe().and_then(|exe| {
+                                std::process::Command::new(exe).arg(&sel).spawn().map(|_| ())
+                            }) {
+                                Ok(()) => tracing::info!("menu_action action=new_window ok=true"),
+                                Err(error) => {
+                                    tracing::info!("menu_action action=new_window ok=false");
+                                    set_toast(ctx, format!("无法打开新窗口 · {error}"));
+                                }
+                            }
+                        }
+                    }
                     "set_wallpaper" => {
                         if let Some(sel) = sel_opt {
                             use windows::Win32::UI::WindowsAndMessaging::{
@@ -11433,15 +11457,21 @@ URL=https://
                                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
                             };
                             let w: Vec<u16> = sel.encode_utf16().chain(std::iter::once(0)).collect();
-                            unsafe {
-                                let _ = SystemParametersInfoW(
+                            let ok = unsafe {
+                                SystemParametersInfoW(
                                     SPI_SETDESKWALLPAPER,
                                     0,
                                     Some(w.as_ptr() as *mut _),
                                     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(3),
-                                );
+                                )
                             }
-                            set_toast(ctx, "已设置为桌面背景");
+                            .is_ok();
+                            tracing::info!(action = "set_wallpaper", ok, "menu action");
+                            if ok {
+                                set_toast(ctx, "已设置为桌面背景");
+                            } else {
+                                set_toast(ctx, "无法设置桌面背景，请检查图片格式");
+                            }
                         }
                     }
                     "unzip_here" => {
@@ -11458,20 +11488,30 @@ URL=https://
                             set_toast(ctx, format!("正在安全提取到「{folder_label}」…"));
                         }
                     }
-                    "run_as_admin" => {
+                    "run_as_admin" | "run_as_user" => {
                         if let Some(sel) = sel_opt {
                             use windows::Win32::UI::Shell::ShellExecuteW;
                             use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+                            let verb = if act == "run_as_user" {
+                                windows::core::w!("runasuser")
+                            } else {
+                                windows::core::w!("runas")
+                            };
                             let target_w = HSTRING::from(sel.as_str());
-                            unsafe {
-                                let _ = ShellExecuteW(
+                            let result = unsafe {
+                                ShellExecuteW(
                                     None,
-                                    windows::core::w!("runas"),
+                                    verb,
                                     &target_w,
                                     None,
                                     None,
                                     SW_SHOWNORMAL,
-                                );
+                                )
+                            };
+                            let ok = result.0 as isize > 32;
+                            tracing::info!(action = act, ok, "menu action");
+                            if !ok {
+                                set_toast(ctx, "无法启动程序，请检查文件或权限");
                             }
                         }
                     }
