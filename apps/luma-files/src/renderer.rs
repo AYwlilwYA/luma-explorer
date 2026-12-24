@@ -1128,6 +1128,11 @@ pub mod win {
             self.draw_ui_icon(luma_ui::icons::LumaIcon::ThisPc, x + sz * 0.5, y + sz * 0.5, sz, pal.accent.to_d2d());
         }
 
+        fn draw_luma_printer_icon(&self, x: f32, y: f32, sz: f32) {
+            let pal = luma_ui::theme::LumaPalette::dark();
+            self.draw_ui_icon(luma_ui::icons::LumaIcon::Printer, x + sz * 0.5, y + sz * 0.5, sz, pal.accent.to_d2d());
+        }
+
         fn get_drive_native_icon_bitmap(&mut self, drive_root: &str, large: bool) -> Option<ID2D1Bitmap> {
             self.drive_bitmap(drive_root, if large { 64 } else { 16 })
         }
@@ -1767,6 +1772,8 @@ pub mod win {
                     self.draw_luma_pc_icon(tx + 9.0, 14.0 + ty_off, 15.0);
                 } else if cur_p.eq_ignore_ascii_case("shell:NetworkPlacesFolder") {
                     self.draw_luma_network_icon(tx + 9.0, 14.0 + ty_off, 15.0);
+                } else if cur_p.eq_ignore_ascii_case("shell:PrintersFolder") {
+                    self.draw_luma_printer_icon(tx + 9.0, 14.0 + ty_off, 15.0);
                 } else if cur_p.eq_ignore_ascii_case("shell:RecycleBinFolder") {
                     self.draw_luma_recycle_icon(tx + 9.0, 14.0 + ty_off, 15.0);
                 } else {
@@ -2655,6 +2662,20 @@ pub mod win {
             }
             sy += 26.0;
 
+            // Group 3c: 打印机 (Windows 打印队列拖放目标)
+            let pr_ht = sy.max(body_top);
+            let pr_hb = (sy + 24.0).min(body_bottom);
+            if pr_hb > pr_ht {
+                let pr_sel = active_norm == normalize_path_key("shell:PrintersFolder");
+                let (sh_pr_sel, sp_pr_sel) = self.btn_hover_t(state, 8.0, pr_ht, sidebar_w - 8.0, pr_hb);
+                self.bind_row(luma_ui::RectF::new(8., sy + if sp_pr_sel { 1. } else { 0. }, sidebar_w - 16., 24.),
+                    6., pr_sel, sh_pr_sel, sp_pr_sel, 1.);
+                self.draw_luma_printer_icon(14.0, sy + 4.0, 16.0);
+                self.draw_text("打印机", &self.font_ui, 36.0, sy, sidebar_w - 10.0, sy + 24.0, if pr_sel { accent } else { text_main });
+                self.push_hit(8.0, pr_ht, sidebar_w - 8.0, pr_hb, HitTarget::SidebarPlace("shell:PrintersFolder".to_string()));
+            }
+            sy += 26.0;
+
             // Group 4: 回收站 (Windows native standalone top-level)
             let rb_ht = sy.max(body_top);
             let rb_hb = (sy + 24.0).min(body_bottom);
@@ -3440,6 +3461,8 @@ pub mod win {
                     "正在加载回收站…"
                 } else if pane.current_path.eq_ignore_ascii_case("shell:NetworkPlacesFolder") {
                     "正在扫描网络位置…"
+                } else if pane.current_path.eq_ignore_ascii_case("shell:PrintersFolder") {
+                    "正在读取打印机…"
                 } else {
                     "正在加载目录…"
                 };
@@ -3485,6 +3508,8 @@ pub mod win {
                     "网络发现和文件共享已关闭，或当前局域网内未发现其他计算机"
                 } else if pane.current_path.eq_ignore_ascii_case("shell:Wsl") {
                     "未检测到已安装的 WSL Linux 发行版"
+                } else if pane.current_path.eq_ignore_ascii_case("shell:PrintersFolder") {
+                    "未检测到打印机，请先在系统设置中添加打印机"
                 } else {
                     "此文件夹为空"
                 };

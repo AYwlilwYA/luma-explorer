@@ -1014,10 +1014,20 @@ pub fn build_item_menu(
                 })
             })
         };
+        let ext_verbs = all_ext.iter().map(|command| match &command.exec {
+            HitTarget::CtxRunShellExt(raw) if raw.starts_with("icom:") => raw
+                .split_once('\u{1f}')
+                .map(|(_, verb)| verb.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).take(48).collect::<String>())
+                .unwrap_or_default(),
+            _ => String::new(),
+        }).collect::<Vec<_>>().join(",");
         tracing::info!(
             target: "luma_files::menu",
             context = if submenu.is_some() { "sub" } else { "main" },
+            ext_verbs = %ext_verbs,
             classic,
+            extended = target.is_some_and(|t| t.modifiers & 3 == 3),
+            modifiers = target.map_or(0, |t| t.modifiers),
             total = menu.commands.len(),
             children = menu.children.len(),
             ext_total = all_ext.len(),

@@ -1570,6 +1570,9 @@ impl PaneState {
         if self.current_path.eq_ignore_ascii_case("shell:Wsl") {
             return "Linux".to_string();
         }
+        if self.current_path.eq_ignore_ascii_case("shell:PrintersFolder") {
+            return "打印机".to_string();
+        }
         if self.current_path == "shell:ThisPc" {
             return "此电脑".to_string();
         }
@@ -4545,9 +4548,10 @@ mod tests {
         st.begin_menu_extensions("file", pair);
         let (m, actions, _) = FilesRenderer::file_menu_model(&st, PaneId::Left, None);
         let n = m.rows.len();
-        assert!(m.rows[n-2].separator);
-        assert!(matches!(&actions[n-2], HitTarget::CtxRunShellExt(cmd) if cmd == "icom:0:second"));
-        assert!(matches!(&actions[n-1], HitTarget::CtxRunShellExt(cmd) if cmd == "icom:0:first"));
+        assert!(m.rows[n-3].separator);
+        assert!(matches!(&actions[n-3], HitTarget::CtxRunShellExt(cmd) if cmd == "icom:0:second"));
+        assert!(matches!(&actions[n-2], HitTarget::CtxRunShellExt(cmd) if cmd == "icom:0:first"));
+        assert!(matches!(&actions[n-1], HitTarget::CtxAction("show_more_options")));
     }
 
     #[test]

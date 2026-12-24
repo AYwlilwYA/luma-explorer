@@ -1755,14 +1755,16 @@ fn enqueue_selection(paths: Vec<String>, dirs: Vec<bool>, priority: u8, notify: 
             };
             let started = std::time::Instant::now();
             let mut publish = None;
+            let extended = job.classic && job.modifiers & 1 != 0;
             let fetched = if job.classic {
-                Some(win_reg::query_classic_context_menu_items(&job.paths))
+                Some(win_reg::query_classic_context_menu_items(&job.paths, extended))
             } else {
                 win_reg::query_via_persistent_helper(&job.paths, 2500)
             };
             tracing::debug!(
                 target: "luma_files::menu",
                 classic = job.classic,
+                extended,
                 count = fetched.as_ref().map_or(0, Vec::len),
                 "menu query"
             );
@@ -1819,20 +1821,60 @@ fn print_command(command: &str) -> bool {
 }
 
 #[cfg(windows)]
-pub fn execute_for_selection(command: &str, paths: &[String], dirs: &[bool], report: impl FnOnce(i32) + Send + 'static) -> bool {
+fn is_photo_path(path: &str) -> bool {
+    std::path::Path::new(path).extension().and_then(|s| s.to_str()).is_some_and(|s| matches!(
+        s.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "bmp" | "gif" | "tif" | "tiff" |
+        "webp" | "heic" | "heif" | "avif" | "wdp" | "jxr"
+    ))
+}
+
+// 批量打印先核对选区形态，避免 Shell 只处理首项而静默漏掉其余项目。
+#[cfg(windows)]
+fn print_refusal(command: &str, paths: &[String]) -> Option<&'static str> {
+    if !print_command(command) { return None; }
+    if paths.is_empty() { return Some("所选项目已变化，请刷新后重试"); }
+    if paths.len() > 64 { return Some("一次最多打印 64 个项目，请分批选择"); }
+    if paths.len() > 1 && !same_parent(paths) {
+        return Some("不同文件夹中的项目不能一起打印，请分别选择");
+    }
+    if paths.len() > 1 {
+        let any_photo = paths.iter().any(|p| is_photo_path(p));
+        let all_photo = paths.iter().all(|p| is_photo_path(p) && std::path::Path::new(p).is_file());
+        if any_photo && !all_photo {
+            return Some("图片与其他类型混合选择时不支持批量打印，请只选择图片");
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+pub fn execute_for_selection(command: &str, paths: &[String], dirs: &[bool], extended: bool, report: impl FnOnce(i32) + Send + 'static) -> Result<(), &'static str> {
     use std::os::windows::process::CommandExt;
+    let stale = "菜单项目已失效，请刷新后重试";
+    if let Some(reason) = print_refusal(command, paths) {
+        tracing::info!(target: "luma_files::menu", reason, count = paths.len(), "menu print refused");
+        return Err(reason);
+    }
     let epoch = current_live_ctx_epoch();
-    if selection_key(paths, dirs, epoch).is_none() { return false; }
+    if selection_key(paths, dirs, epoch).is_none() { return Err(stale); }
     let classic = command.starts_with("icom:") || command.starts_with("icom_sub:");
     let registry = command.starts_with("registry:");
     let modern = command.starts_with("ecmd:") || command.starts_with("ecmd_sub:");
-    if !classic && (paths.len() != 1 || !(registry || modern)) { return false; }
+    if !classic && (paths.len() != 1 || !(registry || modern)) { return Err(stale); }
+    let extended = classic && extended;
     let (command, paths, dirs) = (command.to_owned(), paths.to_vec(), dirs.to_vec());
+    let print_kind = if print_command(&command) {
+        if paths.iter().all(|path| is_photo_path(path)) { Some("print_photo") } else { Some("print_shell") }
+    } else { None };
     std::thread::Builder::new().name("luma-menu-invoke".into()).spawn(move || {
-        let printing = print_command(&command);
+        let started = std::time::Instant::now();
+        let failed_code = |kind: &'static str, code: i32| {
+            tracing::info!(target: "luma_files::menu", category = kind, count = paths.len(), ok = false, code, elapsed_ms = started.elapsed().as_millis() as u64, "print command finished");
+        };
         if current_live_ctx_epoch() != epoch || paths.iter().zip(&dirs).any(|(path, dir)|
             std::fs::metadata(path).map_or(true, |meta| meta.is_dir() != *dir))
-        { if printing { report(2); } return; }
+        { if let Some(kind) = print_kind { failed_code(kind, 2); report(2); } return; }
         let command = if registry {
             let Some(verified) = win_reg::recheck_static(&command, menu_scope(&paths, &dirs)) else {
                 tracing::debug!(target: "luma_files::menu", "static verb changed");
@@ -1840,21 +1882,30 @@ pub fn execute_for_selection(command: &str, paths: &[String], dirs: &[bool], rep
             };
             verified
         } else { command };
-        if current_live_ctx_epoch() != epoch { if printing { report(2); } return; }
+        if current_live_ctx_epoch() != epoch { if let Some(kind) = print_kind { failed_code(kind, 2); report(2); } return; }
+        if let Some(kind) = print_kind {
+            tracing::info!(target: "luma_files::menu", category = kind, count = paths.len(), extended, "print command dispatch");
+        }
         if classic || registry {
-            let child = std::env::current_exe().and_then(|exe| std::process::Command::new(exe)
-                .args(["--shell-helper", "selection", &command])
-                .args(paths).creation_flags(0x0800_0000).spawn());
-            tracing::debug!(target: "luma_files::menu", ok = child.is_ok(), "menu helper dispatch");
-            if printing {
+            let child = std::env::current_exe().and_then(|exe| {
+                let mut cmd = std::process::Command::new(exe);
+                if extended {
+                    cmd.args(["--shell-helper", "selection", "--extended", &command]);
+                } else {
+                    cmd.args(["--shell-helper", "selection", &command]);
+                }
+                cmd.args(&paths).creation_flags(0x0800_0000).spawn()
+            });
+            tracing::debug!(target: "luma_files::menu", ok = child.is_ok(), extended, "menu helper dispatch");
+            if let Some(kind) = print_kind {
                 let code = child.and_then(|mut c| c.wait()).ok().and_then(|s| s.code()).unwrap_or(3);
-                tracing::debug!(target: "luma_files::menu", code, "打印命令返回");
+                tracing::info!(target: "luma_files::menu", category = kind, count = paths.len(), ok = code == 0, code, elapsed_ms = started.elapsed().as_millis() as u64, "print command finished");
                 if code != 0 { report(code); }
             }
         } else {
             win_reg::execute_shell_ext(&command, &paths[0]);
         }
-    }).is_ok()
+    }).map(|_| ()).map_err(|_| stale)
 }
 
 #[cfg(windows)]
@@ -2743,7 +2794,7 @@ mod win_reg {
     /// Multi-select (`paths.len() > 1`) binds all children under the shared parent folder via
     /// `IShellFolder::GetUIObjectOf` so Windows Shell returns authentic multi-selection verbs.
     pub(crate) fn query_live_context_menu_items_multi_inproc(paths: &[String]) -> Vec<ShellExtEntry> {
-        visit_selection(paths, None, false).0
+        visit_selection(paths, None, false, false).0
     }
 
     unsafe fn read_menu_item(
@@ -2975,14 +3026,24 @@ mod win_reg {
         );
     }
 
-    pub(super) fn query_classic_context_menu_items(paths: &[String]) -> Vec<ShellExtEntry> {
-        visit_selection(paths, None, true).0
+    pub(super) fn query_classic_context_menu_items(paths: &[String], extended: bool) -> Vec<ShellExtEntry> {
+        visit_selection(paths, None, true, extended).0
+    }
+
+    pub(super) fn classic_menu_flags(extended: bool) -> u32 {
+        use windows::Win32::UI::Shell::{CMF_CANRENAME, CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_ITEMMENU, CMF_NORMAL};
+        let mut flags = CMF_NORMAL | CMF_EXPLORE | CMF_ITEMMENU | CMF_CANRENAME;
+        if extended {
+            flags |= CMF_EXTENDEDVERBS;
+        }
+        flags
     }
 
     pub(super) fn visit_selection(
         paths: &[String],
         command: Option<&str>,
         classic: bool,
+        extended: bool,
     ) -> (Vec<ShellExtEntry>, i32) {
         let mut status = 2;
         if !same_parent(paths) { return (Vec::new(), status); }
@@ -2996,11 +3057,11 @@ mod win_reg {
         };
         use windows::Win32::UI::Shell::Common::ITEMIDLIST;
         use windows::Win32::UI::Shell::{
-            IContextMenu, IShellFolder, SHBindToParent, SHParseDisplayName, CMF_CANRENAME,
-            CMF_EXPLORE, CMF_ITEMMENU, CMF_NORMAL,
+            IContextMenu, IShellFolder, SHBindToParent, SHParseDisplayName,
         };
         use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu};
 
+        let query_flags = classic_menu_flags(extended);
         let mut out = Vec::new();
         let mut seen_labels = HashSet::new();
         unsafe {
@@ -3046,13 +3107,7 @@ mod win_reg {
                     && let Ok(hmenu) = CreatePopupMenu()
                 {
                     if ctx
-                        .QueryContextMenu(
-                            hmenu,
-                            0,
-                            1,
-                            0x7FFF,
-                            CMF_NORMAL | CMF_EXPLORE | CMF_ITEMMENU | CMF_CANRENAME,
-                        )
+                        .QueryContextMenu(hmenu, 0, 1, 0x7FFF, query_flags)
                         .is_ok()
                     {
                         if let Some(cmd) = command {
@@ -5146,7 +5201,7 @@ mod win_reg {
         if command_template.starts_with("icom_sub:") || command_template.starts_with("icom:") {
             let cmd = command_template.to_owned();
             let target = target_path.to_owned();
-            run_or_spawn("luma-icom-invoke", Box::new(move || { visit_selection(&[target], Some(&cmd), false); }));
+            run_or_spawn("luma-icom-invoke", Box::new(move || { visit_selection(&[target], Some(&cmd), false, false); }));
             return;
         }
         if let Some(rest) = command_template.strip_prefix("ecmd:") {
@@ -5194,6 +5249,45 @@ mod win_reg {
             );
         }
     }
+
+    // 调用文件类型的标准 printto 动词，把目标打印机作为参数交给已注册处理程序。
+    pub fn execute_printto(file: &Path, printer: &str, request: u64) -> i32 {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::Shell::{
+            SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        let started = std::time::Instant::now();
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let file_w = HSTRING::from(file.to_string_lossy().as_ref());
+        let printer_clean = printer.trim().replace('"', "");
+        let param_w = HSTRING::from(format!("\"{printer_clean}\""));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+            lpVerb: windows::core::w!("printto"),
+            lpFile: PCWSTR(file_w.as_ptr()),
+            lpParameters: PCWSTR(param_w.as_ptr()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        let code = unsafe { ShellExecuteExW(&mut info) }.map_or_else(|err| err.code().0, |_| 0);
+        if com_ok {
+            unsafe { CoUninitialize() };
+        }
+        tracing::info!(
+            target: "luma_files::menu",
+            request,
+            category = "printto",
+            count = 1,
+            ok = code == 0,
+            code,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "printto invoke"
+        );
+        code
+    }
 }
 
 #[cfg(not(windows))]
@@ -5208,6 +5302,7 @@ mod win_reg {
     pub(crate) fn execute_shell_ext_inproc_sync(_command_template: &str, _target_path: &str) {}
     pub(crate) fn query_live_context_menu_items_inproc(_target_path: &str) -> Vec<ShellExtEntry> { Vec::new() }
     pub fn execute_send_to(_send_to_target: &Path, _selected_path: &Path) {}
+    pub fn execute_printto(_file: &Path, _printer: &str, _request: u64) -> i32 { -1 }
     pub fn scan_verbs_for_extension(_ext_no_dot: &str) -> Vec<ShellExtEntry> { Vec::new() }
     pub fn query_live_context_menu_items(_target_path: &str) -> Vec<ShellExtEntry> { Vec::new() }
     pub(super) fn notify_ctx_waiters(_waiters: &[(isize, u32, u64)]) {}
@@ -5218,7 +5313,7 @@ mod win_reg {
 #[cfg(windows)]
 pub use win_reg::{cached_menu_icon, warm_menu_icons};
 #[allow(unused_imports)]
-pub use win_reg::{execute_send_to, execute_shell_ext, prefetch_live_context_menu_async, query_live_context_menu_items, scan_catalog, scan_verbs_for_extension};
+pub use win_reg::{execute_printto, execute_send_to, execute_shell_ext, prefetch_live_context_menu_async, query_live_context_menu_items, scan_catalog, scan_verbs_for_extension};
 
 #[cfg(test)]
 mod tests {
@@ -5528,10 +5623,16 @@ pub fn try_run_shell_helper_cli() -> Option<i32> {
         Some("serve") => Some(win_reg::run_shell_helper_server()),
         #[cfg(windows)]
         Some("selection") => {
-            let Some(command) = args.next() else { return Some(2); };
+            let mut extended = false;
+            let mut command = args.next();
+            if command.as_deref() == Some("--extended") {
+                extended = true;
+                command = args.next();
+            }
+            let Some(command) = command else { return Some(2); };
             let paths = args.collect::<Vec<_>>();
             if !same_parent(&paths) { return Some(2); }
-            Some(win_reg::visit_selection(&paths, Some(&command), false).1)
+            Some(win_reg::visit_selection(&paths, Some(&command), false, extended).1)
         }
         Some("query") => {
             let target = args.next().unwrap_or_default();
@@ -6010,4 +6111,64 @@ fn only_verified_print_actions_request_sync() {
     assert!(!print_command("icom:0:打印\u{1f}edit"));
     assert!(!print_command("icom:0:printto"));
     assert!(!print_command("icom:1:打印"));
+}
+
+#[cfg(all(test, windows))]
+mod b4_print_policy_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("luma-b4-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn classic_flags_add_extended_verbs_only_when_requested() {
+        use windows::Win32::UI::Shell::CMF_EXTENDEDVERBS;
+        assert_eq!(win_reg::classic_menu_flags(false) & CMF_EXTENDEDVERBS, 0);
+        assert_ne!(win_reg::classic_menu_flags(true) & CMF_EXTENDEDVERBS, 0);
+        assert_ne!(win_reg::classic_menu_flags(false) & windows::Win32::UI::Shell::CMF_EXPLORE, 0);
+    }
+
+    #[test]
+    fn photo_multi_print_guards_mixed_cross_dir_and_overflow() {
+        let dir = temp_dir("photo");
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        for name in ["a.png", "b.jpg", "c.txt", "d.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let photo = "icom:0:打印(P)\u{1f}print";
+        let one = vec![dir.join("a.png").to_string_lossy().into_owned()];
+        let two = vec![
+            dir.join("a.png").to_string_lossy().into_owned(),
+            dir.join("b.jpg").to_string_lossy().into_owned(),
+        ];
+        assert_eq!(print_refusal(photo, &one), None);
+        assert_eq!(print_refusal(photo, &two), None);
+        let mixed = vec![
+            dir.join("a.png").to_string_lossy().into_owned(),
+            dir.join("b.jpg").to_string_lossy().into_owned(),
+            dir.join("c.txt").to_string_lossy().into_owned(),
+        ];
+        assert!(print_refusal(photo, &mixed).is_some());
+        let crossed = vec![
+            dir.join("a.png").to_string_lossy().into_owned(),
+            other.join("b.jpg").to_string_lossy().into_owned(),
+        ];
+        assert!(print_refusal(photo, &crossed).is_some());
+        let many: Vec<String> = (0..65)
+            .map(|i| dir.join(format!("p{i}.png")).to_string_lossy().into_owned())
+            .collect();
+        assert!(print_refusal(photo, &many).is_some());
+        let texts = vec![
+            dir.join("c.txt").to_string_lossy().into_owned(),
+            dir.join("d.txt").to_string_lossy().into_owned(),
+        ];
+        assert_eq!(print_refusal("icom:0:Print\u{1f}print", &texts), None);
+        assert_eq!(print_refusal("icom:0:Edit\u{1f}edit", &many), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

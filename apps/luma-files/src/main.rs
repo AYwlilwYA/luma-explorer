@@ -1042,6 +1042,7 @@ mod win_app {
         paths: Vec<String>,
         dirs: Vec<bool>,
         started: Instant,
+        extended_verbs: bool,
     }
 
     impl PendingMenu {
@@ -1106,6 +1107,7 @@ mod win_app {
         submenu_esc_suppress: Option<(i32, i32)>,
         floating_main_bounds: luma_ui::RectF,
         floating_child_bounds: luma_ui::RectF,
+        floating_child_keep: luma_ui::RectF,
         floating_child_scroll: f32,
         floating_child_max_scroll: f32,
         floating_origin: Option<(i32, i32)>,
@@ -2737,6 +2739,7 @@ mod win_app {
                     submenu_esc_suppress: None,
                     floating_main_bounds: Default::default(),
                     floating_child_bounds: Default::default(),
+                    floating_child_keep: Default::default(),
                     floating_child_scroll: 0.,
                     floating_child_max_scroll: 0.,
                     floating_origin: None,
@@ -2889,7 +2892,8 @@ mod win_app {
         }
     }
 
-    fn open_file_menu(ctx: &mut AppContext, pane: PaneId, x: i32, y: i32, primary_dir: bool, classic_menu: bool) {
+    fn open_file_menu(ctx: &mut AppContext, pane: PaneId, x: i32, y: i32, primary_dir: bool, modifiers: u8) {
+        let classic_menu = modifiers & 2 != 0;
         let started = Instant::now();
         // 测试环境可逐次清空上下文缓存以采集冷缓存首帧数据。
         if std::env::var("LUMA_MENU_BENCH_COLD").ok().as_deref() == Some("1") {
@@ -2919,12 +2923,6 @@ mod win_app {
         }
         ctx.last_anim_tick = Some(Instant::now());
         kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
-        let shift = unsafe {
-            (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
-                windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
-            ) as u16 & 0x8000) != 0
-        } as u8;
-        let modifiers = shift | if classic_menu { 2 } else { 0 };
         crate::shell_ext::set_menu_modifiers(modifiers);
         // 先冻结目标，再判断是否请求扩展；超过扩展上限或虚拟目录时仍保留完整快照。
         ctx.state.capture_menu_target(pane, primary_dir, modifiers);
@@ -2965,6 +2963,7 @@ mod win_app {
         ctx.pending_menu = Some(PendingMenu {
             session, epoch, tab: tab.id, pane, paths, dirs, started,
             request: tab.pane(pane).active_request_id, awaiting: !exact,
+            extended_verbs: classic_menu && modifiers & 1 != 0,
         });
     }
 
@@ -2983,9 +2982,9 @@ mod win_app {
             let (x, y) = anchor
                 .map(|r| (r.0.round() as i32, (r.1 + 12.0).round() as i32))
                 .unwrap_or((180, 200));
-            open_file_menu(ctx, pane, x, y, is_dir, false);
+            open_file_menu(ctx, pane, x, y, is_dir, if is_shift_down() { 1 } else { 0 });
         } else if primary.is_some() {
-            open_file_menu(ctx, pane, 180, 200, false, false);
+            open_file_menu(ctx, pane, 180, 200, false, if is_shift_down() { 1 } else { 0 });
         } else {
             let y = if current_path.eq_ignore_ascii_case("shell:ThisPc") { 180 } else { 200 };
             open_background_menu(ctx, pane, 180, y);
@@ -3033,6 +3032,7 @@ mod win_app {
     fn change_submenu(ctx: &mut AppContext, next: Option<MenuChild>) -> bool {
         if !ctx.state.request_submenu(next) { return false; }
         ctx.renderer.discard_submenu_hits();
+        ctx.floating_child_keep = Default::default();
         ctx.floating_ctx_armed = None;
         ctx.floating_ctx_pressed = None;
         if ctx.state.submenu_anim.opening && ctx.state.submenu_anim.progress.value < 0.001 {
@@ -3056,6 +3056,7 @@ mod win_app {
         ctx.floating_ctx_hits.clear();
         ctx.state.ctx_menu_scroll_y = 0.;
         ctx.floating_child_scroll = 0.;
+        ctx.floating_child_keep = Default::default();
         ctx.floating_ctx_hover = (-1., -1.);
         reset_menu_pointer(ctx);
         ctx.floating_menu_bars = Default::default();
@@ -3151,6 +3152,29 @@ mod win_app {
             }
             ctx.state.ctx_menu_locked_win_pos = Some((session, screen.root.0, screen.root.1, screen.left));
             ctx.floating_ctx_hits = hits.unwrap_or_default();
+            if std::env::var_os("LUMA_MENU_DIAG").is_some() {
+                let scale = ctx.floating_ctx_dpi.max(96) as f32 / 96.0;
+                let mut parts = Vec::new();
+                for hit in &ctx.floating_ctx_hits {
+                    let tag = match &hit.target {
+                        HitTarget::CtxAction(action) => format!("a={action}"),
+                        HitTarget::CtxRunShellExt(cmd) => ctx.state.active_ext_verbs.iter()
+                            .position(|entry| &entry.command == cmd)
+                            .map(|index| format!("x={index}"))
+                            .unwrap_or_else(|| "x=?".to_string()),
+                        HitTarget::CtxSetTag(_) => "tag".to_string(),
+                        _ => "o".to_string(),
+                    };
+                    parts.push(format!(
+                        "{tag}@{:.0},{:.0},{:.0},{:.0}",
+                        screen.x as f32 + hit.rect.left * scale,
+                        screen.y as f32 + hit.rect.top * scale,
+                        screen.x as f32 + hit.rect.right * scale,
+                        screen.y as f32 + hit.rect.bottom * scale,
+                    ));
+                }
+                tracing::info!(target: "luma_files::menu", session, "menu hits {}", parts.join(" "));
+            }
             if !ctx.menu_core_logged && let Some(opened) = ctx.menu_opened_at {
                 ctx.menu_core_logged = true;
                 tracing::debug!(target: "luma_files::menu", session, source = ctx.menu_source,
@@ -3272,6 +3296,7 @@ mod win_app {
                 | ActivePopup::BlankContextMenu { submenu: Some(_), .. })
             && let Some((x, y)) = menu_client_point(ctx, point)
             && !ctx.floating_menu_bars.within_layer_or_gap(x, y)
+            && !(ctx.floating_child_keep.w > 0. && ctx.floating_child_keep.contains(x, y))
             && change_submenu(ctx, None)
         {
             sync_floating_ctx_menu(ctx);
@@ -3447,6 +3472,7 @@ mod win_app {
                                 .rev()
                                 .find(|h| fx >= h.rect.left && fx <= h.rect.right && fy >= h.rect.top && fy <= h.rect.bottom);
                             let inside_child = ctx.floating_child_bounds.contains(fx,fy);
+                            if inside_child { ctx.floating_child_keep = Default::default(); }
                             let hit_t = hit_rec.map(|h| h.target.clone());
                             let next = hit_t.as_ref().and_then(|t| menu_child(&ctx.state,t));
                             let (ox,oy) = ctx.floating_origin.unwrap_or_default();
@@ -7964,18 +7990,31 @@ mod win_app {
                                     release_cap = true;
                                     need_paint = true;
                                 } else {
-                                    let (dest_path, dest_lbl) = resolve_drop_target(ctx, x, y, src_pane, &srcs);
+                                    let printer_hit = printer_target_at(ctx, x, y);
+                                    let (dest_path, dest_lbl) = if printer_hit.is_some() {
+                                        (None, printer_hit.as_ref().map(|(_, name)| name.clone()))
+                                    } else {
+                                        resolve_drop_target(ctx, x, y, src_pane, &srcs)
+                                    };
                                     let same_drv = dest_path
                                         .as_ref()
                                         .zip(srcs.first())
                                         .map(|(d, s)| same_drive(s, d))
                                         .unwrap_or(true);
-                                    let effect = crate::drag_effect(
-                                        is_ctrl_down(), is_shift_down(), is_alt_down(), same_drv,
-                                    );
-                                    let (is_copy, cap_lbl) = crate::format_drag_capsule_feedback_effect(
-                                        srcs.len(), effect, dest_lbl.as_deref(),
-                                    );
+                                    let effect = if printer_hit.is_some() {
+                                        DragEffect::Copy
+                                    } else {
+                                        crate::drag_effect(
+                                            is_ctrl_down(), is_shift_down(), is_alt_down(), same_drv,
+                                        )
+                                    };
+                                    let (is_copy, cap_lbl) = if printer_hit.is_some() {
+                                        (true, format!("打印 {} 项 → {}", srcs.len(), dest_lbl.as_deref().unwrap_or("打印机")))
+                                    } else {
+                                        crate::format_drag_capsule_feedback_effect(
+                                            srcs.len(), effect, dest_lbl.as_deref(),
+                                        )
+                                    };
                                     show_global_drag_capsule(&cap_lbl, is_copy);
                                     let prev_dx = ctx.state.drag_visual.as_ref().map(|d| d.cur_x).unwrap_or(sx);
                                     ctx.state.drag_pendulum.apply_velocity((x - prev_dx) * 60.0);
@@ -8324,6 +8363,12 @@ mod win_app {
                             need_paint = true;
                             if ctx.right_press.is_some() {
                                 // 右键拖动由 WM_RBUTTONUP 决定落点菜单，左键抬起不处理。
+                            } else if let Some((printer, printer_label)) = printer_target_at(ctx, x, y) {
+                                let owner = ctx.hwnd.0 as isize;
+                                match start_print_files_to_printer(owner, &drag.sources, &printer) {
+                                    Ok(count) => set_toast(ctx, format!("正在打印 {count} 个项目到「{printer_label}」…")),
+                                    Err(reason) => set_toast(ctx, reason),
+                                }
                             } else if let (Some(dest_dir), Some(lbl)) =
                                 resolve_drop_target(ctx, x, y, drag.source_pane, &drag.sources)
                             {
@@ -8699,7 +8744,8 @@ mod win_app {
                                     ctx.state.ctx_menu_session_id, press.sources.len()
                                 );
                             }
-                            open_file_menu(ctx, press.pane, x, y, press.is_dir, is_shift_down());
+                            let menu_modifiers = if is_shift_down() { 3 } else { 0 };
+                            open_file_menu(ctx, press.pane, x, y, press.is_dir, menu_modifiers);
                         }
                     }
                 });
@@ -9692,6 +9738,71 @@ mod win_app {
                 }
             }
         }
+    }
+
+    // 打印机命名空间中的打印机行作为 Printto 拖放目标，返回打印机名和显示名。
+    fn printer_target_at(ctx: &AppContext, x: f32, y: f32) -> Option<(String, String)> {
+        match ctx.renderer.hit_test(x, y) {
+            Some(HitTarget::FileRow { pane, idx } | HitTarget::FileNameZone { pane, idx }) => {
+                let p = ctx.state.current_tab().pane(pane);
+                if !p.current_path.eq_ignore_ascii_case("shell:PrintersFolder") {
+                    return None;
+                }
+                let row = p.entries.get(idx)?;
+                let name = row.id.strip_prefix("printer:")?.to_string();
+                (!name.trim().is_empty()).then(|| (name, row.name.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    // 后台逐个调用文件类型的标准 printto 动词，失败通过 WM_PRINT_FAILURE 回报。
+    fn start_print_files_to_printer(
+        hwnd_raw: isize,
+        sources: &[PathBuf],
+        printer: &str,
+    ) -> Result<usize, &'static str> {
+        if sources.is_empty() {
+            tracing::info!(category = "printto_drop", count = 0usize, reason = "empty", "printto drop refused");
+            return Err("没有可打印的项目");
+        }
+        if sources.iter().any(|source| !source.is_file()) {
+            tracing::info!(category = "printto_drop", count = sources.len(), reason = "non_file", "printto drop refused");
+            return Err("只能将文件拖到打印机，文件夹或虚拟项目请先打开或解压");
+        }
+        let request = NEXT_OLE_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let files: Vec<PathBuf> = sources.to_vec();
+        let count = files.len();
+        let printer_owned = printer.to_owned();
+        let spawned = std::thread::Builder::new().name("luma-printto".into()).spawn(move || {
+            let mut failed = 0usize;
+            let mut first_code = 0i32;
+            for (index, file) in files.iter().enumerate() {
+                let code = crate::shell_ext::execute_printto(file, &printer_owned, request.wrapping_add(index as u64));
+                if code != 0 {
+                    failed += 1;
+                    if first_code == 0 { first_code = code; }
+                }
+            }
+            tracing::info!(
+                request,
+                category = "printto_drop",
+                count,
+                failed,
+                code = first_code,
+                "printto drop finished"
+            );
+            if failed > 0 {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hwnd_raw as _)), WM_PRINT_FAILURE, WPARAM(first_code as usize), LPARAM(0));
+                }
+            }
+        });
+        if spawned.is_err() {
+            return Err("无法启动打印任务");
+        }
+        tracing::info!(request, category = "printto_drop", count, "printto drop accepted");
+        Ok(count)
     }
 
     fn resolve_drop_target(
@@ -11247,14 +11358,17 @@ URL=https://
                 match ctx.state.active_popup {
                     ActivePopup::ContextMenu { .. } => {
                         let owner = ctx.hwnd.0 as isize;
-                        let sent = ctx.pending_menu.as_ref().is_some_and(|req| {
-                            req.valid(&ctx.state) && ctx.state.menu_has_command(&cmd)
-                                && crate::shell_ext::execute_for_selection(&cmd, &req.paths, &req.dirs, move |code| unsafe {
-                                    let _ = PostMessageW(Some(HWND(owner as _)), WM_PRINT_FAILURE, WPARAM(code as usize), LPARAM(0));
-                                })
+                        let outcome = ctx.pending_menu.as_ref().map_or(Err("菜单项目已失效，请刷新后重试"), |req| {
+                            if !req.valid(&ctx.state) || !ctx.state.menu_has_command(&cmd) {
+                                return Err("菜单项目已失效，请刷新后重试");
+                            }
+                            let extended = req.extended_verbs;
+                            crate::shell_ext::execute_for_selection(&cmd, &req.paths, &req.dirs, extended, move |code| unsafe {
+                                let _ = PostMessageW(Some(HWND(owner as _)), WM_PRINT_FAILURE, WPARAM(code as usize), LPARAM(0));
+                            })
                         });
                         close_popup_animated(ctx);
-                        if !sent { set_toast(ctx, "菜单项目已失效，请刷新后重试"); }
+                        if let Err(reason) = outcome { set_toast(ctx, reason); }
                     }
                     ActivePopup::BlankContextMenu { pane, submenu, .. } if !ctx.state.closing_ctx_menu => {
                         let allowed = ctx.state.active_ext_verbs.iter().enumerate().any(|(i,e)| {
@@ -11330,10 +11444,12 @@ URL=https://
                 if matches!(ctx.state.active_popup, ActivePopup::ContextMenu { .. })
                     && let Some(child) = FileCtxSubmenu::hover(act, Some(FileCtxSubmenu::MoreExt))
                 {
+                    let old_child = ctx.floating_child_bounds;
                     if act == "more_ext_next_page" {
                         ctx.state.ctx_more_ext_page = ctx.state.ctx_more_ext_page.wrapping_add(1);
                     }
                     change_submenu(ctx, Some(MenuChild::File(child)));
+                    if act == "more_ext_next_page" { ctx.floating_child_keep = old_child; }
                     sync_floating_ctx_menu(ctx);
                     return;
                 }
@@ -11342,7 +11458,7 @@ URL=https://
                 {
                     let (x, y, pane) = (*x, *y, *pane);
                     let primary_dir = ctx.state.ctx_menu_primary_is_dir;
-                    open_file_menu(ctx, pane, x, y, primary_dir, true);
+                    open_file_menu(ctx, pane, x, y, primary_dir, 2);
                     sync_floating_ctx_menu(ctx);
                     return;
                 }
@@ -11381,7 +11497,13 @@ URL=https://
                         }
                     }
                     "open" => {
-                        if let Some(sel) = sel_opt {
+                        let on_printer = ctx.state.current_tab().pane(pane).current_path.eq_ignore_ascii_case("shell:PrintersFolder");
+                        if on_printer {
+                            if let Some(sel) = sel_opt {
+                                let label = PathBuf::from(&sel).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "打印机".into());
+                                set_toast(ctx, format!("将文件拖到「{label}」即可打印"));
+                            }
+                        } else if let Some(sel) = sel_opt {
                             let pb = PathBuf::from(&sel);
                             let row_is_dir = ctx
                                 .state
@@ -11598,6 +11720,7 @@ pub(crate) fn should_forward_to_native_explorer(normalized_path: &str) -> bool {
         || low == "shell:recyclebin"
         || low == "shell:networkplacesfolder"
         || low == "shell:wsl"
+        || low == "shell:printersfolder"
         || low == "shell:quickaccess"
         || low == "shell:home"
         || low == "shell:mycomputerfolder"

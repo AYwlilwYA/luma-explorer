@@ -1085,6 +1085,30 @@ pub mod win {
         out
     }
 
+    fn enumerate_printer_rows() -> Vec<FileRow> {
+        match platform_win32::printers::list() {
+            Ok(printers) => printers
+                .into_iter()
+                .map(|printer| FileRow {
+                    id: format!("printer:{}", printer.name),
+                    full_path: PathBuf::from(format!("printer:{}", printer.name)),
+                    name: printer.name,
+                    is_dir: false,
+                    file_type: if printer.default { "默认打印机".to_string() } else { "打印机".to_string() },
+                    size_bytes: None,
+                    size_display: if printer.problem { "需要处理".to_string() } else { format!("{} 个任务", printer.jobs) },
+                    modified_epoch: 0,
+                    modified_display: "—".to_string(),
+                    created_display: "—".to_string(),
+                    cloud_placeholder: false,
+                    tag: None,
+                    drive_used_ratio: None,
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     pub(crate) fn is_local_fixed_non_cloud_drive(ch: char) -> bool {
         let (_, ftype, _, _) = resolve_drive_info(ch);
         let low = ftype.to_ascii_lowercase();
@@ -4426,6 +4450,24 @@ pub mod win {
                         req_gen,
                         pane,
                         path: "shell:Wsl".to_string(),
+                        entries: rows,
+                        select_file,
+                        error: None,
+                    },
+                );
+                return;
+            }
+            if path_str.eq_ignore_ascii_case("shell:PrintersFolder") {
+                let rows = enumerate_printer_rows();
+                emit(
+                    events,
+                    hwnd_raw,
+                    WorkerEvent::PaneLoaded {
+                        done: true,
+                        tab_id,
+                        req_gen,
+                        pane,
+                        path: "shell:PrintersFolder".to_string(),
                         entries: rows,
                         select_file,
                         error: None,
