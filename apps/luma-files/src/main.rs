@@ -5651,9 +5651,12 @@ mod win_app {
             };
             let message = format!("{}\n目标：{}", compact(name), compact(folder));
             use crate::state::ConflictKind;
-            tracing::info!("conflict_prompt file={} folder={}", next.file_name, next.folder);
+            tracing::info!(job = next.job_id, kind = ?next.kind, "conflict_prompt");
             let dialog = &mut ctx.state.conflict_dialog;
             match next.kind {
+                ConflictKind::Move { can_replace } => dialog.open_conflict(
+                    if can_replace { "移动同名文件 · 替换时保留旧版" } else { "移动冲突 · 无法安全替换" },
+                    &message, can_replace),
                 ConflictKind::Copy { can_replace } => dialog.open_conflict("目标位置已有同名项目", &message, can_replace),
                 ConflictKind::Merge => dialog.open_directory_conflict(&message),
                 ConflictKind::Review { can_clean } => dialog.open_backup_review(&message, can_clean),

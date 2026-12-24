@@ -202,14 +202,7 @@ impl CopyTree<'_> {
                 DialogHit::Skip => return skip(),
                 DialogHit::Replace if can_merge => merge = guard,
                 DialogHit::Replace if stamp.is_some() => {
-                    let seq = PART_FILE_SEQ.fetch_add(1, Relaxed);
-                    let mut backup = dst.file_stem().unwrap_or(name).to_os_string();
-                    backup.push(format!(" (旧版 {}-{seq})", std::process::id()));
-                    if let Some(ext) = dst.extension() {
-                        backup.push(".");
-                        backup.push(ext);
-                    }
-                    replacement = Some((stamp.unwrap(), dst.with_file_name(backup)));
+                    replacement = Some((stamp.unwrap(), backup_path(dst)?));
                 }
                 _ => {
                     self.stopped.store(true, Release);
@@ -281,14 +274,60 @@ pub(super) fn local_disk(path: &Path) -> bool {
     path.is_absolute() && matches!(unsafe { GetDriveTypeW(&root) }, 2 | 3)
 }
 
-// 仅将已有目标的访问控制表应用到尚未发布的替换文件。
-pub(super) fn preserve_target_dacl(original: &File, stage: &File) -> Result<(), String> {
+fn backup_path(dst: &Path) -> Result<PathBuf, String> {
+    let seq = PART_FILE_SEQ.fetch_add(1, Relaxed);
+    let mut name = dst.file_stem().ok_or("目标名称无效")?.to_os_string();
+    name.push(format!(" (旧版 {}-{seq})", std::process::id()));
+    if let Some(ext) = dst.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    Ok(dst.with_file_name(name))
+}
+
+pub(super) fn move_candidates(src: &Path, dst: &Path) -> Option<(TargetStamp, TargetStamp)> {
+    if !local_disk(src) || !local_disk(dst) || src.file_name()? != dst.file_name()? {
+        return None;
+    }
+    let (_, incoming) = locked_target(src)?;
+    let (_, outgoing) = locked_target(dst)?;
+    (incoming.volume == outgoing.volume && incoming.id != outgoing.id
+        && incoming.id != (0,0) && outgoing.id != (0,0)).then_some((incoming, outgoing))
+}
+
+pub(super) fn replace_move(
+    browser: &Browser, src: &Path, dst: &Path, expected: (TargetStamp, TargetStamp),
+    journal: &Path, flags: &TransferFlags,
+) -> Result<(PathBuf, Option<UndoAction>), String> {
+    let name = dst.file_name().ok_or("目标名称无效")?;
+    let parent = dst.parent().ok_or("缺少目标目录")?;
+    let _guard = directory(parent, false)?;
+    let source = browser.resolve_file_target(src.to_owned()).and_then(wait_result)
+        .map_err(|e| friendly_error(&e))?;
+    let folder = browser.resolve_location(Locator::Path(parent.to_owned())).and_then(wait_result)
+        .map_err(|e| friendly_error(&e))?;
+    let (incoming, stamp) = locked_target(src).ok_or("源文件不可用，已停止移动")?;
+    if stamp != expected.0 || stamp.volume != expected.1.volume || stamp.id == expected.1.id {
+        return Err("源文件在确认期间已变化，已停止移动".into());
+    }
+    let backup = backup_path(dst)?;
+    wait_transfer(&flags.cancel, &flags.pause)?;
+    publish_replacement(dst, expected.1, &backup, Some((journal, &incoming, ReplacementMode::Move)), ||
+        rename_locked(&incoming, dst))?;
+    drop(incoming);
+    let undo = UndoAction::after_verified_rename(&source, &folder, name);
+    tracing::info!(target:"luma_files::replacement", undo = undo.is_some(), "同卷移动替换已提交");
+    Ok((backup, undo))
+}
+
+// 只修改未发布的副本，不修改移动源文件。
+pub(super) fn preserve_target_security(original: &File, stage: &File) -> Result<(), String> {
     use windows::Win32::Security::*;
-    fn descriptor(file: &File) -> Result<Vec<u32>, String> {
+    fn descriptor(file: &File, mask: OBJECT_SECURITY_INFORMATION) -> Result<Vec<u32>, String> {
         let handle = HANDLE(file.as_raw_handle());
         let mut len = 0;
         let _ = unsafe {
-            GetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION.0, None, 0, &mut len)
+            GetKernelObjectSecurity(handle, mask.0, None, 0, &mut len)
         };
         if !(20..=1_048_576).contains(&len) {
             return Err("无法核对文件权限，已停止替换".into());
@@ -296,27 +335,47 @@ pub(super) fn preserve_target_dacl(original: &File, stage: &File) -> Result<(), 
         let mut buffer = vec![0u32; (len as usize).div_ceil(4)];
         let sd = PSECURITY_DESCRIPTOR(buffer.as_mut_ptr().cast());
         unsafe {
-            GetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION.0, Some(sd), len, &mut len)
+            GetKernelObjectSecurity(handle, mask.0, Some(sd), len, &mut len)
         }
         .map_err(|e| format!("无法读取访问控制表：{e}"))?;
         Ok(buffer)
     }
-    let mut old = descriptor(original)?;
-    if descriptor(stage)? == old {
-        return Ok(());
+    for mask in [OWNER_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, DACL_SECURITY_INFORMATION] {
+        let mut old = descriptor(original, mask)?;
+        if descriptor(stage, mask)? == old {
+            continue;
+        }
+        let sd = PSECURITY_DESCRIPTOR(old.as_mut_ptr().cast());
+        let mut flags = mask;
+        if mask == DACL_SECURITY_INFORMATION {
+            let mut control = 0;
+            let mut rev = 0;
+            unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut rev) }
+                .map_err(|e| e.to_string())?;
+            flags |= if control & SE_DACL_PROTECTED.0 != 0 {
+                PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                UNPROTECTED_DACL_SECURITY_INFORMATION
+            };
+            use windows::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+            let mut present = windows::core::BOOL::default();
+            let mut defaulted = windows::core::BOOL::default();
+            let mut dacl = std::ptr::null_mut();
+            unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) }
+                .map_err(|e| e.to_string())?;
+            if !present.as_bool() || dacl.is_null() {
+                return Err("无法安全复现空访问控制表，已停止替换".into());
+            }
+            unsafe { SetSecurityInfo(HANDLE(stage.as_raw_handle()), SE_FILE_OBJECT, flags,
+                None, None, Some(dacl), None) }.ok()
+                .map_err(|e| format!("无法保留访问权限及继承状态：{e}"))?;
+            continue;
+        }
+        unsafe { SetKernelObjectSecurity(HANDLE(stage.as_raw_handle()), flags, sd) }
+            .map_err(|e| format!("无法保留目标所有者、组或访问权限，已停止替换：{e}"))?;
     }
-    let sd = PSECURITY_DESCRIPTOR(old.as_mut_ptr().cast());
-    let mut control = 0;
-    let mut rev = 0;
-    unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut rev) }
-        .map_err(|e| e.to_string())?;
-    let mut flags = DACL_SECURITY_INFORMATION;
-    if control & SE_DACL_PROTECTED.0 != 0 {
-        flags |= PROTECTED_DACL_SECURITY_INFORMATION;
-    }
-    unsafe { SetKernelObjectSecurity(HANDLE(stage.as_raw_handle()), flags, sd) }
-        .map_err(|e| format!("无法保留目标访问控制表：{e}"))?;
-    if descriptor(stage)? != old {
+    let mask = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    if descriptor(stage, mask)? != descriptor(original, mask)? {
         return Err("替换文件权限与原目标不一致，已停止提交".into());
     }
     stage.sync_all().map_err(|e| e.to_string())
@@ -579,6 +638,110 @@ mod tests {
         };
         let copied = tree.copy(&root.join("in"), &root.join("out"), Collision::KeepBoth, 0)?;
         Ok((copied, skipped.load(Relaxed)))
+    }
+
+    #[test]
+    fn move_replacement_is_reversible_and_preserves_streams() {
+        let root = sandbox();
+        let src = root.join("new/item.txt");
+        let dst = root.join("old/item.txt");
+        fs::create_dir(root.join("new")).unwrap();
+        fs::create_dir(root.join("old")).unwrap();
+        fs::write(&src, b"incoming").unwrap();
+        fs::write(&dst, b"outgoing").unwrap();
+        fs::write(src.with_file_name("item.txt:note"), b"annotation").unwrap();
+        let stamps = move_candidates(&src, &dst).unwrap();
+        let browser = Browser::start().unwrap();
+        let (backup, undo) = replace_move(&browser, &src, &dst, stamps, &root.join("log"),
+            &TransferFlags::default()).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&backup).unwrap(), b"outgoing");
+        assert_eq!(fs::read(&dst).unwrap(), b"incoming");
+        assert_eq!(fs::read(dst.with_file_name("item.txt:note")).unwrap(), b"annotation");
+        let journal = root.join("undo.db");
+        let id = wait_result(browser.save_undo(journal.clone(), undo.unwrap()).unwrap()).unwrap();
+        let result = wait_result(browser.apply_saved_undo(journal, id).unwrap()).unwrap();
+        assert!(matches!(result, ItemResult::Done { .. }));
+        assert_eq!(fs::read(&src).unwrap(), b"incoming");
+        let path = fs::read_dir(root.join("log")).unwrap().next().unwrap().unwrap().path();
+        let (receipt, _guard) = Receipt::read(&path).unwrap();
+        assert!(receipt.clean_confirmed().is_err());
+        assert_eq!(receipt.restore().unwrap(), dst);
+        assert_eq!(fs::read(dst).unwrap(), b"outgoing");
+    }
+
+    #[test]
+    fn move_replacement_refuses_changed_objects_and_cancel() {
+        let root = sandbox();
+        let src = root.join("item");
+        let dst = root.join("old/item");
+        fs::create_dir(root.join("old")).unwrap();
+        fs::write(&src, b"one").unwrap();
+        fs::write(&dst, b"two").unwrap();
+        let browser = Browser::start().unwrap();
+        let flags = TransferFlags::default();
+        let attempt = |stamps| replace_move(&browser, &src, &dst, stamps, &root.join("log"), &flags);
+        let before = move_candidates(&src, &dst).unwrap();
+        fs::rename(&src, root.join("original")).unwrap();
+        fs::write(&src, b"one").unwrap();
+        assert!(attempt(before).is_err());
+        let before = move_candidates(&src, &dst).unwrap();
+        fs::write(&dst, b"changed").unwrap();
+        assert!(attempt(before).is_err());
+        flags.cancel.store(true, Release);
+        assert!(attempt(move_candidates(&src, &dst).unwrap()).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"one");
+        assert_eq!(fs::read(&dst).unwrap(), b"changed");
+        assert!(!root.join("log").exists());
+        fs::hard_link(&src, root.join("link")).unwrap();
+        assert!(move_candidates(&src, &dst).is_none());
+    }
+
+    #[test]
+    fn copy_replacement_preserves_protected_permissions() {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::Security::*;
+        let root = sandbox();
+        let dst = root.join("out");
+        fs::write(root.join("in"), b"new").unwrap();
+        fs::write(&dst, b"old").unwrap();
+        let status = std::process::Command::new("icacls.exe").creation_flags(0x08000000)
+            .arg(&dst).arg("/inheritance:d").output().unwrap();
+        assert!(status.status.success());
+        let snapshot = || {
+            let f = File::open(&dst).unwrap();
+            let mut bytes = vec![0u32; 16384];
+            let mut used = 0;
+            let mask = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+            unsafe {
+                let sd = PSECURITY_DESCRIPTOR(bytes.as_mut_ptr().cast());
+                GetKernelObjectSecurity(HANDLE(f.as_raw_handle()), mask.0, Some(sd), 65536, &mut used).unwrap();
+                let mut control = 0;
+                let mut rev = 0;
+                GetSecurityDescriptorControl(sd, &mut control, &mut rev).unwrap();
+                assert_ne!(control & SE_DACL_PROTECTED.0, 0);
+            }
+            bytes.truncate((used as usize).div_ceil(4));
+            bytes
+        };
+        let previous = snapshot();
+        run(&root, &mut |_, _| DialogHit::Replace).unwrap();
+        assert_eq!(previous, snapshot());
+        assert_eq!(fs::read(dst).unwrap(), b"new");
+    }
+
+    #[test]
+    fn copy_replacement_merges_target_only_streams() {
+        let root = sandbox();
+        fs::write(root.join("in"), b"new").unwrap();
+        fs::write(root.join("out"), b"old").unwrap();
+        fs::write(root.join("in:shared"), b"source wins").unwrap();
+        fs::write(root.join("out:Shared"), b"superseded").unwrap();
+        fs::write(root.join("out:only"), b"preserve").unwrap();
+        run(&root, &mut |_, _| DialogHit::Replace).unwrap();
+        assert_eq!(fs::read(root.join("out:shared")).unwrap(), b"source wins");
+        assert_eq!(fs::read(root.join("out:only")).unwrap(), b"preserve");
+        assert_eq!(fs::read(root.join("out")).unwrap(), b"new");
     }
 
     #[test]

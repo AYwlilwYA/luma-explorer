@@ -1750,8 +1750,10 @@ pub mod win {
         }
     }
 
+    enum ReplacementMode { Copy, Move }
+
     fn publish_replacement(dst: &Path, expected: TargetStamp, backup: &Path,
-        journal: Option<(&Path, &std::fs::File)>,
+        journal: Option<(&Path, &std::fs::File, ReplacementMode)>,
         publish: impl FnOnce() -> windows::core::Result<()>) -> Result<(), String> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
@@ -1759,8 +1761,10 @@ pub mod win {
         if stamp != expected {
             return Err("原文件在确认期间已变化，已停止替换".into());
         }
-        let receipt = if let Some((dir, stage)) = journal {
-            conflicts::preserve_target_dacl(&file, stage)?;
+        let receipt = if let Some((dir, stage, mode)) = journal {
+            if matches!(mode, ReplacementMode::Copy) {
+                conflicts::preserve_target_security(&file, stage)?;
+            }
             Some(conflicts::prepare(dir, dst, backup, expected, stage)?)
         } else { None };
         let rollback_log = || {
@@ -2003,7 +2007,7 @@ pub mod win {
         let staging_path = dst.with_file_name(format!(".luma-part.{}.{}", std::process::id(), seq));
         let stage = std::fs::OpenOptions::new().write(true).create_new(true)
             .access_mode((FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE).0
-                | if replacement.is_some() { (READ_CONTROL | WRITE_DAC).0 } else { 0 })
+                | if replacement.is_some() { (READ_CONTROL | WRITE_DAC | WRITE_OWNER).0 } else { 0 })
             .attributes(FILE_ATTRIBUTE_HIDDEN.0).share_mode(FILE_SHARE_NONE.0)
             .open(&staging_path).map_err(|e| format!("无法创建暂存文件：{e}"))?;
         let stage_handle = HANDLE(stage.as_raw_handle());
@@ -2029,18 +2033,35 @@ pub mod win {
 
         let result = (|| {
             copy_stream(&source, &stage, expected_len, true)?;
-            for (name, len) in &streams {
-                let mut src_path = src.as_os_str().to_owned();
+            let mut copy_ads = |path: &Path, name: &OsString, len: u64| -> Result<(), String> {
+                let mut src_path = path.as_os_str().to_owned();
                 src_path.push(name);
                 let mut dst_path = staging_path.as_os_str().to_owned();
                 dst_path.push(name);
-                let from = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0)
+                let from = std::fs::OpenOptions::new().read(true).share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
                     .open(src_path).map_err(|e| format!("无法读取备用数据流：{e}"))?;
                 let to = std::fs::OpenOptions::new().read(true).write(true).create_new(true)
                     .share_mode(FILE_SHARE_DELETE.0)
                     .open(dst_path).map_err(|e| format!("无法保留备用数据流，已停止复制：{e}"))?;
-                copy_stream(&from, &to, *len, false)?;
-                verify_named_stream(&from, &to, cancel_flag, pause_flag)?;
+                copy_stream(&from, &to, len, false)?;
+                verify_named_stream(&from, &to, cancel_flag, pause_flag)
+            };
+            for (name, len) in &streams {
+                copy_ads(src, name, *len)?;
+            }
+            if let Some((expected, _, _)) = replacement {
+                let (old, stamp) = locked_target(dst).ok_or("无法核对目标数据流，已停止替换")?;
+                if stamp != expected { return Err("目标已变化，已停止替换".into()); }
+                let handle = HANDLE(old.as_raw_handle());
+                let previous = named_streams(dst, handle)?;
+                for (name, len) in &previous {
+                    if !streams.iter().any(|(s, _)| s.eq_ignore_ascii_case(name)) {
+                        copy_ads(dst, name, *len)?;
+                    }
+                }
+                if named_streams(dst, handle)? != previous {
+                    return Err("目标备用数据流已变化，已停止替换".into());
+                }
             }
             if named_streams(src, src_handle)? != streams {
                 return Err("源文件数据流在复制期间发生变化".into());
@@ -2055,7 +2076,7 @@ pub mod win {
             stage.sync_all().map_err(|e| e.to_string())?;
             if let Some((stamp, backup, journal)) = replacement {
                 wait_transfer(cancel_flag, pause_flag)?;
-                return publish_replacement(dst, stamp, backup, Some((journal, &stage)), || rename_locked(&stage, dst));
+                return publish_replacement(dst, stamp, backup, Some((journal, &stage, ReplacementMode::Copy)), || rename_locked(&stage, dst));
             }
             let mut next = dst.to_owned();
             for _ in 0..64 {
@@ -3097,10 +3118,15 @@ pub mod win {
                                 check_transfer(&canonical, &local_dest, meta.is_dir(), is_move, is_shell_dest)?;
                                 use std::sync::atomic::Ordering::{Relaxed, Release};
                                 let mut prompt = |dst: &Path, kind| conflicts::ask(&ev_w, hwnd_raw, job_id, dst, kind, &cf_w, &pending);
+                                let mut move_replace = None;
                                 if is_move && !is_shell_dest && matches!(collision, Collision::KeepBoth) {
                                     let dst = dest_w.join(fname);
                                     if dst.try_exists().map_err(|e| e.to_string())? {
-                                        match prompt(&dst, crate::state::ConflictKind::Copy { can_replace: false }) {
+                                        let candidates = conflicts::move_candidates(&src, &dst);
+                                        match prompt(&dst, crate::state::ConflictKind::Move { can_replace: candidates.is_some() }) {
+                                            luma_ui::DialogHit::Replace => {
+                                                move_replace = Some((dst, candidates.ok_or("当前项目无法安全替换")?));
+                                            }
                                             luma_ui::DialogHit::Skip => { sc_w.fetch_add(1, Relaxed); continue; }
                                             luma_ui::DialogHit::Confirm => wait_transfer(&cf_w, &pf_w)?,
                                             _ => { stopped.store(true, Release); return Ok(()); }
@@ -3108,9 +3134,15 @@ pub mod win {
                                     }
                                 }
                                 if let Some(browser) = &browser {
-                                    let Some((output, receipt)) = journaled_move(
-                                        browser, &src, &dest_w, collision, &control, &mut base_bytes, &bd_w,
-                                    )? else {
+                                    let result = if let Some((dst, stamps)) = move_replace {
+                                        let (backup, undo) = conflicts::replace_move(browser, &src, &dst, stamps,
+                                            &data_dir().join("replacements"), &control)?;
+                                        saved.lock().unwrap_or_else(|e| e.into_inner()).push(backup);
+                                        Some((dst, persist_undo(browser, undo, None)))
+                                    } else {
+                                        journaled_move(browser, &src, &dest_w, collision, &control, &mut base_bytes, &bd_w)?
+                                    };
+                                    let Some((output, receipt)) = result else {
                                         sc_w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         continue;
                                     };

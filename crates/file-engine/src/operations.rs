@@ -127,6 +127,12 @@ pub enum ItemResult {
 pub struct UndoAction(Box<FileAction>);
 
 impl UndoAction {
+    /// 仅当改名后的对象与调用方保存的源身份相同时生成逆操作。
+    pub fn after_verified_rename(source: &Target, folder: &LocationRef, name: &OsStr) -> Option<Self> {
+        validate_name(name).ok()?;
+        undo_move(source, folder, &folder.path().join(name))
+    }
+
     pub fn into_action(self) -> FileAction {
         *self.0
     }
