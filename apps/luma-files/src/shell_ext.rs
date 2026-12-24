@@ -5251,7 +5251,7 @@ mod win_reg {
     }
 
     // 调用文件类型的标准 printto 动词，把目标打印机作为参数交给已注册处理程序。
-    pub fn execute_printto(file: &Path, printer: &str, request: u64) -> i32 {
+    pub fn execute_printto(file: &Path, printer: &str, request: u64, index: usize) -> i32 {
         use windows::core::PCWSTR;
         use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
         use windows::Win32::UI::Shell::{
@@ -5272,13 +5272,16 @@ mod win_reg {
             nShow: SW_HIDE.0,
             ..Default::default()
         };
+        tracing::debug!(target: "luma_files::menu", request, index, "printto dispatch");
         let code = unsafe { ShellExecuteExW(&mut info) }.map_or_else(|err| err.code().0, |_| 0);
+        tracing::debug!(target: "luma_files::menu", request, index, code, "printto returned");
         if com_ok {
             unsafe { CoUninitialize() };
         }
         tracing::info!(
             target: "luma_files::menu",
             request,
+            index,
             category = "printto",
             count = 1,
             ok = code == 0,
@@ -5302,7 +5305,7 @@ mod win_reg {
     pub(crate) fn execute_shell_ext_inproc_sync(_command_template: &str, _target_path: &str) {}
     pub(crate) fn query_live_context_menu_items_inproc(_target_path: &str) -> Vec<ShellExtEntry> { Vec::new() }
     pub fn execute_send_to(_send_to_target: &Path, _selected_path: &Path) {}
-    pub fn execute_printto(_file: &Path, _printer: &str, _request: u64) -> i32 { -1 }
+    pub fn execute_printto(_file: &Path, _printer: &str, _request: u64, _index: usize) -> i32 { -1 }
     pub fn scan_verbs_for_extension(_ext_no_dot: &str) -> Vec<ShellExtEntry> { Vec::new() }
     pub fn query_live_context_menu_items(_target_path: &str) -> Vec<ShellExtEntry> { Vec::new() }
     pub(super) fn notify_ctx_waiters(_waiters: &[(isize, u32, u64)]) {}

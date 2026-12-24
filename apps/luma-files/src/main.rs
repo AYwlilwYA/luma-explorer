@@ -9778,7 +9778,7 @@ mod win_app {
             let mut failed = 0usize;
             let mut first_code = 0i32;
             for (index, file) in files.iter().enumerate() {
-                let code = crate::shell_ext::execute_printto(file, &printer_owned, request.wrapping_add(index as u64));
+                let code = crate::shell_ext::execute_printto(file, &printer_owned, request, index);
                 if code != 0 {
                     failed += 1;
                     if first_code == 0 { first_code = code; }
