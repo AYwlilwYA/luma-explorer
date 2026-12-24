@@ -233,6 +233,7 @@ impl Browser {
                 return Err(Error::Conflict);
             }
             if let Some(record) = move_recovery::load(&tx, id)? {
+                let _lease = move_recovery::lease(&journal, id)?;
                 move_recovery::claim_restore(&tx, id)?;
                 tx.commit()?;
                 return move_recovery::restore(&mut db, id, &record, cancel);
@@ -550,14 +551,9 @@ fn move_across_volumes(
         source_backup,
         destination_staging: staging.clone(),
     };
-    copy_entry(src, &staged, cancel, paused, bytes).map_err(|_| interrupted(None))?;
-
-    wait_for_resume(cancel, paused).map_err(|_| interrupted(None))?;
-    source.check().map_err(|_| interrupted(None))?;
-    reopen(folder, FILE_FLAGS_AND_ATTRIBUTES(0)).map_err(|_| interrupted(None))?;
     let recovery_dir = staging_directory(src_parent).map_err(|_| interrupted(None))?;
     let recovery = recovery_dir.join(src.file_name().ok_or(Error::InvalidInput)?);
-    let log = journal
+    let mut log = journal
         .map(|journal| {
             move_recovery::prepare(journal, source, folder, dst, &recovery_dir, &staging)
         })
@@ -567,13 +563,26 @@ fn move_across_volumes(
             let _ = fs::remove_dir(extended_path(&recovery_dir));
             interrupted(None)
         })?;
+    let copied = copy_entry(src, &staged, cancel, paused, bytes)
+        .and_then(|_| wait_for_resume(cancel, paused))
+        .and_then(|_| source.check())
+        .and_then(|_| reopen(folder, FILE_FLAGS_AND_ATTRIBUTES(0)));
+    if copied.is_err() {
+        if log.is_none() {
+            let _ = fs::remove_dir(extended_path(&recovery_dir));
+        }
+        return Err(interrupted(None));
+    }
+    if let Some(log) = log.as_mut() {
+        log.copied().map_err(|_| interrupted(None))?;
+    }
     if move_entry(src, &recovery, false).is_err() {
-        let _ = fs::remove_dir(extended_path(&recovery_dir));
+        if log.is_none() { let _ = fs::remove_dir(extended_path(&recovery_dir)); }
         return Err(interrupted(None));
     }
     if move_entry(&staged, dst, false).is_err() {
         let backup = if move_entry(&recovery, src, false).is_ok() {
-            let _ = fs::remove_dir(extended_path(&recovery_dir));
+            if log.is_none() { let _ = fs::remove_dir(extended_path(&recovery_dir)); }
             None
         } else {
             Some(recovery)

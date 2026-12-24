@@ -1970,6 +1970,7 @@ pub enum CrossVolumeBackupStateUi {
     Restored,
     Discarded,
     NeedsInspection,
+    CleanupPending,
 }
 
 impl CrossVolumeBackupStateUi {
@@ -1978,7 +1979,8 @@ impl CrossVolumeBackupStateUi {
             Self::Available => "可撤销备份（源卷原件）",
             Self::Restored => "已撤销（暂存目标副本）",
             Self::Discarded => "已清理",
-            Self::NeedsInspection => "需人工核对",
+            Self::NeedsInspection => "中断待核对",
+            Self::CleanupPending => "清理中断，需重新确认",
         }
     }
 }

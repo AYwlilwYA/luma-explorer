@@ -248,6 +248,7 @@ pub mod win {
             id: i64,
         },
         ListCrossVolumeBackups,
+        ReconcileCrossVolume { id: i64 },
         ReviewReplacements,
         DiscardCrossVolumeBackup {
             id: i64,
@@ -5903,6 +5904,31 @@ pub mod win {
                         emit(&events, hwnd_raw, WorkerEvent::Toast(format!("无法读取替换备份：{e}")));
                     }
                 }
+                Ok(WorkerCmd::ReconcileCrossVolume { id }) => {
+                    let result = browser.reconcile_cross_volume_move(undo_journal_path(), id).and_then(wait_result);
+                    let message = match result {
+                        Ok(status) => {
+                            let mut stack = undo_log.lock().unwrap_or_else(|e| e.into_inner());
+                            stack.entries.retain(|e| e.0 != id);
+                            if status == CrossVolumeState::Available {
+                                stack.entries.push((id, format!("跨卷移动 #{id}")));
+                                stack.entries.sort_by_key(|entry| entry.0);
+                            }
+                            stack.publish(&events, hwnd_raw);
+                            drop(stack);
+                            for pane in [PaneId::Left, PaneId::Right] {
+                                emit(&events, hwnd_raw, WorkerEvent::RefreshPane(pane));
+                            }
+                            match status {
+                                CrossVolumeState::Available => "目标已就位，已恢复撤销记录",
+                                CrossVolumeState::Restored => "原件已在原位置，保留目标副本",
+                                _ => "原件完好，空暂存记录已关闭",
+                            }.to_string()
+                        }
+                        Err(e) => format!("未完成核对，请检查两侧路径和暂存内容。{}", friendly_error(&e)),
+                    };
+                    emit(&events, hwnd_raw, WorkerEvent::Toast(message));
+                }
                 Ok(WorkerCmd::ListCrossVolumeBackups) => {
                     use std::sync::atomic::Ordering::SeqCst;
                     let generation = backup_epoch.fetch_add(1, SeqCst) + 1;
@@ -5922,10 +5948,11 @@ pub mod win {
                             CrossVolumeState::Restored => CrossVolumeBackupStateUi::Restored,
                             CrossVolumeState::Discarded => continue,
                             CrossVolumeState::NeedsInspection => CrossVolumeBackupStateUi::NeedsInspection,
+                            CrossVolumeState::CleanupPending => CrossVolumeBackupStateUi::CleanupPending,
                         };
                         let backup_path = crate::engine_worker::format_cross_volume_backup_path(
                             rec.state == CrossVolumeState::Restored,
-                            rec.state == CrossVolumeState::NeedsInspection,
+                            matches!(rec.state, CrossVolumeState::NeedsInspection | CrossVolumeState::CleanupPending),
                             &rec.source_backup,
                             &rec.destination_backup,
                         );
@@ -5971,6 +5998,7 @@ pub mod win {
                         CrossVolumeBackupStateUi::Restored => CrossVolumeState::Restored,
                         CrossVolumeBackupStateUi::Discarded => CrossVolumeState::Discarded,
                         CrossVolumeBackupStateUi::NeedsInspection => CrossVolumeState::NeedsInspection,
+                        CrossVolumeBackupStateUi::CleanupPending => CrossVolumeState::CleanupPending,
                     };
                     match browser
                         .discard_cross_volume_backup(j, id, eng_state)

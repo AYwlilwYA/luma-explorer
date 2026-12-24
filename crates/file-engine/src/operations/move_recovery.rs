@@ -18,6 +18,7 @@ pub enum CrossVolumeState {
     Restored,
     Discarded,
     NeedsInspection,
+    CleanupPending,
 }
 
 #[derive(Debug)]
@@ -43,10 +44,16 @@ pub(super) struct Record {
     destination_name: OsString,
     recovery_folder: LocationRef,
     staging_folder: LocationRef,
-    staged_item: ItemRef,
+    staged_item: Option<ItemRef>,
+    #[serde(default)]
+    cleanup_from: Option<i64>,
 }
 
 impl Record {
+    fn staged(&self) -> Result<&ItemRef, Error> {
+        self.staged_item.as_ref().ok_or(Error::InvalidRecord)
+    }
+
     fn source_backup(&self) -> PathBuf {
         self.recovery_folder.path().join(&self.original.name)
     }
@@ -65,7 +72,7 @@ impl Record {
             CrossVolumeState::Restored => check_item(
                 &self.staging_folder,
                 OsStr::new(STAGED_NAME),
-                &self.staged_item,
+                self.staged()?,
             ),
             _ => Err(Error::Conflict),
         }
@@ -74,7 +81,12 @@ impl Record {
     fn to_public(&self, id: i64, state: i64) -> CrossVolumeRecovery {
         CrossVolumeRecovery {
             id,
-            state: public_state(state),
+            state: if state == DISCARDING && matches!(self.cleanup_from, Some(AVAILABLE | RESTORED))
+            {
+                CrossVolumeState::CleanupPending
+            } else {
+                public_state(state)
+            },
             original: self.original.folder.path().join(&self.original.name),
             destination: self.destination_folder.path().join(&self.destination_name),
             source_backup: self.source_backup(),
@@ -121,7 +133,26 @@ pub(super) fn ensure_schema(tx: &Transaction<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+// 每条记录独占。进程异常退出后 Windows 会释放句柄并清除锁文件。
+pub(super) fn lease(journal: &Path, id: i64) -> Result<fs::File, Error> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut path = journal.as_os_str().to_os_string();
+    path.push(format!(".move-{id}.lock"));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+        .open(extended_path(Path::new(&path)))
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => Error::Conflict,
+            _ => io_error(e),
+        })
+}
+
 pub(super) struct MoveLog {
+    _lease: fs::File,
+    record: Record,
     db: Connection,
     id: i64,
 }
@@ -136,7 +167,7 @@ pub(super) fn prepare(
 ) -> Result<MoveLog, Error> {
     let (_, recovery_folder) = open_directory(recovery.to_owned(), FILE_FLAGS_AND_ATTRIBUTES(0))?;
     let (_, staging_folder) = open_directory(staging.to_owned(), FILE_FLAGS_AND_ATTRIBUTES(0))?;
-    let (_, staged_item) = capture_child(&staging_folder, OsStr::new(STAGED_NAME))?;
+    check_vacant(&staging.join(STAGED_NAME))?;
     let record = Record {
         original: original.clone(),
         destination_folder: destination_folder.clone(),
@@ -146,22 +177,46 @@ pub(super) fn prepare(
             .to_owned(),
         recovery_folder,
         staging_folder,
-        staged_item,
+        staged_item: None,
+        cleanup_from: None,
     };
     let payload = serde_json::to_vec(&record).map_err(|_| Error::InvalidRecord)?;
     let mut db = open_undo(journal)?;
     let tx = db.transaction_with_behavior(Immediate)?;
     tx.execute("INSERT INTO undo_history(payload,state) VALUES(X'',1)", [])?;
     let id = tx.last_insert_rowid();
+    let guard = lease(journal, id)?;
     tx.execute(
         "INSERT INTO cross_volume_moves(id,payload,state) VALUES(?1,?2,?3)",
         params![id, payload, PREPARING],
     )?;
     tx.commit()?;
-    Ok(MoveLog { db, id })
+    tracing::info!(id, phase = "copy", "cross-volume move");
+    Ok(MoveLog {
+        db,
+        id,
+        record,
+        _lease: guard,
+    })
 }
 
 impl MoveLog {
+    // 复制完成后才允许把暂存对象用于发布或恢复。
+    pub(super) fn copied(&mut self) -> Result<(), Error> {
+        let (_, item) = capture_child(&self.record.staging_folder, OsStr::new(STAGED_NAME))?;
+        self.record.staged_item = Some(item);
+        let payload = serde_json::to_vec(&self.record).map_err(|_| Error::InvalidRecord)?;
+        if self.db.execute(
+            "UPDATE cross_volume_moves SET payload=?1 WHERE id=?2 AND state=?3",
+            params![payload, self.id, PREPARING],
+        )? != 1
+        {
+            return Err(Error::Conflict);
+        }
+        tracing::info!(id = self.id, phase = "copied", "cross-volume move");
+        Ok(())
+    }
+
     pub(super) fn publish(mut self) -> Result<i64, Error> {
         transition(&mut self.db, self.id, PREPARING, AVAILABLE, 0)?;
         Ok(self.id)
@@ -248,7 +303,7 @@ pub(super) fn restore(
         let destination = check_item(
             &record.destination_folder,
             &record.destination_name,
-            &record.staged_item,
+            record.staged()?,
         )?;
         reopen(&record.staging_folder, FILE_FLAGS_AND_ATTRIBUTES(0))?;
         if cancel.load(Relaxed) {
@@ -286,7 +341,97 @@ fn remove_empty(folder: &LocationRef) {
     }
 }
 
+// 不用 exists() 判断缺失：脱机、无权限和身份变化都必须阻止修复。
+fn present(folder: &LocationRef, name: &OsStr, expected: &ItemRef) -> Result<bool, Error> {
+    reopen(folder, FILE_FLAGS_AND_ATTRIBUTES(0))?;
+    match check_vacant(&folder.path().join(name)) {
+        Ok(()) => Ok(false),
+        Err(Error::Conflict) => check_item(folder, name, expected).map(|_| true),
+        Err(error) => Err(error),
+    }
+}
+
+fn reconcile(journal: &Path, id: i64, cancel: &AtomicBool) -> Result<CrossVolumeState, Error> {
+    let mut db = open_undo(journal)?;
+    let _lease = lease(journal, id)?;
+    let (payload, state) = row(&db, id)?.ok_or(Error::NotFound)?;
+    if !matches!(state, PREPARING | RESTORING) {
+        return Err(Error::Conflict);
+    }
+    let rec = decode(&payload)?;
+    let src = &rec.original;
+    let at_source = present(&src.folder, &src.name, &src.item)?;
+    reopen(&rec.destination_folder, FILE_FLAGS_AND_ATTRIBUTES(0))?;
+    reopen(&rec.staging_folder, FILE_FLAGS_AND_ATTRIBUTES(0))?;
+    let destination = rec.destination_folder.path().join(&rec.destination_name);
+    if cancel.load(Relaxed) {
+        return Err(Error::Cancelled);
+    }
+    let (next, undo) = if let Some(item) = rec.staged_item.as_ref() {
+        let parked = present(&rec.staging_folder, OsStr::new(STAGED_NAME), item)?;
+        if parked {
+            // 目标被别的文件占用时也不能覆盖。只将仍可核验的原件移回原位。
+            check_vacant(&destination)?;
+            if !at_source {
+                let backup = rec.checked_backup(CrossVolumeState::Available)?;
+                let original = src.folder.path().join(&src.name);
+                reopen(&src.folder, FILE_FLAGS_AND_ATTRIBUTES(0))?;
+                check_vacant(&original)?;
+                if cancel.load(Relaxed) {
+                    return Err(Error::Cancelled);
+                }
+                move_entry(&backup, &original, false)?;
+                src.check()?;
+            } else {
+                check_vacant(&rec.source_backup())?;
+            }
+            (RESTORED, 2)
+        } else {
+            if at_source {
+                return Err(Error::Conflict);
+            }
+            rec.checked_backup(CrossVolumeState::Available)?;
+            check_item(&rec.destination_folder, &rec.destination_name, item)?;
+            (AVAILABLE, 0)
+        }
+    } else {
+        // 不完整的副本没有可信身份。只收尾未写入任何文件的记录。
+        if state != PREPARING || !at_source {
+            return Err(Error::Conflict);
+        }
+        reopen(&rec.recovery_folder, FILE_FLAGS_AND_ATTRIBUTES(0))?;
+        for dir in [&rec.recovery_folder, &rec.staging_folder] {
+            if fs::read_dir(extended_path(dir.path()))?.next().is_some() {
+                return Err(Error::Conflict);
+            }
+        }
+        (DISCARDED, 2)
+    };
+    transition(&mut db, id, state, next, undo).map_err(|_| Error::OutcomeUnknown)?;
+    if next != AVAILABLE {
+        remove_empty(&rec.recovery_folder);
+    }
+    if next == DISCARDED {
+        remove_empty(&rec.staging_folder);
+    }
+    tracing::info!(id, state, next, "cross-volume move reconciled");
+    Ok(public_state(next))
+}
+
 impl Browser {
+    pub fn reconcile_cross_volume_move(
+        &self,
+        journal: PathBuf,
+        id: i64,
+    ) -> Result<Request<CrossVolumeState>, Error> {
+        if id <= 0 {
+            return Err(Error::InvalidInput);
+        }
+        self.submit_operation("reconcile_cross_volume_move", move |cancel| {
+            reconcile(&journal, id, cancel)
+        })
+    }
+
     pub fn active_cross_volume_recoveries(
         &self,
         journal: PathBuf,
@@ -366,6 +511,7 @@ impl Browser {
         let previous = match confirmed_state {
             CrossVolumeState::Available => AVAILABLE,
             CrossVolumeState::Restored => RESTORED,
+            CrossVolumeState::CleanupPending => DISCARDING,
             _ => return Err(Error::InvalidInput),
         };
         if id <= 0 {
@@ -379,20 +525,64 @@ impl Browser {
                 return Err(Error::Conflict);
             }
             let record = decode(&payload)?;
-            let backup = record.checked_backup(confirmed_state)?;
-            if confirmed_state == CrossVolumeState::Available {
+            let _lease = lease(&journal, id)?;
+            let mut record = record;
+            let origin = if state == DISCARDING {
+                record.cleanup_from.ok_or(Error::InvalidRecord)?
+            } else {
+                state
+            };
+            if !matches!(origin, AVAILABLE | RESTORED) {
+                return Err(Error::InvalidRecord);
+            }
+            if origin == AVAILABLE {
                 check_item(
                     &record.destination_folder,
                     &record.destination_name,
-                    &record.staged_item,
+                    record.staged()?,
                 )?;
+            } else {
+                record.original.check()?;
             }
             if cancel.load(Relaxed) {
                 return Err(Error::Cancelled);
             }
+            let exists = if origin == AVAILABLE {
+                present(
+                    &record.recovery_folder,
+                    &record.original.name,
+                    &record.original.item,
+                )?
+            } else {
+                present(
+                    &record.staging_folder,
+                    OsStr::new(STAGED_NAME),
+                    record.staged()?,
+                )?
+            };
+            if !exists {
+                if state != DISCARDING {
+                    return Err(Error::StaleReference);
+                }
+                set_state(&tx, id, DISCARDING, DISCARDED)?;
+                tx.execute("UPDATE undo_history SET state=2 WHERE id=?1", [id])?;
+                tx.commit()?;
+                remove_empty(&record.recovery_folder);
+                remove_empty(&record.staging_folder);
+                return Ok(());
+            }
+            let backup = record.checked_backup(public_state(origin))?;
             let native = extended_path(&backup);
             let metadata = fs::symlink_metadata(&native)?;
-            set_state(&tx, id, previous, DISCARDING)?;
+            if previous != DISCARDING {
+                record.cleanup_from = Some(previous);
+                let payload = serde_json::to_vec(&record).map_err(|_| Error::InvalidRecord)?;
+                tx.execute(
+                    "UPDATE cross_volume_moves SET payload=?1 WHERE id=?2",
+                    params![payload, id],
+                )?;
+                set_state(&tx, id, previous, DISCARDING)?;
+            }
             tx.execute("UPDATE undo_history SET state=1 WHERE id=?1", [id])?;
             tx.commit()?;
             let result = if metadata.is_dir() {
@@ -450,16 +640,21 @@ mod tests {
         db.execute_batch(
             "CREATE TABLE undo_history(id INTEGER PRIMARY KEY, state INTEGER NOT NULL);
              INSERT INTO undo_history VALUES (1,0), (2,1);",
-        ).unwrap();
+        )
+        .unwrap();
         for id in 3..=68 {
-            db.execute("INSERT INTO undo_history VALUES(?1,2)", [id]).unwrap();
+            db.execute("INSERT INTO undo_history VALUES(?1,2)", [id])
+                .unwrap();
         }
         assert_eq!(available_ids(&db).unwrap(), vec![1]);
     }
 
     #[test]
     fn cancellation_exits_paused_transfer() {
-        assert!(matches!(wait_for_resume(&AtomicBool::new(true), &AtomicBool::new(true)), Err(Error::Cancelled)));
+        assert!(matches!(
+            wait_for_resume(&AtomicBool::new(true), &AtomicBool::new(true)),
+            Err(Error::Cancelled)
+        ));
         assert!(wait_for_resume(&AtomicBool::new(false), &AtomicBool::new(false)).is_ok());
     }
 
@@ -511,6 +706,142 @@ mod tests {
         )
         .unwrap();
         db.last_insert_rowid()
+    }
+
+    // 在同一临时卷模拟每次原子改名后的磁盘布局，不依赖第二块盘。
+    fn interrupted_move() -> (Fixture, PathBuf, MoveLog) {
+        let root = Fixture::new(&std::env::temp_dir());
+        let journal = root.0.join("undo.sqlite3");
+        fs::create_dir(root.0.join("original")).unwrap();
+        fs::write(root.0.join("original/file"), b"original").unwrap();
+        let (_, folder) = open_directory(root.0.clone(), FILE_FLAGS_AND_ATTRIBUTES(0)).unwrap();
+        let source = Target::from_name(folder.clone(), "original".into()).unwrap();
+        let log = prepare(
+            &journal,
+            &source,
+            &folder,
+            &root.0.join("published"),
+            &staging_directory(&root.0).unwrap(),
+            &staging_directory(&root.0).unwrap(),
+        )
+        .unwrap();
+        (root, journal, log)
+    }
+
+    fn finish_copy(log: &mut MoveLog) {
+        let staged = log.record.destination_backup();
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("file"), b"original").unwrap();
+        log.copied().unwrap();
+    }
+
+    #[test]
+    fn reconcile_empty_stage_requires_idle_owner() {
+        let (_root, journal, log) = interrupted_move();
+        let id = log.id;
+        let cancel = AtomicBool::new(false);
+        assert!(reconcile(&journal, id, &cancel).is_err());
+        drop(log);
+        assert_eq!(
+            reconcile(&journal, id, &cancel).unwrap(),
+            CrossVolumeState::Discarded
+        );
+        assert!(reconcile(&journal, id, &cancel).is_err());
+    }
+
+    #[test]
+    fn reconcile_preserves_unknown_partial_copy() {
+        let (root, journal, log) = interrupted_move();
+        let id = log.id;
+        let partial = log.record.destination_backup();
+        fs::write(&partial, b"partial").unwrap();
+        drop(log);
+        assert!(reconcile(&journal, id, &AtomicBool::new(false)).is_err());
+        assert_eq!(fs::read(partial).unwrap(), b"partial");
+        assert_eq!(fs::read(root.0.join("original/file")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn reconcile_parked_source_and_interrupted_undo() {
+        for restoring in [false, true] {
+            let (root, journal, mut log) = interrupted_move();
+            finish_copy(&mut log);
+            let id = log.id;
+            let original = root.0.join("original");
+            let parked = log.record.destination_backup();
+            fs::rename(&original, log.record.source_backup()).unwrap();
+            if restoring {
+                transition(&mut log.db, id, PREPARING, RESTORING, 1).unwrap();
+            }
+            drop(log);
+            let cancel = AtomicBool::new(false);
+            fs::create_dir(&original).unwrap();
+            assert!(reconcile(&journal, id, &cancel).is_err());
+            fs::rename(&original, root.0.join("unrelated")).unwrap();
+            assert!(reconcile(&journal, id, &AtomicBool::new(true)).is_err());
+            assert_eq!(
+                reconcile(&journal, id, &cancel).unwrap(),
+                CrossVolumeState::Restored
+            );
+            assert_eq!(fs::read(original.join("file")).unwrap(), b"original");
+            assert!(parked.join("file").is_file());
+        }
+    }
+
+    #[test]
+    fn reconcile_published_rebuilds_undo_only_for_same_object() {
+        let (root, journal, mut log) = interrupted_move();
+        finish_copy(&mut log);
+        let id = log.id;
+        let published = root.0.join("published");
+        fs::rename(root.0.join("original"), log.record.source_backup()).unwrap();
+        fs::create_dir(&published).unwrap();
+        let staged = log.record.destination_backup();
+        fs::rename(&staged, root.0.join("copy")).unwrap();
+        drop(log);
+        let cancel = AtomicBool::new(false);
+        assert!(reconcile(&journal, id, &cancel).is_err());
+        fs::rename(&published, root.0.join("foreign")).unwrap();
+        fs::rename(root.0.join("copy"), &published).unwrap();
+        assert_eq!(
+            reconcile(&journal, id, &cancel).unwrap(),
+            CrossVolumeState::Available
+        );
+        assert_eq!(
+            available_ids(&open_undo(&journal).unwrap()).unwrap(),
+            vec![id]
+        );
+    }
+
+    #[test]
+    fn cleanup_retry_requires_same_survivor_and_confirmation() {
+        let (root, journal, mut log) = interrupted_move();
+        finish_copy(&mut log);
+        let id = log.id;
+        let backup = log.record.destination_backup();
+        log.record.cleanup_from = Some(RESTORED);
+        log.db
+            .execute(
+                "UPDATE cross_volume_moves SET payload=?1,state=?2 WHERE id=?3",
+                params![serde_json::to_vec(&log.record).unwrap(), DISCARDING, id],
+            )
+            .unwrap();
+        drop(log);
+        let browser = Browser::start().unwrap();
+        let retry = || {
+            browser
+                .discard_cross_volume_backup(journal.clone(), id, CrossVolumeState::CleanupPending)
+                .unwrap()
+        };
+        let original = root.0.join("original");
+        fs::rename(&original, root.0.join("saved")).unwrap();
+        fs::create_dir(&original).unwrap();
+        assert!(matches!(retry().wait(Duration::from_secs(30)), Err(Error::StaleReference)));
+        assert!(backup.exists());
+        fs::rename(&original, root.0.join("foreign")).unwrap();
+        fs::rename(root.0.join("saved"), original).unwrap();
+        ready(retry());
+        assert!(!backup.exists());
     }
 
     #[test]

@@ -11280,6 +11280,11 @@ URL=https://
                 ctx.state.quick_look_hold_mode = false;
             }
             HitTarget::OpenWith(action) => open_with_action(ctx, action),
+            HitTarget::CrossVolRepair(id) => {
+                ctx.state.cross_vol_confirm_discard_id = None;
+                ctx.engine.send(WorkerCmd::ReconcileCrossVolume { id });
+                ctx.engine.send(WorkerCmd::ListCrossVolumeBackups);
+            }
             HitTarget::CrossVolUndo(id) => {
                 ctx.state.cross_vol_confirm_discard_id = None;
                 ctx.engine.send(WorkerCmd::UndoById { id });

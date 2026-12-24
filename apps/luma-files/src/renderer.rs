@@ -193,6 +193,7 @@ pub mod win {
         CtxSetTag(Option<FileTag>),
         OpenWith(luma_ui::open_with::Action),
         CrossVolUndo(i64),
+        CrossVolRepair(i64),
         CrossVolDiscardArm(i64),
         CrossVolDiscardConfirm(i64, crate::state::CrossVolumeBackupStateUi),
         CrossVolRefresh,
@@ -5269,14 +5270,22 @@ pub mod win {
                     self.fill_rr(mx, my, mx + mw, my + mh, 12.0, panel);
                     self.stroke_rr(mx, my, mx + mw, my + mh, 12.0, border);
                     self.push_hit(mx, my, mx + mw, my + mh, HitTarget::ModalBody);
-                    self.draw_text("跨卷目录移动备份管理（v0.7.0 事务记录）", &self.font_ui_bold, mx + 18.0, my + 12.0, mx + mw - 120.0, my + 36.0, text_main);
+                    self.draw_text("跨卷移动 · 恢复与备份", &self.font_ui_bold, mx + 18.0, my + 12.0, mx + mw - 120.0, my + 36.0, text_main);
+                    use luma_ui::ButtonTone;
+                    use crate::state::CrossVolumeBackupStateUi as Backup;
+                    let button = |this: &mut Self, x: f32, y: f32, w: f32, h: f32, label: &str, tone, action| {
+                        if let Some(canvas) = &this.menu_canvas {
+                            let rect = luma_ui::RectF::new(x, y, w, h);
+                            let (hover, pressed) = this.modal_btn_state(state, x, y, x+w, y+h);
+                            let t = state.hover_t(Self::rect_hover_key(x, y, x+w, y+h), hover);
+                            canvas.draw_button(rect, label, tone, &luma_ui::LumaPalette::dark(), t, pressed as u8 as f32, 1.);
+                            this.ink.borrow_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(rect, 7.));
+                            this.push_hit(x, y, x+w, y+h, action);
+                        }
+                    };
                     let ref_l = mx + mw - 96.0;
-                    self.fill_rr(ref_l, my + 12.0, mx + mw - 42.0, my + 34.0, 6.0, rgba(1.0, 1.0, 1.0, 0.08));
-                    self.draw_text("刷新", &self.font_center, ref_l, my + 12.0, mx + mw - 42.0, my + 34.0, text_main);
-                    self.push_hit(ref_l, my + 12.0, mx + mw - 42.0, my + 34.0, HitTarget::CrossVolRefresh);
-                    self.draw_text("×", &self.font_center, mx + mw - 36.0, my + 10.0, mx + mw - 12.0, my + 36.0, text_dim);
-                    self.push_hit(mx + mw - 36.0, my + 10.0, mx + mw - 12.0, my + 36.0, HitTarget::ModalBackdrop);
-
+                    button(self, ref_l, my + 9., 54., 28., "刷新", ButtonTone::Secondary, HitTarget::CrossVolRefresh);
+                    button(self, mx + mw - 38., my + 9., 28., 28., "×", ButtonTone::Ghost, HitTarget::ModalBackdrop);
                     let mut cy = my + 46.0;
                     if state.cross_vol_backups.is_empty() {
                         self.draw_text("暂无跨卷目录移动备份记录。", &self.font_ui, mx + 20.0, cy + 20.0, mx + mw - 20.0, cy + 44.0, text_dim);
@@ -5294,9 +5303,7 @@ pub mod win {
                                 ("下一页", center + 56.0, (page + 1 < pages).then_some(page + 1)),
                             ] {
                                 if let Some(to) = dest {
-                                    self.fill_rr(x, y, x + 78.0, y + 24.0, 5.0, rgba(1.0, 1.0, 1.0, 0.08));
-                                    self.draw_text(title, &self.font_center, x, y, x + 78.0, y + 24.0, text_main);
-                                    self.push_hit(x, y, x + 78.0, y + 24.0, HitTarget::CrossVolPage(to));
+                                    button(self, x, y, 78., 24., title, ButtonTone::Secondary, HitTarget::CrossVolPage(to));
                                 }
                             }
                         }
@@ -5314,45 +5321,22 @@ pub mod win {
                             let p2 = format!("保留备份：{}", rec.backup_path);
                             self.draw_text(&p2, &self.font_small, mx + 22.0, cy + 38.0, mx + mw - 190.0, cy + 54.0, text_dim);
 
-                            if rec.state == crate::state::CrossVolumeBackupStateUi::Available {
-                                let ul = mx + mw - 182.0;
-                                self.fill_rr(ul, cy + 16.0, ul + 74.0, cy + 42.0, 6.0, file_accent(0.24));
-                                self.draw_text("撤销恢复", &self.font_center, ul, cy + 16.0, ul + 74.0, cy + 42.0, text_main);
-                                self.push_hit(ul, cy + 16.0, ul + 74.0, cy + 42.0, HitTarget::CrossVolUndo(rec.id));
+                            if rec.state == Backup::NeedsInspection {
+                                button(self, mx+mw-152., cy+14., 132., 32., "核对并恢复原件",
+                                    ButtonTone::Tinted, HitTarget::CrossVolRepair(rec.id));
                             }
-                            if matches!(
-                                rec.state,
-                                crate::state::CrossVolumeBackupStateUi::Available
-                                    | crate::state::CrossVolumeBackupStateUi::Restored
-                            ) {
-                                let dl = mx + mw - 102.0;
+                            if rec.state == Backup::Available {
+                                button(self, mx+mw-184., cy+14., 76., 32., "撤销移动",
+                                    ButtonTone::Tinted, HitTarget::CrossVolUndo(rec.id));
+                            }
+                            if matches!(rec.state, Backup::Available | Backup::Restored | Backup::CleanupPending) {
                                 let armed = state.cross_vol_confirm_discard_id == Some(rec.id);
-                                let bg = if armed {
-                                    rgba(0.86, 0.22, 0.22, 0.85)
-                                } else {
-                                    rgba(0.86, 0.28, 0.28, 0.22)
-                                };
-                                self.fill_rr(dl, cy + 16.0, dl + 82.0, cy + 42.0, 6.0, bg);
-                                self.draw_text(
-                                    if armed { "确认清理!" } else { "清理备份" },
-                                    &self.font_center,
-                                    dl,
-                                    cy + 16.0,
-                                    dl + 82.0,
-                                    cy + 42.0,
-                                    text_main,
-                                );
-                                self.push_hit(
-                                    dl,
-                                    cy + 16.0,
-                                    dl + 82.0,
-                                    cy + 42.0,
-                                    if armed {
-                                        HitTarget::CrossVolDiscardConfirm(rec.id, rec.state)
-                                    } else {
-                                        HitTarget::CrossVolDiscardArm(rec.id)
-                                    },
-                                );
+                                let retry = rec.state == Backup::CleanupPending;
+                                button(self, mx+mw-102., cy+14., 82., 32.,
+                                    if armed { "确认清理!" } else if retry { "重试清理" } else { "清理备份" },
+                                    if armed { ButtonTone::Danger } else { ButtonTone::Secondary },
+                                    if armed { HitTarget::CrossVolDiscardConfirm(rec.id, rec.state) }
+                                    else { HitTarget::CrossVolDiscardArm(rec.id) });
                             }
                             cy += rh;
                         }
