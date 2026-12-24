@@ -217,6 +217,12 @@ impl MoveLog {
         Ok(())
     }
 
+    pub(super) fn verify_pair(&self) -> Result<(), Error> {
+        self.record.checked_backup(CrossVolumeState::Available)?;
+        self.record.checked_backup(CrossVolumeState::Restored)?;
+        Ok(())
+    }
+
     pub(super) fn publish(mut self) -> Result<i64, Error> {
         transition(&mut self.db, self.id, PREPARING, AVAILABLE, 0)?;
         Ok(self.id)
@@ -363,15 +369,14 @@ fn reconcile(journal: &Path, id: i64, cancel: &AtomicBool) -> Result<CrossVolume
     let at_source = present(&src.folder, &src.name, &src.item)?;
     reopen(&rec.destination_folder, FILE_FLAGS_AND_ATTRIBUTES(0))?;
     reopen(&rec.staging_folder, FILE_FLAGS_AND_ATTRIBUTES(0))?;
-    let destination = rec.destination_folder.path().join(&rec.destination_name);
     if cancel.load(Relaxed) {
         return Err(Error::Cancelled);
     }
     let (next, undo) = if let Some(item) = rec.staged_item.as_ref() {
         let parked = present(&rec.staging_folder, OsStr::new(STAGED_NAME), item)?;
         if parked {
-            // 目标被别的文件占用时也不能覆盖。只将仍可核验的原件移回原位。
-            check_vacant(&destination)?;
+            // 覆盖事务中旧目标可能仍在。此分支只还原源位置，绝不写入目标。
+            reopen(&rec.recovery_folder, FILE_FLAGS_AND_ATTRIBUTES(0))?;
             if !at_source {
                 let backup = rec.checked_backup(CrossVolumeState::Available)?;
                 let original = src.folder.path().join(&src.name);
@@ -769,6 +774,7 @@ mod tests {
             let id = log.id;
             let original = root.0.join("original");
             let parked = log.record.destination_backup();
+            fs::write(root.0.join("published"), b"unrelated").unwrap();
             fs::rename(&original, log.record.source_backup()).unwrap();
             if restoring {
                 transition(&mut log.db, id, PREPARING, RESTORING, 1).unwrap();
@@ -785,6 +791,7 @@ mod tests {
             );
             assert_eq!(fs::read(original.join("file")).unwrap(), b"original");
             assert!(parked.join("file").is_file());
+            assert_eq!(fs::read(root.0.join("published")).unwrap(), b"unrelated");
         }
     }
 

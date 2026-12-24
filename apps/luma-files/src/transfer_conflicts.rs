@@ -291,8 +291,142 @@ pub(super) fn move_candidates(src: &Path, dst: &Path) -> Option<(TargetStamp, Ta
     }
     let (_, incoming) = locked_target(src)?;
     let (_, outgoing) = locked_target(dst)?;
-    (incoming.volume == outgoing.volume && incoming.id != outgoing.id
+    ((incoming.volume != outgoing.volume || incoming.id != outgoing.id)
         && incoming.id != (0,0) && outgoing.id != (0,0)).then_some((incoming, outgoing))
+}
+
+fn replace_across(
+    browser: &Browser, src: &Path, dst: &Path, stamps: (TargetStamp, TargetStamp),
+    job: &CopyTree<'_>, undo_path: &Path,
+) -> Result<(PathBuf, i64), String> {
+    let parent = dst.parent().ok_or("缺少目标目录")?;
+    let _guard = directory(parent, false)?;
+    let _source_guard = directory(src.parent().ok_or("缺少源目录")?, false)?;
+    let source = browser.resolve_file_target(src.to_owned()).and_then(wait_result)
+        .map_err(|e| friendly_error(&e))?;
+    let folder = browser.resolve_location(Locator::Path(parent.to_owned())).and_then(wait_result)
+        .map_err(|e| friendly_error(&e))?;
+    let backup = backup_path(dst)?;
+    let verify = |path: &Path, expected: TargetStamp| {
+        locked_target(path).filter(|(_, stamp)| *stamp == expected)
+            .map(|(f, _)| f).ok_or("文件已变化或被占用，已停止跨卷替换")
+    };
+    wait_transfer(&job.flags.cancel, &job.flags.pause)?;
+    verify(src, stamps.0)?;
+    verify(dst, stamps.1)?;
+    let mut reason = None;
+    let result = source.move_with_backup(&folder, undo_path, &job.flags.cancel,
+        &job.flags.pause, job.bytes, |stage, parked| {
+            let commit = || -> Result<(), String> {
+                let _original = verify(parked, stamps.0)?;
+                let (incoming, copied) = locked_target(stage).ok_or("暂存副本不可用")?;
+                if copied.volume != stamps.1.volume || copied.size != stamps.0.size {
+                    return Err("暂存文件所在卷或长度不符".into());
+                }
+                wait_transfer(&job.flags.cancel, &job.flags.pause)?;
+                publish_replacement(dst, stamps.1, &backup,
+                    Some((job.journal, &incoming, ReplacementMode::Move)),
+                    || rename_locked(&incoming, dst))
+            };
+            commit().map_err(|message| {
+                reason = Some(message);
+                Error::Conflict
+            })
+        });
+    tracing::info!(target:"luma_files::replacement", success = result.is_ok(), "跨卷替换发布");
+    let id = result.map_err(|e| {
+        let detail = friendly_error(&e);
+        reason.map_or_else(|| detail.clone(), |message| format!("{message}。{detail}"))
+    })?;
+    Ok((backup, id))
+}
+
+impl CopyTree<'_> {
+    // 合并保留原目录身份，子项逐笔入账，取消不回滚已完成的移动。
+    pub(super) fn move_item(
+        &mut self, browser: &Browser, src: &Path, parent: &Path, collision: Collision,
+        depth: usize, record: &mut dyn FnMut(Option<i64>, &Path),
+    ) -> Result<bool, String> {
+        if depth > 128 { return Err("目录层级过深，已停止合并".into()); }
+        wait_transfer(&self.flags.cancel, &self.flags.pause)?;
+        let name = src.file_name().ok_or("源名称无效")?;
+        let dst = parent.join(name);
+        let mut replacement = None;
+        if matches!(collision, Collision::KeepBoth) {
+            let existing = match std::fs::symlink_metadata(&dst) {
+                Ok(meta) => Some(meta),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.to_string()),
+            };
+            if let Some(target) = existing {
+                let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+                let guards = if meta.is_dir() && target.is_dir() && !is_reparse(&meta)
+                    && !is_reparse(&target) && local_disk(src) && local_disk(&dst)
+                    && disjoint(src, &dst)? {
+                    Some((directory(src, false)?, directory(&dst, false)?))
+                } else { None };
+                let candidates = move_candidates(src, &dst);
+                let kind = if guards.is_some() { ConflictKind::MoveMerge }
+                    else { ConflictKind::Move { can_replace: candidates.is_some() } };
+                match (self.prompt)(&dst, kind) {
+                    DialogHit::Skip => {
+                        self.skipped.fetch_add(1, Relaxed);
+                        return Ok(false);
+                    }
+                    DialogHit::Confirm => wait_transfer(&self.flags.cancel, &self.flags.pause)?,
+                    DialogHit::Replace if guards.is_some() => {
+                        wait_transfer(&self.flags.cancel, &self.flags.pause)?;
+                        let mut children = Vec::new();
+                        for item in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+                            wait_transfer(&self.flags.cancel, &self.flags.pause)?;
+                            let child = item.map_err(|e| e.to_string())?;
+                            let filename = child.file_name().to_string_lossy().to_ascii_lowercase();
+                            if filename.strip_prefix(".key-shell-move-")
+                                .and_then(|tail| tail.split_once('-'))
+                                .is_some_and(|(pid, seq)| pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok()) {
+                                self.skipped.fetch_add(1, Relaxed);
+                                continue;
+                            }
+                            children.push(child.path());
+                        }
+                        children.sort_unstable();
+                        tracing::info!(target:"luma_files::replacement", depth, count = children.len(), "合并移动目录");
+                        let mut moved = false;
+                        for child in children {
+                            moved |= self.move_item(browser, &child, &dst, collision, depth + 1, record)?;
+                        }
+                        return Ok(moved);
+                    }
+                    DialogHit::Replace => replacement = Some(candidates.ok_or("无法安全替换该项目")?),
+                    _ => {
+                        self.stopped.store(true, Release);
+                        return Err("已取消合并，已移动的项目可逐项撤销".into());
+                    }
+                }
+            }
+        }
+        let result = if let Some(stamps) = replacement {
+            let (backup, receipt) = if stamps.0.volume == stamps.1.volume {
+                let (backup, undo) = replace_move(browser, src, &dst, stamps, self.journal, self.flags)?;
+                (backup, persist_undo(browser, undo, None))
+            } else {
+                let (backup, id) = replace_across(browser, src, &dst, stamps, self, &undo_journal_path())?;
+                *self.base = self.bytes.load(Relaxed);
+                (backup, Ok(id))
+            };
+            self.saved.lock().unwrap_or_else(|e| e.into_inner()).push(backup);
+            Some((dst, receipt))
+        } else {
+            journaled_move(browser, src, parent, collision, self.flags, self.base, self.bytes)?
+        };
+        let Some((output, receipt)) = result else {
+            self.skipped.fetch_add(1, Relaxed);
+            return Ok(false);
+        };
+        record(receipt.as_ref().ok().copied(), &output);
+        receipt.map_err(|e| format!("已移动，但撤销记录未确认：{}", friendly_error(&e)))?;
+        Ok(true)
+    }
 }
 
 pub(super) fn replace_move(
@@ -638,6 +772,118 @@ mod tests {
         };
         let copied = tree.copy(&root.join("in"), &root.join("out"), Collision::KeepBoth, 0)?;
         Ok((copied, skipped.load(Relaxed)))
+    }
+
+    fn move_lab() -> (PathBuf, PathBuf) {
+        let path = |key| PathBuf::from(std::env::var_os(key).unwrap());
+        let src = path("KEY_SHELL_TEST_SOURCE");
+        let dst = path("KEY_SHELL_TEST_SECOND_VOLUME");
+        assert!(src.is_absolute() && dst.is_absolute());
+        assert!(path("LOCALAPPDATA").starts_with(&src));
+        assert_ne!(src.components().next(), dst.components().next());
+        let id = format!("merge-{}-{}", std::process::id(), PART_FILE_SEQ.fetch_add(1, Relaxed));
+        let roots = (src.join(&id), dst.join(&id));
+        fs::create_dir(&roots.0).unwrap();
+        fs::create_dir(&roots.1).unwrap();
+        roots
+    }
+
+    #[test]
+    #[ignore = "需要隔离配置与独立 NTFS 卷"]
+    fn move_lab_merge_replace_and_reopen_undo() {
+        let (src, dst) = move_lab();
+        for root in [&src, &dst] {
+            fs::create_dir_all(root.join("tree/nested")).unwrap();
+            for name in ["keep", "replace", "skip"] {
+                fs::write(root.join("tree/nested").join(name), if root == &src { "incoming" } else { "old" }).unwrap();
+            }
+        }
+        fs::write(src.join("tree/new"), "new").unwrap();
+        fs::write(dst.join("tree/unrelated"), "untouched").unwrap();
+        fs::write(src.join("tree/nested/replace:note"), "metadata").unwrap();
+        let mut ids = Vec::new();
+        let saved = Mutex::default();
+        let skipped = AtomicU64::default();
+        let mut merges = 0;
+        let mut prompt = |path: &Path, kind| match kind {
+            ConflictKind::MoveMerge => { merges += 1; DialogHit::Replace }
+            ConflictKind::Move { can_replace: true } if path.ends_with("replace") => DialogHit::Replace,
+            ConflictKind::Move { .. } if path.ends_with("skip") => DialogHit::Skip,
+            ConflictKind::Move { .. } if path.ends_with("keep") => DialogHit::Confirm,
+            _ => panic!("unexpected conflict {kind:?}"),
+        };
+        let mut job = CopyTree {
+            base: &mut 0, bytes: &Arc::default(), flags: &TransferFlags::default(),
+            skipped: &skipped, saved: &saved, prompt: &mut prompt, stopped: &Flag::default(),
+            journal: &src.join("log"),
+        };
+        let browser = Browser::start().unwrap();
+        assert!(job.move_item(&browser, &src.join("tree"), &dst, Collision::KeepBoth, 0,
+            &mut |id, _| ids.push(id.unwrap())).unwrap());
+        assert_eq!(merges, 2);
+        assert_eq!(ids.len(), 3);
+        assert_eq!(skipped.load(Relaxed), 1);
+        assert_eq!(fs::read(src.join("tree/nested/skip")).unwrap(), b"incoming");
+        assert_eq!(fs::read(dst.join("tree/nested/skip")).unwrap(), b"old");
+        assert_eq!(fs::read(dst.join("tree/nested/replace")).unwrap(), b"incoming");
+        assert_eq!(fs::read(dst.join("tree/nested/replace:note")).unwrap(), b"metadata");
+        assert!(!src.join("tree/nested/replace").exists());
+        assert_eq!(fs::read(dst.join("tree/nested/keep")).unwrap(), b"old");
+        assert_eq!(fs::read(&saved.lock().unwrap()[0]).unwrap(), b"old");
+        drop(browser);
+        let reopened = Browser::start().unwrap();
+        for id in ids.into_iter().rev() {
+            assert!(matches!(wait_result(reopened.apply_saved_undo(undo_journal_path(), id).unwrap()).unwrap(),
+                ItemResult::Done { .. }));
+        }
+        let path = fs::read_dir(src.join("log")).unwrap().next().unwrap().unwrap().path();
+        let (receipt, _guard) = Receipt::read(&path).unwrap();
+        receipt.restore().unwrap();
+        assert_eq!(fs::read(dst.join("tree/nested/replace")).unwrap(), b"old");
+        assert_eq!(fs::read(src.join("tree/nested/replace")).unwrap(), b"incoming");
+        assert_eq!(fs::read(src.join("tree/nested/keep")).unwrap(), b"incoming");
+        assert_eq!(fs::read(src.join("tree/new")).unwrap(), b"new");
+        assert_eq!(fs::read(dst.join("tree/unrelated")).unwrap(), b"untouched");
+    }
+
+    #[test]
+    #[ignore = "需要隔离配置与独立 NTFS 卷"]
+    fn move_lab_cancel_and_changed_target_preserve_both() {
+        let (src, dst) = move_lab();
+        let browser = Browser::start().unwrap();
+        let local = src.join("local");
+        fs::create_dir_all(src.join("folder")).unwrap();
+        fs::create_dir_all(local.join("folder")).unwrap();
+        fs::write(src.join("folder/a"), "first").unwrap();
+        fs::write(src.join("folder/b"), "next").unwrap();
+        fs::write(local.join("folder/b"), "old").unwrap();
+        let mut ids = Vec::new();
+        let mut job = CopyTree {
+            base: &mut 0, bytes: &Arc::default(), flags: &TransferFlags::default(),
+            skipped: &AtomicU64::default(), saved: &Mutex::default(),
+            prompt: &mut |_, kind| if matches!(kind, ConflictKind::MoveMerge) {
+                DialogHit::Replace
+            } else { DialogHit::Cancel },
+            stopped: &Flag::default(), journal: &src.join("log"),
+        };
+        assert!(job.move_item(&browser, &src.join("folder"), &local, Collision::KeepBoth, 0,
+            &mut |id, _| ids.push(id.unwrap())).is_err());
+        assert!(job.stopped.load(Acquire));
+        assert_eq!(ids.len(), 1);
+        assert_eq!(fs::read(local.join("folder/a")).unwrap(), b"first");
+        assert_eq!(fs::read(src.join("folder/b")).unwrap(), b"next");
+        assert_eq!(fs::read(local.join("folder/b")).unwrap(), b"old");
+        wait_result(browser.apply_saved_undo(undo_journal_path(), ids[0]).unwrap()).unwrap();
+        assert_eq!(fs::read(src.join("folder/a")).unwrap(), b"first");
+        let from = src.join("candidate");
+        let to = dst.join("candidate");
+        fs::write(&from, "source").unwrap();
+        fs::write(&to, "old").unwrap();
+        let stamps = move_candidates(&from, &to).unwrap();
+        fs::write(&to, "concurrent").unwrap();
+        assert!(replace_across(&browser, &from, &to, stamps, &job, &undo_journal_path()).is_err());
+        assert_eq!(fs::read(from).unwrap(), b"source");
+        assert_eq!(fs::read(to).unwrap(), b"concurrent");
     }
 
     #[test]

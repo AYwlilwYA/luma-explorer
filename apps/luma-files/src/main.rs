@@ -5658,6 +5658,8 @@ mod win_app {
                     if can_replace { "移动同名文件 · 替换时保留旧版" } else { "移动冲突 · 无法安全替换" },
                     &message, can_replace),
                 ConflictKind::Copy { can_replace } => dialog.open_conflict("目标位置已有同名项目", &message, can_replace),
+                ConflictKind::MoveMerge => dialog.open_directory_conflict(
+                    &format!("{}\n移动后保留源目录，便于逐项撤销", compact(name))),
                 ConflictKind::Merge => dialog.open_directory_conflict(&message),
                 ConflictKind::Review { can_clean } => dialog.open_backup_review(&message, can_clean),
                 ConflictKind::Cleanup => dialog.open_guarded("永久删除此旧版备份？", &message, "永久删除备份"),

@@ -1745,6 +1745,7 @@ pub struct BatchProgressUi {
 
 #[derive(Debug, Clone, Copy)]
 pub enum ConflictKind {
+    MoveMerge,
     Move { can_replace: bool },
     Copy { can_replace: bool },
     Merge,

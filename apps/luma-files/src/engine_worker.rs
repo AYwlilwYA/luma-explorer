@@ -3116,46 +3116,20 @@ pub mod win {
                                 let meta = std::fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
                                 let canonical = std::fs::canonicalize(&src).map_err(|e| e.to_string())?;
                                 check_transfer(&canonical, &local_dest, meta.is_dir(), is_move, is_shell_dest)?;
-                                use std::sync::atomic::Ordering::{Relaxed, Release};
+                                use std::sync::atomic::Ordering::Relaxed;
                                 let mut prompt = |dst: &Path, kind| conflicts::ask(&ev_w, hwnd_raw, job_id, dst, kind, &cf_w, &pending);
-                                let mut move_replace = None;
-                                if is_move && !is_shell_dest && matches!(collision, Collision::KeepBoth) {
-                                    let dst = dest_w.join(fname);
-                                    if dst.try_exists().map_err(|e| e.to_string())? {
-                                        let candidates = conflicts::move_candidates(&src, &dst);
-                                        match prompt(&dst, crate::state::ConflictKind::Move { can_replace: candidates.is_some() }) {
-                                            luma_ui::DialogHit::Replace => {
-                                                move_replace = Some((dst, candidates.ok_or("当前项目无法安全替换")?));
-                                            }
-                                            luma_ui::DialogHit::Skip => { sc_w.fetch_add(1, Relaxed); continue; }
-                                            luma_ui::DialogHit::Confirm => wait_transfer(&cf_w, &pf_w)?,
-                                            _ => { stopped.store(true, Release); return Ok(()); }
-                                        }
-                                    }
-                                }
                                 if let Some(browser) = &browser {
-                                    let result = if let Some((dst, stamps)) = move_replace {
-                                        let (backup, undo) = conflicts::replace_move(browser, &src, &dst, stamps,
-                                            &data_dir().join("replacements"), &control)?;
-                                        saved.lock().unwrap_or_else(|e| e.into_inner()).push(backup);
-                                        Some((dst, persist_undo(browser, undo, None)))
-                                    } else {
-                                        journaled_move(browser, &src, &dest_w, collision, &control, &mut base_bytes, &bd_w)?
+                                    let journal = data_dir().join("replacements");
+                                    let mut tree = conflicts::CopyTree {
+                                        base: &mut base_bytes, bytes: &bd_w, flags: &control, skipped: &sc_w, saved: &saved,
+                                        prompt: &mut prompt, stopped: &stopped, journal: &journal,
                                     };
-                                    let Some((output, receipt)) = result else {
-                                        sc_w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        continue;
+                                    let mut record = |id: Option<i64>, output: &Path| {
+                                        let entry = id.map(|id| (id, format!("移动 {}", output.file_name().unwrap_or(fname).to_string_lossy())));
+                                        record_undo(&undo_log, entry, &ev_w, hwnd_raw);
                                     };
-                                    di_w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    match receipt {
-                                        Ok(id) => {
-                                            let label = format!("移动 {}", output.file_name().unwrap_or(fname).to_string_lossy());
-                                            record_undo(&undo_log, Some((id, label)), &ev_w, hwnd_raw);
-                                        }
-                                        Err(e) => {
-                                            record_undo(&undo_log, None, &ev_w, hwnd_raw);
-                                            return Err(format!("已移动，但撤销记录未确认：{}", friendly_error(&e)));
-                                        }
+                                    if tree.move_item(browser, &src, &dest_w, collision, 0, &mut record)? {
+                                        di_w.fetch_add(1, Relaxed);
                                     }
                                     continue;
                                 }

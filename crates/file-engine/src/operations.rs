@@ -470,6 +470,7 @@ fn run(
                 {
                     let (backup, id) = move_across_volumes(
                         &source, &folder, &src, &dst, cancel, paused, bytes, journal,
+                        |staged, _| move_entry(staged, &dst, false),
                     )?;
                     retained_source = Some(backup);
                     recovery_id = id;
@@ -526,6 +527,31 @@ fn staging_directory(parent: &Path) -> Result<PathBuf, Error> {
     Err(Error::Conflict)
 }
 
+impl Target {
+    /// 由传输线程调用。发布方必须同时保留原目标，失败时不得消耗暂存文件。
+    pub fn move_with_backup(
+        &self,
+        folder: &LocationRef,
+        journal: &Path,
+        cancel: &AtomicBool,
+        paused: &AtomicBool,
+        bytes: &AtomicU64,
+        publish: impl FnOnce(&Path, &Path) -> Result<(), Error>,
+    ) -> Result<i64, Error> {
+        let src = self.check()?;
+        validate_name(&self.name)?;
+        reopen(folder, FILE_FLAGS_AND_ATTRIBUTES(0))?;
+        let dst = folder.path().join(&self.name);
+        if !fs::symlink_metadata(extended_path(&src))?.is_file() ||
+            !fs::symlink_metadata(extended_path(&dst))?.is_file() {
+            return Err(Error::InvalidInput);
+        }
+        let (_, id) = move_across_volumes(self, folder, &src, &dst, cancel, paused, bytes,
+            Some(journal), publish)?;
+        id.ok_or(Error::OutcomeUnknown)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn move_across_volumes(
     source: &Target,
@@ -536,6 +562,7 @@ fn move_across_volumes(
     paused: &AtomicBool,
     bytes: &AtomicU64,
     journal: Option<&Path>,
+    publish: impl FnOnce(&Path, &Path) -> Result<(), Error>,
 ) -> Result<(PathBuf, Option<i64>), Error> {
     let src_parent = src.parent().ok_or(Error::InvalidInput)?;
     let dst_parent = dst.parent().ok_or(Error::InvalidInput)?;
@@ -586,7 +613,13 @@ fn move_across_volumes(
         if log.is_none() { let _ = fs::remove_dir(extended_path(&recovery_dir)); }
         return Err(interrupted(None));
     }
-    if move_entry(&staged, dst, false).is_err() {
+    if let Some(log) = &log {
+        log.verify_pair().map_err(|_| interrupted(Some(recovery.clone())))?;
+    }
+    let published = wait_for_resume(cancel, paused)
+        .and_then(|_| reopen(folder, FILE_FLAGS_AND_ATTRIBUTES(0)))
+        .and_then(|_| publish(&staged, &recovery));
+    if published.is_err() {
         let backup = if move_entry(&recovery, src, false).is_ok() {
             if log.is_none() { let _ = fs::remove_dir(extended_path(&recovery_dir)); }
             None
