@@ -48,6 +48,7 @@ pub mod snip_save;
 pub mod scheme_picker;
 pub mod scrollbar;
 pub mod settings;
+pub mod side_nav;
 pub mod split_pane;
 pub mod tab_bar;
 pub mod taskmgr_widgets;
@@ -99,6 +100,9 @@ pub use notification_center::{LumaNotificationCenter, NotifCardHit, NotifEvent, 
 pub use popover::{LumaPopover, PopoverAction, PopoverContent};
 pub use nav_rail::{LumaNavRail, NavRailHit, NavRailItem};
 pub use scrollbar::{LumaScrollBar, ScrollBar, ScrollMetrics, ScrollOrientation};
+pub use side_nav::{
+    SIDE_NAV_ROW_HEIGHT, SIDE_NAV_ROW_RADIUS, SIDE_NAV_ROW_STRIDE, SideNavRow, SideNavRowSpec,
+};
 pub use split_pane::{LumaSplitPane, SplitOrientation, SplitPaneLayout};
 pub use tab_bar::{
     LumaTabBar, LumaTabItem, LumaTabVisualTokens, TabBarHit, TabBarHitKind, TabIconKind,

@@ -404,6 +404,7 @@ mod win_app {
         JumpStartGroup(usize),
         ShowUnifiedMenu(f32, f32, u8),
         ContextMenuCmd(String),
+        SelectSideNav(usize),
     }
 
     #[derive(Debug, Clone)]
@@ -532,11 +533,49 @@ mod win_app {
         }
     }
 
+    const SIDE_NAV_DEMO: [(&str, luma_ui::LumaIcon); 5] = [
+        ("此电脑", luma_ui::LumaIcon::ThisPc),
+        ("网络", luma_ui::LumaIcon::Network),
+        ("Linux (WSL)", luma_ui::LumaIcon::ThisPc),
+        ("打印机", luma_ui::LumaIcon::Printer),
+        ("回收站", luma_ui::LumaIcon::RecycleBin),
+    ];
+
+    fn side_nav_demo_max_scroll(viewport_h: f32) -> f32 {
+        (SIDE_NAV_DEMO.len() as f32 * luma_ui::SIDE_NAV_ROW_STRIDE + 8.0 - viewport_h).max(0.0)
+    }
+
+    fn side_nav_demo_wheel(offset: f32, delta: f32, viewport_h: f32) -> f32 {
+        (offset - delta * 0.55).clamp(0.0, side_nav_demo_max_scroll(viewport_h))
+    }
+
     const BLOCK_SAMPLE: [&str; 3] = [
         " ▐▛███▜▌   █ ▀ ▄ ▌ ▐ ▔ ▕",
         "▝▜█████▛▘  ▘ ▝ ▖ ▗ ▛ ▜ ▙ ▟ ▚ ▞",
         "  ▘▘ ▝▝    ▁▂▃▄▅▆▇█ ▉▊▋▌▍▎▏ ░▒▓",
     ];
+
+    #[cfg(test)]
+    #[test]
+    fn side_nav_demo_scroll_clamps_to_clipped_viewport() {
+        let vh = 104.0;
+        let max = side_nav_demo_max_scroll(vh);
+        assert_eq!(max, 5.0 * luma_ui::SIDE_NAV_ROW_STRIDE + 8.0 - vh);
+        assert_eq!(side_nav_demo_wheel(0.0, 120.0, vh), 0.0);
+        assert_eq!(side_nav_demo_wheel(0.0, -1000.0, vh), max);
+        assert!((side_nav_demo_wheel(10.0, -20.0, vh) - 21.0).abs() < 1e-5);
+        let vp = RectF::new(0.0, 0.0, 236.0, vh);
+        let row = |i: usize, off: f32| {
+            RectF::new(8.0, 4.0 + i as f32 * luma_ui::SIDE_NAV_ROW_STRIDE - off, 220.0, luma_ui::SIDE_NAV_ROW_HEIGHT)
+        };
+        assert!(luma_ui::SideNavRow::visible_rect(row(0, max), vp).is_none());
+        assert_eq!(luma_ui::SideNavRow::visible_rect(row(4, max), vp), Some(row(4, max)));
+        assert_eq!(
+            luma_ui::SideNavRow::visible_rect(row(4, 16.0), vp),
+            Some(RectF::new(8.0, 92.0, 220.0, 12.0))
+        );
+        assert!(luma_ui::SideNavRow::visible_rect(row(0, 16.0), vp).is_some());
+    }
 
     #[cfg(test)]
     #[test]
@@ -793,6 +832,10 @@ mod win_app {
         demo_h_scroll_offset: f32,
         demo_v_scroll_metrics: ScrollMetrics,
         demo_h_scroll_metrics: ScrollMetrics,
+        demo_side_nav_rows: [luma_ui::SideNavRow; 5],
+        demo_side_nav_selected: usize,
+        demo_side_nav_scroll: f32,
+        demo_side_nav_rect: RectF,
         demo_dialog: LumaDialog,
         demo_tooltip: LumaTooltip,
         demo_tooltip_targets: Vec<(String, RectF, String, Option<&'static str>)>,
@@ -1051,6 +1094,10 @@ mod win_app {
                 demo_h_scroll_offset: 180.0,
                 demo_v_scroll_metrics: ScrollMetrics::default(),
                 demo_h_scroll_metrics: ScrollMetrics::default(),
+                demo_side_nav_rows: std::array::from_fn(|_| luma_ui::SideNavRow::new()),
+                demo_side_nav_selected: 3,
+                demo_side_nav_scroll: 16.0,
+                demo_side_nav_rect: RectF::default(),
                 demo_dialog: LumaDialog::default(),
                 demo_tooltip: LumaTooltip::default(),
                 demo_tooltip_targets: Vec::new(),
@@ -1171,6 +1218,7 @@ mod win_app {
                 || self.demo_split_pane.dragging
                 || self.demo_v_scrollbar.is_animating()
                 || self.demo_h_scrollbar.is_animating()
+                || self.demo_side_nav_rows.iter().any(|r| r.is_animating())
                 || !self.dock_group_presence.is_settled()
                 || self.slider_springs.iter().any(|s| !s.is_settled())
                 || self.ripples.is_animating()
@@ -1268,6 +1316,9 @@ mod win_app {
             self.demo_split_pane.step(dt, split_hov);
             self.demo_v_scrollbar.tick(dt);
             self.demo_h_scrollbar.tick(dt);
+            for row in &mut self.demo_side_nav_rows {
+                row.tick(dt);
+            }
             self.demo_dialog.step(dt);
             self.demo_tooltip.step(dt);
             self.demo_toast_stack.step(dt);
@@ -1479,6 +1530,11 @@ mod win_app {
                     }
                 }
                 Action::DemoButtonClick(name) => self.toast = format!("按钮触发：{name}"),
+                Action::SelectSideNav(index) => {
+                    let index = index.min(SIDE_NAV_DEMO.len() - 1);
+                    self.demo_side_nav_selected = index;
+                    self.toast = format!("侧栏导航行示例：选中 {}", SIDE_NAV_DEMO[index].0);
+                }
                 Action::OpenWith(empty) => {
                     self.demo_tooltip.clear();
                     self.hover_deck.set_hovered(None);
@@ -2437,6 +2493,7 @@ mod win_app {
             let show_status = self.active_cat == 0 || self.active_cat == 4;
             let show_shell = self.active_cat == 0 || self.active_cat == 5;
             if !show_shell {
+                self.demo_side_nav_rect = RectF::default();
                 self.dock_hover.reset();
                 self.dock_pill_rect = RectF::default();
             }
@@ -3660,6 +3717,57 @@ mod win_app {
                 canvas.pop_clip();
 
                 y += sb_card_h + 16.0;
+
+                // ---- 共享侧栏导航行 (SideNavRow) ----
+                let sn_card_h = 156.0;
+                let sn_card = RectF::new(gx, y + dy, gw, sn_card_h);
+                draw_mid_card(&canvas, &mut self.card_rects, sn_card, a, &self.ripples);
+                canvas.draw_text(
+                    "侧栏导航行 (SideNavRow) · 悬停弹簧 / 按下位移 / 视口裁剪 · 框内滚轮滚动",
+                    RectF::new(sn_card.x + 14.0, sn_card.y + 10.0, sn_card.w - 28.0, 18.0),
+                    TextStyle::Caption,
+                    palette.text_secondary.mul_alpha(a),
+                );
+                let sn_vp = RectF::new(sn_card.x + 14.0, sn_card.y + 36.0, 236.0, 104.0);
+                self.demo_side_nav_rect = sn_vp;
+                canvas.fill_rounded(sn_vp, 8.0, palette.card_bg.mul_alpha(0.75 * a));
+                canvas.stroke_rounded(sn_vp, 8.0, 1.0, palette.card_border.mul_alpha(0.6 * a));
+                self.demo_side_nav_scroll = self.demo_side_nav_scroll.clamp(0.0, side_nav_demo_max_scroll(sn_vp.h));
+                let sn_off = self.demo_side_nav_scroll;
+                for (i, (label, icon)) in SIDE_NAV_DEMO.iter().enumerate() {
+                    let bounds = RectF::new(
+                        sn_vp.x + 8.0,
+                        sn_vp.y + 4.0 + i as f32 * luma_ui::SIDE_NAV_ROW_STRIDE - sn_off,
+                        (sn_vp.w - 16.0).max(0.0),
+                        luma_ui::SIDE_NAV_ROW_HEIGHT,
+                    );
+                    let id = 8600 + i as u32;
+                    let visible = luma_ui::SideNavRow::visible_rect(bounds, sn_vp);
+                    let hovered = visible.is_some_and(|r| self.cursor_pos.is_some_and(|(cx, cy)| r.contains(cx, cy)));
+                    let row = &mut self.demo_side_nav_rows[i];
+                    row.set_hover(hovered);
+                    row.set_pressed(self.pressed_id == Some(id) && hovered);
+                    let spec = luma_ui::SideNavRowSpec {
+                        label,
+                        icon: *icon,
+                        selected: self.demo_side_nav_selected == i,
+                    };
+                    if let Some(hit) = canvas.draw_side_nav_row(bounds, sn_vp, &spec, row, &palette, a) {
+                        self.hits.push(HitRegion { id, rect: hit, action: Action::SelectSideNav(i), overlay: false });
+                    }
+                }
+                canvas.draw_text(
+                    "在列表内滚动。只有可见的行可以点击。",
+                    RectF::new(
+                        sn_vp.right() + 16.0,
+                        sn_vp.y + 4.0,
+                        (sn_card.right() - sn_vp.right() - 30.0).max(0.0),
+                        18.0,
+                    ),
+                    TextStyle::Caption,
+                    palette.text_muted.mul_alpha(a),
+                );
+                y += sn_card_h + 16.0;
             }
 
             let total_h = (y + scroll_y - page_dy) - TOP_BAR_H + 36.0;
@@ -4835,6 +4943,14 @@ mod win_app {
                         {
                             let step = if delta > 0.0 { 1 } else { -1 };
                             st.execute_action(Action::StepDelta(step));
+                            return;
+                        }
+                        if let Some((cx, cy)) = pos
+                            && pan.is_none() && cy >= TOP_BAR_H
+                            && st.demo_side_nav_rect.contains(cx, cy)
+                        {
+                            st.demo_side_nav_scroll = side_nav_demo_wheel(st.demo_side_nav_scroll, delta, st.demo_side_nav_rect.h);
+                            st.dirty = true;
                             return;
                         }
                         if let Some((cx, cy)) = pos

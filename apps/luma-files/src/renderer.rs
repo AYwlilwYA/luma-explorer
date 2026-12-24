@@ -2406,7 +2406,7 @@ pub mod win {
                 }
                 est_h += (tree_rows as f32) * 25.0;
             }
-            est_h += 6.0 + 78.0 + 6.0 + luma_ui::file_tags::height(
+            est_h += 6.0 + 78.0 + luma_ui::SIDE_NAV_ROW_STRIDE + 6.0 + luma_ui::file_tags::height(
                 FileTag::ALL.len() + state.tag_catalog.names.len(), !state.tags_collapsed);
             self.sidebar_max_scroll = (est_h - sb_vis_h + 12.0).max(0.0);
             let sb_scroll = state.sidebar_scroll_y.clamp(0.0, self.sidebar_max_scroll);
@@ -2662,19 +2662,45 @@ pub mod win {
             }
             sy += 26.0;
 
-            // Group 3c: 打印机 (Windows 打印队列拖放目标)
-            let pr_ht = sy.max(body_top);
-            let pr_hb = (sy + 24.0).min(body_bottom);
-            if pr_hb > pr_ht {
-                let pr_sel = active_norm == normalize_path_key("shell:PrintersFolder");
-                let (sh_pr_sel, sp_pr_sel) = self.btn_hover_t(state, 8.0, pr_ht, sidebar_w - 8.0, pr_hb);
-                self.bind_row(luma_ui::RectF::new(8., sy + if sp_pr_sel { 1. } else { 0. }, sidebar_w - 16., 24.),
-                    6., pr_sel, sh_pr_sel, sp_pr_sel, 1.);
-                self.draw_luma_printer_icon(14.0, sy + 4.0, 16.0);
-                self.draw_text("打印机", &self.font_ui, 36.0, sy, sidebar_w - 10.0, sy + 24.0, if pr_sel { accent } else { text_main });
-                self.push_hit(8.0, pr_ht, sidebar_w - 8.0, pr_hb, HitTarget::SidebarPlace("shell:PrintersFolder".to_string()));
+            // Group 3c: 打印机 (Windows 打印队列拖放目标；行绘制/命中/裁剪/动效由 luma-ui::side_nav 提供)
+            let pr_bounds = luma_ui::RectF::new(8.0, sy, (sidebar_w - 16.0).max(0.0), luma_ui::SIDE_NAV_ROW_HEIGHT);
+            let sidebar_viewport = luma_ui::RectF::new(0.0, body_top, sidebar_w, (body_bottom - body_top).max(0.0));
+            let pr_sel = active_norm == normalize_path_key("shell:PrintersFolder");
+            {
+                let mut pr_row = state.printer_nav_row.borrow_mut();
+                let pr_visible = luma_ui::SideNavRow::visible_rect(pr_bounds, sidebar_viewport);
+                let popup_none = matches!(state.active_popup, ActivePopup::None);
+                let pr_hov = popup_none
+                    && pr_visible.is_some_and(|r| r.contains(state.hover_pos.0, state.hover_pos.1));
+                let pr_prs = pr_hov
+                    && state.pressed_pos.is_some_and(|(px, py)| {
+                        pr_visible.is_some_and(|r| r.contains(px, py))
+                    });
+                pr_row.set_hover(pr_hov);
+                pr_row.set_pressed(pr_prs);
+                if let Some(canvas) = self.menu_canvas.as_ref() {
+                    let spec = luma_ui::SideNavRowSpec {
+                        label: "打印机",
+                        icon: luma_ui::LumaIcon::Printer,
+                        selected: pr_sel,
+                    };
+                    if let Some(visible) =
+                        canvas.draw_side_nav_row(pr_bounds, sidebar_viewport, &spec, &pr_row, &pal, 1.0)
+                    {
+                        if let Some(surface) = luma_ui::SideNavRow::click_surface(pr_bounds, sidebar_viewport) {
+                            self.ink.borrow_mut().rows.push(surface);
+                        }
+                        self.push_hit(
+                            visible.x,
+                            visible.y,
+                            visible.right(),
+                            visible.bottom(),
+                            HitTarget::SidebarPlace("shell:PrintersFolder".to_string()),
+                        );
+                    }
+                }
             }
-            sy += 26.0;
+            sy += luma_ui::SIDE_NAV_ROW_STRIDE;
 
             // Group 4: 回收站 (Windows native standalone top-level)
             let rb_ht = sy.max(body_top);

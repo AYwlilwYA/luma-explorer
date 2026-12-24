@@ -2082,6 +2082,7 @@ pub struct LumaFilesState {
     pub quick_look_scroll_y: f32,
     pub settings_scroll_y: f32,
     pub sidebar_scroll_y: f32,
+    pub printer_nav_row: std::cell::RefCell<luma_ui::SideNavRow>,
     pub pending_auto_rename: bool,
     pub settings_tab: SettingsTab,
     pub ctx_menu_cfg: ContextMenuConfig,
@@ -2272,6 +2273,7 @@ impl LumaFilesState {
             quick_look_scroll_y: 0.0,
             settings_scroll_y: 0.0,
             sidebar_scroll_y: 0.0,
+            printer_nav_row: std::cell::RefCell::new(luma_ui::SideNavRow::new()),
             pending_auto_rename: false,
             settings_tab: SettingsTab::General,
             ctx_menu_cfg: ContextMenuConfig::default(),
@@ -2901,6 +2903,7 @@ impl LumaFilesState {
             active |= pm.template_indicator.tick(dt_secs);
         }
         active |= self.sidebar_width_anim.step(dt_secs);
+        active |= self.printer_nav_row.get_mut().tick(dt_secs);
         active |= self.preview_width_anim.step(dt_secs);
         active |= self.dual_split_anim.step(dt_secs);
         active |= self.nav_axis_anim.step(dt_secs);
@@ -3155,6 +3158,7 @@ impl LumaFilesState {
 
     pub fn has_active_ui_anims(&self) -> bool {
         self.header.animating() || self.sidebar_width_anim.active
+            || self.printer_nav_row.borrow().is_animating()
             || self.preview_width_anim.active
             || self.dual_split_anim.active
             || self.nav_axis_anim.active
