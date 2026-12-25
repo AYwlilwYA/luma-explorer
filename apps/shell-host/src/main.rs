@@ -27,6 +27,8 @@ mod pure_shortcuts;
 #[cfg(windows)]
 mod desktop_wallpaper;
 #[cfg(windows)]
+mod desktop_icons;
+#[cfg(windows)]
 mod start_icons;
 #[cfg(any(windows, test))]
 mod settings_routes;
@@ -561,7 +563,7 @@ fn run_windows_host() {
     use platform_win32::{
         create_floating_alttab_window, is_test_radial_enabled, register_test_radial_hotkeys,
         capture_monitor_backdrop_bgra, is_system_light_theme, luma_debug_enabled, set_alttab_hook_active, extract_shell_file_icon_bgra, ExtractedIcon, IconExtractorWorker, IconWorkOutcome, process_exe_name_for_pid, process_exe_path_for_pid, LiveThumbSlot, WindowCaptureWorker, WindowFlyOverlay, ALTTAB_EVENT_BACKTICK,
-        ALTTAB_EVENT_CANCEL, ALTTAB_EVENT_CHAR, ALTTAB_EVENT_COMMIT, ALTTAB_EVENT_DELETE, ALTTAB_EVENT_TAB, GLOBAL_EVENT_LBUTTON_DOWN, format_net_rate_compact, is_any_modifier_or_extra_key_down, is_left_mouse_button_down, is_physical_lbutton_down, last_lbutton_down_ms, last_lbutton_up_ms, last_win_down_ms, last_win_up_ms, log_input_event, set_input_log_enabled, connect_wifi_with_options_async, disconnect_wifi_async, forget_wifi_profile_async, WifiConnectOptions, WifiConnectStatus, list_accessibility_entries, list_bluetooth_devices, list_bluetooth_devices_ex, list_ime_layouts, list_project_entries, UpdateCheckResult, detected_task_manager_display_name, apply_default_file_manager_takeover, revert_default_file_manager_takeover, check_github_release_update, download_and_launch_update_async, eject_usb_drive_async, list_ethernet_adapters, list_removable_usb_drives, list_wifi_adapters, list_wifi_networks_for_adapter, toggle_show_desktop, list_windows_notifications, probe_ime_cn_mode, toggle_ime_cn_en_mode, open_cast_flyout_async, open_pen_workspace, open_privacy_settings, open_touch_keyboard, probe_quick_settings_state, active_ime_short_label, execute_power_action, is_hibernate_available, launch_app_as_admin, load_user_avatar_bgra, set_display_projection_async, switch_ime_layout_for_hwnd, toggle_airplane_mode_async, toggle_bluetooth_radio_async, toggle_color_filter_async, toggle_energy_saver_async, toggle_ime_input_method, toggle_live_captions_async, toggle_magnifier_async, toggle_mono_audio_async, toggle_narrator_async, toggle_nearby_sharing_async, create_new_item_in_dir, execute_shell_menu_command, open_native_explorer_context_menu, scan_desktop_files, scan_shell_context_menu_cache, set_native_desktop_hidden, toggle_dnd_async, toggle_wifi_radio_async, user_desktop_dir, DesktopFileItem, BannerAction, NotifDedupTracker, QuickFlyoutEntry, QuickSettingsState, ShellMenuCache, WindowsNotificationItem, SystemTelemetrySampler, SystemTelemetrySnapshot, RADIAL_EVENT_ARM_HOLD,
+        ALTTAB_EVENT_CANCEL, ALTTAB_EVENT_CHAR, ALTTAB_EVENT_COMMIT, ALTTAB_EVENT_DELETE, ALTTAB_EVENT_TAB, GLOBAL_EVENT_LBUTTON_DOWN, format_net_rate_compact, is_any_modifier_or_extra_key_down, is_left_mouse_button_down, is_physical_lbutton_down, last_lbutton_down_ms, last_lbutton_up_ms, last_win_down_ms, last_win_up_ms, log_input_event, set_input_log_enabled, connect_wifi_with_options_async, disconnect_wifi_async, forget_wifi_profile_async, WifiConnectOptions, WifiConnectStatus, list_accessibility_entries, list_bluetooth_devices, list_bluetooth_devices_ex, list_ime_layouts, list_project_entries, UpdateCheckResult, detected_task_manager_display_name, apply_default_file_manager_takeover, revert_default_file_manager_takeover, check_github_release_update, download_and_launch_update_async, eject_usb_drive_async, list_ethernet_adapters, list_removable_usb_drives, list_wifi_adapters, list_wifi_networks_for_adapter, toggle_show_desktop, list_windows_notifications, probe_ime_cn_mode, toggle_ime_cn_en_mode, open_cast_flyout_async, open_pen_workspace, open_privacy_settings, open_touch_keyboard, probe_quick_settings_state, active_ime_short_label, execute_power_action, is_hibernate_available, launch_app_as_admin, load_user_avatar_bgra, set_display_projection_async, switch_ime_layout_for_hwnd, toggle_airplane_mode_async, toggle_bluetooth_radio_async, toggle_color_filter_async, toggle_energy_saver_async, toggle_ime_input_method, toggle_live_captions_async, toggle_magnifier_async, toggle_mono_audio_async, toggle_narrator_async, toggle_nearby_sharing_async, create_new_item_in_dir, execute_shell_menu_command, open_native_explorer_context_menu, scan_shell_context_menu_cache, set_native_desktop_hidden, toggle_dnd_async, toggle_wifi_radio_async, user_desktop_dir, BannerAction, NotifDedupTracker, QuickFlyoutEntry, QuickSettingsState, ShellMenuCache, WindowsNotificationItem, SystemTelemetrySampler, SystemTelemetrySnapshot, RADIAL_EVENT_ARM_HOLD,
         RADIAL_EVENT_CANCEL, RADIAL_EVENT_CANCEL_HOLD, RADIAL_EVENT_COMMIT, RADIAL_EVENT_STEP,
         RADIAL_EVENT_WHEEL,
     };
@@ -4130,10 +4132,9 @@ fn run_windows_host() {
         bt_devices_cache: Arc<std::sync::Mutex<Vec<QuickFlyoutEntry>>>,
         desktops: Vec<DesktopWindowInstance>,
         desktop_grid: DesktopGridState,
-        desktop_items_pending: Arc<Mutex<Option<Vec<DesktopFileItem>>>>,
+        desktop_scan: Arc<crate::desktop_icons::Pending>,
         alttab_backdrop_pending: Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>,
         desktop_icons: std::collections::HashMap<String, u64>,
-        desktop_icons_pending: Arc<Mutex<Vec<(String, ExtractedIcon)>>>,
         shell_menu_cache: Arc<std::sync::Mutex<ShellMenuCache>>,
         menu_preferences: serde_json::Value,
         dismissed_notif_ids: desktop_effects::Dismissals,
@@ -8856,76 +8857,23 @@ fn run_windows_host() {
         }
 
         fn refresh_desktop_async(&self) {
-            let items_slot = Arc::clone(&self.desktop_items_pending);
-            let icons_slot = Arc::clone(&self.desktop_icons_pending);
-            let msg_raw = self.msg_hwnd.0 as isize;
-            static DESKTOP_SCAN_BATCH_SEQ: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(1);
-            let batch_id = DESKTOP_SCAN_BATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _ = std::thread::Builder::new()
+            let scan = self.desktop_scan.clone();
+            let msg = self.msg_hwnd.0 as isize;
+            if let Err(error) = std::thread::Builder::new()
                 .name("luma-desktop-scan".to_string())
-                .spawn(move || {
-                    let files = scan_desktop_files();
-                    if let Ok(mut g) = items_slot.lock() {
-                        *g = Some(files.clone());
-                    }
-                    let post_wake = |stage: &str| {
-                        let mut ok = false;
-                        for attempt in 0..4u32 {
-                            let res = unsafe {
-                                PostMessageW(
-                                    Some(HWND(msg_raw as *mut c_void)),
-                                    WM_SHELL_WAKE_IMMEDIATE,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                )
-                            };
-                            if res.is_ok() {
-                                ok = true;
-                                break;
-                            }
-                            tracing::warn!(
-                                "[desktop-icons] batch={batch_id} stage={stage} PostMessageW failed attempt={attempt}: {:?}",
-                                res
-                            );
-                            std::thread::sleep(std::time::Duration::from_millis(25));
-                        }
-                        ok
-                    };
-                    let _ = post_wake("items");
-                    let mut extracted = Vec::new();
-                    let mut failed_extract = 0usize;
-                    for it in &files {
-                        if let Some(ico) = extract_shell_file_icon_bgra(&it.path) {
-                            extracted.push((it.id.clone(), ico));
-                        } else {
-                            failed_extract += 1;
-                            tracing::warn!(
-                                "[desktop-icons] batch={batch_id} extract_none id={} path={}",
-                                it.id,
-                                it.path
-                            );
-                        }
-                    }
-                    let extracted_cnt = extracted.len();
-                    if !extracted.is_empty() {
-                        if let Ok(mut g) = icons_slot.lock() {
-                            g.extend(extracted);
-                        }
-                        let wake_ok = post_wake("icons");
-                        tracing::info!(
-                            "[desktop-icons] batch={batch_id} total={} extracted={} failed_extract={} wake_ok={wake_ok}",
-                            files.len(),
-                            extracted_cnt,
-                            failed_extract
-                        );
-                    } else {
-                        tracing::warn!(
-                            "[desktop-icons] batch={batch_id} extracted 0/{} icons",
-                            files.len()
-                        );
-                    }
-                });
+                .spawn(move || scan.refresh(msg))
+            {
+                tracing::warn!(%error, "[desktop-icons] scan unavailable");
+            }
+        }
+
+        fn retain_live_icons(&self) {
+            let active: std::collections::HashSet<_> = self.tray_items.iter().filter_map(|item| item.icon_hash)
+                .chain(self.window_icons.values().copied())
+                .chain(self.exe_group_icons.values().copied())
+                .chain(self.desktop_icons.values().copied())
+                .collect();
+            self.gpu.retain_pinned_icons(|key| active.contains(&key));
         }
 
         fn refresh_shell_menu_cache_async(&self) {
@@ -8957,9 +8905,8 @@ fn run_windows_host() {
 
         fn drain_desktop_pending(&mut self) -> bool {
             let mut dirty = false;
-            if let Ok(mut g) = self.desktop_items_pending.lock()
-                && let Some(files) = g.take()
-            {
+            let (files, icons) = self.desktop_scan.take();
+            if let Some(files) = files {
                 let animate = !self.desktop_grid.nodes.is_empty();
                 let inputs: Vec<DesktopItemInput> = files
                     .into_iter()
@@ -8988,31 +8935,21 @@ fn run_windows_host() {
                 self.desktop_grid.sync_items(inputs, &self.config.desktop_positions, &saved_folders, animate);
                 dirty = true;
             }
-            let mut failed_uploads: Vec<(String, ExtractedIcon)> = Vec::new();
-            if let Ok(mut g) = self.desktop_icons_pending.lock()
-                && !g.is_empty()
-            {
-                for (id, ico) in g.drain(..) {
-                    if self.gpu.upload_icon_bgra(ico.key, ico.width, ico.height, &ico.bgra_premul) {
-                        self.desktop_icons.insert(id, ico.key);
-                        dirty = true;
-                    } else {
-                        tracing::warn!(
-                            "[desktop-icons] upload_icon_bgra failed id={} key={:#x} {}x{}, re-queueing",
-                            id,
-                            ico.key,
-                            ico.width,
-                            ico.height
-                        );
-                        failed_uploads.push((id, ico));
-                    }
+            if dirty {
+                self.desktop_icons.retain(|id, _| self.desktop_grid.all_items.contains_key(id));
+            }
+            for (id, ico) in icons {
+                if !self.desktop_grid.all_items.contains_key(&id) { continue; }
+                if let Err(hr) = crate::desktop_icons::upload(&self.gpu, &ico) {
+                    tracing::warn!(hr, "[desktop-icons] retry from retained pixels on draw");
                 }
-                if !failed_uploads.is_empty() {
-                    g.extend(failed_uploads);
-                    let _ = unsafe {
-                        PostMessageW(Some(self.msg_hwnd), WM_SHELL_WAKE_IMMEDIATE, WPARAM(0), LPARAM(0))
-                    };
-                }
+                self.desktop_icons.insert(id, ico.key);
+                dirty = true;
+            }
+            if dirty {
+                self.retain_live_icons();
+                // 文件夹内子图变化不会改变外层图标键。
+                self.desktop_prev_visuals.borrow_mut().clear();
             }
             dirty
         }
@@ -9143,6 +9080,13 @@ fn run_windows_host() {
         }
 
         fn render_desktop_internal(&self) {
+            if self.config.show_desktop_icons {
+                for key in self.desktop_icons.values() {
+                    if matches!(self.gpu.ensure_icon_uploaded(*key), Ok(true)) {
+                        self.desktop_prev_visuals.borrow_mut().clear();
+                    }
+                }
+            }
             let drag_idx = self.desktop_grid.drag.as_ref().filter(|d| d.active).map(|d| d.node_idx);
             let merge_idx = self.desktop_grid.drag.as_ref().filter(|d| d.active).and_then(|d| d.merge_target_idx);
             let drag_target = self.desktop_grid.drag.as_ref().filter(|d| d.active && d.merge_target_idx.is_none()).map(|d| {
@@ -19051,10 +18995,9 @@ fn run_windows_host() {
                     bt_devices_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
                     desktops,
                     desktop_grid: DesktopGridState::new(primary_desktop_dip.0, primary_desktop_dip.1),
-                    desktop_items_pending: Arc::new(Mutex::new(None)),
+                    desktop_scan: Arc::default(),
                     alttab_backdrop_pending: Arc::new(Mutex::new(None)),
                     desktop_icons: std::collections::HashMap::new(),
-                    desktop_icons_pending: Arc::new(Mutex::new(Vec::new())),
                     shell_menu_cache: Arc::new(std::sync::Mutex::new(ShellMenuCache::default())),
                     menu_preferences: UiThreadApp::read_luma_files_json(),
                     dismissed_notif_ids: desktop_effects::Dismissals::default(),
@@ -20135,12 +20078,8 @@ fn run_windows_host() {
                                                 icon: it.icon_hash.map(IconKey),
                                             })
                                             .collect();
-                                        let active: std::collections::HashSet<_> = items.iter().filter_map(|item| item.icon_hash)
-                                            .chain(app.window_icons.values().copied())
-                                            .chain(app.exe_group_icons.values().copied())
-                                            .collect();
-                                        app.gpu.retain_pinned_icons(|key| active.contains(&key));
                                         app.tray_items = items;
+                                        app.retain_live_icons();
                                         app.state.apply_event(SystemEvent::TraySnapshotUpdated(
                                             Arc::from(state_items),
                                         ));
@@ -28171,8 +28110,7 @@ fn run_windows_host() {
                                 && let Some(app) = guard.as_ref()
                             {
                                 Some((
-                                    Arc::clone(&app.desktop_items_pending),
-                                    Arc::clone(&app.desktop_icons_pending),
+                                    app.desktop_scan.clone(),
                                     app.msg_hwnd.0 as isize,
                                 ))
                             } else {
@@ -28219,35 +28157,9 @@ fn run_windows_host() {
                                     }
                                 }
                                 if any_transferred
-                                    && let Some((items_slot, icons_slot, msg_raw)) = refresh_ctx
+                                    && let Some((scan, msg_raw)) = refresh_ctx
                                 {
-                                    let files = scan_desktop_files();
-                                    if let Ok(mut g) = items_slot.lock() {
-                                        *g = Some(files.clone());
-                                    }
-                                    let _ = PostMessageW(
-                                        Some(HWND(msg_raw as *mut c_void)),
-                                        WM_SHELL_WAKE_IMMEDIATE,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                    let mut extracted = Vec::new();
-                                    for it in &files {
-                                        if let Some(ico) = extract_shell_file_icon_bgra(&it.path) {
-                                            extracted.push((it.id.clone(), ico));
-                                        }
-                                    }
-                                    if !extracted.is_empty() {
-                                        if let Ok(mut g) = icons_slot.lock() {
-                                            g.extend(extracted);
-                                        }
-                                        let _ = PostMessageW(
-                                            Some(HWND(msg_raw as *mut c_void)),
-                                            WM_SHELL_WAKE_IMMEDIATE,
-                                            WPARAM(0),
-                                            LPARAM(0),
-                                        );
-                                    }
+                                    scan.refresh(msg_raw);
                                 }
                             });
                     }
