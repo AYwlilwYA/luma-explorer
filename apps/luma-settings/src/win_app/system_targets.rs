@@ -1,8 +1,4 @@
 //! 只允许通过目录索引打开固定系统页面。
-use windows::core::HSTRING;
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
 #[derive(Debug, Clone, Copy)]
 pub struct SystemTarget {
     pub title: &'static str,
@@ -165,10 +161,7 @@ pub fn search_system_targets(query: &str) -> Vec<usize> {
 pub fn open_system_target(index: usize) -> bool {
     let Some(entry) = SYSTEM_TARGETS.get(index) else { return false; };
     let success = match entry.route {
-        Destination::Windows(uri) => {
-            let result = unsafe { ShellExecuteW(None, windows::core::w!("open"), &HSTRING::from(uri), None, None, SW_SHOWNORMAL) };
-            result.0 as isize > 32
-        }
+        Destination::Windows(uri) => super::super::system_launch::open_uri(uri).is_ok(),
         Destination::Panel(name) => {
             let mut path = [0u16; 1024];
             let n = unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut path)) } as usize;

@@ -37,6 +37,7 @@ features = [
     "Devices_Radios",
     "Networking_Connectivity",
     "Foundation",
+    "System",
     "Win32_NetworkManagement_WiFi",
     "Networking_NetworkOperators",
     "Win32_System_UpdateAgent",

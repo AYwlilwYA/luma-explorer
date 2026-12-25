@@ -126,13 +126,12 @@ impl AppState {
             }
             PopoverAction::Primary if !self.popup.confirm => {
                 self.popup.panel.close();
-                let result = if self.popup.folder {
-                    self.app_icons.open_folder(key)
+                if self.popup.folder {
+                    if let Err(error) = self.app_icons.open_folder(key) {
+                        self.report(Err(error));
+                    }
                 } else {
-                    SystemUi::Native(NativeTarget::Programs).open()
-                };
-                if let Err(error) = result {
-                    self.report(Err(error))
+                    self.launch_system(system_launch::Request::Page(SystemUi::Native(NativeTarget::Programs)));
                 }
             }
             _ => {}

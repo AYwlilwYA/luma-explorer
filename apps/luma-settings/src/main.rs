@@ -163,6 +163,7 @@ mod win_app {
     mod panels;
     mod menu_layout;
     mod system_ui;
+    mod system_launch;
     use system_ui::SystemUi;
     mod view;
     use crate::{SETTINGS_TABS, TAB_COUNT, parse_initial_tab_arg};
@@ -490,6 +491,7 @@ mod win_app {
 
         app_icons: app_icons::AppIcons,
         popup: app_popup::AppPopup,
+        system_launch: Option<system_launch::Launch>,
         refresh_on_return: bool,
         data: Data,
         jobs: Vec<Job>,
@@ -651,6 +653,7 @@ mod win_app {
 
                 app_icons: Default::default(),
                 popup: Default::default(),
+                system_launch: None,
                 refresh_on_return: false,
                 data: Data::default(),
                 jobs: Vec::new(),
@@ -1030,6 +1033,15 @@ mod win_app {
                 if handled {
                     return LRESULT(0);
                 }
+            }
+            WM_TIMER if wparam.0 == system_launch::TIMER => {
+                APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(app) = guard.as_mut() {
+                        app.poll_system_launch();
+                    }
+                });
+                return LRESULT(0);
             }
             WM_TIMER if wparam.0 == defaults::TIMER => {
                 APP.with(|cell| {

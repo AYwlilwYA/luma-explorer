@@ -1706,22 +1706,10 @@ impl AppState {
             Action::Refresh if self.page.is_takeover() => self.refresh_takeover(),
             Action::Terminal(name) if self.page==Page::Terminal => self.request_fonts(Some(name)),
             Action::Refresh if self.page==Page::Terminal => self.request_fonts(None),
-            Action::External(index) => {
-                if targets::open_system_target(index) {
-                    self.refresh_on_return = true;
-                } else {
-                    self.report(Err("此版本的 Windows 无法打开该选项".into()));
-                }
-            }
+            Action::External(index) => self.launch_system(system_launch::Request::Catalog(index)),
             Action::Refresh if matches!(self.page, Page::Wifi | Page::SavedWifi) =>
                 self.wifi_event(wireless::Event::Scan),
-            Action::SystemUi(target) => {
-                self.refresh_on_return = true;
-                if let Err(error) = target.open() {
-                    self.refresh_on_return = false;
-                    self.report(Err(error));
-                }
-            }
+            Action::SystemUi(target) => self.launch_system(system_launch::Request::Page(target)),
             Action::Breadcrumb(page) => self.breadcrumb(page),
             Action::Locate(idx) => self.locate(idx),
             Action::Back => self.back(),

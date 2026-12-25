@@ -15,8 +15,7 @@ use windows::{
         },
         UI::{
             Accessibility::*,
-            Shell::ShellExecuteW,
-            WindowsAndMessaging::{FindWindowW, IsIconic, IsWindowVisible, SW_SHOWNORMAL},
+            WindowsAndMessaging::{FindWindowW, IsIconic, IsWindowVisible},
         },
     },
     core::{BSTR, PCWSTR, PWSTR, w},
@@ -44,11 +43,8 @@ impl SystemUi {
         if target.is_some_and(|t| t.try_classic()) {
             return Ok(());
         }
-        let instance =
-            unsafe { ShellExecuteW(None, w!("open"), self.uri(), None, None, SW_SHOWNORMAL) };
-        if instance.0 as isize <= 32 {
-            return Err("无法打开 Windows 设置，请检查系统设置应用".into());
-        }
+        let uri = unsafe { self.uri().to_string() }.map_err(|_| "无效的系统设置地址")?;
+        super::system_launch::open_uri(&uri)?;
         if matches!(self, Self::AddDevice) {
             std::thread::Builder::new()
                 .name("luma-settings-system-ui".into())
