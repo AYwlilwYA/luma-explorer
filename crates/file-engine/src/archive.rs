@@ -12,6 +12,61 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const MAX_ENTRIES: usize = 100_000;
 
+/// 优先采用校验通过的 Unicode 路径，其次 UTF-8、旧中文编码和 ZIP 默认代码页。
+pub fn zip_member_name(raw: &[u8], mut extra: &[u8]) -> String {
+    while extra.len() >= 4 {
+        let tag = u16::from_le_bytes([extra[0], extra[1]]);
+        let len = u16::from_le_bytes([extra[2], extra[3]]) as usize;
+        let Some(value) = extra.get(4..4+len) else { break };
+        if tag == 0x7075 && len > 5 && value[0] == 1
+            && value[1..5] == crc32fast::hash(raw).to_le_bytes()
+            && let Ok(text) = std::str::from_utf8(&value[5..])
+        {
+            return text.to_owned();
+        }
+        extra = &extra[4+len..];
+    }
+    if let Ok(text) = std::str::from_utf8(raw) { return text.to_owned(); }
+    if let Some(text) = encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(raw) {
+        return text.into_owned();
+    }
+    const HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ";
+    raw.iter().map(|&b| if b < 128 {b as char} else {
+        HIGH.chars().nth((b-128) as usize).unwrap_or('\u{fffd}')
+    }).collect()
+}
+
+fn zip_member_path(raw: &[u8], stored: &str) -> Result<PathBuf, Error> {
+    // zip 库已核验 Unicode 路径字段并更新原始名称。
+    if stored.contains('\u{fffd}') && std::str::from_utf8(raw).is_err() {
+        return Err(Error::InvalidRecord);
+    }
+    let path = PathBuf::from(zip_member_name(raw, &[]).replace('\\', "/"));
+    if !valid_member_path(&path) { return Err(Error::InvalidInput); }
+    Ok(path)
+}
+
+/// 只读取匹配的单个文件，输出路径由调用方的专用缓存指定。
+pub fn extract_zip_member(archive: &Path, member: &Path, dest: &Path, limit: u64) -> Result<(), Error> {
+    if !valid_member_path(member) {return Err(Error::InvalidInput);}
+    let mut zip = ZipArchive::new(File::open(extended_path(archive))?).map_err(zip_error)?;
+    if zip.len() > MAX_ENTRIES {return Err(Error::InvalidInput);}
+    let mut selected = None;
+    for i in 0..zip.len() {
+        let item = zip.by_index_raw(i).map_err(zip_error)?;
+        if zip_member_path(item.name_raw(), item.name()).ok().as_deref() == Some(member) {
+            if selected.is_some() || item.is_dir() || item.is_symlink() || item.size() > limit {
+                return Err(Error::InvalidInput);
+            }
+            selected = Some(i);
+        }
+    }
+    let mut item = zip.by_index(selected.ok_or(Error::InvalidInput)?).map_err(zip_error)?;
+    let size = item.size();
+    let mut target = File::create_new(dest)?;
+    transfer(&mut item, &mut target, size, &AtomicBool::new(false))
+}
+
 impl Browser {
     pub fn zip_create(
         &self,
@@ -82,8 +137,8 @@ impl Browser {
                     return Err(Error::Cancelled);
                 }
                 let item = zip.by_index(index).map_err(zip_error)?;
-                let name = item.enclosed_name().ok_or(Error::InvalidInput)?;
-                if !safe_relative(&name) || item.is_symlink() {
+                let name = zip_member_path(item.name_raw(), item.name())?;
+                if !valid_member_path(&name) || item.is_symlink() {
                     return Err(Error::InvalidInput);
                 }
                 pledged = pledged
@@ -122,7 +177,7 @@ impl Browser {
 
 fn archive_destination(path: &Path) -> Result<(PathBuf, PathBuf), Error> {
     let name = path.file_name().ok_or(Error::InvalidInput)?;
-    if !safe_relative(Path::new(name)) {
+    if !valid_member_path(Path::new(name)) {
         return Err(Error::InvalidInput);
     }
     let parent = path.parent().ok_or(Error::InvalidInput)?;
@@ -208,7 +263,7 @@ fn write_archive(
             return Err(Error::Cancelled);
         }
         count += 1;
-        if count > MAX_ENTRIES || !safe_relative(&relative) {
+        if count > MAX_ENTRIES || !valid_member_path(&relative) {
             return Err(Error::InvalidInput);
         }
         let name = relative
@@ -243,7 +298,7 @@ fn check_metadata(path: &Path) -> Result<fs::Metadata, Error> {
     Ok(meta)
 }
 
-fn safe_relative(path: &Path) -> bool {
+pub fn valid_member_path(path: &Path) -> bool {
     !path.as_os_str().is_empty()
         && path.components().all(|part| {
             let Component::Normal(name) = part else {
@@ -306,6 +361,7 @@ fn transfer(
 fn zip_error(error: zip::result::ZipError) -> Error {
     match error {
         zip::result::ZipError::Io(error) => error.into(),
+        zip::result::ZipError::UnsupportedArchive(_) => Error::Unsupported,
         _ => Error::InvalidRecord,
     }
 }
@@ -335,6 +391,39 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn zip_chinese_legacy_open_and_extract() {
+        let fixture = Fixture::new();
+        let blob = fixture.0.join("test.zip");
+        let raw = encoding_rs::GBK.encode("资料/图论.txt").0;
+        let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let marker = "x".repeat(raw.len());
+        writer.start_file(marker.as_str(), SimpleFileOptions::default()).unwrap();
+        writer.write_all(b"sample").unwrap();
+        let mut bytes = writer.finish().unwrap().into_inner();
+        for _ in 0..2 {
+            let pos = bytes.windows(raw.len()).position(|w| w==marker.as_bytes()).unwrap();
+            bytes[pos..pos+raw.len()].copy_from_slice(&raw);
+        }
+        fs::write(&blob,bytes).unwrap();
+        let name=Path::new("资料/图论.txt");
+        let one=fixture.0.join("one.txt");
+        extract_zip_member(&blob,name,&one,1024).unwrap();
+        assert_eq!(fs::read(one).unwrap(), b"sample");
+        let out=fixture.0.join("all");
+        Browser::start().unwrap().zip_extract(blob,out.clone(),1024).unwrap()
+            .wait(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(fs::read(out.join(name)).unwrap(), b"sample");
+        assert!(!valid_member_path(Path::new("../bad")));
+        assert_eq!(zip_member_name("文档.txt".as_bytes(),&[]),"文档.txt");
+        let mut extra=vec![0x75,0x70,8,0,1];
+        extra.extend_from_slice(&crc32fast::hash(&raw).to_le_bytes());
+        extra.extend_from_slice("中".as_bytes());
+        assert_eq!(zip_member_name(&raw,&extra),"中");
+        extra[5]^=1;
+        assert_eq!(zip_member_name(&raw,&extra),"资料/图论.txt");
     }
 
     #[test]

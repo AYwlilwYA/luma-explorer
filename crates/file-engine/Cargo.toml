@@ -6,6 +6,8 @@ rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+encoding_rs = "0.8"
+crc32fast = "1"
 rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
 thiserror = "2"
 tracing = "0.1"

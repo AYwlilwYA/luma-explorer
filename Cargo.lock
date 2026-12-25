@@ -588,6 +588,8 @@ name = "key-shell-file-engine"
 version = "0.7.0"
 dependencies = [
  "calamine",
+ "crc32fast",
+ "encoding_rs",
  "image",
  "pdfium-render",
  "quick-xml",

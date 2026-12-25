@@ -200,7 +200,7 @@ fn archive_preview(data: &[u8]) -> Result<Preview, Error> {
     for index in 0..total_entries.min(256) {
         let item = zip.by_index_raw(index).map_err(|_| Error::InvalidRecord)?;
         entries.push(ArchiveEntry {
-            name: item.name().chars().take(1024).collect(),
+            name: crate::archive::zip_member_name(item.name_raw(), &[]).chars().take(1024).collect(),
             size: item.size(),
             directory: item.is_dir(),
         });

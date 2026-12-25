@@ -1874,15 +1874,16 @@ pub fn execute_for_selection(command: &str, paths: &[String], dirs: &[bool], ext
         };
         if current_live_ctx_epoch() != epoch || paths.iter().zip(&dirs).any(|(path, dir)|
             std::fs::metadata(path).map_or(true, |meta| meta.is_dir() != *dir))
-        { if let Some(kind) = print_kind { failed_code(kind, 2); report(2); } return; }
+        { if let Some(kind) = print_kind { failed_code(kind, 2); } report(2); return; }
         let command = if registry {
             let Some(verified) = win_reg::recheck_static(&command, menu_scope(&paths, &dirs)) else {
                 tracing::debug!(target: "luma_files::menu", "static verb changed");
+                report(2);
                 return;
             };
             verified
         } else { command };
-        if current_live_ctx_epoch() != epoch { if let Some(kind) = print_kind { failed_code(kind, 2); report(2); } return; }
+        if current_live_ctx_epoch() != epoch { if let Some(kind) = print_kind { failed_code(kind, 2); } report(2); return; }
         if let Some(kind) = print_kind {
             tracing::info!(target: "luma_files::menu", category = kind, count = paths.len(), extended, "print command dispatch");
         }
@@ -1897,11 +1898,13 @@ pub fn execute_for_selection(command: &str, paths: &[String], dirs: &[bool], ext
                 cmd.args(&paths).creation_flags(0x0800_0000).spawn()
             });
             tracing::debug!(target: "luma_files::menu", ok = child.is_ok(), extended, "menu helper dispatch");
+            let code = child.and_then(|mut c| c.wait()).ok().and_then(|s| s.code()).unwrap_or(3);
             if let Some(kind) = print_kind {
-                let code = child.and_then(|mut c| c.wait()).ok().and_then(|s| s.code()).unwrap_or(3);
                 tracing::info!(target: "luma_files::menu", category = kind, count = paths.len(), ok = code == 0, code, elapsed_ms = started.elapsed().as_millis() as u64, "print command finished");
-                if code != 0 { report(code); }
+            } else {
+                tracing::debug!(target: "luma_files::menu", code, count = paths.len(), elapsed_ms = started.elapsed().as_millis() as u64, "menu helper finished");
             }
+            if code != 0 { report(code); }
         } else {
             win_reg::execute_shell_ext(&command, &paths[0]);
         }
@@ -4988,20 +4991,12 @@ mod win_reg {
             if sub_path.is_empty() { return 2; }
             (parent, true)
         } else { return 2; };
-        let find = |menu: HMENU, name: &str| -> Option<(u32, u32, HMENU)> {
+        let find = |menu: HMENU, name: &str, branch: bool| -> Option<(u32, u32, HMENU)> {
             let mut found = None;
             for pos in 0..unsafe { GetMenuItemCount(Some(menu)) }.max(0) as u32 {
-                let mut buf = [0u16; 512];
-                let mut info = MENUITEMINFOW {
-                    cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                    fMask: MIIM_STRING | MIIM_ID | MIIM_SUBMENU | MIIM_STATE | MIIM_FTYPE,
-                    dwTypeData: PWSTR(buf.as_mut_ptr()),
-                    cch: (buf.len() - 1) as u32,
-                    ..Default::default()
-                };
-                unsafe { GetMenuItemInfoW(menu, pos, true, &mut info) }.ok()?;
-                let len = buf.iter().position(|&c| c == 0)?;
-                if len == 0 || clean_menu_label(&String::from_utf16_lossy(&buf[..len])) != name { continue; }
+                let (info, label) = unsafe { read_menu_item(menu, pos, false) }?;
+                // 7-Zip 同一层有同名的普通命令和带格式选择的子菜单。
+                if label != name || branch == info.hSubMenu.0.is_null() { continue; }
                 if found.is_some() || info.fState.0 & MFS_DISABLED.0 != 0 || info.fType.0 & MFT_SEPARATOR.0 != 0 {
                     return None;
                 }
@@ -5009,7 +5004,7 @@ mod win_reg {
             }
             found
         };
-        let Some((mut pos, mut id, mut popup)) = find(menu, parent) else { return 2; };
+        let Some((mut pos, mut id, mut popup)) = find(menu, parent, wants_popup) else { return 2; };
         if wants_popup == popup.0.is_null() { return 2; }
         unsafe {
             let owner = GetForegroundWindow();
@@ -5017,7 +5012,7 @@ mod win_reg {
                 init_context_submenu(ctx, popup, pos);
                 if !sub_path.is_empty() {
                     for (depth_index, child) in sub_path.iter().enumerate() {
-                        let Some((child_pos, child_id, nested)) = find(popup, child) else { return 2; };
+                        let Some((child_pos, child_id, nested)) = find(popup, child, depth_index + 1 < sub_path.len()) else { return 2; };
                         if depth_index + 1 == sub_path.len() {
                             if !nested.0.is_null() { return 2; }
                             id = child_id;

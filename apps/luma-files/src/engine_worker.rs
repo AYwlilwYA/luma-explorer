@@ -162,6 +162,7 @@ pub mod win {
             owner_hwnd: isize,
         },
         PreviewFile {
+            archive_folder: bool,
             req_gen: u64,
             path: PathBuf,
             pdf_page: u16,
@@ -5114,35 +5115,12 @@ pub mod win {
                     }
                 }
                 Ok(WorkerCmd::OpenDefault { path }) => {
-                    let path_str_open = path.to_string_lossy().into_owned();
-                    let path = if let Some((arch_path, inner_member)) =
-                        crate::state::parse_archive_virtual_path(&path_str_open)
-                    {
-                        if inner_member.is_empty() {
-                            std::path::PathBuf::from(&arch_path)
-                        } else {
-                            match super::extract_archive_member_to_new_cache(
-                                &arch_path,
-                                &inner_member,
-                                "open",
-                            ) {
-                                Ok((extracted, cache_dir)) => {
-                                    tracing::info!(
-                                        "archive_open_cache cache={} archive_len={} member_len={}",
-                                        super::archive_cache_label(&cache_dir),
-                                        arch_path.len(),
-                                        inner_member.len()
-                                    );
-                                    extracted
-                                }
-                                Err(msg) => {
-                                    emit(&events, hwnd_raw, WorkerEvent::Toast(msg));
-                                    continue;
-                                }
-                            }
+                    let path = match super::openable_path(path) {
+                        Ok(path) => path,
+                        Err(message) => {
+                            emit(&events, hwnd_raw, WorkerEvent::Toast(message));
+                            continue;
                         }
-                    } else {
-                        path
                     };
                     let target = match browser
                         .resolve_file_target(path.clone())
@@ -5179,6 +5157,13 @@ pub mod win {
                     }
                 }
                 Ok(WorkerCmd::ListOpenWith { path, no_association }) => {
+                    let path = match super::openable_path(path) {
+                        Ok(path) => path,
+                        Err(message) => {
+                            emit(&events, hwnd_raw, WorkerEvent::Toast(message));
+                            continue;
+                        }
+                    };
                     let event = match browser.resolve_file_target(path.clone()).and_then(|r| r.wait(Duration::from_secs(3))) {
                         Ok(Some(file)) => {
                             list_open_programs(&browser, &open_vault, path, file, no_association, &events, hwnd_raw);
@@ -5209,11 +5194,41 @@ pub mod win {
                     }
                 }
                 Ok(WorkerCmd::PreviewFile {
+                    archive_folder,
                     req_gen,
                     path,
                     pdf_page,
                     max_edge,
                 }) => {
+                    let mut _cache = None;
+                    let path = if let Some((archive, member)) = crate::state::parse_archive_virtual_path(&path.to_string_lossy()) {
+                        if archive_folder {
+                            let preview = match super::list_archive_virtual_dir(&archive, &member) {
+                                Ok(rows) => {
+                                    let folder_count = rows.iter().filter(|row| row.is_dir).count();
+                                    PreviewContentUi::Folder {
+                                        folder_count,
+                                        file_count: rows.len() - folder_count,
+                                        preview_entries: rows.into_iter().take(22).map(|row| (row.name, row.is_dir)).collect(),
+                                    }
+                                }
+                                Err(message) => PreviewContentUi::Unavailable(message),
+                            };
+                            emit(&events, hwnd_raw, WorkerEvent::PreviewReady { req_gen, preview });
+                            continue;
+                        }
+                        match super::extract_archive_member_to_new_cache(&archive, &member, "preview") {
+                            Ok((real, dir)) => {
+                                _cache = Some(super::PreviewCache(dir));
+                                real
+                            }
+                            Err(message) => {
+                                emit(&events, hwnd_raw, WorkerEvent::PreviewReady {req_gen,
+                                    preview: PreviewContentUi::Unavailable(message)});
+                                continue;
+                            }
+                        }
+                    } else {path};
                     if path.is_dir() {
                         let mut folder_count = 0usize;
                         let mut file_count = 0usize;
@@ -6402,7 +6417,12 @@ pub(crate) fn parse_zip_central_directory(bytes: &[u8]) -> Result<Vec<ArchiveRaw
         if name_end > bytes.len() {
             break;
         }
-        let raw_name = String::from_utf8_lossy(&bytes[name_start..name_end]).into_owned();
+        if name_end + extra_len + comment_len > cd_end { return Err("ZIP 目录条目不完整".into()); }
+        let raw = &bytes[name_start..name_end];
+        if bytes[cur+9] & 8 != 0 && std::str::from_utf8(raw).is_err() {
+            return Err("ZIP 文件名 UTF-8 标记无效".into());
+        }
+        let raw_name = file_engine::archive::zip_member_name(raw, &bytes[name_end..name_end+extra_len]);
         let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\') || (ext_attr & 0x10) != 0;
         let norm = crate::state::normalize_archive_inner_path(&raw_name);
         if !norm.is_empty() {
@@ -6815,7 +6835,7 @@ pub(crate) fn archive_cache_label(dir: &std::path::Path) -> String {
 fn archive_cache_dir_token(name: &str) -> Option<&str> {
     let mut parts = name.split('-');
     let purpose = parts.next()?;
-    if purpose != "open" && purpose != "drag" {
+    if !matches!(purpose, "open" | "drag" | "preview") {
         return None;
     }
     let owner = parts.next()?.strip_prefix('o')?;
@@ -7239,6 +7259,24 @@ pub(crate) fn init_archive_cache_lifecycle() {
         .spawn(move || sweep_stale_archive_caches(&root));
 }
 
+struct PreviewCache(std::path::PathBuf);
+impl Drop for PreviewCache {
+    fn drop(&mut self) {
+        release_archive_cache_dir(&self.0, "preview");
+    }
+}
+
+fn openable_path(path: std::path::PathBuf) -> Result<std::path::PathBuf, String> {
+    let Some((archive, member)) = crate::state::parse_archive_virtual_path(&path.to_string_lossy()) else {
+        return Ok(path);
+    };
+    if member.is_empty() {return Ok(archive.into());}
+    let (real, dir) = extract_archive_member_to_new_cache(&archive, &member, "open")?;
+    tracing::info!("archive_open_cache cache={} archive_len={} member_len={}",
+        archive_cache_label(&dir), archive.len(), member.len());
+    Ok(real)
+}
+
 pub(crate) fn extract_archive_member_to_new_cache(
     archive_path: &str,
     inner_member: &str,
@@ -7246,6 +7284,7 @@ pub(crate) fn extract_archive_member_to_new_cache(
 ) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
     let norm_member = crate::state::normalize_archive_inner_path(inner_member);
     let rel = safe_archive_cache_member(&norm_member)?;
+    if !file_engine::archive::valid_member_path(&rel) {return Err("无效的压缩包内部路径".into());}
     let cache_dir = new_archive_cache_dir(purpose, archive_path, &norm_member)?;
     let out_str = cache_dir.to_string_lossy().into_owned();
     let expected = cache_dir.join(&rel);
@@ -7254,6 +7293,23 @@ pub(crate) fn extract_archive_member_to_new_cache(
         archive_cache_label(&cache_dir),
         norm_member.len()
     );
+    if archive_path.to_ascii_lowercase().ends_with(".zip") {
+        let result = std::fs::create_dir_all(expected.parent().unwrap())
+            .map_err(file_engine::Error::from)
+            .and_then(|_| file_engine::archive::extract_zip_member(
+                std::path::Path::new(archive_path), &rel, &expected, 512 * 1024 * 1024));
+        match result {
+            Ok(()) => {
+                register_archive_cache_dir(&cache_dir);
+                return Ok((expected, cache_dir));
+            }
+            Err(file_engine::Error::Unsupported) if purpose != "preview" => {}
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&cache_dir);
+                return Err("无法读取 ZIP 条目，请检查文件名、加密状态及大小".into());
+            }
+        }
+    }
     let mut extracted = false;
     if let Some(z7) = find_7z_executable() {
         let o_arg = format!("-o{out_str}");

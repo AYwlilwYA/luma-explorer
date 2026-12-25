@@ -4336,11 +4336,17 @@ mod win_app {
     fn refresh_registered_preview(ctx: &mut AppContext) {
         if !preview_visible(&ctx.state) {
             ctx.engine.registered.cancel();
+        } else if matches!(ctx.state.preview, PreviewContentUi::Empty)
+            && ctx.state.current_tab().active().primary_selected.as_deref().is_some_and(crate::state::is_archive_virtual_path)
+        {
+            request_primary_preview(ctx);
         } else if ctx.state.registered_preview.is_none()
             && !matches!(ctx.state.preview, PreviewContentUi::Empty | PreviewContentUi::Loading | PreviewContentUi::Folder { .. })
             && let Some(path) = ctx.state.current_tab().active().primary_selected.as_deref()
         {
-            ctx.engine.registered.request(ctx.state.preview_gen, std::path::Path::new(path));
+            if !crate::state::is_archive_virtual_path(path) {
+                ctx.engine.registered.request(ctx.state.preview_gen, std::path::Path::new(path));
+            }
         }
     }
 
@@ -4358,7 +4364,15 @@ mod win_app {
         {
             let req_gen = ctx.state.preview_gen;
             ctx.state.preview = PreviewContentUi::Loading;
+            if crate::state::is_archive_virtual_path(&sel) && !preview_visible(&ctx.state) {
+                ctx.state.preview = PreviewContentUi::Empty;
+                return;
+            }
+            let archive_folder = crate::state::is_archive_virtual_path(&sel)
+                && ctx.state.current_tab().active().entries.iter()
+                    .any(|row| row.is_dir && row.full_path == std::path::Path::new(&sel));
             ctx.engine.send(WorkerCmd::PreviewFile {
+                archive_folder,
                 req_gen,
                 path: PathBuf::from(sel),
                 max_edge: 1440,
@@ -4402,7 +4416,15 @@ mod win_app {
                 ctx.state.preview = PreviewContentUi::Text { text, truncated: false };
                 return;
             }
+            if crate::state::is_archive_virtual_path(&sel) && !preview_visible(&ctx.state) {
+                ctx.state.preview = PreviewContentUi::Empty;
+                return;
+            }
+            let archive_folder = crate::state::is_archive_virtual_path(&sel)
+                && ctx.state.current_tab().active().entries.iter()
+                    .any(|row| row.is_dir && row.full_path == std::path::Path::new(&sel));
             ctx.engine.send(WorkerCmd::PreviewFile {
+                archive_folder,
                 req_gen,
                 path: PathBuf::from(sel),
                 max_edge: 1440,
@@ -11320,6 +11342,7 @@ URL=https://
                     ctx.state.preview_gen = ctx.state.preview_gen.wrapping_add(1);
                     let pg = ctx.state.preview_gen;
                     ctx.engine.send(WorkerCmd::PreviewFile {
+                        archive_folder: false,
                         req_gen: pg,
                         path: PathBuf::from(sel),
                         max_edge: 1440,
