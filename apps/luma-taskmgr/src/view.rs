@@ -74,7 +74,6 @@ pub enum Action {
     OpenServicesMsc,
     SettingClick(usize, usize),
     DialogConfirm,
-    DialogAcknowledge,
     DialogCancel,
     ToastClose(u64),
     Dismiss,
@@ -2075,6 +2074,7 @@ impl View {
     }
 
     pub fn cancel(&mut self) {
+        self.dialog.cancel_pointer();
         self.pressed = None;
         self.pressed_key = None;
         self.track = None;
@@ -2107,6 +2107,9 @@ impl View {
     }
 
     pub fn action_at(&self, p: (f32, f32)) -> Option<Action> {
+        if self.dialog.is_visible() {
+            return Some(Action::Ignore);
+        }
         self.hits
             .iter()
             .rev()
@@ -2114,6 +2117,12 @@ impl View {
     }
 
     pub fn press(&mut self, p: (f32, f32)) {
+        if self.dialog.is_visible() {
+            self.pressed = None;
+            self.pressed_key = None;
+            self.dialog.press(R::new(0., 0., self.last_w, self.last_h), p.0, p.1);
+            return;
+        }
         let hit = self
             .hits
             .iter()
@@ -2198,6 +2207,15 @@ impl View {
 
     pub fn release(&mut self, p: (f32, f32)) -> Option<Action> {
         self.ripples.release_all();
+        if self.dialog.is_visible() {
+            // 与绘制共用对话框的命中和按下状态，松开时只处理同一按钮。
+            let vp = R::new(0., 0., self.last_w, self.last_h);
+            return match self.dialog.release(vp, p.0, p.1) {
+                Some(luma_ui::DialogHit::Confirm) => Some(Action::DialogConfirm),
+                Some(luma_ui::DialogHit::Cancel) => Some(Action::DialogCancel),
+                _ => None,
+            };
+        }
         let resized = self
             .active_list_mut()
             .is_some_and(|lv| lv.end_column_resize() || lv.end_hscroll_drag() || lv.end_vscroll_drag());
@@ -2365,17 +2383,6 @@ impl View {
                 self.dialog.pointer_move(vp, cx, cy);
             }
             c.draw_dialog(vp, &self.dialog, self.cursor, &p);
-            let panel = self.dialog.panel_rect(vp);
-            let (confirm_r, cancel_r) = self.dialog.button_rects(panel);
-            self.hits.push((vp, Action::DialogCancel));
-            self.hits.push((panel, Action::Ignore));
-            if let Some(ack_r) = self.dialog.acknowledgement_rect(panel) {
-                self.hits.push((ack_r, Action::DialogAcknowledge));
-            }
-            if self.dialog.confirm_allowed() {
-                self.hits.push((confirm_r, Action::DialogConfirm));
-            }
-            self.hits.push((cancel_r, Action::DialogCancel));
         }
 
         // 6. 统一右键菜单 (LumaMenu)，输入框菜单需盖在对话框之上。
@@ -3365,6 +3372,37 @@ pub fn extract_startup_icon_path(cmd: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialog_mouse_actions_match_visible_buttons_and_capture() {
+        let mut v = View::default();
+        v.dialog.open_guarded("结束任务？", "测试", "结束任务");
+        let vp = R::new(0., 0., v.last_w, v.last_h);
+        let center = |r: R| (r.x + r.w / 2., r.y + r.h / 2.);
+        let (left, right) = v.dialog.button_rects(v.dialog.panel_rect(vp));
+        let (cancel, confirm) = (center(left), center(right));
+        v.press(cancel);
+        assert_eq!(v.release(cancel), Some(Action::DialogCancel));
+        v.press(confirm);
+        assert_eq!(v.release(cancel), None);
+        v.press(confirm);
+        v.cancel();
+        assert_eq!(v.release(confirm), None);
+        v.press(confirm);
+        assert_eq!(v.release(confirm), Some(Action::DialogConfirm));
+        assert_eq!(v.release(confirm), None);
+        v.dialog.open_guarded_ack("风险", "测试", "已了解", "结束");
+        let panel = v.dialog.panel_rect(vp);
+        let confirm = center(v.dialog.button_rects(panel).1);
+        v.press(confirm);
+        assert_eq!(v.release(confirm), None);
+        let ack = center(v.dialog.acknowledgement_rect(panel).unwrap());
+        v.press(ack);
+        assert_eq!(v.release(ack), None);
+        assert!(v.dialog.confirm_allowed());
+        v.press(confirm);
+        assert_eq!(v.release(confirm), Some(Action::DialogConfirm));
+    }
 
     #[test]
     fn grouping_and_tree_switch_cleanly() {

@@ -1769,12 +1769,6 @@ fn act(h: HWND, action: Action) {
                 a.view.sync_settings_ui();
             });
         }
-        Action::DialogAcknowledge => {
-            with_app(|a| {
-                a.view.dialog.toggle_acknowledgement();
-                a.invalidate(h);
-            });
-        }
         Action::DialogConfirm => {
             let (state, run_cmd) = with_app(|a| {
                 if !a.view.dialog.confirm_allowed() {
@@ -2285,6 +2279,10 @@ extern "system" fn wnd(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         return Some(None);
                     }
                     a.view.press((x, y));
+                    if a.view.dialog.is_visible() {
+                        a.animate(h);
+                        a.invalidate(h);
+                    }
                     if a.view.pressed == Some(Action::TitleDrag) {
                         a.view.pressed = None;
                         return Some(Some(Action::TitleDrag));
@@ -2316,6 +2314,10 @@ extern "system" fn wnd(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     let was_resize = matches!(a.view.pressed, Some(Action::ResizeColumn(_)));
                     let (x, y) = point(lp, a.dpi);
                     let res = a.view.release((x, y));
+                    if a.view.dialog.is_visible() {
+                        a.animate(h);
+                        a.invalidate(h);
+                    }
                     if was_resize {
                         save_column_prefs(&a.view);
                     }
