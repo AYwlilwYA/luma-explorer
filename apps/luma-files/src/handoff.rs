@@ -82,7 +82,7 @@ impl Snapshot {
         p.details_scroll_x = s.x.max(0.);
         p.scroll_y = s.y.max(0.);
         p.scroll_target_y = p.scroll_y;
-        tracing::debug!(target:"luma_files::handoff",count=p.selected_paths.len(),"restored");
+        tracing::debug!(target:"luma_files::handoff",count=p.selected_paths.len(),scroll_y=p.scroll_y,back=p.history_back.len(),forward=p.history_forward.len(),"restored");
     }
 }
 pub const LIMIT: usize = 8 * 1024 * 1024;

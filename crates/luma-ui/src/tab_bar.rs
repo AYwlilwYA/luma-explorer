@@ -75,6 +75,21 @@ pub fn compute_tab_strip_layout(strip_w: f32, tab_count: usize, scroll_x: f32) -
     }
 }
 
+/// 以实际绘制的标签中心为分界，包含水平滚动后移出视口的标签。
+pub fn drop_index(rects: &[(f32, f32)], x: f32) -> usize {
+    rects.partition_point(|&(left, width)| left + width * 0.5 <= x)
+}
+
+#[test]
+fn drop_uses_tab_centers_including_scrolled_tabs() {
+    assert_eq!(drop_index(&[(10., 176.)], 360.), 1);
+    let scrolled = [(-135., 118.), (-13., 118.), (109., 118.)];
+    assert_eq!(drop_index(&scrolled, 15.), 1);
+    assert_eq!(drop_index(&scrolled, 46.), 2);
+    assert_eq!(drop_index(&scrolled, 290.), 3);
+    assert_eq!(drop_index(&[], 50.), 0);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabIconKind {
     ThisPc,

@@ -296,3 +296,10 @@
 - 沿用文件管理器侧栏和空格预览，不增加独立窗口或控件。源标签和尺寸通过 state::document_source、renderer::render_preview_pane、render_popups 输出。RUST_LOG=key_shell_file_engine=debug 查看格式、颜色模式、尺寸和解码记录。
 - 不重新合成图层、执行智能对象或加载外部资源。无 ICC 软打样，32 位 HDR、Lab 等仅尝试缩略图。客机使用合成样本，真实 Photoshop 输出及多 GB PSB 待验。
 - Win10 17763，guestlab/psd5.cmd，vm-out/psd5，最终程序 22617FB1。engine_tests 54 通过、3 忽略，files_tests 255 通过、10 忽略。report.log 9/9 通过。逐像素检查原始 PSD、PSB RLE、放大、ZIP、ZIP 预测、坏文件清屏、跳过 40 MiB 图层区、无合并标记改用绿色缩略图和快速切换。thumbnail.png 与 broken.png 复核来源、尺寸和错误文案。样本验证读取逻辑，不能替代真实工程兼容性验收。
+
+### 第一批 · 跨窗口合并复测
+
+- Win10 17763 客机 guestlab/tab6.cmd，基线 acd9524。原脚本只测拆到新窗口。新增真实两窗口合并，vm-out/tab6/baseline/after.png 可见放到已有标签右边却插入最左、选中 30.txt 却显示空预览。原因是整窗等分估计落点、普通目录移交后未触发主选项预览。
+- crates/luma-ui/src/tab_bar.rs 的 drop_index 以渲染后各标签中心定位，文件管理器 WM_COPYDATA 处理时复用。恢复成功后活跃窗格用已有 SharedAxisAnim 做 160 ms 淡入，已有转场不重启。同步输入与预览时跳过已经切换到其他标签的发送窗口。两窗格请求号任一变化都不能确认。未引入新绘制控件。
+- vm-out/tab6/ansi 是中间版记录，日志内 ANSI 格式让三项字符串检查误报。最终脚本剥离控制符。无回执窗口用独立客机测试窗口接收 WM_COPYDATA 并返回已接收，但不发送恢复完成事件。
+- 375AEA25 客机最终回归文件管理器 255 通过 10 忽略，UI 266 通过。18 项 GUI 检查通过。target.log 首次 insert_idx=1、滚动 528、三项选中、after.png 预览 30.txt。无回执超时保留 11.txt。双窗格 insert_idx=0，左、右各恢复一项，右侧滚动 396，收到完整回执后源窗口退出。未验跨屏混合 DPI 或双窗格结构化搜索跨页。

@@ -10,16 +10,17 @@ struct IncomingTab {
     tab: u64,
     id: u128,
     started: Instant,
-    pending: [Option<u64>; 2],
+    expected: [Option<u64>; 2],
+    restored: [bool; 2],
 }
 impl IncomingTab {
-    fn restored(&mut self, side: PaneId, request: u64) -> bool {
+    fn restored(&mut self, side: PaneId, request: u64, current: [Option<u64>; 2]) -> bool {
         let index = usize::from(side == PaneId::Right);
-        if self.pending[index] != Some(request) {
+        if self.expected != current || self.expected[index] != Some(request) || self.restored[index] {
             return false;
         }
-        self.pending[index] = None;
-        self.pending == [None, None]
+        self.restored[index] = true;
+        self.expected.iter().zip(self.restored).all(|(req, done)| req.is_none() || done)
     }
 }
 fn restore_delivery(ctx: &mut AppContext, ti: usize, side: PaneId) {
@@ -31,15 +32,23 @@ fn restore_delivery(ctx: &mut AppContext, ti: usize, side: PaneId) {
     let req = *req;
     let success = p.active_request_id == req && p.error_message.is_none();
     crate::handoff::Snapshot::restore(p);
+    let current = [Some(tab.left.active_request_id), tab.dual_pane.then_some(tab.right.active_request_id)];
+    let active = success && ti == ctx.state.active_tab_idx && side == tab.active_pane;
     ctx.incoming.retain_mut(|t| {
         if t.started.elapsed().as_secs()>=15 {return false}
         if t.tab!=tab.id {return true}
-        if !success {return false}
-        if !t.restored(side,req) {return true}
+        if !success || t.expected != current {return false}
+        if !t.restored(side,req,current) {return true}
         crate::handoff::receipt::confirm(t.id);
         tracing::debug!(target:"luma_files::handoff",elapsed_ms=t.started.elapsed().as_millis() as u64,"confirmed");
         false
     });
+    if active && !ctx.state.nav_axis_anim.active {
+        ctx.state.nav_transition_dir = 0;
+        ctx.state.nav_axis_anim.trigger(0, 160.);
+        ctx.last_anim_tick = Some(Instant::now());
+        kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
+    }
 }
 fn deliver(
     sender: isize,
@@ -184,11 +193,15 @@ fn poll_delivery(hwnd: HWND) {
             unsafe{let _=PostMessageW(Some(hwnd),WM_CLOSE,WPARAM(0),LPARAM(0));}
         }else{
             ctx.engine.send(WorkerCmd::CloseTab{tab_id:job.tab});
-            cancel_size_requests(ctx);
+            let active = i == ctx.state.active_tab_idx;
+            if active { cancel_size_requests(ctx); }
             ctx.state.close_tab(i);
-            ctx.state.breadcrumb_scroll_x=f32::INFINITY;
-            ensure_active_tab_visible(ctx);
-            sync_preview_for_active_tab(ctx);
+            if active {
+                sync_tab_controls(ctx);
+            } else {
+                // 等待回执时用户可能已在另一标签输入，不重设输入框或预览。
+                ensure_active_tab_visible(ctx);
+            }
         }
     });
     repaint(hwnd);
@@ -200,10 +213,16 @@ fn delivery_waits_for_both_generations() {
         tab: 1,
         id: 1,
         started: Instant::now(),
-        pending: [Some(2), Some(3)],
+        expected: [Some(2), Some(3)],
+        restored: [false; 2],
     };
-    assert!(!pending.restored(PaneId::Left, 1));
-    assert!(!pending.restored(PaneId::Right, 3));
-    assert!(!pending.restored(PaneId::Right, 3));
-    assert!(pending.restored(PaneId::Left, 2));
+    let expected = pending.expected;
+    assert!(!pending.restored(PaneId::Left, 1, expected));
+    assert!(!pending.restored(PaneId::Right, 3, expected));
+    assert!(!pending.restored(PaneId::Right, 3, expected));
+    // 已恢复的右窗格又导航、关掉，左窗格完成时不可确认交接。
+    assert!(!pending.restored(PaneId::Left, 2, [Some(2), Some(4)]));
+    assert!(!pending.restored(PaneId::Left, 2, [Some(2), None]));
+    assert!(pending.restored(PaneId::Left, 2, expected));
+    assert!(!pending.restored(PaneId::Left, 2, expected));
 }

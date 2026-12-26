@@ -4478,7 +4478,7 @@ mod win_app {
             let tab=ctx.state.current_tab();
             ctx.incoming.retain(|t|t.started.elapsed().as_secs()<15);
             ctx.incoming.push(IncomingTab{tab:tab.id, id, started:Instant::now(),
-                pending:[Some(tab.left.active_request_id),dual.then_some(tab.right.active_request_id)]});
+                expected:[Some(tab.left.active_request_id),dual.then_some(tab.right.active_request_id)], restored:[false;2]});
         }
         ctx.state.search_input.set_all(ctx.state.current_tab().active().search_query.clone(),false);
     }
@@ -9992,10 +9992,14 @@ mod win_app {
                 let mut accepted = false;
                 APP.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
-                        let insert_idx = crate::compute_merge_tab_insert_index(
-                            ctx.state.tabs.len(),
-                            payload.insert_ratio_x,
-                        );
+                        let count = ctx.state.tabs.len();
+                        let insert_idx = match payload.insert_ratio_x {
+                            Some(ratio) if ratio.is_finite() && ctx.renderer.tab_rects.len() == count => {
+                                luma_ui::tab_bar::drop_index(&ctx.renderer.tab_rects, ratio.clamp(0., 1.) * ctx.width)
+                            }
+                            _ => crate::compute_merge_tab_insert_index(count, payload.insert_ratio_x),
+                        };
+                        tracing::debug!(target:"luma_files::handoff", insert_idx, count, "insert");
                         let left_path = payload.left_path.clone();
                         let right_path = payload.right_path.clone();
                         let dual_pane = payload.dual_pane;
@@ -10012,9 +10016,7 @@ mod win_app {
                         }
                         ctx.state.sort_field = payload.sort_col;
                         ctx.state.sort_asc = payload.sort_asc;
-                        ctx.state.breadcrumb_scroll_x = f32::INFINITY;
-                        ensure_active_tab_visible(ctx);
-                        sync_preview_for_active_tab(ctx);
+                        sync_tab_controls(ctx);
                         ctx.state.current_tab_mut().pane_mut(PaneId::Left).start_loading();
                         arm_loading_watchdog(ctx.hwnd);
                         send_navigate(ctx, PaneId::Left, left_path, None);
@@ -10323,6 +10325,7 @@ mod win_app {
     }
 
     fn finish_listing(ctx: &mut AppContext, ti: usize, side: PaneId) {
+        let handed_over = ctx.state.tabs[ti].pane(side).handoff.is_some();
         restore_delivery(ctx,ti,side);
         let pane = ctx.state.tabs[ti].pane_mut(side);
         let requested = pane.pending_select.is_some();
@@ -10394,7 +10397,7 @@ mod win_app {
             if rename {
                 start_inline_rename(ctx);
             }
-        } else if pruned || ctx.state.tabs[ti].pane(side).primary_selected.is_none() {
+        } else if handed_over || pruned || ctx.state.tabs[ti].pane(side).primary_selected.is_none() {
             sync_preview_for_active_tab(ctx);
         }
     }
