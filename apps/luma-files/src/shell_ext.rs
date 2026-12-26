@@ -3216,6 +3216,21 @@ mod win_reg {
         String::from_utf8(buf).map_err(|_| ())
     }
 
+    // 取消只提交请求。离开作用域前须收完完成通知，才能释放缓冲区或复用事件。
+    fn finish_cancelled_pipe_io(
+        pipe: windows::Win32::Foundation::HANDLE,
+        ov: &windows::Win32::System::IO::OVERLAPPED,
+        phase: &'static str,
+    ) {
+        use windows::Win32::System::IO::{CancelIo, GetOverlappedResult};
+        let mut transferred = 0;
+        unsafe {
+            let requested = CancelIo(pipe).is_ok();
+            let completed = GetOverlappedResult(pipe, ov, &mut transferred, true).is_ok();
+            tracing::debug!(target: "luma_files::shell_helper", phase, requested, completed, "管道请求已收尾");
+        }
+    }
+
     fn pipe_write_all_overlapped(
         h: windows::Win32::Foundation::HANDLE,
         ev: windows::Win32::Foundation::HANDLE,
@@ -3224,7 +3239,7 @@ mod win_reg {
     ) -> Result<(), ()> {
         use windows::Win32::Foundation::{GetLastError, ERROR_IO_PENDING, WAIT_OBJECT_0};
         use windows::Win32::Storage::FileSystem::WriteFile;
-        use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
+        use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
         use windows::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
 
         let mut off = 0usize;
@@ -3242,7 +3257,7 @@ mod win_reg {
                         return Err(());
                     }
                     if WaitForSingleObject(ev, timeout_ms) != WAIT_OBJECT_0 {
-                        let _ = CancelIo(h);
+                        finish_cancelled_pipe_io(h, &ov, "write");
                         return Err(());
                     }
                     if GetOverlappedResult(h, &ov, &mut written, false).is_err() {
@@ -3266,7 +3281,7 @@ mod win_reg {
     ) -> Result<String, ()> {
         use windows::Win32::Foundation::{GetLastError, ERROR_IO_PENDING, WAIT_OBJECT_0};
         use windows::Win32::Storage::FileSystem::ReadFile;
-        use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
+        use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
         use windows::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
 
         let mut buf = Vec::with_capacity(4096);
@@ -3289,7 +3304,7 @@ mod win_reg {
                         return Err(());
                     }
                     if WaitForSingleObject(ev, timeout_ms) != WAIT_OBJECT_0 {
-                        let _ = CancelIo(h);
+                        finish_cancelled_pipe_io(h, &ov, "read");
                         return Err(());
                     }
                     if GetOverlappedResult(h, &ov, &mut read, false).is_err() {
@@ -3432,7 +3447,7 @@ mod win_reg {
         use windows::Win32::System::Com::{
             CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
         };
-        use windows::Win32::System::IO::{CancelIo, OVERLAPPED};
+        use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
         use windows::Win32::System::Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
             PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -3535,11 +3550,10 @@ mod win_reg {
                                 .clamp(100, 60_000) as u32;
                             let w = unsafe { WaitForSingleObject(ev_handle, rem_ms) };
                             if w == WAIT_OBJECT_0 {
-                                true
+                                let mut transferred = 0;
+                                unsafe { GetOverlappedResult(pipe, &ov, &mut transferred, false).is_ok() }
                             } else {
-                                unsafe {
-                                    let _ = CancelIo(pipe);
-                                }
+                                finish_cancelled_pipe_io(pipe, &ov, "connect");
                                 if w == WAIT_TIMEOUT && last_activity.elapsed() >= idle_limit {
                                     unsafe {
                                         let _ = CloseHandle(pipe);
