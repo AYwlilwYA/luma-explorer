@@ -977,6 +977,107 @@ mod tests {
     }
 
     #[test]
+    fn changed_source_during_copy_prompt_does_not_replace_target() {
+        let root = sandbox();
+        let src = root.join("in");
+        let dst = root.join("out");
+        fs::write(&src, b"first").unwrap();
+        fs::write(&dst, b"destination").unwrap();
+        let result = run(&root, &mut |_, _| {
+            fs::rename(&src, root.join("saved")).unwrap();
+            fs::write(&src, b"other").unwrap();
+            DialogHit::Replace
+        });
+        assert_eq!(fs::read(&dst).unwrap(), b"destination");
+        assert_eq!(fs::read(&src).unwrap(), b"other");
+        assert_eq!(fs::read(root.join("saved")).unwrap(), b"first");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn sparse_copy_pages_more_than_sixty_four_ranges() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let root = sandbox();
+        let src = root.join("in");
+        {
+            let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(&src).unwrap();
+            storage::apply(&file, storage::Layout::Sparse).unwrap();
+            for i in 1..=76u64 {
+                file.seek(SeekFrom::Start(i * 262144)).unwrap();
+                file.write_all(&[i as u8]).unwrap();
+            }
+        }
+        run(&root, &mut |_, _| panic!("不应询问冲突")).unwrap();
+        let mut target = File::open(root.join("out")).unwrap();
+        for i in 1..=76u64 {
+            target.seek(SeekFrom::Start(i * 262144 - 1)).unwrap();
+            let mut b = [0; 2];
+            target.read_exact(&mut b).unwrap();
+            assert_eq!(b, [0, i as u8]);
+        }
+    }
+
+    #[test]
+    fn replacement_keeps_compression_and_target_stream() {
+        use std::os::windows::fs::MetadataExt;
+        let root = sandbox();
+        fs::write(root.join("in"), vec![42u8; 131072]).unwrap();
+        let dst = root.join("out");
+        fs::write(&dst, b"old").unwrap();
+        fs::write(root.join("out:only"), b"target").unwrap();
+        {
+            let file = OpenOptions::new().read(true).write(true).open(&dst).unwrap();
+            storage::apply(&file, storage::Layout::Compressed).unwrap();
+        }
+        run(&root, &mut |_, _| DialogHit::Replace).unwrap();
+        assert_ne!(fs::metadata(&dst).unwrap().file_attributes() & FILE_ATTRIBUTE_COMPRESSED.0, 0);
+        assert_eq!(fs::read(root.join("out:only")).unwrap(), b"target");
+        assert_eq!(fs::read(dst).unwrap(), vec![42u8; 131072]);
+    }
+
+    #[test]
+    fn sparse_copy_keeps_holes_and_trailing_length() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::os::windows::fs::MetadataExt;
+        let root = sandbox();
+        let src = root.join("in");
+        {
+            let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(&src).unwrap();
+            storage::apply(&file, storage::Layout::Sparse).unwrap();
+            file.write_all(b"abc").unwrap();
+            file.seek(SeekFrom::Start(5_200_013)).unwrap();
+            file.write_all(b"xyz").unwrap();
+            file.set_len(9_100_053).unwrap();
+        }
+        run(&root, &mut |_, _| panic!("不应询问冲突")).unwrap();
+        let mut target = File::open(root.join("out")).unwrap();
+        let meta = target.metadata().unwrap();
+        assert_ne!(meta.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE.0, 0);
+        assert_eq!(meta.len(), 9_100_053);
+        let mut buf = vec![];
+        target.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, fs::read(src).unwrap());
+        let mut info = FILE_STANDARD_INFO::default();
+        unsafe { GetFileInformationByHandleEx(HANDLE(target.as_raw_handle()), FileStandardInfo,
+            (&raw mut info).cast(), std::mem::size_of_val(&info) as u32) }.unwrap();
+        assert!(info.AllocationSize < 1024 * 1024);
+    }
+
+    #[test]
+    fn incompatible_storage_rejects_replacement_without_changing_either_file() {
+        let root = sandbox();
+        for (name,layout) in [("in",storage::Layout::Sparse),("out",storage::Layout::Compressed)] {
+            let p = root.join(name);
+            fs::write(&p, name).unwrap();
+            let file = OpenOptions::new().read(true).write(true).open(p).unwrap();
+            storage::apply(&file,layout).unwrap();
+        }
+        assert!(run(&root, &mut |_, _| DialogHit::Replace).is_err());
+        for name in ["in","out"] { assert_eq!(fs::read(root.join(name)).unwrap(), name.as_bytes()); }
+        assert!(!fs::read_dir(&root).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".luma-part")));
+    }
+
+    #[test]
     fn copy_replacement_merges_target_only_streams() {
         let root = sandbox();
         fs::write(root.join("in"), b"new").unwrap();

@@ -1778,12 +1778,18 @@ pub mod win {
     fn publish_replacement(dst: &Path, expected: TargetStamp, backup: &Path,
         journal: Option<(&Path, &std::fs::File, ReplacementMode)>,
         publish: impl FnOnce() -> windows::core::Result<()>) -> Result<(), String> {
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::HANDLE;
         let (file, stamp) = locked_target(dst).ok_or("原文件已变化或正被占用，已停止替换")?;
         if stamp != expected {
             return Err("原文件在确认期间已变化，已停止替换".into());
         }
+        publish_locked_replacement(dst, expected, backup, file, journal, publish)
+    }
+
+    fn publish_locked_replacement(dst: &Path, expected: TargetStamp, backup: &Path, file: std::fs::File,
+        journal: Option<(&Path, &std::fs::File, ReplacementMode)>,
+        publish: impl FnOnce() -> windows::core::Result<()>) -> Result<(), String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
         let receipt = if let Some((dir, stage, mode)) = journal {
             if matches!(mode, ReplacementMode::Copy) {
                 conflicts::preserve_target_security(&file, stage)?;
@@ -1810,7 +1816,13 @@ pub mod win {
         Ok(())
     }
 
-    fn can_replace_copy(src: &Path, dst: &Path, is_move: bool) -> Option<TargetStamp> {
+    #[derive(Clone, Copy)]
+    struct CopyPair {
+        source: TargetStamp,
+        target: TargetStamp,
+    }
+
+    fn can_replace_copy(src: &Path, dst: &Path, is_move: bool) -> Option<CopyPair> {
         if is_move || !conflicts::local_disk(dst) {
             return None;
         }
@@ -1829,7 +1841,7 @@ pub mod win {
             || (info.dwVolumeSerialNumber == target.volume && id == target.id) {
             return None;
         }
-        Some(target)
+        Some(CopyPair { source: TargetStamp::from_info(info), target })
     }
 
     #[test]
@@ -1997,8 +2009,10 @@ pub mod win {
         assert!(verify(&source).is_err());
     }
 
+    mod storage { include!("storage_layout.rs"); }
+
     fn copy_single_file_cancellable(
-        replacement: Option<(TargetStamp, &Path, &Path)>,
+        replacement: Option<(CopyPair, &Path, &Path)>,
         src: &Path,
         dst: &Path,
         collision: Collision,
@@ -2017,6 +2031,16 @@ pub mod win {
             .custom_flags((FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT).0)
             .open(src).map_err(|e| format!("无法打开源文件：{e}"))?;
         let src_handle = HANDLE(source.as_raw_handle());
+        // 复核已经打开的源句柄，后续读取始终使用同一对象。
+        if let Some((pair, _, _)) = replacement {
+            let mut observed = BY_HANDLE_FILE_INFORMATION::default();
+            unsafe { GetFileInformationByHandle(src_handle, &mut observed) }
+                .map_err(|e| format!("无法核对源文件，已停止替换：{e}"))?;
+            if TargetStamp::from_info(observed) != pair.source {
+                tracing::warn!(target:"luma_files::replacement", "源文件在确认期间变化");
+                return Err("源文件在确认期间已变化，未覆盖目标。请重新选择文件。".into());
+            }
+        }
         let mut info = FILE_BASIC_INFO::default();
         unsafe {
             GetFileInformationByHandleEx(src_handle, FileBasicInfo, (&raw mut info).cast(), std::mem::size_of_val(&info) as u32)
@@ -2026,16 +2050,31 @@ pub mod win {
         }
         let expected_len = source.metadata().map_err(|e| e.to_string())?.len();
         let streams = named_streams(src, src_handle)?;
+        use std::os::windows::fs::MetadataExt;
+        let old_attrs = if replacement.is_some() {
+            std::fs::symlink_metadata(dst).map_err(|e|format!("无法核对目标存储属性：{e}"))?.file_attributes()
+        } else { 0 };
+        let layout = storage::choose(info.FileAttributes, old_attrs)?;
+        let source_sparse = info.FileAttributes & FILE_ATTRIBUTE_SPARSE_FILE.0 != 0;
+        tracing::debug!(target:"luma_files::replacement", ?layout, replace=replacement.is_some(), "准备暂存文件");
         let seq = PART_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let staging_path = dst.with_file_name(format!(".luma-part.{}.{}", std::process::id(), seq));
         let stage = std::fs::OpenOptions::new().write(true).create_new(true)
             .access_mode((FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE).0
+                | if layout != storage::Layout::Ordinary { FILE_READ_DATA.0 } else { 0 }
                 | if replacement.is_some() { (READ_CONTROL | WRITE_DAC | WRITE_OWNER).0 } else { 0 })
             .attributes(FILE_ATTRIBUTE_HIDDEN.0).share_mode(FILE_SHARE_NONE.0)
             .open(&staging_path).map_err(|e| format!("无法创建暂存文件：{e}"))?;
         let stage_handle = HANDLE(stage.as_raw_handle());
         let mut buf = vec![0u8; 4 * 1024 * 1024];
         let mut copy_stream = |mut from: &std::fs::File, mut to: &std::fs::File, length: u64, primary: bool| -> Result<(), String> {
+            if primary && source_sparse {
+                return storage::copy_sparse(from, to, length, &mut buf, |n| {
+                    wait_transfer(cancel_flag, pause_flag)?;
+                    bytes_done.store(base_bytes.saturating_add(n), std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                });
+            }
             let mut written = 0u64;
             loop {
                 wait_transfer(cancel_flag, pause_flag)?;
@@ -2055,6 +2094,7 @@ pub mod win {
         };
 
         let result = (|| {
+            storage::apply(&stage, layout)?;
             copy_stream(&source, &stage, expected_len, true)?;
             let mut copy_ads = |path: &Path, name: &OsString, len: u64| -> Result<(), String> {
                 let mut src_path = path.as_os_str().to_owned();
@@ -2072,10 +2112,15 @@ pub mod win {
             for (name, len) in &streams {
                 copy_ads(src, name, *len)?;
             }
+            let mut held_target = None;
             if let Some((expected, _, _)) = replacement {
                 let (old, stamp) = locked_target(dst).ok_or("无法核对目标数据流，已停止替换")?;
-                if stamp != expected { return Err("目标已变化，已停止替换".into()); }
+                if stamp != expected.target { return Err("目标已变化，已停止替换".into()); }
                 let handle = HANDLE(old.as_raw_handle());
+                let current = old.metadata().map_err(|e|e.to_string())?.file_attributes();
+                if storage::choose(current, 0)? != storage::choose(old_attrs, 0)? {
+                    return Err("目标存储属性已改变，已停止替换".into());
+                }
                 let previous = named_streams(dst, handle)?;
                 for (name, len) in &previous {
                     if !streams.iter().any(|(s, _)| s.eq_ignore_ascii_case(name)) {
@@ -2085,6 +2130,7 @@ pub mod win {
                 if named_streams(dst, handle)? != previous {
                     return Err("目标备用数据流已变化，已停止替换".into());
                 }
+                held_target = Some(old);
             }
             if named_streams(src, src_handle)? != streams {
                 return Err("源文件数据流在复制期间发生变化".into());
@@ -2097,9 +2143,10 @@ pub mod win {
                 SetFileInformationByHandle(stage_handle, FileBasicInfo, (&raw const info).cast(), std::mem::size_of_val(&info) as u32)
             }.map_err(|e| format_io_error_with_disconnect("复制时间和属性失败", dst, &e))?;
             stage.sync_all().map_err(|e| e.to_string())?;
+            storage::verify(&stage, layout)?;
             if let Some((stamp, backup, journal)) = replacement {
                 wait_transfer(cancel_flag, pause_flag)?;
-                return publish_replacement(dst, stamp, backup, Some((journal, &stage, ReplacementMode::Copy)), || rename_locked(&stage, dst));
+                return publish_locked_replacement(dst, stamp.target, backup, held_target.take().ok_or("目标未锁定")?, Some((journal, &stage, ReplacementMode::Copy)), || rename_locked(&stage, dst));
             }
             let mut next = dst.to_owned();
             for _ in 0..64 {
