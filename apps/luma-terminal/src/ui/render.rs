@@ -443,7 +443,7 @@ impl App {
         let x = toggle.x + 15.;
         c.draw_line(x - 4., 21., x, 25., 1.5, INK);
         c.draw_line(x, 25., x + 4., 21., 1.5, INK);
-        if self.settings.is_some() {
+        if self.settings.as_ref().is_some_and(|p| !p.leaving()) {
             self.paint_overlays(c, &p);
             c.draw_ripples_for_layer(&self.ripples, RippleLayer::Top, &p, 1.0);
             return c.end_draw();

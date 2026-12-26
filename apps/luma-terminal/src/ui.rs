@@ -1230,6 +1230,10 @@ impl App {
             dirty = true;
         }
         let settings_changed = self.settings.as_mut().is_some_and(|s| s.tick(dt));
+        if self.settings.as_ref().is_some_and(|s| s.finished()) {
+            self.settings = None;
+            dirty = true;
+        }
         let paste_changed = self.tick_paste(dt) | self.tick_close(dt);
         let scrolling = self.tick_scrollbar(dt) || settings_changed || paste_changed;
         dirty |= scrolling;

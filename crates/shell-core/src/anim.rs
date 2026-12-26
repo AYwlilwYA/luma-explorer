@@ -324,6 +324,7 @@ impl PopupOriginAnim {
     pub fn open_from(&mut self, origin_x: f32, origin_y: f32) {
         self.origin_x = origin_x;
         self.origin_y = origin_y;
+        let reversing = self.active && !self.opening;
         self.opening = true;
         if effective_motion_level() == 0 {
             self.progress.snap(1.0);
@@ -332,13 +333,13 @@ impl PopupOriginAnim {
         } else {
             // r147: If not actively mid-close, reset settled 1.0 progress back to 0.0 so reopening
             // after non-Esc closes (click-item / click-outside) always replays the full 240ms expand!
-            if !(self.active && !self.opening) {
+            if !reversing {
                 self.progress.snap(0.0);
             }
             self.start_val = self.progress.value.clamp(0.0, 1.0);
             self.progress.target = 1.0;
             self.elapsed = 0.0;
-            self.duration = 0.24;
+            self.duration = 0.24 * (1. - self.start_val).max(0.1);
             self.active = true;
         }
     }
@@ -979,6 +980,15 @@ mod tests {
         assert!((pop.start_val - 0.0).abs() < 1e-4);
         assert!((pop.progress.value - 0.0).abs() < 1e-4);
 
+        pop.step(0.06);
+        pop.close_to_origin();
+        pop.step(0.04);
+        let previous = pop.progress.value;
+        assert!(previous > 0. && previous < 1.);
+        pop.open_from(100., 100.);
+        assert_eq!(pop.progress.value, previous);
+        pop.step(0.01);
+        assert!(pop.progress.value > previous);
         let d_small = DiagonalReveal::evaluate(0.5, 2, 12, 2);
         assert!(d_small.dx > 0.0 && d_small.dy > 0.0);
         let d_large = DiagonalReveal::evaluate(0.5, 2, 120, 2);

@@ -1937,12 +1937,37 @@ pub struct DesktopIconRenderItem {
     pub is_merge_target: bool,
     pub children: Vec<DesktopFolderChildVisual>,
     pub child_hover_values: Vec<f32>,
-    pub folder_page: usize,
     pub page_slide_x: f32,
     pub selected: bool,
     pub hover: f32,
     pub scale: f32,
     pub is_dragging: bool,
+}
+
+impl DesktopIconRenderItem {
+    /// 位置未变时，文件夹内部翻页、悬停和异步图标也需要刷新。
+    pub fn content_stamp(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut stamp = DefaultHasher::new();
+        self.icon_key.hash(&mut stamp);
+        self.label.hash(&mut stamp);
+        self.is_merge_target.hash(&mut stamp);
+        self.is_dragging.hash(&mut stamp);
+        if self.is_folder {
+            self.page_slide_x.to_bits().hash(&mut stamp);
+            self.is_resizing.hash(&mut stamp);
+            self.resize_handle_hover.to_bits().hash(&mut stamp);
+            self.is_renaming.hash(&mut stamp);
+            self.rename_text.hash(&mut stamp);
+            for child in &self.children {
+                child.icon_key.hash(&mut stamp);
+            }
+            for hover in &self.child_hover_values {
+                hover.to_bits().hash(&mut stamp);
+            }
+        }
+        stamp.finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3881,7 +3906,7 @@ pub fn hit_test_start_menu_v2_full(
     let left_r = left_x + SM2_LEFT_W_DIP;
     if x_dip >= left_x && x_dip <= left_r {
         let gt = letter_grid_t.clamp(0.0, 1.0);
-        if gt > SM2_GRID_VISIBLE_THRESHOLD {
+        if gt > SM2_GRID_VISIBLE_THRESHOLD && (letter_grid_open || luma_ui::menu::start_frame::grid_owns_pointer(gt)) {
             // Matrix overlay is visibly drawn: NEVER fall through to AlphaApp underneath!
             // Only allow interactive hits when opening/open (letter_grid_open == true).
             if !letter_grid_open {
@@ -4053,10 +4078,10 @@ pub fn compute_dock_slot_rects_dip(
     let gap = if compact { COMPACT_DOCK_ITEM_GAP_DIP } else { DOCK_ITEM_GAP_DIP };
     let w = pill_width_dip.clamp(80.0, canvas_width_dip);
     let ox = (canvas_width_dip - w) * 0.5;
-    let sum_p: f32 = presences.iter().map(|&p| p.clamp(0.0, 1.0)).sum::<f32>().max(0.05);
+    let sum_p: f32 = presences.iter().map(|&p| p.clamp(0.0, 1.0)).sum::<f32>();
     let inner_w = (w - DOCK_PAD_X_DIP * 2.0).max(1.0);
     let total_gaps = (sum_p - 1.0).max(0.0) * gap;
-    let max_unit = ((inner_w - total_gaps) / sum_p).max(24.0);
+    let max_unit = ((inner_w - total_gaps) / sum_p.max(0.05)).max(24.0);
     let unit_slot_w = item_w.min(max_unit);
     let used_w = sum_p * unit_slot_w + total_gaps;
     let edge_trim = 0.5 * gap * sum_p.min(1.0);
@@ -9087,16 +9112,7 @@ mod win_impl {
                                     dc.DrawRoundedRectangle(&glass_rr, &bb, 1.15, None);
                                 }
 
-                                let (ic, ir) = match (it.span_cols, it.span_rows) {
-                                    (1, 1) => (2usize, 2usize),
-                                    (sc, 1) => ((sc as usize + 1).max(3), 1),
-                                    (1, sr) => (1, (sr as usize + 1).max(3)),
-                                    (2, 2) => (3, 3),
-                                    (sc, sr) => (
-                                        ((sc as f32 * 1.35).round() as usize).max(sc as usize + 1),
-                                        ((sr as f32 * 1.35).round() as usize).max(sr as usize + 1),
-                                    ),
-                                };
+                                let (ic, ir) = luma_ui::motion::FolderPages::grid(it.span_cols, it.span_rows);
                                 let cap = ic * ir;
                                 let ipad = if is_large { 12.0 } else { 7.0 * s };
                                 let gx = glass_rr.rect.left + ipad;
@@ -9105,67 +9121,75 @@ mod win_impl {
                                 let gh = (glass_rr.rect.bottom - glass_rr.rect.top - ipad * 2.0).max(16.0);
                                 let cw = gw / ic as f32;
                                 let ch = gh / ir as f32;
-                                let has_more = is_large && it.children.len() > cap;
-                                let visible_cap = if has_more { (cap - 1).max(1) } else { cap };
-                                let pages = ((it.children.len() + visible_cap - 1) / visible_cap).max(1);
-                                let page = it.folder_page.min(pages - 1);
-                                let page_start = page * visible_cap;
-                                let slide_dx = if is_large { it.page_slide_x } else { 0.0 };
+                                let layout = if is_large {
+                                    luma_ui::motion::FolderPages::new(it.children.len(), cap, it.page_slide_x)
+                                } else {
+                                    luma_ui::motion::FolderPages::new(it.children.len().min(cap), cap, 0.)
+                                };
+                                let pages = layout.count;
+                                let page = layout.position.round() as usize;
                                 dc.PushAxisAlignedClip(&glass_rr.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                                for (slot_i, child) in it.children.iter().skip(page_start).take(visible_cap).enumerate() {
-                                    let global_ci = page_start + slot_i;
-                                    let r = slot_i / ic;
-                                    let c = slot_i % ic;
-                                    let ch_t = if is_large { it.child_hover_values.get(global_ci).copied().unwrap_or(0.0).clamp(0.0, 1.2) } else { 0.0 };
-                                    let child_hover_mul = 1.0 + 0.14 * ch_t;
-                                    let child_lift = 2.5 * ch_t;
-                                    let sz = (cw.min(ch) * (if is_large { 0.74 } else { 0.80 })).clamp(14.0, 44.0) * child_hover_mul;
-                                    let il = gx + (c as f32 + 0.5) * cw - sz * 0.5 + slide_dx;
-                                    let itop = gy + (r as f32 + 0.5) * ch - sz * 0.5 - child_lift;
-                                    let irc = D2D_RECT_F { left: il, top: itop, right: il + sz, bottom: itop + sz };
-                                    if let Some(k) = child.icon_key
-                                        && let Some(bmp) = self.icon_cache.borrow().get(&k)
-                                    {
-                                        dc.DrawBitmap(bmp, Some(&irc), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
-                                    } else if let Ok(fb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.30, g: 0.36, b: 0.48, a: 0.85 }, None) {
-                                        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: irc, radiusX: 6.0, radiusY: 6.0 }, &fb);
-                                    }
-                                }
-                                // Bottom-right "More" 2x2 mini-icon cluster for overflowing large folders
-                                if has_more {
-                                    let more_slot = cap - 1;
-                                    let r = more_slot / ic;
-                                    let c = more_slot % ic;
-                                    let sz = (cw.min(ch) * 0.74).clamp(18.0, 44.0);
-                                    let ml = gx + (c as f32 + 0.5) * cw - sz * 0.5;
-                                    let mt = gy + (r as f32 + 0.5) * ch - sz * 0.5;
-                                    let mrr = D2D1_ROUNDED_RECT {
-                                        rect: D2D_RECT_F { left: ml, top: mt, right: ml + sz, bottom: mt + sz },
-                                        radiusX: 8.0,
-                                        radiusY: 8.0,
-                                    };
-                                    if let Ok(mb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.12 }, None) {
-                                        dc.FillRoundedRectangle(&mrr, &mb);
-                                    }
-                                    if let Ok(mbd) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.24 }, None) {
-                                        dc.DrawRoundedRectangle(&mrr, &mbd, 1.0, None);
-                                    }
-                                    let mpad = 4.0f32;
-                                    let mgap = 2.5f32;
-                                    let msz = ((sz - mpad * 2.0 - mgap) * 0.5).max(5.0);
-                                    let overflow_start = (page_start + visible_cap).min(it.children.len().saturating_sub(1));
-                                    for (mi, mchild) in it.children.iter().skip(overflow_start).take(4).enumerate() {
-                                        let mc = mi % 2;
-                                        let mr = mi / 2;
-                                        let mil = ml + mpad + (mc as f32) * (msz + mgap);
-                                        let mit = mt + mpad + (mr as f32) * (msz + mgap);
-                                        let mirc = D2D_RECT_F { left: mil, top: mit, right: mil + msz, bottom: mit + msz };
-                                        if let Some(k) = mchild.icon_key
+                                for visible in layout.visible() {
+                                    let slide_dx = (visible as f32 - layout.position) * gw;
+                                    let has_more = is_large && visible + 1 < pages;
+                                    let range = layout.items(visible);
+                                    let page_start = range.start;
+                                    let visible_cap = range.len().min(cap);
+                                    for (slot_i, child) in it.children.iter().skip(page_start).take(visible_cap).enumerate() {
+                                        let global_ci = page_start + slot_i;
+                                        let r = slot_i / ic;
+                                        let c = slot_i % ic;
+                                        let ch_t = if is_large { it.child_hover_values.get(global_ci).copied().unwrap_or(0.0).clamp(0.0, 1.2) } else { 0.0 };
+                                        let child_hover_mul = 1.0 + 0.14 * ch_t;
+                                        let child_lift = 2.5 * ch_t;
+                                        let sz = (cw.min(ch) * (if is_large { 0.74 } else { 0.80 })).clamp(14.0, 44.0) * child_hover_mul;
+                                        let il = gx + (c as f32 + 0.5) * cw - sz * 0.5 + slide_dx;
+                                        let itop = gy + (r as f32 + 0.5) * ch - sz * 0.5 - child_lift;
+                                        let irc = D2D_RECT_F { left: il, top: itop, right: il + sz, bottom: itop + sz };
+                                        if let Some(k) = child.icon_key
                                             && let Some(bmp) = self.icon_cache.borrow().get(&k)
                                         {
-                                            dc.DrawBitmap(bmp, Some(&mirc), 0.95, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
-                                        } else if let Ok(fb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.52, g: 0.60, b: 0.76, a: 0.85 }, None) {
-                                            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: mirc, radiusX: 3.0, radiusY: 3.0 }, &fb);
+                                            dc.DrawBitmap(bmp, Some(&irc), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                                        } else if let Ok(fb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.30, g: 0.36, b: 0.48, a: 0.85 }, None) {
+                                            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: irc, radiusX: 6.0, radiusY: 6.0 }, &fb);
+                                        }
+                                    }
+                                    // Bottom-right "More" 2x2 mini-icon cluster for overflowing large folders
+                                    if has_more {
+                                        let more_slot = cap - 1;
+                                        let r = more_slot / ic;
+                                        let c = more_slot % ic;
+                                        let sz = (cw.min(ch) * 0.74).clamp(18.0, 44.0);
+                                        let ml = gx + slide_dx + (c as f32 + 0.5) * cw - sz * 0.5;
+                                        let mt = gy + (r as f32 + 0.5) * ch - sz * 0.5;
+                                        let mrr = D2D1_ROUNDED_RECT {
+                                            rect: D2D_RECT_F { left: ml, top: mt, right: ml + sz, bottom: mt + sz },
+                                            radiusX: 8.0,
+                                            radiusY: 8.0,
+                                        };
+                                        if let Ok(mb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.12 }, None) {
+                                            dc.FillRoundedRectangle(&mrr, &mb);
+                                        }
+                                        if let Ok(mbd) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.24 }, None) {
+                                            dc.DrawRoundedRectangle(&mrr, &mbd, 1.0, None);
+                                        }
+                                        let mpad = 4.0f32;
+                                        let mgap = 2.5f32;
+                                        let msz = ((sz - mpad * 2.0 - mgap) * 0.5).max(5.0);
+                                        let overflow_start = (page_start + visible_cap).min(it.children.len().saturating_sub(1));
+                                        for (mi, mchild) in it.children.iter().skip(overflow_start).take(4).enumerate() {
+                                            let mc = mi % 2;
+                                            let mr = mi / 2;
+                                            let mil = ml + mpad + (mc as f32) * (msz + mgap);
+                                            let mit = mt + mpad + (mr as f32) * (msz + mgap);
+                                            let mirc = D2D_RECT_F { left: mil, top: mit, right: mil + msz, bottom: mit + msz };
+                                            if let Some(k) = mchild.icon_key
+                                                && let Some(bmp) = self.icon_cache.borrow().get(&k)
+                                            {
+                                                dc.DrawBitmap(bmp, Some(&mirc), 0.95, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                                            } else if let Ok(fb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.52, g: 0.60, b: 0.76, a: 0.85 }, None) {
+                                                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: mirc, radiusX: 3.0, radiusY: 3.0 }, &fb);
+                                            }
                                         }
                                     }
                                 }
@@ -9173,14 +9197,14 @@ mod win_impl {
                                 // Multi-page indicator dots (• ○ ○) at bottom of Large Folder card!
                                 if is_large && pages > 1 {
                                     let dot_gap = 8.0f32;
-                                    let total_w = (pages.saturating_sub(1) as f32) * dot_gap;
+                                    let total_w = (pages.min(8).saturating_sub(1) as f32) * dot_gap;
                                     let dot_y = glass_rr.rect.bottom - 7.0;
                                     let start_x = cx - total_w * 0.5;
                                     for p_i in 0..pages.min(8) {
                                         let mut pt = D2D1_ELLIPSE::default().point;
                                         pt.X = start_x + (p_i as f32) * dot_gap;
                                         pt.Y = dot_y;
-                                        let active_dot = p_i == page;
+                                        let active_dot = p_i + page.saturating_sub(4).min(pages.saturating_sub(8)) == page;
                                         let col = if active_dot {
                                             D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.92 }
                                         } else {
@@ -10202,12 +10226,13 @@ mod win_impl {
             highlight_alpha: f32,
             open_progress: f32,
             _progress_ring: Option<(f32, u8, f32)>,
+            frame_width: f32,
         ) -> Result<(), GpuError> {
             self.render_with_luma_canvas(surface, None, |canvas, palette, w, h| {
                 crate::luma_popups::win_luma_popups::render_luma_dock_preview(
                     canvas,
                     palette,
-                    w,
+                    w.min(frame_width),
                     h,
                     titles,
                     hovered_idx,
@@ -11239,7 +11264,6 @@ mod win_impl {
                         }
                         // Left Mode B: Win10/11-Style Large Semantic-Zoom Overlay (zero per-frame brush allocs, 1:1 hit parity)
                         if gt > 0.02 {
-                            frame.begin_grid();
                             let overlay_ease = 1.0 - (1.0 - gt).powi(3);
                             self.dev.panel_bg_brush.SetOpacity(0.84 * overlay_ease);
                             let scrim_rr = D2D1_ROUNDED_RECT {
@@ -11250,6 +11274,9 @@ mod win_impl {
                             dc.FillRoundedRectangle(&scrim_rr, &self.dev.panel_bg_brush);
                             self.dev.panel_bg_brush.SetOpacity(1.0);
 
+                            // 列表重新占主导时恢复命中，淡出的字母不再抢点击。
+                            let grid_owns_hits = luma_ui::menu::start_frame::grid_owns_pointer(gt);
+                            if grid_owns_hits { frame.begin_grid(); }
                             let cells = compute_sm2_jump_grid_scaled_rects_dip(left_x, body_top, left_w, body_h, gt);
                             let allow_grid_reveal = matches!(hovered_hit, StartMenu2Hit::AlphaJumpCell(_));
                             for (i, &(sl, st, sr, sb)) in cells.iter().enumerate() {
@@ -11261,7 +11288,7 @@ mod win_impl {
                                     radiusY: 8.0,
                                 };
                                 if active {
-                                    frame.push_rounded(StartMenu2Hit::AlphaJumpCell(i), &cr);
+                                    if grid_owns_hits { frame.push_rounded(StartMenu2Hit::AlphaJumpCell(i), &cr); }
                                     if hov {
                                         dc.FillRoundedRectangle(&cr, &self.dev.pill_active_brush);
                                         if super::shell_pointer_pressed() {

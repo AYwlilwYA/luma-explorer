@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::time::Instant;
 
+pub use shell_core::desktop_grid::FolderPages;
 pub use shell_core::anim::{
     MotionBudget, SpringValue, current_motion_budget, effective_motion_level,
     global_motion_level, set_global_motion_level, set_os_reduce_motion,
@@ -208,11 +209,16 @@ impl PageTransition {
     }
 
     pub fn trigger(&mut self, direction: f32) {
-        self.slide_distance = self.slide_distance.abs() * if direction < 0.0 { -1.0 } else { 1.0 };
+        if self.progress.is_settled() {
+            self.slide_distance = self.slide_distance.abs() * if direction < 0.0 { -1.0 } else { 1.0 };
+        }
         if effective_motion_level() == 0 {
             self.progress.snap(1.0);
         } else {
-            self.progress.snap(0.0);
+            // 连续切页沿用可见度，反向时保持当前位移。
+            if self.progress.is_settled() {
+                self.progress.snap(0.0);
+            }
             self.progress.set_target(1.0);
         }
     }
@@ -1197,4 +1203,29 @@ mod menu_transition_tests {
             assert!(!m.is_animating());
         }
     }
+}
+
+/// 首次显示才从起点展开，反向保留当前值和速度。
+pub fn reveal_panel(spring: &mut SpringValue, reversing: bool, initial: f32) {
+    if effective_motion_level() == 0 {
+        spring.snap(1.);
+    } else {
+        if !reversing { spring.snap(initial); }
+        spring.set_target(1.);
+    }
+}
+
+#[test]
+fn rapid_navigation_keeps_progress_and_panel_reverses() {
+    let mut page = PageTransition::new(14.);
+    page.trigger(1.);
+    page.tick(0.03);
+    let before = (page.opacity(), page.offset_y());
+    page.trigger(-1.);
+    assert_eq!(before, (page.opacity(), page.offset_y()));
+    let mut panel = SpringValue::entrance(0.53);
+    panel.set_target(0.);
+    reveal_panel(&mut panel, true, 0.01);
+    if effective_motion_level() != 0 { assert_eq!(panel.value, 0.53); }
+    assert_eq!(panel.target, 1.);
 }

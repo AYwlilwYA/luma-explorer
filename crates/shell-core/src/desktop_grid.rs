@@ -140,7 +140,50 @@ pub struct DesktopNode {
     pub pending_impulse: (f32, f32),
 }
 
+/// 翻页位置用页为单位。绘制和命中只访问同一对可见页。
+#[derive(Clone, Copy)]
+pub struct FolderPages {
+    pub count: usize,
+    pub position: f32,
+    stride: usize,
+    total: usize,
+}
+impl FolderPages {
+    pub fn grid(cols: u16, rows: u16) -> (usize, usize) {
+        let slots = |n: u16| ((n as f32 * 1.35).round() as usize).max(n as usize + 1);
+        match (cols, rows) {
+            (1, 1) => (2, 2),
+            (c, 1) => ((c as usize + 1).max(3), 1),
+            (1, r) => (1, (r as usize + 1).max(3)),
+            (c, r) => (slots(c), slots(r)),
+        }
+    }
+
+    pub fn new(total: usize, capacity: usize, position: f32) -> Self {
+        let stride = capacity.saturating_sub(1).max(1);
+        let count = total.saturating_sub(1).div_ceil(stride).max(1);
+        Self { count, position: position.clamp(0., (count - 1) as f32), stride, total }
+    }
+
+    pub fn visible(self) -> std::ops::RangeInclusive<usize> {
+        self.position.floor() as usize..=self.position.ceil() as usize
+    }
+
+    pub fn items(self, page: usize) -> std::ops::Range<usize> {
+        let start = page * self.stride;
+        let end = if page + 1 == self.count { self.total } else { start + self.stride };
+        start..end
+    }
+}
+
 impl DesktopNode {
+    fn clamp_page(&mut self) {
+        let (cols, rows) = self.folder_inner_grid();
+        let pages = FolderPages::new(self.folder_item_ids.len(), cols * rows, 0.);
+        self.folder_page = self.folder_page.min(pages.count - 1);
+        self.page_slide_x.set_target(self.folder_page as f32);
+    }
+
     pub fn occupies_cell(&self, col: u16, row: u16) -> bool {
         col >= self.col
             && col < self.col + self.span_cols.max(1)
@@ -159,17 +202,7 @@ impl DesktopNode {
     /// Returns `(inner_cols, inner_rows)` for direct clickable slots inside a Large Folder (`span > 1x1`).
     /// Adaptive inner icon grid matching ColorOS 15 style and scaling smoothly up to 6x6+!
     pub fn folder_inner_grid(&self) -> (usize, usize) {
-        match (self.span_cols, self.span_rows) {
-            (1, 1) => (2, 2),
-            (2, 1) => (3, 1),
-            (1, 2) => (1, 3),
-            (2, 2) => (3, 3),
-            (sc, sr) => {
-                let ic = ((sc as f32 * 1.35).round() as usize).max(sc as usize + 1);
-                let ir = ((sr as f32 * 1.35).round() as usize).max(sr as usize + 1);
-                (ic, ir)
-            }
-        }
+        FolderPages::grid(self.span_cols, self.span_rows)
     }
 }
 
@@ -361,6 +394,7 @@ impl DesktopGridState {
                 node.row = row;
                 node.span_cols = sc;
                 node.span_rows = sr;
+                node.clamp_page();
                 node.pos_x.set_target(tx);
                 node.pos_y.set_target(ty);
                 node.width_spring.set_target(tw);
@@ -592,20 +626,19 @@ impl DesktopGridState {
                         let (ic, ir) = n.folder_inner_grid();
                         let cw = inner_w / ic as f32;
                         let ch = inner_h / ir as f32;
-                        let c = (((x_dip - inner_x) / cw).floor() as usize).min(ic - 1);
-                        let r = (((y_dip - inner_y) / ch).floor() as usize).min(ir - 1);
-                        let slot = r * ic + c;
-                        let cap = (ic * ir).max(1);
-                        let total = n.folder_item_ids.len();
-                        if total > cap && slot == cap - 1 {
-                            return DesktopHit::FolderMore(i);
-                        }
-                        let visible_cap = if total > cap { (cap - 1).max(1) } else { cap };
-                        let pages = ((total + visible_cap - 1) / visible_cap).max(1);
-                        let page = n.folder_page.min(pages.saturating_sub(1));
-                        let global_idx = page * visible_cap + slot;
-                        if global_idx < total {
-                            return DesktopHit::FolderInnerItem(i, global_idx);
+                        let pages = FolderPages::new(n.folder_item_ids.len(), ic * ir, n.page_slide_x.value);
+                        for page in pages.visible() {
+                            let local = x_dip - inner_x - (page as f32 - pages.position) * inner_w;
+                            if !(0.0..inner_w).contains(&local) { continue; }
+                            let c = ((local / cw).floor() as usize).min(ic - 1);
+                            let r = (((y_dip - inner_y) / ch).floor() as usize).min(ir - 1);
+                            let slot = r * ic + c;
+                            if page + 1 < pages.count && slot + 1 == ic * ir {
+                                return DesktopHit::FolderMore(i);
+                            }
+                            if let Some(idx) = pages.items(page).nth(slot) {
+                                return DesktopHit::FolderInnerItem(i, idx);
+                            }
                         }
                     }
                 }
@@ -773,6 +806,7 @@ impl DesktopGridState {
             fm.row = row;
             fm.span_cols = sc;
             fm.span_rows = sr;
+            fm.clamp_page();
             fm.pos_x.set_target(tx);
             fm.pos_y.set_target(ty);
             fm.width_spring.set_target(tw);
@@ -934,10 +968,11 @@ impl DesktopGridState {
         }
         let (ic, ir) = f.folder_inner_grid();
         let cap = (ic * ir).max(1);
-        let pages = ((f.folder_item_ids.len() + cap - 1) / cap).max(1);
+        let pages = FolderPages::new(f.folder_item_ids.len(), cap, 0.).count;
         if pages <= 1 {
             return false;
         }
+        f.folder_page = f.folder_page.min(pages - 1);
         let next = if delta > 0 {
             (f.folder_page + 1).min(pages - 1)
         } else {
@@ -946,11 +981,8 @@ impl DesktopGridState {
         if next == f.folder_page {
             return false;
         }
-        let dir = if next > f.folder_page { 1.0 } else { -1.0 };
         f.folder_page = next;
-        // Horizontal slide-in from right (next page) or left (prev page)
-        f.page_slide_x.snap(dir * f.width_spring.value * 0.55);
-        f.page_slide_x.set_target(0.0);
+        f.page_slide_x.set_target(next as f32);
         true
     }
 
@@ -967,12 +999,7 @@ impl DesktopGridState {
         };
         if let Some(f) = self.nodes.get_mut(folder_idx) {
             f.folder_item_ids.remove(child_global_idx);
-            let (ic, ir) = f.folder_inner_grid();
-            let cap = (ic * ir).max(1);
-            let pages = ((f.folder_item_ids.len() + cap - 1) / cap).max(1);
-            if f.folder_page >= pages {
-                f.folder_page = pages - 1;
-            }
+            f.clamp_page();
             if f.folder_item_ids.is_empty() {
                 self.nodes.remove(folder_idx);
                 self.open_folder_idx = None;
@@ -1842,6 +1869,17 @@ mod tests {
             g.hit_test_detailed(fx + fw - 26.0, fy + fh - 42.0),
             DesktopHit::FolderMore(fidx)
         );
+        // 滑到一半时左上角仍属于旧页，右半边已经是新页。
+        assert!(g.scroll_folder_page(fidx, 1));
+        assert_eq!(g.nodes[fidx].page_slide_x.value, 0.);
+        g.nodes[fidx].page_slide_x.value = 0.5;
+        assert_eq!(g.hit_test_detailed(fx + fw * 0.5 + 12., fy + 26.), DesktopHit::FolderInnerItem(fidx, 8));
+        assert_eq!(g.hit_test_detailed(fx + 26., fy + 26.), DesktopHit::FolderInnerItem(fidx, 1));
+        assert!(g.scroll_folder_page(fidx, -1));
+        assert_eq!(g.nodes[fidx].page_slide_x.value, 0.5);
+        assert_eq!(g.nodes[fidx].page_slide_x.target, 0.);
+        g.nodes[fidx].page_slide_x.snap(1.);
+        assert_eq!(g.hit_test_detailed(fx + fw - 26., fy + fh - 42.), DesktopHit::Node(fidx));
         // Open and close smoothly without snapping immediately
         g.open_folder_animated(fidx);
         assert!(g.is_folder_overlay_open());
@@ -1859,4 +1897,19 @@ mod tests {
         }
         assert_eq!(g.open_folder_idx, None);
     }
+}
+
+
+#[test]
+fn folder_pages_cover_every_item_and_keep_last_slot() {
+    assert_eq!(FolderPages::grid(3, 1), (4, 1));
+    assert_eq!(FolderPages::grid(1, 4), (1, 5));
+    for total in 0..100 {
+        let pages = FolderPages::new(total, 9, 0.45);
+        let all: Vec<_> = (0..pages.count).flat_map(|i| pages.items(i)).collect();
+        assert_eq!(all, (0..total).collect::<Vec<_>>());
+        assert!(pages.items(pages.count - 1).len() <= 9);
+    }
+    assert_eq!(FolderPages::new(17, 9, 1.).items(1), 8..17);
+    assert_eq!(FolderPages::new(18, 9, 1.5).visible(), 1..=2);
 }

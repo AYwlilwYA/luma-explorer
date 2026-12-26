@@ -86,6 +86,7 @@ pub struct TerminalSettings {
     segment: SlideIndicator,
     toggles: [ToggleSpring; 3],
     transition: PageTransition,
+    exit: Option<shell_core::anim::PopupOriginAnim>,
     hot: HoverDeck<Action>,
     held: Option<Action>,
     pointer: Option<(f32, f32)>,
@@ -317,6 +318,7 @@ impl TerminalSettings {
             held: None,
             pointer: None,
             transition: PageTransition::new(8.),
+            exit: None,
             scroll: SpringScroll::new(),
             bar: ScrollBar::default(),
             bar_active: false,
@@ -542,6 +544,7 @@ impl TerminalSettings {
         self.hot.set_pressed(self.held.filter(|&k| Some(k) == hit));
     }
     pub fn pointer_move(&mut self, x: f32, y: f32) {
+        if self.exit.is_some() { return; }
         self.pointer = Some((x, y));
         let l = Layout::new(self);
         if let Some(value) = self.bar.move_to(l.metrics(self), x, y) {
@@ -553,6 +556,7 @@ impl TerminalSettings {
         self.bar_active = true;
     }
     pub fn press(&mut self, x: f32, y: f32) -> bool {
+        if self.exit.is_some() { return false; }
         self.cancel_pointer();
         self.keyboard = false;
         self.pointer = Some((x, y));
@@ -568,6 +572,7 @@ impl TerminalSettings {
         self.held.is_some()
     }
     pub fn release(&mut self, x: f32, y: f32) -> Option<SettingsEvent> {
+        if self.exit.is_some() { return None; }
         self.pointer_move(x, y);
         self.bar.release();
         self.hot.set_pressed(None);
@@ -591,6 +596,7 @@ impl TerminalSettings {
         self.leave();
     }
     pub fn wheel(&mut self, delta: i32) {
+        if self.exit.is_some() { return; }
         if self.bar.dragging() || self.held.is_some() {
             return;
         }
@@ -598,6 +604,7 @@ impl TerminalSettings {
         self.scroll.scroll_by(-delta as f32 / 120. * l.pitch * 1.5);
     }
     pub fn key(&mut self, vk: u32, ctrl: bool, shift: bool) -> Option<SettingsEvent> {
+        if self.exit.is_some() { return None; }
         if self.bar.dragging() || self.held.is_some() {
             if vk == 27 {
                 self.cancel_pointer();
@@ -685,7 +692,20 @@ impl TerminalSettings {
     fn cursor_visible(&self) -> bool {
         !(0.12..0.46).contains(&self.cursor_sample)
     }
+    pub fn begin_exit(&mut self) {
+        if self.exit.is_some() { return; }
+        self.cancel_pointer();
+        let mut exit = shell_core::anim::PopupOriginAnim::closed();
+        exit.progress.snap(1.);
+        exit.close_to_origin();
+        self.exit = Some(exit);
+    }
+    pub fn leaving(&self) -> bool { self.exit.is_some() }
+    pub fn finished(&self) -> bool {
+        self.exit.as_ref().is_some_and(|e| !e.active)
+    }
     pub fn is_animating(&self) -> bool {
+        if let Some(exit) = &self.exit { return exit.active; }
         self.cursor_sample > 0.
             || self.nav.is_animating()
             || self.transition.is_animating()
@@ -696,6 +716,11 @@ impl TerminalSettings {
             || self.toggles.iter().any(|t| !t.thumb.is_settled())
     }
     pub fn tick(&mut self, dt: f32) -> bool {
+        if let Some(exit) = &mut self.exit {
+            let active = exit.active;
+            exit.step(dt);
+            return active;
+        }
         let dt = dt.clamp(0., 0.033);
         let before = self.is_animating();
         let cursor_visible = self.cursor_visible();
@@ -805,7 +830,13 @@ impl TerminalSettings {
         if self.bounds.w < 1. || self.bounds.h < 1. {
             return;
         }
-        c.push_clip(self.bounds);
+        // 从下边缘收起，露出仍在绘制的终端。
+        let mut clip = self.bounds;
+        if let Some(exit) = &self.exit {
+            clip.h *= exit.progress.value.clamp(0., 1.);
+            if clip.h < 1. { return; }
+        }
+        c.push_clip(clip);
         c.fill_rect(self.bounds, p.window_bg);
         let l = Layout::new(self);
         self.sidebar(c, p, &l);
@@ -1135,6 +1166,20 @@ mod tests {
         page.set_bounds(RectF::new(0., 46., w, h - 46.));
         settle(&mut page);
         page
+    }
+    #[test]
+    fn exit_retains_panel_without_accepting_input() {
+        let mut p = panel(890., 620.);
+        p.begin_exit();
+        assert!(p.leaving());
+        assert!(p.key(0x1b, false, false).is_none());
+        assert!(p.key(0x53, true, false).is_none());
+        assert!(!p.press(240., 150.));
+        assert!(p.release(240., 150.).is_none());
+        p.tick(0.04);
+        p.begin_exit();
+        settle(&mut p);
+        assert!(p.finished());
     }
     fn settle(page: &mut TerminalSettings) {
         for _ in 0..260 {

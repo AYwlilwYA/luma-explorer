@@ -512,8 +512,16 @@ mod win_app {
             self.log("open");
         }
 
+        fn tick_panel(&mut self, dt: f32) -> bool {
+            let Some(panel) = &mut self.panel else { return false; };
+            panel.tick(dt);
+            if panel.finished() { self.panel = None; }
+            true
+        }
+
         fn finish(&mut self, event: SettingsEvent) -> &'static str {
-            self.panel = None;
+            if let Some(panel) = &mut self.panel { panel.begin_exit(); }
+            if self.panel.as_ref().is_some_and(|p| p.finished()) { self.panel = None; }
             match event {
                 SettingsEvent::Save(options) => {
                     self.saved = options;
@@ -632,6 +640,8 @@ mod win_app {
         let _ = panel.key(0x27, false, false);
         let event = panel.key(0x53, true, false).unwrap();
         demo.finish(event);
+        if let Some(panel) = &demo.panel { assert!(panel.leaving()); }
+        for _ in 0..12 { demo.tick_panel(0.016); }
         assert!(demo.panel.is_none());
         assert_eq!(demo.saved.scheme, 1);
         demo.open(bounds);
@@ -639,6 +649,8 @@ mod win_app {
         let _ = panel.key(0x27, false, false);
         let event = panel.key(0x1b, false, false).unwrap();
         demo.finish(event);
+        if let Some(panel) = &demo.panel { assert!(panel.leaving()); }
+        for _ in 0..12 { demo.tick_panel(0.016); }
         assert!(demo.panel.is_none());
         assert_eq!(demo.saved.scheme, 1);
         assert_eq!(TerminalDemo::default().saved.scheme, TerminalOptions::default().scheme);
@@ -1274,8 +1286,7 @@ mod win_app {
 
         fn tick_animations(&mut self) {
             let dt = self.pacer.next_dt();
-            if let Some(panel) = &mut self.terminal_demo.panel {
-                panel.tick(dt);
+            if self.terminal_demo.tick_panel(dt) {
                 self.dirty = true;
                 return;
             }

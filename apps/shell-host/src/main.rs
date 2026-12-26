@@ -667,6 +667,11 @@ fn run_windows_host() {
     static CTX_MENU_OPEN_FLAG: AtomicBool = AtomicBool::new(false);
     static CTX_HOOK_MSG_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+    fn reveal_panel(spring: &mut SpringValue, reversing: bool, initial: f32) {
+        if reversing { log_input_event("panel", "reverse"); }
+        luma_ui::motion::reveal_panel(spring, reversing, initial);
+    }
+
     /// D19: Lightweight global WH_MOUSE_LL hook that only posts an outside-click dismissal
     /// message when a shell context menu / cascading submenu is open.
     unsafe extern "system" fn ctx_outside_click_mouse_proc(
@@ -1371,6 +1376,28 @@ fn run_windows_host() {
         press_drag: Option<(WindowId, (i32, i32))>,
     }
 
+    impl DockPreviewInstance {
+        fn frame_width_px(&self) -> i32 {
+            (self.flyout.width_spring.value.round() as i32).clamp(1, self.surface.width_px.max(1) as i32)
+        }
+
+        // 只在变宽时扩充画布，动画期间裁剪窗口，同步缩略图与鼠标热区。
+        fn clip_frame(&self) {
+            let w = self.frame_width_px();
+            platform_win32::win32_impl::set_window_rect_region(
+                self.hwnd,
+                (w < self.surface.width_px as i32).then_some((0, 0, w, self.surface.height_px as i32)),
+            );
+        }
+
+        fn fit_items(&mut self) {
+            let scale = self.surface.dpi.max(96.) / 96.;
+            let (w, h) = compute_dock_preview_size_dip(self.items.len());
+            self.flyout.resize_content((w * scale).round(), (h * scale).round());
+            self.clip_frame();
+        }
+    }
+
     struct VolumePopupInstance {
         hwnd: HWND,
         surface: WindowSurface,
@@ -1389,7 +1416,7 @@ fn run_windows_host() {
         anchor_bar_idx: usize,
         mixer_spring: SpringValue,
         open_spring: SpringValue,
-        last_closed_at: Option<std::time::Instant>,
+        dismissed_press: Option<u32>,
         ripples: luma_ui::RipplePool,
         opened_from_cc: bool,
     }
@@ -1437,7 +1464,7 @@ fn run_windows_host() {
         pressed: bool,
         cursor_dip: Option<(f32, f32)>,
         open_spring: SpringValue,
-        last_closed_at: Option<std::time::Instant>,
+        dismissed_press: Option<u32>,
         click_ripple: Option<((f32, f32), f32)>,
     }
 
@@ -1450,7 +1477,7 @@ fn run_windows_host() {
         pressed: bool,
         cursor_dip: Option<(f32, f32)>,
         open_spring: SpringValue,
-        last_closed_at: Option<std::time::Instant>,
+        dismissed_press: Option<u32>,
         click_ripple: Option<((f32, f32), f32)>,
     }
 
@@ -1622,7 +1649,7 @@ fn run_windows_host() {
         anchor_bar_idx: usize,
         anchor_center_x: i32,
         open_spring: SpringValue,
-        last_closed_at: Option<std::time::Instant>,
+        dismissed_press: Option<u32>,
         scroll_y: f32,
         scroll_target_y: f32,
         scroll_spring: SpringValue,
@@ -1713,7 +1740,7 @@ fn run_windows_host() {
         lock_confirm_at: Option<std::time::Instant>,
         open_spring: SpringValue,
         tab_spring: SpringValue,
-        last_closed_at: Option<std::time::Instant>,
+        dismissed_press: Option<u32>,
         anchor_bar_idx: usize,
         edit_active: bool,
         edit_draft: Vec<String>,
@@ -1755,7 +1782,7 @@ fn run_windows_host() {
         pressed: bool,
         cursor_dip: Option<(f32, f32)>,
         open_spring: SpringValue,
-        last_closed_at: Option<std::time::Instant>,
+        dismissed_press: Option<u32>,
         notif_mode: bool,
         ripples: luma_ui::RipplePool,
         calendar: luma_ui::calendar_clock::LumaCalendar,
@@ -1818,7 +1845,7 @@ fn run_windows_host() {
         closing: bool,
         open_spring: SpringValue,
         opened_at: Option<std::time::Instant>,
-        last_closed_at: Option<std::time::Instant>,
+        dismissed_press: Option<u32>,
         from_bottom: bool,
         center: LumaNotificationCenter,
         menu: LumaMenu,
@@ -3136,7 +3163,7 @@ fn run_windows_host() {
             pressed: false,
             cursor_dip: None,
             open_spring: SpringValue::entrance(0.0),
-            last_closed_at: None,
+            dismissed_press: None,
             notif_mode: false,
             ripples: {
                 let mut r = luma_ui::RipplePool::default();
@@ -3235,7 +3262,7 @@ fn run_windows_host() {
             closing: false,
             open_spring: SpringValue::entrance(0.0),
             opened_at: None,
-            last_closed_at: None,
+            dismissed_press: None,
             from_bottom: true,
             center: LumaNotificationCenter::new_empty(),
             menu: LumaMenu::default(),
@@ -3369,7 +3396,7 @@ fn run_windows_host() {
             lock_confirm_at: None,
             open_spring: SpringValue::entrance(0.0),
             tab_spring: SpringValue::snappy(0.0),
-            last_closed_at: None,
+            dismissed_press: None,
             anchor_bar_idx: 0,
             edit_active: false,
             edit_draft: Vec::new(),
@@ -3436,7 +3463,7 @@ fn run_windows_host() {
             pressed: false,
             cursor_dip: None,
             open_spring: SpringValue::entrance(0.0),
-            last_closed_at: None,
+            dismissed_press: None,
             click_ripple: None,
         })
     }
@@ -3474,7 +3501,7 @@ fn run_windows_host() {
             pressed: false,
             cursor_dip: None,
             open_spring: SpringValue::entrance(0.0),
-            last_closed_at: None,
+            dismissed_press: None,
             click_ripple: None,
         })
     }
@@ -3516,7 +3543,7 @@ fn run_windows_host() {
             anchor_bar_idx: 0,
             anchor_center_x: 0,
             open_spring: SpringValue::entrance(0.0),
-            last_closed_at: None,
+            dismissed_press: None,
             scroll_y: 0.0,
             scroll_target_y: 0.0,
             scroll_spring: SpringValue::scroll(0.0),
@@ -3593,7 +3620,7 @@ fn run_windows_host() {
             anchor_bar_idx: 0,
             mixer_spring: SpringValue::entrance(0.0),
             open_spring: SpringValue::entrance(0.0),
-            last_closed_at: None,
+            dismissed_press: None,
             ripples: {
                 let mut r = luma_ui::RipplePool::default();
                 r.style = luma_ui::ClickEffectStyle::WaterRim;
@@ -5840,6 +5867,7 @@ fn run_windows_host() {
                 dp.highlight_alpha_spring.value,
                 dp.flyout.open_spring.value,
                 preview_ring,
+                dp.frame_width_px() as f32 * 96. / dp.surface.dpi.max(96.),
             )
         }
 
@@ -6447,13 +6475,14 @@ fn run_windows_host() {
 
             self.restore_dock_preview_peek();
             if let Some(dp) = &mut self.dock_preview {
-                let was_open = dp.visible && !dp.closing;
+                let was_open = dp.visible && dp.source_dock_idx == dock_idx && (dp.surface.dpi - dpi).abs() < 0.5;
                 for t in &mut dp.thumbs {
                     t.clear();
                 }
                 dp.thumbs.clear();
-                if dp.surface.width_px != pw as u32 || dp.surface.height_px != ph as u32 {
-                    let _ = self.gpu.resize_surface(&mut dp.surface, pw as u32, ph as u32, dpi);
+                let canvas_w = if was_open { pw.max(dp.surface.width_px as i32) } else { pw };
+                if dp.surface.width_px != canvas_w as u32 || dp.surface.height_px != ph as u32 || (dp.surface.dpi - dpi).abs() >= 0.5 {
+                    let _ = self.gpu.resize_surface(&mut dp.surface, canvas_w as u32, ph as u32, dpi);
                 }
                 let active_thumb_idx = self
                     .docks
@@ -6499,11 +6528,13 @@ fn run_windows_host() {
                     dp.pos_x_spring.set_target(px as f32);
                     dp.flyout.open_at(anchor, pw as f32, ph as f32, luma_ui::FlyoutDirection::Up);
                     let cur_x = dp.pos_x_spring.value.round() as i32;
-                    reposition_shell_window_topmost(dp.hwnd, cur_x, py, pw, ph);
+                    dp.clip_frame();
+                    reposition_shell_window_topmost(dp.hwnd, cur_x, py, canvas_w, ph);
                 } else {
                     dp.pos_x_spring.snap(px as f32);
                     dp.flyout.open_spring.snap(0.01);
                     dp.flyout.open_at(anchor, pw as f32, ph as f32, luma_ui::FlyoutDirection::Up);
+                    dp.clip_frame();
                     reposition_shell_window_topmost(dp.hwnd, px, py, pw, ph);
                     set_bar_window_visible(dp.hwnd, true);
                 }
@@ -6560,6 +6591,7 @@ fn run_windows_host() {
                 if dp.items.is_empty() {
                     should_close = true;
                 } else if removed_any {
+                    dp.fit_items();
                     dp.hovered_idx = dp.hovered_idx.filter(|&idx| idx < dp.items.len());
                 }
             }
@@ -7106,11 +7138,6 @@ fn run_windows_host() {
                     self.begin_close_volume_popup();
                     return;
                 }
-                if let Some(closed_at) = vp.last_closed_at
-                    && closed_at.elapsed().as_millis() < 220
-                {
-                    return;
-                }
             }
             if bar_idx >= self.bars.len() {
                 return;
@@ -7122,18 +7149,20 @@ fn run_windows_host() {
 
             if let Some(audio) = &self.audio_monitor { audio.refresh(); }
             if let Some(vp) = &mut self.volume_popup {
-                vp.devices.clear();
-                vp.sessions.clear();
-                vp.mixer_scroll = 0;
+                if !vp.closing {
+                    vp.devices.clear();
+                    vp.sessions.clear();
+                    vp.mixer_scroll = 0;
+                }
                 vp.anchor_bar_idx = bar_idx;
                 vp.hovered_action = VolumePopupAction::None;
                 vp.dragging_volume = false;
                 vp.dragging_session_idx = None;
+                let reversing = vp.visible && vp.closing;
                 vp.visible = true;
                 vp.closing = false;
-                vp.mixer_spring.snap(if vp.mixer_expanded { 1.0 } else { 0.0 });
-                vp.open_spring.snap(0.01);
-                vp.open_spring.set_target(1.0);
+                if !reversing { vp.mixer_spring.snap(if vp.mixer_expanded { 1.0 } else { 0.0 }); }
+                reveal_panel(&mut vp.open_spring, reversing, 0.01);
             }
             self.relayout_volume_popup(bar_idx);
             if let Some(vp) = &self.volume_popup {
@@ -7153,7 +7182,6 @@ fn run_windows_host() {
                 vp.closing = true;
                 vp.dragging_volume = false;
                 vp.open_spring.set_target(0.0);
-                vp.last_closed_at = Some(std::time::Instant::now());
                 self.repaint_all_visible();
                 self.ensure_anim_running();
             }
@@ -7173,62 +7201,70 @@ fn run_windows_host() {
                 let r = read_window_raw_rect(hwnd);
                 cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom
             };
-            if let Some(cc) = &self.control_center
+            if let Some(cc) = &mut self.control_center
                 && cc.visible
                 && !cc.closing
                 && !point_in_hwnd(cc.hwnd)
             {
+                cc.dismissed_press = Some(last_lbutton_down_ms());
                 self.begin_close_control_center();
             }
-            if let Some(vp) = &self.volume_popup
+            if let Some(vp) = &mut self.volume_popup
                 && vp.visible
                 && !vp.closing
                 && !point_in_hwnd(vp.hwnd)
             {
+                vp.dismissed_press = Some(last_lbutton_down_ms());
                 self.begin_close_volume_popup();
             }
-            if let Some(mp) = &self.monitor_popup
+            if let Some(mp) = &mut self.monitor_popup
                 && mp.visible
                 && !mp.closing
                 && !point_in_hwnd(mp.hwnd)
             {
+                mp.dismissed_press = Some(last_lbutton_down_ms());
                 self.begin_close_monitor_popup();
             }
-            if let Some(pp) = &self.privacy_popup
+            if let Some(pp) = &mut self.privacy_popup
                 && pp.visible
                 && !pp.closing
                 && !point_in_hwnd(pp.hwnd)
             {
+                pp.dismissed_press = Some(last_lbutton_down_ms());
                 self.begin_close_privacy_popup();
             }
-            if let Some(ql) = &self.quick_list
+            if let Some(ql) = &mut self.quick_list
                 && ql.visible
                 && !ql.closing
                 && !point_in_hwnd(ql.hwnd)
             {
+                ql.dismissed_press = Some(last_lbutton_down_ms());
                 self.begin_close_quick_list();
             }
-            if let Some(cp) = &self.clock_popup
+            if let Some(cp) = &mut self.clock_popup
                 && cp.visible
                 && !cp.closing
                 && !point_in_hwnd(cp.hwnd)
             {
+                cp.dismissed_press = Some(last_lbutton_down_ms());
                 self.begin_close_clock_popup();
             }
-            if let Some(nc) = &self.notif_center
+            if let Some(nc) = &mut self.notif_center
                 && nc.visible
                 && !nc.closing
                 && !point_in_hwnd(nc.hwnd)
             {
+                nc.dismissed_press = Some(last_lbutton_down_ms());
                 self.begin_close_notif_center();
             }
             // Island regions are cached & updated lazily on bar repaint; never force SetWindowRgn on every global click.
-            if let Some(ov) = &self.tray_overflow
+            if let Some(ov) = &mut self.tray_overflow
                 && ov.visible
                 && !ov.closing
                 && self.tray_drag.is_none()
                 && !point_in_hwnd(ov.hwnd)
             {
+                ov.dismissed_press = Some(last_lbutton_down_ms());
                 self.begin_close_tray_overflow();
             }
             let in_mp = self
@@ -7791,7 +7827,7 @@ fn run_windows_host() {
             let anchor = self.control_center.as_ref().map(|cc| cc.anchor_bar_idx);
             if let Some(bar) = control_center_monitor_anchor(anchor, self.bars.len()) {
                 if let Some(monitor) = &mut self.monitor_popup {
-                    monitor.last_closed_at = None;
+                    monitor.dismissed_press = None;
                 }
                 self.toggle_monitor_popup(bar);
             }
@@ -7801,11 +7837,6 @@ fn run_windows_host() {
             if let Some(mp) = &self.monitor_popup {
                 if mp.visible && !mp.closing {
                     self.begin_close_monitor_popup();
-                    return;
-                }
-                if let Some(closed_at) = mp.last_closed_at
-                    && closed_at.elapsed().as_millis() < 220
-                {
                     return;
                 }
             }
@@ -7837,10 +7868,10 @@ fn run_windows_host() {
                 mp.armed_action = MonitorPopupAction::None;
                 mp.pressed = false;
                 mp.cursor_dip = None;
+                let reversing = mp.visible && mp.closing;
                 mp.visible = true;
                 mp.closing = false;
-                mp.open_spring.snap(0.01);
-                mp.open_spring.set_target(1.0);
+                reveal_panel(&mut mp.open_spring, reversing, 0.01);
                 reposition_shell_window_topmost(mp.hwnd, px, py, pop_w, pop_h);
                 set_bar_window_visible(mp.hwnd, true);
                 let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(mp.hwnd) };
@@ -7857,7 +7888,6 @@ fn run_windows_host() {
             {
                 mp.closing = true;
                 mp.open_spring.set_target(0.0);
-                mp.last_closed_at = Some(std::time::Instant::now());
                 self.repaint_all_visible();
                 self.ensure_anim_running();
             }
@@ -7893,11 +7923,6 @@ fn run_windows_host() {
                     self.begin_close_privacy_popup();
                     return;
                 }
-                if let Some(closed_at) = pp.last_closed_at
-                    && closed_at.elapsed().as_millis() < 220
-                {
-                    return;
-                }
             }
             if bar_idx >= self.bars.len() {
                 return;
@@ -7928,10 +7953,10 @@ fn run_windows_host() {
                     let _ = self.gpu.resize_surface(&mut pp.surface, pop_w as u32, pop_h as u32, dpi);
                 }
                 pp.hovered_action = PrivacyPopupAction::None;
+                let reversing = pp.visible && pp.closing;
                 pp.visible = true;
                 pp.closing = false;
-                pp.open_spring.snap(0.01);
-                pp.open_spring.set_target(1.0);
+                reveal_panel(&mut pp.open_spring, reversing, 0.01);
                 reposition_shell_window_topmost(pp.hwnd, px, py, pop_w, pop_h);
                 set_bar_window_visible(pp.hwnd, true);
                 let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(pp.hwnd) };
@@ -9175,7 +9200,6 @@ fn run_windows_host() {
                         is_merge_target: merge_idx == Some(i),
                         children,
                         child_hover_values: n.child_hover_springs.iter().map(|s| s.value).collect(),
-                        folder_page: n.folder_page,
                         page_slide_x: n.page_slide_x.value,
                         selected: n.selected,
                         hover: n.hover.value,
@@ -9197,7 +9221,7 @@ fn run_windows_host() {
                         it.hover,
                         it.scale,
                         it.selected,
-                        it.icon_key.unwrap_or(0),
+                        it.content_stamp(),
                     )
                 })
                 .collect();
@@ -9314,18 +9338,13 @@ fn run_windows_host() {
                     self.begin_close_quick_list();
                     return;
                 }
-                if let Some(closed_at) = ql.last_closed_at
-                    && ql.mode == mode
-                    && closed_at.elapsed().as_millis() < 220
-                {
-                    return;
-                }
             }
             if bar_idx >= self.bars.len() {
                 return;
             }
             self.close_all_popovers_except(Some("ql"));
             if let Some(ql) = &mut self.quick_list {
+                let resume = ql.closing && ql.mode == mode;
                 ql.opened_from_cc = false;
                 ql.kb_focus_idx = None;
                 ql.scroll_overscroll.snap(0.0);
@@ -9346,24 +9365,26 @@ fn run_windows_host() {
                 ql.hovered_action = QuickListAction::None;
                 ql.pressed = false;
                 ql.cursor_dip = None;
-                ql.scroll_y = 0.0;
-                ql.scroll_target_y = 0.0;
-                ql.scroll_spring.snap(0.0);
-                ql.scrollbar_alpha = 0.0;
-                ql.selected_wifi_id = None;
-                ql.prev_selected_wifi_id = None;
-                ql.expand_spring.snap(0.0);
-                ql.prev_expand_spring.snap(0.0);
+                if !resume {
+                    ql.scroll_y = 0.0;
+                    ql.scroll_target_y = 0.0;
+                    ql.scroll_spring.snap(0.0);
+                    ql.scrollbar_alpha = 0.0;
+                    ql.selected_wifi_id = None;
+                    ql.prev_selected_wifi_id = None;
+                    ql.expand_spring.snap(0.0);
+                    ql.prev_expand_spring.snap(0.0);
+                }
                 ql.ripples.ripples.clear();
                 ql.wifi_form = None;
                 ql.closing_wifi_form = false;
                 ql.form_spring.snap(0.0);
                 ql.adapter_dropdown_open = false;
                 ql.adapter_dropdown_spring.snap(0.0);
+                let reversing = ql.visible && ql.closing;
                 ql.visible = true;
                 ql.closing = false;
-                ql.open_spring.snap(0.01);
-                ql.open_spring.set_target(1.0);
+                reveal_panel(&mut ql.open_spring, reversing, 0.01);
                 unsafe {
                     if matches!(mode, QuickListMode::Wifi | QuickListMode::NetworkDual) {
                         let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(ql.hwnd), TIMER_WIFI_AUTO_REFRESH, 6000, None);
@@ -9406,7 +9427,6 @@ fn run_windows_host() {
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(ql.hwnd), TIMER_WIFI_AUTO_REFRESH);
                 }
-                ql.last_closed_at = Some(std::time::Instant::now());
                 ql.open_spring.set_target(0.0);
                 self.ensure_anim_running();
             }
@@ -9419,7 +9439,6 @@ fn run_windows_host() {
             {
                 pp.closing = true;
                 pp.open_spring.set_target(0.0);
-                pp.last_closed_at = Some(std::time::Instant::now());
                 self.repaint_all_visible();
                 self.ensure_anim_running();
             }
@@ -9561,20 +9580,35 @@ fn run_windows_host() {
                     self.begin_close_control_center();
                     return;
                 }
-                if let Some(closed_at) = cc.last_closed_at
-                    && closed_at.elapsed().as_millis() < 220
-                {
-                    return;
-                }
             }
             if bar_idx >= self.bars.len() {
                 return;
             }
             self.close_all_popovers_except(Some("cc"));
-            if let Some(cc) = &mut self.control_center { cc.anchor_bar_idx = bar_idx; cc.edit_active = false; cc.subpage_active = false; cc.subpage_closing = false; cc.subpage_spring.snap(0.0); }
-
             self.refresh_qs_state_async();
             if let Some(audio) = &mut self.audio_monitor { audio.visible(true); }
+            if let Some(cc) = &mut self.control_center {
+                if cc.visible && cc.closing && cc.anchor_bar_idx == bar_idx {
+                    cc.closing = false;
+                    reveal_panel(&mut cc.open_spring, true, 0.01);
+                    if cc.subpage_active && !cc.subpage_closing
+                        && self.quick_list.as_ref().is_some_and(|q| matches!(q.mode, QuickListMode::Wifi | QuickListMode::NetworkDual))
+                    {
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(cc.hwnd), TIMER_WIFI_AUTO_REFRESH, 6000, None);
+                        }
+                    }
+                    show_and_focus_launcher(cc.hwnd);
+                    self.repaint_all_visible();
+                    self.ensure_anim_running();
+                    return;
+                }
+                cc.anchor_bar_idx = bar_idx;
+                cc.edit_active = false;
+                cc.subpage_active = false;
+                cc.subpage_closing = false;
+                cc.subpage_spring.snap(0.0);
+            }
             if let Ok(mut qs) = self.qs_state.lock() { qs.media_title.clear(); }
             let sliders = self.cc_brightness_sliders();
             let live_bri = sliders.first().map(|s| s.1);
@@ -9616,10 +9650,10 @@ fn run_windows_host() {
                 cc.dragging_brightness = false;
                 cc.dragging_volume = false;
                 cc.lock_confirm_at = None;
+                let reversing = cc.visible && cc.closing;
                 cc.visible = true;
                 cc.closing = false;
-                cc.open_spring.snap(0.01);
-                cc.open_spring.set_target(1.0);
+                reveal_panel(&mut cc.open_spring, reversing, 0.01);
                 reposition_shell_window_topmost(cc.hwnd, px, py, pop_w, pop_h);
                 set_bar_window_visible(cc.hwnd, true);
                 let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(cc.hwnd) };
@@ -9689,12 +9723,12 @@ fn run_windows_host() {
                 ql.adapter_dropdown_spring.snap(0.0);
             }
             if let Some(cc) = &mut self.control_center {
+                let reverse = cc.subpage_active && cc.subpage_closing && cc.subpage_source_tile_idx == tile_idx;
                 cc.subpage_active = true;
                 cc.subpage_closing = false;
                 cc.subpage_source_tile_idx = tile_idx;
                 cc.subpage_source_title_pos = src_pos;
-                cc.subpage_spring.snap(0.01);
-                cc.subpage_spring.set_target(1.0);
+                reveal_panel(&mut cc.subpage_spring, reverse, 0.01);
                 cc.hovered_action = ControlCenterAction::None;
                 cc.pressed = false;
                 unsafe {
@@ -9800,7 +9834,6 @@ fn run_windows_host() {
                 cc.dragging_brightness = false;
                 cc.lock_confirm_at = None;
                 cc.open_spring.set_target(0.0);
-                cc.last_closed_at = Some(std::time::Instant::now());
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(cc.hwnd), TIMER_WIFI_AUTO_REFRESH);
                 }
@@ -10153,22 +10186,14 @@ fn run_windows_host() {
                 }
                 nc.closing = true;
                 nc.open_spring.set_target(0.0);
-                nc.last_closed_at = Some(std::time::Instant::now());
                 self.ensure_anim_running();
             }
         }
 
         fn toggle_luma_notif_center(&mut self, bar_idx: usize) {
             if let Some(nc) = &self.notif_center {
-                if nc.visible || nc.closing {
-                    if !nc.closing {
-                        self.begin_close_notif_center();
-                    }
-                    return;
-                }
-                if let Some(t) = nc.last_closed_at
-                    && t.elapsed() < std::time::Duration::from_millis(420)
-                {
+                if nc.visible && !nc.closing {
+                    self.begin_close_notif_center();
                     return;
                 }
             }
@@ -10203,15 +10228,15 @@ fn run_windows_host() {
                 if need_resize {
                     let _ = self.gpu.resize_surface(&mut nc.surface, pw.max(1) as u32, ph.max(1) as u32, dpi);
                 }
+                let reversing = nc.visible && nc.closing;
                 nc.visible = true;
                 nc.closing = false;
                 nc.opened_at = Some(std::time::Instant::now());
                 nc.from_bottom = self.config.topbar_bottom;
                 nc.menu.close();
                 nc.cursor_dip = None;
-                nc.open_spring.snap(0.06);
-                nc.open_spring.set_target(1.0);
-                nc.center.replay_entrance();
+                reveal_panel(&mut nc.open_spring, reversing, 0.06);
+                if !reversing { nc.center.replay_entrance(); }
                 set_bar_window_visible(nc.hwnd, true);
                 show_and_focus_launcher(nc.hwnd);
             }
@@ -10226,13 +10251,8 @@ fn run_windows_host() {
 
         fn toggle_clock_or_notif_popup(&mut self, bar_idx: usize, notif_mode: bool) {
             if let Some(cp) = &self.clock_popup {
-                if (cp.visible || cp.closing) && cp.notif_mode == notif_mode {
+                if cp.visible && !cp.closing && cp.notif_mode == notif_mode {
                     self.begin_close_clock_popup();
-                    return;
-                }
-                if let Some(t) = cp.last_closed_at
-                    && t.elapsed() < std::time::Duration::from_millis(280)
-                {
                     return;
                 }
             }
@@ -10273,18 +10293,20 @@ fn run_windows_host() {
             self.refresh_notifications_async();
             self.refresh_qs_state_async();
             if let Some(cp) = &mut self.clock_popup {
+                if !cp.closing || cp.notif_mode != notif_mode {
+                    let (cy, cm, cd) = current_local_date();
+                    cp.calendar = luma_ui::calendar_clock::LumaCalendar::new(cy, cm, cd);
+                }
                 cp.notif_mode = notif_mode;
-                let (cy, cm, cd) = current_local_date();
-                cp.calendar = luma_ui::calendar_clock::LumaCalendar::new(cy, cm, cd);
                 cp.cal_hits.borrow_mut().clear();
                 if cp.surface.width_px != pw as u32 || cp.surface.height_px != ph as u32 {
                     let _ = self.gpu.resize_surface(&mut cp.surface, pw as u32, ph as u32, dpi);
                 }
+                let reversing = cp.visible && cp.closing;
                 cp.visible = true;
                 cp.closing = false;
                 cp.pressed = false;
-                cp.open_spring.snap(0.04);
-                cp.open_spring.set_target(1.0);
+                reveal_panel(&mut cp.open_spring, reversing, 0.04);
                 reposition_shell_window(cp.hwnd, px, py, pw, ph);
                 show_and_focus_launcher(cp.hwnd);
                 println!(
@@ -10530,7 +10552,6 @@ fn run_windows_host() {
                 && !cp.closing
             {
                 cp.closing = true;
-                cp.last_closed_at = Some(std::time::Instant::now());
                 cp.open_spring.set_target(0.0);
                 self.repaint_all_visible();
                 self.ensure_anim_running();
@@ -10565,7 +10586,7 @@ fn run_windows_host() {
 
         fn toggle_tray_overflow(&mut self, bar_idx: usize) {
             if let Some(ov) = &self.tray_overflow {
-                if ov.visible || ov.closing {
+                if ov.visible && !ov.closing {
                     self.begin_close_tray_overflow();
                     return;
                 }
@@ -10617,6 +10638,7 @@ fn run_windows_host() {
                         .resize_surface(&mut ov.surface, drawer_w as u32, drawer_h as u32, dpi);
                 }
                 TRAY_DRAWER_OPEN.store(true, Ordering::Relaxed);
+                let reversing = ov.visible && ov.closing;
                 ov.visible = true;
                 ov.closing = false;
                 ov.hovered_idx = None;
@@ -10626,10 +10648,13 @@ fn run_windows_host() {
                 ov.anchor_bar_idx = bar_idx;
                 let max_scroll=(tray_drag::content_height(overflow_count)-drawer_h as f32/scale).max(0.);
                 let scroll=self.tray_drag.as_ref().and_then(|d| d.vacancy).map(|i| (i/tray_drag::TRAY_OVERFLOW_COLS) as f32*tray_drag::STRIDE).unwrap_or(0.);
-                ov.scroll_spring.snap(scroll.min(max_scroll));
-                ov.scroll_overscroll.snap(0.);
-                ov.open_spring.snap(if luma_ui::effective_motion_level()==0 {1.} else {0.04});
-                ov.open_spring.set_target(1.0);
+                if !reversing || for_drag {
+                    ov.scroll_spring.snap(scroll.min(max_scroll));
+                    ov.scroll_overscroll.snap(0.);
+                } else if ov.scroll_spring.target > max_scroll {
+                    ov.scroll_spring.set_target(max_scroll);
+                }
+                reveal_panel(&mut ov.open_spring, reversing, 0.04);
                 if for_drag {
                     reposition_shell_window_topmost(ov.hwnd,dx,dy,drawer_w,drawer_h);
                 }else{
@@ -16689,7 +16714,9 @@ fn run_windows_host() {
             if let Some(dp) = &mut self.dock_preview
                 && (dp.visible || dp.closing)
             {
+                let prev_width = dp.frame_width_px();
                 let open_moved = dp.flyout.tick(dt);
+                if prev_width != dp.frame_width_px() { dp.clip_frame(); }
                 let pos_moved = dp.pos_x_spring.step(dt);
                 let hl_x_moved = dp.highlight_x_spring.step(dt);
                 let hl_a_moved = dp.highlight_alpha_spring.step(dt);
@@ -16714,7 +16741,7 @@ fn run_windows_host() {
                         t.clear();
                     }
                     dp.thumbs.clear();
-                    let _ = self.gpu.render_dock_preview(&dp.surface, &[], None, None, 0.0, 0.0, None);
+                    let _ = self.gpu.render_dock_preview(&dp.surface, &[], None, None, 0.0, 0.0, None, 0.);
                     dp.visible = false;
                     dp.closing = false;
                     set_bar_window_visible(dp.hwnd, false);
@@ -17452,7 +17479,11 @@ fn run_windows_host() {
                 self.hide_desktop_drag_ghost();
                 self.desktop_dirty = true;
             }
+            // 翻页有独立的末帧，不能让悬停节流跳过最终位置。
+            let paging = self.desktop_grid.nodes.iter().any(|n| n.is_folder &&
+                n.page_slide_x.value != n.page_slide_x.target);
             let grid_active = self.desktop_grid.step(dt);
+            self.desktop_dirty |= paging;
             let hover_only_desktop = !grid_interacting && !self.desktop_drag_ghost_active;
             let should_paint_desktop = if self.desktop_drag_ghost_active {
                 self.desktop_dirty
@@ -21942,6 +21973,36 @@ fn run_windows_host() {
                                 app.repaint_bar_index(bar_idx);
                                 return;
                             }
+                            // 外部按下已收起弹层时，只合并同一次松开。下一次点击可立即反向。
+                            if matches!(kind, TrayClickKind::LeftClick) {
+                                let id = match hit_up {
+                                    TopbarControlHit::SystemModule(i) => mods.get(i).map(|m| m.id.as_str()),
+                                    TopbarControlHit::PinnedControl(i) => app.config.pinned_controls.get(i).map(String::as_str),
+                                    TopbarControlHit::ClockPill => Some("clock"),
+                                    TopbarControlHit::ControlCenterPill => Some("control_center"),
+                                    TopbarControlHit::NotificationButton => Some("notif"),
+                                    TopbarControlHit::MetaPill => Some("volume"),
+                                    TopbarControlHit::MonitorPill => Some("monitor"),
+                                    TopbarControlHit::PrivacyCapsule => Some("live_activity"),
+                                    TopbarControlHit::ImeButton => Some("ime"),
+                                    _ => None,
+                                };
+                                let press = match id {
+                                    Some("volume") => app.volume_popup.as_mut().map(|p| &mut p.dismissed_press),
+                                    Some("monitor") => app.monitor_popup.as_mut().map(|p| &mut p.dismissed_press),
+                                    Some("live_activity") => app.privacy_popup.as_mut().map(|p| &mut p.dismissed_press),
+                                    Some("clock") => app.clock_popup.as_mut().map(|p| &mut p.dismissed_press),
+                                    Some("notif") => app.notif_center.as_mut().map(|p| &mut p.dismissed_press),
+                                    Some("control_center") => app.control_center.as_mut().map(|p| &mut p.dismissed_press),
+                                    Some(id) => app.quick_list.as_mut().filter(|q| matches!((id, q.mode),
+                                        ("wifi", QuickListMode::Wifi) | ("bluetooth", QuickListMode::Bluetooth)
+                                        | ("ime", QuickListMode::Ime) | ("usb", QuickListMode::Usb)
+                                        | ("network_dual", QuickListMode::NetworkDual) | ("ethernet", QuickListMode::Ethernet)
+                                    )).map(|p| &mut p.dismissed_press),
+                                    None => None,
+                                };
+                                if press.is_some_and(|p| consume_start_dismissal(p, last_lbutton_down_ms())) { return; }
+                            }
                             match hit_up {
                                 TopbarControlHit::SystemModule(mi) => {
                                     if let Some(m) = mods.get(mi) {
@@ -24292,19 +24353,9 @@ fn run_windows_host() {
                                         for extra in dp.thumbs.iter_mut().skip(dp.items.len()) {
                                             extra.clear();
                                         }
-                                        let sc = dp.surface.dpi.max(96.0) / 96.0;
-                                        let (nw_dip, nh_dip) = compute_dock_preview_size_dip(dp.items.len());
-                                        let nw = (nw_dip * sc).round() as i32;
-                                        let nh = (nh_dip * sc).round() as i32;
-                                        let cur_x = dp.pos_x_spring.value.round() as i32;
-                                        let cur_y = dp.base_y;
-                                        let phwnd = dp.hwnd;
-                                        if nw as u32 != dp.surface.width_px || nh as u32 != dp.surface.height_px {
-                                            let dpi = dp.surface.dpi;
-                                            let _ = app.gpu.resize_surface(&mut dp.surface, nw as u32, nh as u32, dpi);
-                                        }
-                                        reposition_shell_window(phwnd, cur_x, cur_y, nw, nh);
+                                        dp.fit_items();
                                     }
+                                    app.ensure_anim_running();
                                     let _ = app.render_dock_preview_internal();
                                 } else {
                                     app.begin_close_dock_preview();
@@ -28246,6 +28297,7 @@ fn run_windows_host() {
                             if let Some(hit) = app.desktop_grid.hit_test(x_dip, y_dip) {
                                 let step = if delta < 0 { 1 } else { -1 };
                                 if app.desktop_grid.scroll_folder_page(hit, step) {
+                                    log_input_event("desktop_folder", "page");
                                     app.desktop_dirty = true;
                                     app.ensure_anim_running();
                                 }

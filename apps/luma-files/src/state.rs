@@ -2821,7 +2821,6 @@ impl LumaFilesState {
 
     fn present_submenu(&mut self, next: Option<MenuChild>) {
         let reversing = next == self.current_submenu() && self.submenu_anim.active && !self.submenu_anim.opening;
-        let progress = self.submenu_anim.progress.value.clamp(0., 1.);
         self.pending_submenu = None;
         match (&mut self.active_popup, next) {
             (ActivePopup::ContextMenu { submenu, .. }, Some(MenuChild::File(child))) => *submenu = Some(child),
@@ -2831,14 +2830,11 @@ impl LumaFilesState {
             _ => return,
         }
         if next.is_some() {
+            if !reversing { self.submenu_anim.active = false; }
             self.submenu_anim.open_from(0., 0.);
             if self.motion_level as u8 == 0 {
                 self.submenu_anim.progress.snap(1.);
                 self.submenu_anim.active = false;
-            } else if reversing && self.submenu_anim.active {
-                self.submenu_anim.progress.value = progress;
-                self.submenu_anim.start_val = progress;
-                self.submenu_anim.duration *= (1. - progress).max(0.1);
             }
         } else {
             self.reset_submenu();
@@ -2875,6 +2871,7 @@ impl LumaFilesState {
 
     pub fn open_popup(&mut self, popup: ActivePopup) {
         if popup.uses_panel_motion() {
+            if self.active_popup != popup { self.ctx_menu_anim.active = false; }
             self.ctx_menu_anim.open_from(0.,0.);
             tracing::debug!(target:"luma_files::popup",opening=true,"panel");
         }
@@ -2890,14 +2887,9 @@ impl LumaFilesState {
         self.reset_submenu();
         self.closing_ctx_menu = false;
         self.closing_quicklook = false;
-        let reverse=self.active_popup==popup && self.ctx_menu_anim.active && !self.ctx_menu_anim.opening;
-        let from=self.ctx_menu_anim.progress.value.clamp(0.,1.);
+        if self.active_popup != popup { self.ctx_menu_anim.active = false; }
         self.active_popup = popup;
         self.ctx_menu_anim.open_from(origin_x, origin_y);
-        if reverse && self.ctx_menu_anim.active {
-            self.ctx_menu_anim.progress.value=from;
-            self.ctx_menu_anim.start_val=from;
-        }
     }
 
     /// Smoothly closes `QuickLookModal` by animating `modal_anim` from `1.0 -> 0.0` back toward origin.

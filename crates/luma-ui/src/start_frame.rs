@@ -1,5 +1,16 @@
 use crate::widgets::RectF;
 
+/// 退场时按实际遮罩可见度交还底层列表。
+pub fn grid_owns_pointer(progress: f32) -> bool {
+    1. - (1. - progress.clamp(0., 1.)).powi(3) >= 0.5
+}
+
+#[test]
+fn grid_releases_pointer_before_invisible_tail() {
+    assert!(grid_owns_pointer(0.25));
+    assert!(!grid_owns_pointer(0.15));
+}
+
 /// 字母矩阵在覆盖列表时阻止底层命中，退出时用有界过渡，避免弹簧尾段挡住输入。
 #[derive(Default)]
 pub struct LetterZoom {

@@ -97,15 +97,21 @@ impl App {
             self.release_settings_capture();
         }
     }
+    fn retire_settings(&mut self) {
+        if let Some(page) = &mut self.settings {
+            page.begin_exit();
+            if page.finished() { self.settings = None; }
+        }
+    }
     fn settings_event(&mut self, event: Option<SettingsEvent>) {
         match event {
             Some(SettingsEvent::Cancel) => {
-                self.settings = None;
+                self.retire_settings();
                 tracing::debug!("settings_cancel");
             }
             Some(SettingsEvent::Save(draft)) => match self.commit_prefs(draft.into()) {
                 Ok(()) => {
-                    self.settings = None;
+                    self.retire_settings();
                     tracing::debug!("settings_saved");
                 }
                 Err(msg) => {
