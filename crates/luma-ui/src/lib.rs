@@ -24,6 +24,7 @@ pub mod flat_app;
 pub mod start_tiles;
 pub mod flyout;
 pub mod suggestion_flyout;
+pub mod preference_group;
 pub mod icons;
 pub mod list_view;
 pub mod menu;

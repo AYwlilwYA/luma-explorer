@@ -1862,6 +1862,7 @@ pub enum CtxScopeTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    View,
     Index,
     ContextMenu,
 }
@@ -2178,6 +2179,9 @@ pub struct LumaFilesState {
     pub pending_auto_rename: bool,
     pub index_busy: bool,
     pub index_info: Option<(Vec<crate::index_daemon::VolumeIndexInfo>, Vec<char>)>,
+    pub settings_scrollbar:std::cell::RefCell<luma_ui::ScrollBar>,
+    pub restore_tabs:bool,
+    pub preferences:std::cell::RefCell<luma_ui::preference_group::PreferenceGroup>,
     pub settings_tab: SettingsTab,
     pub settings_indicator:luma_ui::SlideIndicator,
     pub ctx_menu_cfg: ContextMenuConfig,
@@ -2385,6 +2389,9 @@ impl LumaFilesState {
             pending_auto_rename: false,
             index_busy:false,
             index_info:None,
+            settings_scrollbar:Default::default(),
+            restore_tabs:true,
+            preferences:Default::default(),
             settings_tab: SettingsTab::General,
             settings_indicator:luma_ui::SlideIndicator::new(0.,1.),
             ctx_menu_cfg: ContextMenuConfig::default(),
@@ -3033,6 +3040,8 @@ impl LumaFilesState {
             active |= pm.template_indicator.tick(dt_secs);
         }
         active |= self.sidebar_width_anim.step(dt_secs);
+        active |= self.settings_scrollbar.get_mut().tick(dt_secs);
+        active |= self.preferences.get_mut().tick(dt_secs);
         active |= self.settings_indicator.tick(dt_secs);
         active |= self.suggestions.flyout.get_mut().tick(dt_secs);
         active |= self.suggestions.scroll.get_mut().tick(dt_secs);
@@ -3289,6 +3298,8 @@ impl LumaFilesState {
 
     pub fn has_active_ui_anims(&self) -> bool {
         self.header.animating() || self.sidebar_width_anim.active
+            || self.settings_scrollbar.borrow().is_animating()
+            || self.preferences.borrow().active()
             || self.settings_indicator.is_animating()
             || self.suggestions.flyout.borrow().is_animating()
             || self.suggestions.scroll.borrow().is_animating()

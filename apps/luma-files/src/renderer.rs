@@ -221,6 +221,8 @@ pub mod win {
         PropertiesSecUser(usize),
         PropertiesNativeTab(&'static str),
         IndexRefresh(bool),
+        SettingsStartup(u8),
+        SettingsResetFolder,
         SettingsPickTab(SettingsTab),
         SettingsPickCtxScope(CtxScopeTab),
         ModalBackdrop,
@@ -393,6 +395,7 @@ pub mod win {
         pub preview_max_scroll: f32,
         pub quick_look_max_scroll: f32,
         pub settings_max_scroll: f32,
+        pub settings_metrics:Option<luma_ui::ScrollMetrics>,
         pub col_chooser_max_scroll: f32,
         pub col_chooser_height: f32,
         pub details_max_scroll_x_left: f32,
@@ -618,6 +621,7 @@ pub mod win {
                     preview_max_scroll: 0.0,
                     quick_look_max_scroll: 0.0,
                 settings_max_scroll: 0.0,
+                settings_metrics:None,
                     col_chooser_max_scroll: 0.0,
                     col_chooser_height: 0.0,
                     details_max_scroll_x_left: 0.0,
@@ -4786,7 +4790,7 @@ pub mod win {
             let reduced = shell_core::anim::effective_motion_level().min(state.motion_level as u8) == 0;
             let progress = if parent.is_some() { state.submenu_anim.progress.value } else { state.ctx_menu_anim.progress.value };
             let menu = &mut self.embedded_menus[usize::from(parent.is_some())];
-            let (panel, sub_y, hits) = menu.bind(luma_ui::RectF::new(0., 32., size.width, (size.height - 32.).max(0.)),
+            let (panel, sub_y, hits) = menu.bind_toolbar_right(luma_ui::RectF::new(0., 32., size.width, (size.height - 32.).max(0.)),
                 anchor, width, parent, rows, active, state.hover_pos, state.pressed_pos, progress, reduced);
             if self.menu_canvas.is_none() {
                 self.menu_canvas = self.target.cast().ok().and_then(|rt|
@@ -4956,7 +4960,6 @@ pub mod win {
                         ("Luma 搜索索引…".into(), "index_options", false, true),
                         ("预览窗格".into(), "preview_pane", true, true),
                         ("详细信息窗格".into(), "details_pane", false, true),
-                        (format!("启动时打开 · {}", ["默认","此电脑","主页"][state.startup as usize]), "startup", false, true),
                         (undo, "undo", false, state.last_undo_label.is_some()),
                         (state.last_redo_label.as_ref().map(|label| format!("重做：{label}")).unwrap_or_else(|| "重做".into()), "redo", false, state.last_redo_label.is_some()),
                         ("最近复制与移动…".into(), "transfer_reports", false, state.transfer_history.available()),
@@ -4988,7 +4991,7 @@ pub mod win {
                         items.insert(0,("恢复隐藏的最近记录".into(),"recent_reset",false,true));
                     }
                     let items:Vec<_>=items.into_iter().map(|(label, action, sep, enabled)| (label, match action { "transfer_reports" => "Ctrl+Shift+J", "preview_pane" => "Alt+P", "details_pane" => "Alt+Shift+P", "redo" => "Ctrl+Y", "undo" => "Ctrl+Z", _ => "" }, sep, enabled, false, HitTarget::MoreAction(action))).collect();
-                    self.draw_unified_menu(state, ((width - 274.).max(12.), 114.), 264., &items, None);
+                    self.draw_unified_menu(state, (width - 10., 114.), 264., &items, None);
                 }
                 ActivePopup::TabContextMenu { .. } | ActivePopup::ColumnMenu { .. } => {}
                 ActivePopup::ColumnChooserModal => {
@@ -5223,8 +5226,8 @@ pub mod win {
                     }
                 }
                 ActivePopup::SettingsModal => {
-                    let mw = 540.0f32.min((width - 36.0).max(360.0));
-                    let mh = 520.0f32.min((height - 36.0).max(320.0));
+                    let mw = 646.0f32.min((width - 36.0).max(360.0));
+                    let mh = 662.0f32.min((height - 36.0).max(320.0));
                     let mx = (width - mw) * 0.5;
                     let my = (height - mh) * 0.5;
                     self.push_hit(0.0, 0.0, width, height, HitTarget::ModalBackdrop);
@@ -5232,15 +5235,16 @@ pub mod win {
                     self.fill_rr(mx, my, mx + mw, my + mh, 14.0, panel);
                     self.push_hit(mx, my, mx + mw, my + mh, HitTarget::ModalBody);
                     self.stroke_rr(mx, my, mx + mw, my + mh, 14.0, border);
-                    self.draw_text("Luma Files 选项", &self.font_ui_bold, mx + 18.0, my + 12.0, mx + mw - 44.0, my + 38.0, text_main);
+                    self.draw_text("文件夹选项", &self.font_ui_bold, mx + 18.0, my + 12.0, mx + mw - 44.0, my + 38.0, text_main);
                     self.draw_text("✕", &self.font_center, mx + mw - 38.0, my + 10.0, mx + mw - 10.0, my + 38.0, text_dim);
                     self.push_hit(mx + mw - 38.0, my + 10.0, mx + mw - 10.0, my + 38.0, HitTarget::SettingsClose);
 
                     // 文件管理器内部设置
                     let stabs = [
-                        (SettingsTab::General, "文件夹选项"),
+                        (SettingsTab::General, "常规"),
+                        (SettingsTab::View, "查看"),
                         (SettingsTab::Index, "搜索索引"),
-                        (SettingsTab::ContextMenu, "右键菜单管理"),
+                        (SettingsTab::ContextMenu, "右键菜单"),
                     ];
                     let tby = my + 42.0;
                     if let Some(canvas)=&self.menu_canvas {
@@ -5263,10 +5267,47 @@ pub mod win {
                         CtxScopeTab::Background | CtxScopeTab::Desktop => state.shell_ext_catalog.background.iter().collect(),
                     };
                     let template = state.local_template(state.current_tab().active());
-                    let template_height = if template.is_some() { 48. } else { 0. };
+                    use luma_ui::{LumaIcon as Icon,preference_group::{Item::*,PreferenceGroup}};
+                    let mut options=Vec::new();
+                    if state.settings_tab==SettingsTab::General {
+                        let startup=if state.startup==0 && !state.restore_tabs {3}else{state.startup};
+                        options.extend([
+                            Section(Icon::Folder,"启动与浏览".into(),"在所有 Luma 文件窗口中生效，启动位置在下次打开时生效".into()),
+                            Choices("启动时打开",["恢复上次标签","此电脑","主页","用户目录"].into_iter().enumerate()
+                                .map(|(i,label)|(label,startup==i as u8,HitTarget::SettingsStartup(i as u8))).collect()),
+                            Toggle("单击打开项目","关闭后双击打开，单击只选择",state.single_click,HitTarget::ToggleSingleClick),
+                            Toggle("悬停选择","鼠标停留在项目上时自动选中",state.hover_select,HitTarget::ToggleHoverSelect),
+                            Toggle("主页显示最近项目","在主页列出最近访问的文件和文件夹",!state.hide_recent,HitTarget::ToggleRecent),
+                            Section(Icon::DualPane,"窗口布局".into(),"改变日常浏览时可见的区域和交互方式".into()),
+                            Toggle("导航窗格","在左侧显示快速访问、设备和位置",state.show_nav_pane,HitTarget::ToggleNavPane),
+                            Toggle("右侧窗格","显示预览或详细信息",state.preview_open,if state.details_mode {HitTarget::BtnToggleDetails}else{HitTarget::BtnTogglePreview}),
+                            Choices("界面动效",MotionLevel::ALL.into_iter().map(|m|(m.label(),state.motion_level==m,HitTarget::SettingsMotionLevel(m))).collect()),
+                        ]);
+                    } else if state.settings_tab==SettingsTab::View {
+                        options.push(Section(Icon::Folder,"文件夹视图".into(),"单独记住的目录优先，其次是同类模板，最后使用默认视图".into()));
+                        if let Some(t)=template {
+                            options.push(Section(Icon::Settings,format!("{} · {}",t.label(),state.active_view().label()),"应用当前列宽、顺序、分组和视图，保留其他目录单独设置".into()));
+                            options.push(Choices("当前目录与同类模板",vec![
+                                ("应用到同类",false,HitTarget::TemplateDefault(false)),
+                                ("重置同类",false,HitTarget::TemplateDefault(true)),
+                                ("重置此目录",false,HitTarget::SettingsResetFolder)]));
+                        }
+                        options.push(Views("常规项目的默认视图", [ViewStyle::Details,ViewStyle::List,ViewStyle::Columns,ViewStyle::SmallIcons,ViewStyle::MediumIcons,ViewStyle::LargeIcons,ViewStyle::ExtraLargeIcons,ViewStyle::Tiles,ViewStyle::Content]
+                            .into_iter().map(|v|(v.label(),state.default_view==v,HitTarget::SettingsDefaultView(v))).collect()));
+                        options.extend([
+                            Section(Icon::File,"文件与文件夹".into(),"以下显示偏好应用于所有 Luma 文件窗口".into()),
+                            Toggle("文件扩展名","在文件名后显示类型，例如 .pdf 和 .zip",state.show_extensions,HitTarget::ToggleExtensions),
+                            Toggle("隐藏的项目","显示具有隐藏属性的文件和目录",state.show_hidden,HitTarget::ToggleHidden),
+                            Toggle("受保护的系统文件","修改系统文件可能影响 Windows 运行",state.show_system,HitTarget::ToggleSystem),
+                            Toggle("只显示图标","关闭图片和文件夹缩略图",state.icons_only,HitTarget::ToggleIconsOnly),
+                            Toggle("项目复选框","用复选框选择多个文件",state.show_checkboxes,HitTarget::ToggleCheckboxes),
+                            Toggle("紧凑行距","减少列表项目之间的间距",state.compact_rows,HitTarget::ToggleCompact),
+                            Toggle("递归计算文件夹大小","关闭后只使用索引估算，减少磁盘读取",state.recursive_folder_sizes,HitTarget::ToggleRecursiveFolderSizes),
+                        ]);
+                    }
                     let content_h = match state.settings_tab {
                         SettingsTab::Index => 158.+state.index_info.as_ref().map_or(0,|v|v.0.len()+v.1.len()) as f32*36.,
-                        SettingsTab::General => template_height + 12.0 * 38.0 + 8.0 + 38.0 + 36.0 + 12.0,
+                        SettingsTab::General | SettingsTab::View => PreferenceGroup::height(&options),
                         SettingsTab::ContextMenu => {
                             let ext_rows = all_exts.len().max(1) as f32;
                             38.0 + 22.0 + 6.0 * 29.0 + 4.0 + 30.0 + 22.0 + ext_rows * 28.0 + 16.0
@@ -5328,97 +5369,11 @@ pub mod win {
                             canvas.draw_checkbox(row,"索引缺失时递归计算文件夹大小",state.recursive_folder_sizes as u8 as f32,false,&pal,row.contains(state.hover_pos.0,state.hover_pos.1) as u8 as f32,1.);
                             push_clipped_hit(&mut self.hits,x,cy,content_r,cy+32.,HitTarget::ToggleRecursiveFolderSizes);
                         },
-                        SettingsTab::General => {
-                            if let Some(template) = template {
-                                if let Some(canvas) = self.menu_canvas.as_ref() {
-                                    use luma_ui::widgets::{ButtonTone, TextStyle};
-                                    let palette = crate::appearance::palette();
-                                    let (x, w) = (mx + 16., content_r - mx - 16.);
-                                    let bw = (w * 0.42).min(178.);
-                                    let reset = (w * 0.2).min(82.);
-                                    canvas.draw_text_vcenter(&format!("{} · {}", template.label(), state.active_view().label()),
-                                        luma_ui::RectF::new(x, cy, (w - bw - reset - 16.).max(0.), 32.), TextStyle::BodyBold, palette.text_primary);
-                                    for (left, width, label, clear, tone) in [
-                                        (content_r-reset-bw-6., bw, "应用到同类文件夹", false, ButtonTone::Tinted),
-                                        (content_r-reset, reset, "重置", true, ButtonTone::Secondary),
-                                    ] {
-                                        let rect = luma_ui::RectF::new(left,cy,width,32.);
-                                        let over = rect.contains(state.hover_pos.0,state.hover_pos.1);
-                                        let down = over && state.pressed_pos.is_some_and(|(x,y)| rect.contains(x,y));
-                                        canvas.draw_button(rect,label,tone,&palette,if over {1.} else {0.},if down {1.} else {0.},1.);
-                                        push_clipped_hit(&mut self.hits,left,cy,left+width,cy+32.,HitTarget::TemplateDefault(clear));
-                                    }
-                                }
-                                cy += template_height;
-                            }
-                            let toggles: [(bool, &str, HitTarget); 12] = [
-                                (state.single_click,"单击打开项目",HitTarget::ToggleSingleClick),
-                                (state.hover_select,"鼠标停留时选中项目",HitTarget::ToggleHoverSelect),
-                                (!state.hide_recent, "在主页显示最近访问的项目", HitTarget::ToggleRecent),
-                                (state.icons_only, "始终显示图标，不显示缩略图", HitTarget::ToggleIconsOnly),
-                                (state.show_hidden, "显示隐藏的文件和文件夹", HitTarget::ToggleHidden),
-                                (state.show_system, "显示受保护的操作系统文件", HitTarget::ToggleSystem),
-                                (state.show_extensions, "显示已知文件类型的扩展名", HitTarget::ToggleExtensions),
-                                (state.show_checkboxes, "使用复选框选择项目", HitTarget::ToggleCheckboxes),
-                                (state.show_nav_pane, "显示左侧导航窗格", HitTarget::ToggleNavPane),
-                                (state.compact_rows, "使用紧凑行距视图", HitTarget::ToggleCompact),
-                                (state.preview_open, "显示右侧窗格", if state.details_mode { HitTarget::BtnToggleDetails } else { HitTarget::BtnTogglePreview }),
-                                (state.recursive_folder_sizes, "递归计算文件夹大小（关闭时仅读索引）", HitTarget::ToggleRecursiveFolderSizes),
-                            ];
-                            for (on, lbl, tgt) in toggles {
-                                if cy + 32.0 >= body_t && cy <= body_b {
-                                    if let Some(canvas) = &self.menu_canvas {
-                                        let row = luma_ui::RectF::new(mx + 16., cy, content_r - mx - 16., 32.);
-                                        let hovered = row.contains(state.hover_pos.0, state.hover_pos.1);
-                                        let palette = crate::appearance::palette();
-                                        canvas.draw_checkbox(row, lbl, if on {1.} else {0.}, false,
-                                            &palette, if hovered {1.} else {0.}, 1.);
-                                    }
-                                    push_clipped_hit(&mut self.hits, mx + 16.0, cy, content_r, cy + 32.0, tgt);
-                                }
-                                cy += 38.0;
-                            }
-                            cy += 8.0;
-                            if cy + 28.0 >= body_t && cy <= body_b {
-                                self.draw_text("默认视图：", &self.font_small, mx + 18.0, cy, mx + 92.0, cy + 28.0, text_dim);
-                                let mut vx = mx + 94.0;
-                                for v in [ViewStyle::Details, ViewStyle::LargeIcons, ViewStyle::List, ViewStyle::Columns] {
-                                    let active = state.default_view == v;
-                                    let vw = 88.0;
-                                    self.fill_rr(
-                                        vx,
-                                        cy,
-                                        vx + vw,
-                                        cy + 28.0,
-                                        6.0,
-                                        if active { file_accent(0.24) } else { crate::appearance::palette().text_primary.with_alpha(0.05).to_d2d() },
-                                    );
-                                    self.draw_text(v.label(), &self.font_center, vx, cy, vx + vw, cy + 28.0, if active { accent } else { text_main });
-                                    push_clipped_hit(&mut self.hits, vx, cy, vx + vw, cy + 28.0, HitTarget::SettingsDefaultView(v));
-                                    vx += vw + 6.0;
-                                }
-                            }
-                            cy += 38.0;
-                            if cy + 28.0 >= body_t && cy <= body_b {
-                                self.draw_text("动效级别：", &self.font_small, mx + 18.0, cy, mx + 92.0, cy + 28.0, text_dim);
-                                let mut mx_btn = mx + 94.0;
-                                for m in MotionLevel::ALL {
-                                    let active = state.motion_level == m;
-                                    let bw = 88.0;
-                                    self.fill_rr(
-                                        mx_btn,
-                                        cy,
-                                        mx_btn + bw,
-                                        cy + 28.0,
-                                        6.0,
-                                        if active { file_accent(0.24) } else { crate::appearance::palette().text_primary.with_alpha(0.05).to_d2d() },
-                                    );
-                                    self.draw_text(m.label(), &self.font_center, mx_btn, cy, mx_btn + bw, cy + 28.0, if active { accent } else { text_main });
-                                    push_clipped_hit(&mut self.hits, mx_btn, cy, mx_btn + bw, cy + 28.0, HitTarget::SettingsMotionLevel(m));
-                                    mx_btn += bw + 6.0;
-                                }
-                            }
-                        }
+                        SettingsTab::General | SettingsTab::View => if let Some(canvas)=&self.menu_canvas {
+                            let viewport=luma_ui::RectF::new(mx+16.,body_t,content_r-mx-16.,body_h);
+                            state.preferences.borrow_mut().draw(canvas,&crate::appearance::palette(),viewport,cy,
+                                state.hover_pos,state.pressed_pos,&options,|r,target|self.hits.push(HitRegion{rect:r.to_d2d(),target}));
+                        },
                         SettingsTab::ContextMenu => {
                             let cfg = &state.ctx_menu_cfg;
                             if cy + 30.0 >= body_t && cy <= body_b {
@@ -5527,11 +5482,13 @@ pub mod win {
                         }
                     }
                     self.pop_clip();
-                    if self.settings_max_scroll > 0.5 {
-                        let thumb_h = ((body_h / (body_h + self.settings_max_scroll)) * body_h).clamp(28.0, body_h);
-                        let frac = sy / self.settings_max_scroll;
-                        let ty = body_t + frac * (body_h - thumb_h);
-                        self.fill_rr(mx + mw - 12.0, ty, mx + mw - 8.0, ty + thumb_h, 2.0, crate::appearance::palette().text_secondary.with_alpha(0.50).to_d2d());
+                    self.settings_metrics=None;
+                    if self.settings_max_scroll>0.5 && let Some(canvas)=&self.menu_canvas {
+                        let m=luma_ui::ScrollMetrics::vertical(luma_ui::RectF::new(mx+8.,body_t,mw-12.,body_h),self.settings_max_scroll,sy);
+                        self.settings_metrics=Some(m);
+                        let mut scroll=state.settings_scrollbar.borrow_mut();
+                        scroll.set_hover_from_cursor(m,Some(state.hover_pos));
+                        scroll.draw(canvas,m,crate::appearance::palette().text_secondary);
                     }
                 }
                 ActivePopup::CrossVolumeBackupsModal => {

@@ -490,6 +490,9 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
         .at(Page::Layout)
         .aliases("文件动画 文件管理器动画 完整 精简 关闭"),
     );
+    rows.push(Row::new(4,"文件夹选项","启动位置、单击打开、同类视图、搜索索引与右键菜单",
+        Widget::Button("打开选项",Action::FolderOptions)).at(Page::Layout)
+        .aliases("文件管理器 资源管理器 文件夹设置 文件夹选项 索引 文件视图 explorer folder options"));
     let mut toggles = |tab, area, items: &[(&'static str, &str, &str, bool)]| {
         for &(key, title, detail, value) in items {
             rows.push(
@@ -1661,6 +1664,11 @@ impl AppState {
             return;
         }
         match action {
+            Action::FolderOptions=>{
+                let launch=std::env::current_exe().and_then(|path|
+                    std::process::Command::new(path.with_file_name("luma-files.exe")).arg("--folder-options").spawn());
+                if let Err(err)=launch {self.report(Err(format!("无法启动文件管理器 · {err}")));}
+            }
             Action::SelectTab(idx) => self.switch_tab(idx),
             Action::Surface(index) => {
                 let result = sys_backend::save_surface(index)
@@ -2075,6 +2083,13 @@ mod tests {
         assert_eq!(filtered(&all, 1, "输出音量"), vec![0]);
         assert_eq!(filtered(&all, 1, "亮度 屏幕"), vec![1]);
         assert!(matches!(&all[0].widget, Widget::Range(c) if c.value == Ok(37)));
+    }
+    #[test]
+    fn folder_options_can_be_found_and_launched_from_files() {
+        let rows=catalog(&Data::default(),&ShellConfig::default(),&FilesPrefs::default());
+        let row=&rows[filtered(&rows,HOME,"文件夹选项")[0]];
+        assert_eq!(row.page,Page::Layout);
+        assert_eq!(row.action(),Some(Action::FolderOptions));
     }
     #[test]
     fn app_preferences_use_their_own_storage() {

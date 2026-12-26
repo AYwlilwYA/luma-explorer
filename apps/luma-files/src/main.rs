@@ -401,6 +401,11 @@ mod win_app {
         }
     }
 
+    fn wm_folder_options()->u32 {
+        static ID:std::sync::OnceLock<u32>=std::sync::OnceLock::new();
+        *ID.get_or_init(|| unsafe{RegisterWindowMessageW(w!("LumaShell.ShowFolderOptions"))})
+    }
+
     fn wm_reload_theme_id() -> u32 {
         static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("LumaShell.ReloadShellConfig")) })
@@ -1168,6 +1173,10 @@ mod win_app {
     }
 
     fn check_saved(ctx: &mut AppContext, saved: bool) -> bool {
+        if saved && ctx.state.active_popup==ActivePopup::SettingsModal {
+            let msg=wm_reload_files_config_id();
+            if msg!=0 { unsafe {let _=PostMessageW(Some(HWND_BROADCAST),msg,WPARAM(ctx.hwnd.0 as usize),LPARAM(0));} }
+        }
         if !saved {
             tracing::warn!("luma-files preference update failed");
             set_toast(ctx, "保存失败，请检查文件是否可写，重新打开后核对设置");
@@ -2395,6 +2404,17 @@ mod win_app {
 
     pub fn run() {
         let raw_args: Vec<String> = std::env::args().collect();
+        let folder_options=raw_args.get(1).is_some_and(|a|a=="--folder-options");
+        if folder_options && wm_folder_options()!=0 {
+            unsafe {
+                if let Ok(other)=windows::Win32::UI::WindowsAndMessaging::FindWindowW(w!("LumaFilesMainWindow"),None)
+                    && PostMessageW(Some(other),wm_folder_options(),WPARAM(0),LPARAM(0)).is_ok() {
+                    if IsIconic(other).as_bool(){let _=ShowWindow(other,SW_RESTORE);}
+                    let _=SetForegroundWindow(other);
+                    return;
+                }
+            }
+        }
         if raw_args.iter().skip(1).any(|a| a == "--daemon") {
             crate::index_daemon::run_daemon();
             return;
@@ -2698,6 +2718,7 @@ mod win_app {
             state.preview_open = cfg.preview_open;
             state.details_mode = cfg.details_mode;
             state.startup = cfg.startup.min(2);
+            state.restore_tabs=cfg.restore_tabs_on_startup;
             state.visible_cols = cfg.visible_cols;
             state.col_widths = cfg.col_widths;
             state.col_widths.migrate_legacy_defaults();
@@ -2716,6 +2737,7 @@ mod win_app {
             state.default_view = cfg.default_view;
             state.open_with_grid = cfg.open_with_grid;
             state.snap_all_ui_anims();
+            if folder_options {state.open_popup(ActivePopup::SettingsModal);}
             if let Some(err_msg) = pdf_deploy_err {
                 state.toast_message = Some(err_msg);
             }
@@ -6563,7 +6585,7 @@ mod win_app {
                         if ctx.renderer.has_deferred_icons && motion_timer_ms(ctx.state.motion_level).is_none() {
                             unsafe { let _ = SetTimer(Some(hwnd), TIMER_DEFERRED_ICONS, 24, None); }
                         }
-                        if ctx.state.suggestions.flyout.borrow().is_animating() || ctx.state.ctx_menu_anim.active || ctx.renderer.has_active_thumb_fade || ctx.renderer.has_deferred_icons {
+                        if ctx.state.settings_scrollbar.borrow().is_animating() || ctx.state.preferences.borrow().active() || ctx.state.suggestions.flyout.borrow().is_animating() || ctx.state.ctx_menu_anim.active || ctx.renderer.has_active_thumb_fade || ctx.renderer.has_deferred_icons {
                             kick_motion_timer(hwnd, ctx.state.motion_level);
                         }
                         if ctx.state.input_focus != InputFocus::None {
@@ -10026,8 +10048,28 @@ mod win_app {
                 LRESULT(0)
             }
             _ => {
+                if msg>=0xc000 && msg==wm_folder_options(){
+                    APP.with(|cell|{
+                        if let Ok(mut guard)=cell.try_borrow_mut() && let Some(ctx)=guard.as_mut(){
+                            if !matches!(ctx.state.active_popup,ActivePopup::None|ActivePopup::SettingsModal|ActivePopup::MoreMenu)
+                                || ctx.state.conflict_dialog.is_visible(){
+                                set_toast(ctx,"请先完成当前操作，再打开文件夹选项");
+                            }else{
+                                ctx.state.clear_input_focus();
+                                ctx.state.settings_scroll_y=0.;
+                                ctx.state.settings_tab=crate::state::SettingsTab::General;
+                                ctx.state.settings_indicator.snap(0.,1.);
+                                ctx.state.open_popup(ActivePopup::SettingsModal);
+                                tracing::debug!(target:"luma_files::popup","settings entry");
+                            }
+                        }
+                    });
+                    repaint(hwnd);
+                    return LRESULT(0);
+                }
                 let reload_id = wm_reload_files_config_id();
                 if reload_id != 0 && msg == reload_id {
+                    if wparam.0==hwnd.0 as usize {return LRESULT(0)}
                     let cfg = load_config();
                     APP.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
@@ -10046,6 +10088,9 @@ mod win_app {
                             ctx.state.preview_open = cfg.preview_open;
                             ctx.state.details_mode = cfg.details_mode;
                             ctx.state.startup = cfg.startup.min(2);
+                            ctx.state.restore_tabs=cfg.restore_tabs_on_startup;
+                            ctx.state.sync_panel_anim_targets();
+                            kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
                             refresh_registered_preview(ctx);
                             ctx.state.visible_cols = cfg.visible_cols;
                             ctx.state.col_widths = cfg.col_widths;
@@ -10066,7 +10111,16 @@ mod win_app {
                                 ctx.floating_ctx_armed = None;
                             }
                             ctx.state.ctx_menu_cfg = cfg.context_menu;
+                            if wparam.0!=0 {
+                                let store=crate::config::load_folder_views();
+                                ctx.state.folder_view_overrides=store.views;
+                                ctx.state.template_views=store.template_views;
+                                ctx.state.layouts.templates=store.layouts_by_type;
+                                ctx.state.layouts.dirs=store.layouts;
+                                ctx.state.invalidate_layouts();
+                            }
                             if need_nav {
+                                ctx.engine.send(WorkerCmd::SetListFilters{include_hidden:ctx.state.show_hidden,include_system:ctx.state.show_system});
                                 let pane = ctx.state.current_tab().active_pane;
                                 let cur = ctx.state.current_tab().pane(pane).current_path.clone();
                                 send_navigate(ctx, pane, cur, None);
@@ -10972,6 +11026,26 @@ mod win_app {
         let handled=APP.with(|cell|{
             let Ok(mut guard)=cell.try_borrow_mut() else{return false};
             let Some(ctx)=guard.as_mut() else{return false};
+            let bar=ctx.state.settings_scrollbar.get_mut();
+            if bar.dragging() && matches!(msg,WM_LBUTTONUP|WM_KILLFOCUS|WM_CAPTURECHANGED|WM_CANCELMODE) {
+                bar.release();
+                release=msg!=WM_CAPTURECHANGED;
+                if msg==WM_LBUTTONUP {return true}
+            }
+            if ctx.state.active_popup==ActivePopup::SettingsModal && !ctx.state.closing_ctx_menu
+                && let Some(m)=ctx.renderer.settings_metrics {
+                let (x,y)=(lp.0 as i16 as f32,(lp.0>>16) as i16 as f32);
+                let offset=match msg {
+                    WM_MOUSEMOVE if bar.dragging()=>bar.move_to(m,x,y),
+                    WM_LBUTTONDOWN=>bar.press(m,x,y),
+                    _=>None
+                };
+                if let Some(offset)=offset {
+                    ctx.state.settings_scroll_y=offset;
+                    capture=msg==WM_LBUTTONDOWN;
+                    return true;
+                }
+            }
             if ctx.state.active_popup!=ActivePopup::None || ctx.ime_composing{return false}
             let s=&mut ctx.state;
             let open=(s.editing_address()||s.search_focused())&&!s.suggestions.paths.is_empty();
@@ -11426,7 +11500,7 @@ mod win_app {
                 if ctx.state.active_popup == ActivePopup::ViewMenu && !ctx.state.closing_ctx_menu {
                     close_popup_animated(ctx);
                 } else {
-                    let ox = (ctx.state.hover_pos.0).max(12.0);
+                    let ox = ctx.width-10.;
                     ctx.state.open_animated_popup(ActivePopup::ViewMenu, ox, 114.0);
                     kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
                 }
@@ -11435,7 +11509,7 @@ mod win_app {
                 if ctx.state.active_popup == ActivePopup::SortMenu && !ctx.state.closing_ctx_menu {
                     close_popup_animated(ctx);
                 } else {
-                    let ox = (ctx.state.hover_pos.0).max(12.0);
+                    let ox = ctx.width-10.;
                     ctx.state.open_animated_popup(ActivePopup::SortMenu, ox, 114.0);
                     kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
                 }
@@ -11444,7 +11518,7 @@ mod win_app {
                 if ctx.state.active_popup == ActivePopup::MoreMenu && !ctx.state.closing_ctx_menu {
                     close_popup_animated(ctx);
                 } else {
-                    let ox = (ctx.state.hover_pos.0).max(12.0);
+                    let ox = ctx.width-10.;
                     // 新一轮菜单从首项开始，避免上次滚动后点到完全不同的命令。
                     ctx.renderer.embedded_menus = Default::default();
                     ctx.state.open_animated_popup(ActivePopup::MoreMenu, ox, 114.0);
@@ -11640,6 +11714,27 @@ mod win_app {
                 ctx.view_wheel_remainder = 0;
                 choose_file_view(ctx, v);
                 close_popup_animated(ctx);
+            }
+            HitTarget::SettingsStartup(value)=>{
+                if check_saved(ctx,crate::config::update_config_field_atomic(|c|{
+                    c.startup=if value==3 {0}else{value};
+                    c.restore_tabs_on_startup=value==0;
+                })){
+                    ctx.state.startup=if value==3 {0}else{value};
+                    ctx.state.restore_tabs=value==0;
+                }
+            }
+            HitTarget::SettingsResetFolder=>{
+                let key=normalize_path_key(&ctx.state.current_tab().active().current_path);
+                let old=ctx.state.active_view();
+                if check_saved(ctx,crate::config::update_views(|store|{store.views.remove(&key);store.layouts.remove(&key);})){
+                    ctx.state.folder_view_overrides.remove(&key);
+                    ctx.state.layouts.dirs.remove(&key);
+                    ctx.state.layouts.current=None;
+                    ctx.state.invalidate_layouts();
+                    if old!=ctx.state.active_view(){ctx.state.trigger_view_anim(old);}
+                    set_toast(ctx,"已恢复此目录的默认布局");
+                }
             }
             HitTarget::SettingsDefaultView(v) => {
                 ctx.state.default_view = v;
@@ -11874,7 +11969,7 @@ mod win_app {
                 if check_saved(ctx, crate::config::update_config_field_atomic(|c| c.recursive_folder_sizes = enabled)) {
                     apply_recursive_sizes(ctx, enabled);
                     let msg = wm_reload_files_config_id();
-                    if msg != 0 {
+                    if msg != 0 && ctx.state.active_popup!=ActivePopup::SettingsModal {
                         unsafe { let _ = PostMessageW(Some(HWND_BROADCAST), msg, WPARAM(0), LPARAM(0)); }
                     }
                 }
@@ -12454,6 +12549,7 @@ URL=https://
             HitTarget::IndexRefresh(start) => refresh_index(ctx,start),
             HitTarget::SettingsPickTab(t) => {
                 if t==crate::state::SettingsTab::Index {refresh_index(ctx,false);}
+                ctx.state.preferences=Default::default();
                 ctx.state.settings_tab = t;
                 ctx.state.settings_indicator.set_target(t as usize as f32,1.);
                 kick_motion_timer(ctx.hwnd,ctx.state.motion_level);

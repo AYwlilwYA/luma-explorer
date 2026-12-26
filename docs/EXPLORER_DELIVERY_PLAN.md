@@ -207,3 +207,11 @@
 - 后台 Win10 17763 验收。主机仅构建。guestlab/zipfix/anim39.ps1 将测试移入客机运行，vm-out/zipfix/anim39 中 file-engine 44、files 237、ui 249、studio 12，共 542 通过、0 失败，独立卷、写满及归档工具条件相关 6 项忽略。首次 anim36 发现旧菜单关闭误清模态窗，修复后原用例与新增的四类面板退出测试通过。
 - guestlab/zipfix/gui39.ps1 仅在客机进程环境隔离 APPDATA 和 LOCALAPPDATA，设置 LUMA_VM_MOTION=full。Release SHA256 为 110D8C0210AEA0F5B2D2515D2F8A88A1940A5D3D083B7548DEFD0C9DE4ADC545。证据在 vm-out/zipfix/gui39.log 与 g39*.png。切换 Light、Dark、Light 后文件区同点红通道为 239、46、239，底栏为 231、51、231。g39open、close、panel、exit、propclose 和 address 为连续帧。g39index 读到 C 盘同步变更中。g38reverse 曾复现 Esc 后立即 Ctrl+F 只聚焦，修改建议缓存后 g39reverse 与 g39click 均显示建议，g39narrowsearch 和 g39addressfull 覆盖 762×538 窗口。
 - 此轮未实测多屏混合 DPI、服务离线重启、传输窗、列选择及跨卷管理窗口的逐帧视觉和 UI Studio 交互演示。真实设置应用写盘链路未操作，使用客机隔离配置和相同的重载消息验证文件管理器端。
+
+### 2026-12-26 文件夹选项与更多菜单
+
+- 参照 [Microsoft 文件资源管理器说明](https://support.microsoft.com/en-us/windows/experience/fileexplorer/file-explorer-in-windows) 中的启动位置、最近记录和查看偏好，Luma 提供常规、查看、搜索索引、右键菜单四页。立即写入 Luma 配置，启动位置下次打开时生效。查看页区分当前目录的布局记录、同类模板与常规视图。模板保留其他目录单独设置。
+- crates/luma-ui/src/menu.rs 的 EmbeddedMenu::bind_toolbar_right 由 apps/luma-files/src/renderer.rs 调用，展开原点为右上，随窗口可用高度调整。其他右键菜单保留原来的定位。preference_group.rs 的 PreferenceGroup 使用 HoverDeck、图形视图样例、开关和按钮，复用库内 ScrollBar、SlideIndicator 和分段选择器。UI Studio 在侧栏示例下展示分组与视图示例。state.rs 保存动效状态，main.rs 绑定操作、重载消息和 --folder-options。
+- apps/luma-settings/src/win_app/navigation.rs 和 panels.rs 将同一操作接入个性化中的文件管理器首页、布局与窗格以及全局搜索。运行中优先通知已有窗口，模态操作中保留当前操作。新旧配套使用时应一并更新文件管理器和设置。
+- 固定 Win10 客机 vm-out/zipfix/opt43 四套 544 通过、6 忽略，opt44 设置导航与入口筛选测试 10 通过，95 未选。早期新增分类页普通设置项造成导航可达性测试失败，改为分类链接和布局页操作后通过。gui42 客机磁盘写满导致脚本未启动，复位后用体验模式隔离索引。gui43 验证长短窗口菜单、常规、查看、滚动和复用窗口。gui44 验证搜索和分类页点击。gui45 两个目录窗口，同步隐藏扩展名。真实混合 DPI、所有模板逐项跨窗口、拖动滚动条及 Studio 示例未逐项实测。
+- gui47 确认独立启动 --folder-options 后直接显示常规页。gui46 脚本在截图前发送 Esc，已剔除。文件管理器哈希 11B1712119456B8CF538DE8386DD4F59BEC87D2130016E602B7A2497B89CC3DA，设置哈希 95ED9D86844376FB73DEE1F40EE3A9C1A5ABAA45E41A9C94E25CA32759DDB4A4。

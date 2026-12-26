@@ -520,11 +520,54 @@ impl EmbeddedMenu {
         progress: f32,
         reduced: bool,
     ) -> (RectF, Option<f32>, Vec<(usize, RectF)>) {
+        self.bind_at(viewport,anchor,width,parent,items,selected,pointer,pressed,progress,reduced,false)
+    }
+
+    pub fn bind_toolbar_right(
+        &mut self,
+        viewport: RectF,
+        anchor: (f32, f32),
+        width: f32,
+        parent: Option<f32>,
+        items: Vec<LumaMenuItem>,
+        selected: Option<usize>,
+        pointer: (f32, f32),
+        pressed: Option<(f32, f32)>,
+        progress: f32,
+        reduced: bool,
+    ) -> (RectF, Option<f32>, Vec<(usize, RectF)>) {
+        self.bind_at(viewport,anchor,width,parent,items,selected,pointer,pressed,progress,reduced,true)
+    }
+
+    fn bind_at(
+        &mut self,
+        viewport: RectF,
+        anchor: (f32, f32),
+        width: f32,
+        parent: Option<f32>,
+        items: Vec<LumaMenuItem>,
+        selected: Option<usize>,
+        pointer: (f32, f32),
+        pressed: Option<(f32, f32)>,
+        progress: f32,
+        reduced: bool,
+        toolbar: bool,
+    ) -> (RectF, Option<f32>, Vec<(usize, RectF)>) {
         let mut p = MenuPanel::new_positioned(
             usize::from(parent.is_some()), anchor.0, anchor.1,
             width.min((viewport.w - 20.0).max(1.0)), viewport.inset(2.0, 2.0),
             Cow::Borrowed(""), items, parent, 1,
         );
+        if toolbar && parent.is_none() {
+            // 定位与展开都沿用按钮右边缘，内容超出下方空间才滚动。
+            let right=anchor.0.min(viewport.right()-6.).max(viewport.x+p.width);
+            p.x=right-p.width;
+            p.y=anchor.1.max(viewport.y).min((viewport.bottom()-48.).max(viewport.y));
+            p.anchor_x=right;
+            p.anchor_y=p.y;
+            p.max_height=(viewport.bottom()-p.y-8.).max(40.);
+            p.scroll.set_max_scroll((p.content_height()-p.list_viewport().h).max(0.));
+        }
         let same = self.panel.as_ref().filter(|old| old.x == p.x && old.y == p.y
             && old.items.len() == p.items.len() && old.items.iter().zip(&p.items).all(|(a,b)| a.label == b.label));
         if let Some(old) = same {
@@ -1287,5 +1330,20 @@ mod tests {
         // Clicking leaf item "打开" returns Action("open") and closes menu
         assert_eq!(m.handle_click(p0.x + 40.0, p0.y + 100.0), MenuClickResult::Action("open".to_string()));
         assert!(!m.open);
+    }
+}
+
+#[test]
+fn toolbar_menu_uses_right_edge_and_all_remaining_height() {
+    for (h,scroll) in [(840.,false),(440.,true)] {
+        let mut m=EmbeddedMenu::default();
+        let items=(0..16).map(|_|LumaMenuItem::action("a","a","")).collect();
+        let _=m.bind_toolbar_right(RectF::new(0.,32.,900.,h-32.),(890.,114.),264.,None,
+            items,None,(0.,0.),None,0.42,false);
+        let p=m.panel.as_ref().unwrap();
+        assert_eq!(p.is_scrollable(),scroll);
+        assert!(p.rect().bottom()<=h-8.);
+        let frame=p.animated_rect(0.,0.);
+        assert!((frame.right()-890.).abs()<0.01 && frame.y==114.);
     }
 }

@@ -584,6 +584,12 @@ fn links(page: &Page, data: &Data) -> Vec<Row> {
         }
         _ => {}
     }
+    if matches!(page,Category(4)) {
+        let mut options=Row::new(4,"文件夹选项","启动位置、打开方式、视图模板、索引和右键菜单",
+            Widget::Link(I::Folder,Action::FolderOptions));
+        options.id=100_000_000+result.len() as u32;
+        result.insert(0,options);
+    }
     if matches!(page,Category(6)) {
         for (i,t) in targets::SYSTEM_TARGETS.iter().enumerate().filter(|(_,t)| t.category=="蓝牙和其他设备"
             && !matches!(t.title,"蓝牙"|"打印机和扫描仪"|"鼠标"|"键盘")) {
@@ -1132,6 +1138,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(links(&Page::Displays, &d).len(), 1);
+        assert_eq!(links(&Page::Category(4),&d)[0].action(),Some(Action::FolderOptions));
         for r in catalog(&d, &ShellConfig::default(), &FilesPrefs::default()) {
             assert_eq!(r.page.tab(), r.tab);
             assert!(!matches!(r.page, Page::Home | Page::Category(_)));

@@ -227,6 +227,7 @@ mod win_app {
         Clear,
         Refresh,
         ShowComponents,
+        FolderOptions,
         SortApps(app_sort::Order),
         Accent(usize),
         Surface(Option<usize>),

@@ -834,6 +834,7 @@ mod win_app {
         demo_h_scroll_metrics: ScrollMetrics,
         demo_side_nav_rows: [luma_ui::SideNavRow; 5],
         demo_side_nav_selected: usize,
+        demo_preferences:luma_ui::preference_group::PreferenceGroup,
         demo_suggest:luma_ui::suggestion_flyout::SuggestionFlyout,
         demo_suggest_rows:[std::cell::RefCell<luma_ui::SideNavRow>;2],
         demo_side_nav_scroll: f32,
@@ -1098,6 +1099,7 @@ mod win_app {
                 demo_h_scroll_metrics: ScrollMetrics::default(),
                 demo_side_nav_rows: std::array::from_fn(|_| luma_ui::SideNavRow::new()),
                 demo_side_nav_selected: 3,
+                demo_preferences:Default::default(),
                 demo_suggest:Default::default(),
                 demo_suggest_rows:Default::default(),
                 demo_side_nav_scroll: 16.0,
@@ -1222,7 +1224,7 @@ mod win_app {
                 || self.demo_split_pane.dragging
                 || self.demo_v_scrollbar.is_animating()
                 || self.demo_h_scrollbar.is_animating()
-                || self.demo_suggest.is_animating() || self.demo_suggest_rows.iter().any(|r| r.borrow().is_animating())
+                || self.demo_preferences.active() || self.demo_suggest.is_animating() || self.demo_suggest_rows.iter().any(|r| r.borrow().is_animating())
                 || self.demo_side_nav_rows.iter().any(|r| r.is_animating())
                 || !self.dock_group_presence.is_settled()
                 || self.slider_springs.iter().any(|s| !s.is_settled())
@@ -1321,6 +1323,7 @@ mod win_app {
             self.demo_split_pane.step(dt, split_hov);
             self.demo_v_scrollbar.tick(dt);
             self.demo_h_scrollbar.tick(dt);
+            self.demo_preferences.tick(dt);
             self.demo_suggest.tick(dt);
             for row in &mut self.demo_suggest_rows {row.get_mut().tick(dt);}
             for row in &mut self.demo_side_nav_rows {
@@ -3787,6 +3790,15 @@ mod win_app {
                         &self.demo_suggest_rows,&Default::default(),&Default::default(),|_,_|{});
                 }
                 y += sn_card_h + 16.0;
+                {
+                    use luma_ui::preference_group::{Item::*,PreferenceGroup};
+                    let sample=[Section(luma_ui::LumaIcon::Folder,"文件夹选项".into(),"切换上方导航项目，预览开关反馈".into()),
+                        Toggle("导航窗格","示例与导航选择关联",self.demo_side_nav_selected==0,()),
+                        Views("视图预览",vec![("详细信息",true,()),("列表",false,()),("分栏",false,())])];
+                    let area=RectF::new(gx,y+dy,gw,PreferenceGroup::height(&sample));
+                    self.demo_preferences.draw(&canvas,&palette,area,area.y,self.cursor_pos.unwrap_or((-1.,-1.)),None,&sample,|_,_|{});
+                    y+=area.h+16.;
+                }
                 let inspector = luma_ui::file_inspector::Inspector {
                     name: "旅行计划.pdf", kind: "PDF 文档", icon: luma_ui::LumaIcon::File,
                     stats: [("大小", "2.4 MiB"), ("扩展名", "PDF")],
