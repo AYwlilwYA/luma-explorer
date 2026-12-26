@@ -10,6 +10,7 @@ pub struct StudioTokens {
     pub dark_mode: bool,
     pub motion_level: u8,
     pub accent_idx: usize,
+    pub accent_rgb: Option<u32>,
     pub surface_idx: usize,
     pub stiffness: f32,
     pub damping: f32,
@@ -25,6 +26,7 @@ impl Default for StudioTokens {
             dark_mode: true,
             motion_level: 2,
             accent_idx: 0,
+            accent_rgb: None,
             surface_idx: 0,
             stiffness: 340.0,
             damping: 22.0,
@@ -37,6 +39,10 @@ impl Default for StudioTokens {
 }
 
 impl StudioTokens {
+    fn accent_color(&self) -> luma_ui::Rgba {
+        self.accent_rgb.filter(|c|*c<=0xffffff).map(luma_ui::color_picker::color)
+            .unwrap_or_else(||luma_ui::theme::ACCENT_PRESETS[self.accent_idx.min(14)].1)
+    }
     pub fn clamped(mut self) -> Self {
         self.motion_level = self.motion_level.min(2);
         self.accent_idx = self.accent_idx.min(luma_ui::theme::ACCENT_PRESETS.len() - 1);
@@ -121,6 +127,7 @@ mod win_app {
         AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
         SetProcessDpiAwarenessContext,
     };
+    use luma_ui::theme::ACCENT_PRESETS;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
         VK_CONTROL, VK_SHIFT,
@@ -145,7 +152,7 @@ mod win_app {
     const TUNER_W: f32 = 272.0;
     const TOP_BAR_H: f32 = 56.0;
 
-    use luma_ui::control_panel::{ACCENT_PRESETS,draw_accent_swatches_group};
+
 
     const CATEGORY_TABS: [&str; 7] = [
         "全部控件",
@@ -341,7 +348,7 @@ mod win_app {
         SelectCategory(usize),
         SetDark(bool),
         SetMotion(u8),
-        SetAccent(usize),
+        PickAccent,
         SetClickEffect(ClickEffectStyle),
         ReplayEntrance,
         ResetDefaults,
@@ -834,6 +841,7 @@ mod win_app {
         demo_h_scroll_metrics: ScrollMetrics,
         demo_side_nav_rows: [luma_ui::SideNavRow; 5],
         demo_side_nav_selected: usize,
+        picker:Option<luma_ui::color_picker::Picker>,
         demo_preferences:luma_ui::preference_group::PreferenceGroup,
         demo_suggest:luma_ui::suggestion_flyout::SuggestionFlyout,
         demo_suggest_rows:[std::cell::RefCell<luma_ui::SideNavRow>;2],
@@ -1099,6 +1107,7 @@ mod win_app {
                 demo_h_scroll_metrics: ScrollMetrics::default(),
                 demo_side_nav_rows: std::array::from_fn(|_| luma_ui::SideNavRow::new()),
                 demo_side_nav_selected: 3,
+                picker:None,
                 demo_preferences:Default::default(),
                 demo_suggest:Default::default(),
                 demo_suggest_rows:Default::default(),
@@ -1129,7 +1138,7 @@ mod win_app {
 
         fn palette(&self) -> LumaPalette {
             let base = LumaPalette::for_dark_mode(self.tokens.dark_mode);
-            let accent = ACCENT_PRESETS[self.tokens.accent_idx.min(ACCENT_PRESETS.len() - 1)].1;
+            let accent = self.tokens.accent_color();
             base.with_accent(accent)
         }
 
@@ -1224,6 +1233,7 @@ mod win_app {
                 || self.demo_split_pane.dragging
                 || self.demo_v_scrollbar.is_animating()
                 || self.demo_h_scrollbar.is_animating()
+                || self.picker.as_ref().is_some_and(|p|p.active())
                 || self.demo_preferences.active() || self.demo_suggest.is_animating() || self.demo_suggest_rows.iter().any(|r| r.borrow().is_animating())
                 || self.demo_side_nav_rows.iter().any(|r| r.is_animating())
                 || !self.dock_group_presence.is_settled()
@@ -1323,6 +1333,7 @@ mod win_app {
             self.demo_split_pane.step(dt, split_hov);
             self.demo_v_scrollbar.tick(dt);
             self.demo_h_scrollbar.tick(dt);
+            if let Some(p)=self.picker.as_mut(){p.tick(dt);if p.done(){self.picker=None;}}
             self.demo_preferences.tick(dt);
             self.demo_suggest.tick(dt);
             for row in &mut self.demo_suggest_rows {row.get_mut().tick(dt);}
@@ -1332,7 +1343,7 @@ mod win_app {
             self.demo_dialog.step(dt);
             self.demo_tooltip.step(dt);
             self.demo_toast_stack.step(dt);
-            let nc_accent = ACCENT_PRESETS[self.tokens.accent_idx.min(ACCENT_PRESETS.len() - 1)].1;
+            let nc_accent = self.tokens.accent_color();
             self.demo_notif_center.tick(dt, nc_accent);
             self.notif_drawer_spring.step(dt);
             self.clock_elapsed += dt;
@@ -1488,7 +1499,7 @@ mod win_app {
                     self.tokens.motion_level = lvl.min(2);
                     set_global_motion_level(self.tokens.motion_level);
                 }
-                Action::SetAccent(idx) => self.tokens.accent_idx = idx.min(ACCENT_PRESETS.len() - 1),
+                Action::PickAccent => self.picker=Some(luma_ui::color_picker::Picker::new(luma_ui::color_picker::rgb(self.tokens.accent_color()))),
                 Action::SetClickEffect(style) => {
                     self.ripples.style = style;
                     self.toast = format!("点击反馈已切换：{}", style.label());
@@ -2134,7 +2145,7 @@ mod win_app {
                         self.execute_action(Action::OpenWith(false));
                         return;
                     }
-                    let nc_accent = ACCENT_PRESETS[self.tokens.accent_idx.min(ACCENT_PRESETS.len() - 1)].1;
+                    let nc_accent = self.tokens.accent_color();
                     if let Some(rest) = cmd.strip_prefix("nc_open:") {
                         if let Ok(id) = rest.parse::<u64>() {
                             if let Some(item) = self.demo_notif_center.items.iter().find(|i| i.id == id) {
@@ -2405,17 +2416,11 @@ mod win_app {
             }
             ly += 34.0;
 
-            let step = if self.height_dip < 740. { 23. } else { 30. };
-            for group in 0..ACCENT_PRESETS.len() / 5 {
-                let colors = draw_accent_swatches_group(&canvas, &palette, RectF::new(lx, ly, lw, step - 7.), self.tokens.accent_idx, 1., group);
-                for (i, r) in colors.into_iter().enumerate() {
-                    let index = group * 5 + i;
-                    let id = 61_000 + index as u32;
-                    self.hits.push(HitRegion { id, rect: r, action: Action::SetAccent(index), overlay: false });
-                    self.ripple_bounds_map.insert(id, (r, r.h * 0.5));
-                }
-                ly += step;
-            }
+            let id=61_000;
+            let rect=RectF::new(lx,ly,lw,32.);
+            canvas.draw_button(rect,&format!("调色板   #{:06X}",luma_ui::color_picker::rgb(self.tokens.accent_color())),ButtonTone::Tinted,&palette,self.hover_deck.hover_amount(id),self.hover_deck.press_amount(id),1.);
+            self.hits.push(HitRegion{id,rect,action:Action::PickAccent,overlay:false});
+            ly+=42.;
 
             let tuner_sliders: [(u32, SliderKind, &str, f32, String); 6] = [
                 (40, SliderKind::Stiffness, "弹簧刚度 Stiffness", (self.tokens.stiffness - 120.0) / 480.0, format!("{:.0}", self.tokens.stiffness)),
@@ -3990,6 +3995,7 @@ mod win_app {
                 canvas.draw_tooltip(vp, &self.demo_tooltip, &palette);
             }
 
+            if let Some(p)=&self.picker{p.draw(&canvas,&palette,self.width_dip,self.height_dip);}
             let _ = canvas.end_draw();
             self.canvas = Some(canvas);
         }
@@ -4184,6 +4190,7 @@ mod win_app {
             STUDIO.with(|cell| {
                 let guard = cell.try_borrow().ok()?;
                 let st = guard.as_ref()?;
+                if st.picker.is_some(){return Some(Mode::Drag);}
                 Some(if st.open_with.active() || st.terminal_demo.panel.is_some() || st.demo_dialog.is_visible()
                     || st.popover.visible() || st.ctx_menu.is_visible() {
                     Mode::Scroll
@@ -4199,6 +4206,25 @@ mod win_app {
             })
         }).unwrap_or(Mode::Scroll);
         if let Some(result) = touch::handle(hwnd, msg, wparam, lparam, mode) { return result; }
+        if luma_ui::color_picker::handles(msg) && STUDIO.with(|cell|{
+            let Ok(mut guard)=cell.try_borrow_mut() else{return false};
+            let Some(st)=guard.as_mut() else{return false};
+            let Some(p)=st.picker.as_mut() else{return false};
+            let (handled,event)=p.input(st.canvas.as_ref(),(st.width_dip,st.height_dip,st.dpi),msg,wparam,lparam,
+                |s|{clipboard_set_text(hwnd,s);true},||clipboard_get_text(hwnd));
+            if let Some(e)=event{
+                if let luma_ui::color_picker::Event::Apply(rgb)=e{st.tokens.accent_rgb=Some(rgb);}
+                p.close();if p.done(){st.picker=None;}
+            }
+            st.dirty=true;
+            handled
+        }){
+            unsafe{
+                if matches!(msg,WM_LBUTTONDOWN|WM_LBUTTONDBLCLK){let _=SetCapture(hwnd);}
+                if msg==WM_LBUTTONUP{let _=ReleaseCapture();}
+            }
+            return LRESULT(0);
+        }
         if msg == windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE {
             luma_ui::set_os_reduce_motion(luma_ui::motion::query_os_reduce_motion());
         }
@@ -4789,7 +4815,7 @@ mod win_app {
                         let x_nc = px_to_dip(x_px, st.dpi);
                         let y_nc = px_to_dip(y_px, st.dpi);
                         let was_nc_drag = st.demo_notif_center.is_dragging();
-                        let nc_accent = ACCENT_PRESETS[st.tokens.accent_idx.min(ACCENT_PRESETS.len() - 1)].1;
+                        let nc_accent = st.tokens.accent_color();
                         let nc_ev = st.demo_notif_center.on_pointer_up(x_nc, y_nc, nc_accent);
                         if was_nc_drag || !matches!(nc_ev, NotifEvent::None) {
                             if was_nc_drag {
@@ -5295,6 +5321,7 @@ mod tests {
             dark_mode: false,
             motion_level: 9,
             accent_idx: 99,
+            accent_rgb: None,
             surface_idx: 0,
             stiffness: 999.0,
             damping: 2.0,

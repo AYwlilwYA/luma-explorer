@@ -43,3 +43,11 @@
 ### 顶栏、Dock 与通知层级
 
 显示时通过置顶层维持可用性，修复遮挡不改变键盘焦点、鼠标位置、窗口几何或进出场动效。正在退出、自动隐藏、被全屏策略收起的栏保持原状态。应用菜单、输入法和本壳交互浮层显示期间不得以层级修复遮住操作目标。按显示器校验置顶遮挡、Alt+Tab、全屏进退、手动唤出及弹出菜单。
+
+### 强调色选择器
+
+个性化 → 颜色只显示一个强调色入口。控件显示原始 HEX 和色样。选择颜色后，拖动色相和饱和度/明度面板，或点选 15 个预设。原色色块回到打开时的颜色。可输入 #RGB、#RRGGBB、十进制 RGB 三元组或 rgb(r,g,b)。输入无效时禁止应用。只有点击应用或按 Enter 才提交，取消、Esc 和点击遮罩丢弃草稿。
+
+- 库内实现见 crates/luma-ui/src/color_picker.rs 的 Picker::draw、input、tick，以及 control_panel.rs 的 ColorButton。复用 TextFieldState 和弹簧。设置的 win_app/panels.rs、view.rs、accent.rs 负责入口、画布和保存。UI Studio 左侧调色板复用同一 Picker。
+- theme.rs 读取 24 位 accent_rgb，旧版 accent_idx 仍可读。原色独立于 surface_idx，恢复默认配色清除两种强调色值。设置保存后沿用 ReloadColors 广播。每个消费者需要包含新版主题库。
+- Win10 客机 vm-out/zipfix/palette53 三套单测 370 通过、2 忽略。gui53 搜索“强调色”按回车打开，超界值未写入，RGB 保存后浅色文件管理器同步。gui54 拖动、切换预设、原色回退、#F80 应用、取消、Esc 和重置。未逐帧量测动画、混合 DPI、窄窗、触控及其他应用联动。

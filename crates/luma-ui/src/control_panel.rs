@@ -497,6 +497,7 @@ pub enum PanelWidget<A> {
     Warning,
     Toggle(bool, A),
     Button(&'static str, A),
+    ColorButton(&'static str, crate::Rgba, A),
     Swatches(usize, [A; 5]),
     SwatchGroup(usize, usize, [A; 5]),
     Choices(usize, Vec<(&'static str, A)>),
@@ -1701,6 +1702,7 @@ impl<A: Clone> PanelPainter<'_, A> {
             | Widget::Secret { .. } => 0.,
             Widget::Toggle(..) | Widget::PendingToggle(..) => 50.,
             Widget::Button(..) => 90.,
+            Widget::ColorButton(..) => 120.,
             Widget::Range { .. } => ((r.w - 40.) * 0.49).clamp(262., 374.),
             Widget::Volume { .. } => r.right() - VolumeLayout::new(r).button.x - 14.,
             Widget::Choices(..) | Widget::Swatches(..) | Widget::SwatchGroup(..) => 254.,
@@ -1797,6 +1799,12 @@ impl<A: Clone> PanelPainter<'_, A> {
             }
             Widget::Button(label, act) => {
                 self.button((c, p, a), slot, id, label, ButtonTone::Secondary, act)
+            }
+            Widget::ColorButton(label,color,act) => {
+                let chip=RectF::new(slot.x,slot.y+(slot.h-22.)*0.5,22.,22.);
+                c.fill_rounded(chip,7.,color.mul_alpha(a));
+                c.stroke_rounded(chip,7.,1.,p.card_border.mul_alpha(a));
+                self.button((c,p,a),RectF::new(slot.x+30.,slot.y,slot.w-30.,slot.h),id,label,ButtonTone::Secondary,act);
             }
             swatches @ (Widget::Swatches(..) | Widget::SwatchGroup(..)) => {
                 let (group, active, actions) = match swatches {

@@ -60,6 +60,7 @@ pub mod terminal_emblem;
 #[cfg(windows)]
 pub mod terminal_fonts;
 pub mod text_input;
+pub mod color_picker;
 pub mod theme;
 #[cfg(windows)]
 pub mod setup;

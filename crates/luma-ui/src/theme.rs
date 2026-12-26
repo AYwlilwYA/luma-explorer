@@ -157,14 +157,14 @@ impl LumaPalette {
     }
 
     fn personalized(mut self, code: usize) -> Self {
-        let tint = match code >> 8 {
+        let tint = match surface_of(code) {
             1 => Rgba::from_u8(61, 123, 213, 255),
             2 => Rgba::from_u8(122, 84, 192, 255),
             3 => Rgba::from_u8(22, 136, 123, 255),
             4 => Rgba::from_u8(185, 103, 63, 255),
             _ => self.window_bg,
         };
-        if code >> 8 != 0 {
+        if surface_of(code) != 0 {
             for surface in [
                 &mut self.window_bg,
                 &mut self.sidebar_bg,
@@ -178,7 +178,13 @@ impl LumaPalette {
                 );
             }
         }
-        if let Some(&(_, mut accent)) = ACCENT_PRESETS.get((code & 255).wrapping_sub(1)) {
+        if code & CUSTOM != 0 {
+            let accent = Rgba::from_u8((code >> 16) as u8, (code >> 8) as u8, code as u8, 255);
+            self = self.with_accent(accent);
+            let linear = |v:f32| if v<=0.04045 {v/12.92} else {((v+0.055)/1.055).powf(2.4)};
+            let l = 0.2126*linear(accent.r)+0.7152*linear(accent.g)+0.0722*linear(accent.b);
+            self.text_on_accent = if l > 0.179 { Rgba::new(0.,0.,0.,1.) } else { Rgba::new(1.,1.,1.,1.) };
+        } else if let Some(&(_, mut accent)) = ACCENT_PRESETS.get((code & 255).wrapping_sub(1)) {
             if !self.is_dark {
                 accent = accent.lerp(Rgba::new(0., 0., 0., 1.), 0.45);
             }
@@ -229,11 +235,19 @@ use std::sync::{
 };
 static COLORS: OnceLock<AtomicUsize> = OnceLock::new();
 
+// 保留旧预设编码，自定义模式使用高位标记、底色编号和 24 位原色。
+const CUSTOM: usize = 1 << 31;
+fn surface_of(code: usize) -> usize {
+    if code & CUSTOM != 0 { (code >> 24) & 127 } else { code >> 8 }
+}
 fn decode_colors(data: &serde_json::Value) -> usize {
     let tint = data["surface_idx"]
         .as_u64()
         .filter(|v| *v < SURFACES.len() as u64)
         .unwrap_or(0);
+    if let Some(rgb) = data["accent_rgb"].as_u64().filter(|v| *v <= 0xffffff) {
+        return CUSTOM | ((tint as usize) << 24) | rgb as usize;
+    }
     let accent = data["accent_idx"]
         .as_u64()
         .filter(|v| *v < ACCENT_PRESETS.len() as u64)
@@ -255,13 +269,18 @@ fn preference() -> usize {
         .load(Ordering::Relaxed)
 }
 pub fn surface_index() -> usize {
-    preference() >> 8
+    surface_of(preference())
 }
 pub fn accent_index() -> Option<usize> {
-    (preference() & 255).checked_sub(1)
+    let code=preference();
+    if code & CUSTOM != 0 { None } else { (code & 255).checked_sub(1) }
+}
+pub fn accent_rgb() -> Option<u32> {
+    let code=preference();
+    (code & CUSTOM != 0).then_some((code & 0xffffff) as u32)
 }
 pub fn custom_accent() -> bool {
-    accent_index().is_some()
+    preference() & (CUSTOM | 255) != 0
 }
 pub fn reload_colors() {
     COLORS
@@ -326,6 +345,21 @@ mod tests {
             }
         }
         assert_eq!(decode_colors(&serde_json::json!({"accent_idx": ACCENT_PRESETS.len()})), 0);
+    }
+
+    #[test]
+    fn custom_rgb_roundtrips_both_modes_and_surface() {
+        for rgb in [0u32,0xffffff,0x7b39a2,0x010001] {
+            let code=decode_colors(&serde_json::json!({"surface_idx":4,"accent_idx":2,"accent_rgb":rgb}));
+            assert_eq!(surface_of(code),4);
+            for base in [LumaPalette::base_dark(),LumaPalette::base_light()] {
+                let p=base.personalized(code);
+                assert_eq!(p.accent,Rgba::from_u8((rgb>>16) as u8,(rgb>>8) as u8,rgb as u8,255));
+                assert_ne!(p.accent,p.text_on_accent);
+                assert_eq!(p.window_bg,base.personalized(4<<8).window_bg);
+            }
+        }
+        assert_eq!(decode_colors(&serde_json::json!({"accent_rgb":16777216,"accent_idx":3})),4);
     }
 
     #[test]

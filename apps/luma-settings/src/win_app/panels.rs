@@ -11,7 +11,6 @@ pub(super) enum Widget {
     Warning,
     Toggle(bool, Action),
     Range(Control),
-    Swatches(usize),
     Choices(usize, Vec<(&'static str, Action)>),
     Button(&'static str, Action),
 }
@@ -778,11 +777,9 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
         luma_ui::theme::SURFACES.iter().enumerate()
             .map(|(i, &label)| (label, Action::Surface(Some(i)))).collect(),
     )).at(colors_page.clone()));
-    for (group, colors) in luma_ui::theme::ACCENT_PRESETS.chunks(5).enumerate() {
-        let names = colors.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(" · ");
-        let title = ["Luma 强调色", "强调色 · 绚彩", "强调色 · 自然"].get(group).copied().unwrap_or("强调色");
-        rows.push(Row::new(3, title, names, Widget::Swatches(group)).at(colors_page.clone()));
-    }
+    rows.push(Row::new(3, "Luma 强调色", "调色板 · 自定义颜色 · HEX · RGB", Widget::Button(
+        "选择颜色", Action::PickAccent
+    )).at(colors_page.clone()));
     rows.push(Row::new(3, "恢复默认配色", "还原底色和强调色，保留深浅模式", Widget::Button(
         "恢复默认", Action::Surface(None)
     )).at(colors_page));
@@ -1678,13 +1675,10 @@ impl AppState {
                     });
                 self.report(result);
             }
-            Action::Accent(index) => {
-                if let Some((name, _)) = luma_ui::control_panel::ACCENT_PRESETS.get(index) {
-                    let result = sys_backend::save_accent(index)
-                        .map_err(|e| format!("强调色保存失败 · {e}"))
-                        .map(|_| format!("已应用 Luma 强调色 · {name}"));
-                    self.report(result);
-                }
+            Action::PickAccent => {
+                self.search.set_focused(false);
+                self.picker=Some(luma_ui::color_picker::Picker::new(self.accent_value()));
+                self.render();
             }
             Action::SortApps(order) if self.page == Page::Installed && self.data.app_sort != order => {
                 self.data.app_sort = order;
@@ -1892,11 +1886,6 @@ impl AppState {
                     if let Some(&i) = self.selected.and_then(|n| self.visible.get(n)) {
                         let action = match &self.rows[i].widget {
                             Widget::Range(c) => self.slider_action(&c.id, step(c, key == 0x27)),
-                            Widget::Swatches(group) => Some(Action::Accent(
-                                luma_ui::control_panel::adjacent_accent(
-                                    *group, luma_ui::theme::accent_index(), key == 0x27,
-                                )
-                            )),
                             Widget::Choices(active, v) => {
                                 let current = if matches!(v.first(), Some((_, Action::Surface(_)))) {
                                     luma_ui::theme::surface_index()

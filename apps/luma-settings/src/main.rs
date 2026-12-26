@@ -148,6 +148,7 @@ mod win_app {
     use windows::core::GUID;
     mod app_icons;
     mod app_popup;
+    mod accent;
     mod app_sort;
     mod targets;
     mod wireless;
@@ -229,7 +230,7 @@ mod win_app {
         ShowComponents,
         FolderOptions,
         SortApps(app_sort::Order),
-        Accent(usize),
+        PickAccent,
         Surface(Option<usize>),
         Set(Area, &'static str, Value),
         SetMenuItem(shell_protocol::menu_policy::MenuOption, bool),
@@ -514,6 +515,7 @@ mod win_app {
         audio_stream: Option<(std::sync::mpsc::Sender<i32>, i32)>,
         dragging: Option<(String, RectF, i32)>,
         scrollbar: Option<(RectF, f32)>,
+        picker: Option<luma_ui::color_picker::Picker>,
         confirm: Option<Action>,
         high_surrogate: Option<u16>,
     }
@@ -676,6 +678,7 @@ mod win_app {
                 audio_stream: None,
                 dragging: None,
                 scrollbar: None,
+                picker: None,
                 confirm: None,
                 high_surrogate: None,
             };
@@ -729,6 +732,7 @@ mod win_app {
 
         fn any_animating(&self) -> bool {
             self.reveal_dirty
+                || self.picker.as_ref().is_some_and(|p|p.active())
                 || self.popup.panel.is_animating()
                 || self.search_menu.is_animating()
                 || self.tab_indicator.is_animating()
@@ -772,6 +776,10 @@ mod win_app {
             active |= self.search.focus_spring.step(dt);
             active |= self.defaults.field.focus_spring.step(dt);
             active |= self.search_menu.tick(dt);
+            if let Some(p) = self.picker.as_mut() {
+                active |= p.tick(dt);
+                if p.done() { self.picker = None; }
+            }
             active |= self.popup.panel.step(dt);
             active |= self.tab_indicator.tick(dt);
             active |= self.page_transition.tick(dt);
@@ -846,6 +854,7 @@ mod win_app {
             APP.with(|cell| {
                 let guard = cell.try_borrow().ok()?;
                 let app = guard.as_ref()?;
+                if app.picker.is_some() { return Some(Mode::Drag); }
                 if app.popup.panel.visible() || app.search_menu.is_visible() { return Some(Mode::Tap); }
                 let (x, y) = (x as f32 / scale, y as f32 / scale);
                 if y < TITLE_BAR_H { return Some(Mode::Tap); }
@@ -871,7 +880,7 @@ mod win_app {
         if msg == windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE {
             luma_ui::set_os_reduce_motion(!(cfg!(test) && std::env::var("LUMA_SETTINGS_DEMO").as_deref()==Ok("guest-fixture")) && luma_ui::motion::query_os_reduce_motion());
         }
-        if app_popup::intercept(hwnd, msg, wparam, lparam) {
+        if accent::intercept(hwnd,msg,wparam,lparam) || app_popup::intercept(hwnd, msg, wparam, lparam) {
             return LRESULT(0);
         }
         match msg {

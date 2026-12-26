@@ -375,12 +375,8 @@ impl AppState {
                         PanelWidget::Toggle(*on, action.clone())
                     }
                 }
+                Widget::Button(label,Action::PickAccent) => PanelWidget::ColorButton(label,luma_ui::color_picker::color(self.accent_value()),Action::PickAccent),
                 Widget::Button(label, action) => PanelWidget::Button(label, action.clone()),
-                Widget::Swatches(group) => PanelWidget::SwatchGroup(
-                    *group,
-                    luma_ui::theme::accent_index().unwrap_or(usize::MAX),
-                    std::array::from_fn(|i| Action::Accent(*group * 5 + i)),
-                ),
                 Widget::Choices(current, values) => PanelWidget::Choices(
                     if matches!(values.first(), Some((_, Action::Surface(_)))) {
                         luma_ui::theme::surface_index()
@@ -427,17 +423,8 @@ impl AppState {
         PanelRow {
             id: row.id,
             title,
-            detail: if let Widget::Swatches(group) = &row.widget {
-                let active = luma_ui::theme::accent_index();
-                let hovered = (0..5).find(|&i| self.hover_deck.hover_amount(row.id + i) > 0.5)
-                    .map(|i| *group * 5 + i as usize);
-                if let Some(name) = hovered.and_then(|i| luma_ui::theme::ACCENT_PRESETS.get(i)) {
-                    format!("{} · {}", name.0, if hovered == active { "已选中" } else { "点击应用" })
-                } else if let Some(index) = active.filter(|i| i / 5 == *group) {
-                    format!("当前 · {}", luma_ui::theme::ACCENT_PRESETS[index].0)
-                } else if *group == 0 && active.is_none() {
-                    "当前 · 默认强调色".to_owned()
-                } else { detail }
+            detail: if matches!(&row.widget,Widget::Button(_,Action::PickAccent)) {
+                format!("#{:06X}  ·  调色板、HEX 或 RGB 输入",self.accent_value())
             } else { detail },
             widget,
             selected: self.selected == Some(n),
@@ -636,6 +623,9 @@ impl AppState {
         }
         if self.search_menu.is_visible() {
             c.draw_luma_menu(&self.search_menu, 10.0, &p);
+        }
+        if let Some(picker)=self.picker.as_ref() {
+            picker.draw(&c,&p,self.width_dip,self.height_dip);
         }
         if c.end_draw().is_ok() {
             self.canvas = Some(c);

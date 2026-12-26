@@ -82,13 +82,12 @@ fn config_for_update(path: &std::path::Path, shell: bool) -> std::io::Result<ser
     Ok(value)
 }
 
-pub fn save_accent(index: usize) -> std::io::Result<()> {
-    if index >= luma_ui::theme::ACCENT_PRESETS.len() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "强调色不存在"));
-    }
+pub fn save_rgb(rgb: u32) -> std::io::Result<()> {
+    if rgb > 0xffffff { return Err(std::io::ErrorKind::InvalidInput.into()); }
     let path = luma_config_dir().join("luma-ui-tokens.json");
     let mut data = config_for_update(&path, false)?;
-    data["accent_idx"] = serde_json::json!(index);
+    if let Some(map)=data.as_object_mut(){map.remove("accent_idx");}
+    data["accent_rgb"] = serde_json::json!(rgb);
     commit_colors(&path, &data)
 }
 
@@ -106,6 +105,7 @@ fn apply_surface(data: &mut serde_json::Value, index: Option<usize>) -> std::io:
     data["surface_idx"] = serde_json::json!(index.unwrap_or(0));
     if index.is_none() && let Some(map) = data.as_object_mut() {
         map.remove("accent_idx");
+        map.remove("accent_rgb");
     }
     Ok(())
 }
