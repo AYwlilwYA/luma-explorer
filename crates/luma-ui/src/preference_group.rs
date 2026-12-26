@@ -5,6 +5,7 @@ pub struct PreferenceGroup {
 }
 pub enum Item<A> {
     Section(LumaIcon, String, String),
+    ActionRow(String, String, &'static str, A),
     Toggle(&'static str, &'static str, bool, A),
     Views(&'static str, Vec<(&'static str, bool, A)>),
     Choices(&'static str, Vec<(&'static str, bool, A)>),
@@ -13,7 +14,7 @@ impl<A> Item<A> {
     fn height(&self) -> f32 {
         match self {
             Self::Section(..) => 60.,
-            Self::Toggle(..) => 52.,
+            Self::Toggle(..) | Self::ActionRow(..) => 52.,
             Self::Views(_, values) => 30. + values.len().div_ceil(3) as f32 * 44.,
             Self::Choices(_, values) => {
                 30. + values.len().div_ceil(if values.len() == 4 { 4 } else { 3 }) as f32 * 38.
@@ -80,6 +81,33 @@ impl PreferenceGroup {
                         RectF::new(x + 52., y + 32., w - 58., 21.),
                         Caption,
                         p.text_secondary,
+                    );
+                }
+                Item::ActionRow(title, note, label, action) => {
+                    let r = RectF::new(x, y, w, 52.);
+                    let (id, down) = zone(RectF::new(r.right() - 94., y + 10., 86., 32.), action);
+                    let hot = self.motion.hover_amount(id);
+                    c.draw_file_row(r, 9., p, false, hot, down, 1.);
+                    c.draw_text_vcenter(
+                        title,
+                        RectF::new(x + 12., y + 4., w - 115., 23.),
+                        Body,
+                        p.text_primary,
+                    );
+                    c.draw_text_vcenter(
+                        note,
+                        RectF::new(x + 12., y + 26., w - 115., 20.),
+                        Caption,
+                        p.text_secondary,
+                    );
+                    c.draw_button(
+                        RectF::new(r.right() - 94., y + 10., 86., 32.),
+                        label,
+                        crate::ButtonTone::Tinted,
+                        p,
+                        hot,
+                        down as u8 as f32,
+                        1.,
                     );
                 }
                 Item::Toggle(title, note, on, action) => {

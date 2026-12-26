@@ -2193,6 +2193,11 @@ pub struct LumaFilesState {
     pub workspace_rows: [std::cell::RefCell<luma_ui::SideNavRow>; 3],
     pub printer_nav_row: std::cell::RefCell<luma_ui::SideNavRow>,
     pub pending_auto_rename: bool,
+    #[cfg(windows)]
+    pub text_info: crate::fulltext::Overview,
+    pub text_busy: bool,
+    pub text_serial:u64,
+    pub text_clear:bool,
     pub index_busy: bool,
     pub index_info: Option<(Vec<crate::index_daemon::VolumeIndexInfo>, Vec<char>)>,
     pub settings_scrollbar:std::cell::RefCell<luma_ui::ScrollBar>,
@@ -2403,6 +2408,9 @@ impl LumaFilesState {
             workspace_rows: std::array::from_fn(|_| std::cell::RefCell::new(luma_ui::SideNavRow::new())),
             printer_nav_row: std::cell::RefCell::new(luma_ui::SideNavRow::new()),
             pending_auto_rename: false,
+            #[cfg(windows)]
+            text_info:Default::default(),
+            text_busy:false,text_serial:0,text_clear:false,
             index_busy:false,
             index_info:None,
             settings_scrollbar:Default::default(),

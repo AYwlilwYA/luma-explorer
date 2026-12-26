@@ -138,6 +138,7 @@ impl Query {
         }
         Ok(Self(tree))
     }
+    #[cfg(test)]
     pub fn matches(
         &self,
         path: &Path,
@@ -146,7 +147,11 @@ impl Query {
         modified: Option<SystemTime>,
         local_file: bool,
     ) -> bool {
+        self.matches_cached(path,name,size,modified,local_file,None)
+    }
+    fn matches_cached(&self,path:&Path,name:&str,size:Option<u64>,modified:Option<SystemTime>,local_file:bool,index:Option<&mut crate::fulltext::Lookup>)->bool{
         let mut item = Item {
+            index,
             path,
             name: name.to_lowercase(),
             size,
@@ -272,7 +277,7 @@ fn size(s: &str) -> Option<u64> {
 }
 
 // 将本地日历日期转为从公元 1 年起的天数，按天比较而不依赖 UTC 偏移。
-fn day(y: u64, m: u64, d: u64) -> Option<u64> {
+pub(crate) fn day(y: u64, m: u64, d: u64) -> Option<u64> {
     if !(1..=9999).contains(&y) || !(1..=12).contains(&m) {
         return None;
     }
@@ -438,6 +443,7 @@ fn kind(k: &str, ext: &str, dir: bool) -> bool {
 }
 
 struct Item<'a> {
+    index: Option<&'a mut crate::fulltext::Lookup>,
     path: &'a Path,
     name: String,
     size: Option<u64>,
@@ -488,6 +494,7 @@ impl Node {
                         if !item.local_file || item.size? > content_limit(ext) || item.size == Some(0) {
                             return None;
                         }
+                        if let Some(found)=item.index.as_mut().and_then(|index|index.contains(item.path,p)){return Some(found)}
                         item.body
                             .get_or_insert_with(|| read_text(item.path))
                             .as_ref()?
@@ -505,7 +512,7 @@ fn content_limit(ext:&str)->u64{
         _=>MAX_TEXT
     }
 }
-fn read_text(path: &Path) -> Option<String> {
+pub(crate) fn read_text(path: &Path) -> Option<String> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -701,6 +708,7 @@ pub fn scan(
         FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_ATTRIBUTE_SYSTEM,
     };
+    let mut index=explicit_content(raw).then(crate::fulltext::Lookup::load).flatten();
     let (condition, recurse) = parse_scope(raw);
     let query = Query::parse(condition)?;
     let mut dirs = std::collections::VecDeque::from(roots(root)?);
@@ -754,7 +762,7 @@ pub fn scan(
             }
             let size = (!is_dir).then_some(meta.len());
             let modified = meta.modified().ok();
-            if !query.matches(&path, &name, size, modified, local && !is_dir) {
+            if !query.matches_cached(&path, &name, size, modified, local && !is_dir,index.as_mut()) {
                 continue;
             }
             if found == next {
@@ -788,13 +796,14 @@ pub fn scan(
     if !rows.is_empty() {
         emit(Batch::Rows(rows));
     }
-    tracing::debug!(target:"luma_files::query",found,skipped,ms=started.elapsed().as_millis() as u64,"scan_done");
+    tracing::debug!(target:"luma_files::query",found,skipped,index_checks=index.as_ref().map_or(0,|i|i.hits),ms=started.elapsed().as_millis() as u64,"scan_done");
     let mut finish = format!("搜索完成 · {found} 项");
     if skipped > 0 {
         finish.push_str(&format!(" · 无法读取 {skipped} 项"));
     }
     if explicit_content(raw) {
-        finish.push_str(" · 正文仅限本地 UTF-8 / UTF-16 文本 ≤ 2 MiB");
+        if let Some(index)=index {finish.push_str(&format!(" · 索引核对 {} 项",index.hits));}
+        finish.push_str(" · 本地文本 ≤ 2 MiB，PDF / Office / ODF ≤ 32 MiB");
     }
     emit(Batch::Status(finish, false));
     Ok(())

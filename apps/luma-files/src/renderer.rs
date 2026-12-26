@@ -222,6 +222,7 @@ pub mod win {
         PropertiesSecUser(usize),
         PropertiesNativeTab(&'static str),
         IndexRefresh(bool),
+        TextAction(crate::fulltext::Action),
         SettingsStartup(u8),
         SettingsResetFolder,
         SettingsPickTab(SettingsTab),
@@ -5339,9 +5340,71 @@ pub mod win {
                             Toggle("递归计算文件夹大小","关闭后只使用索引估算，减少磁盘读取",state.recursive_folder_sizes,HitTarget::ToggleRecursiveFolderSizes),
                         ]);
                     }
+                    if state.settings_tab==SettingsTab::Index {
+                        use crate::fulltext::Action as Task;
+                        use HitTarget::TextAction as Text;
+                        let t=&state.text_info;
+                        let active=t.folders.iter().any(|(_,exclude)|!*exclude);
+                        let detail=if state.text_busy {format!("正在处理 · 已检查 {} 项 · 跳过 {} 项",t.scanned,t.skipped)}
+                            else if !active {"选择本地文件夹开始，正文保存在本机，未加入的目录按需读取".to_owned()}
+                            else{format!("{} · {} 份文档 · {:.1} MiB · 跳过 {} 项",if t.paused{"已暂停"}else if state.index_info.is_none(){"手动更新"}else{"每 15 分钟核对"},t.count,t.bytes as f64/1048576.,t.skipped)};
+                        options.push(Section(Icon::Search,"文档正文".into(),detail));
+                        if state.text_busy{
+                            options.push(ActionRow("后台更新".into(),"暂停后保留已有索引，可继续搜索".into(),"暂停",Text(Task::Pause(true))));
+                        }else{
+                            let mut choices=vec![("加入文件夹",false,Text(Task::Add(false)))];
+                            if active{
+                                choices.push(("排除子目录",false,Text(Task::Add(true))));
+                                choices.push((if t.paused{"继续更新"}else{"暂停更新"},t.paused,Text(Task::Pause(!t.paused))));
+                            }
+                            if active {
+                                options.push(Choices("本地文本、PDF、Office 和 ODF · 搜索示例  正文:项目",choices));
+                            } else {
+                                options.push(ActionRow("加入文件夹".into(),"本地文本、PDF、Office 和 ODF · 支持排除子目录".into(),"选择位置",Text(Task::Add(false))));
+                            }
+                            for (path,excluded) in &t.folders{
+                                let leaf=std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy();
+                                options.push(ActionRow(format!("{} · {leaf}",if *excluded{"排除"}else{"包含"}),path.clone(),"移除",Text(Task::Remove(path.clone()))));
+                            }
+                            if active || !t.folders.is_empty(){
+                                if state.text_clear{
+                                    options.push(Choices("移除全部范围和正文索引？原始文件保留",vec![("确认清空",false,Text(Task::Clear)),("取消",false,Text(Task::Status))]));
+                                }else{
+                                    let mut actions=Vec::new();
+                                    if active && !t.paused{
+                                        actions.extend([("更新变更",false,Text(Task::Update)),("重建正文",false,Text(Task::Rebuild))]);
+                                    }
+                                    if actions.is_empty(){
+                                        options.push(ActionRow("清空索引".into(),"移除全部范围与已提取的正文，保留原始文件".into(),"清空索引",Text(Task::Clear)));
+                                    }else{
+                                        actions.push(("清空索引",false,Text(Task::Clear)));
+                                        options.push(Choices("管理正文索引",actions));
+                                    }
+                                }
+                            }
+                        }
+                        let info=state.index_info.as_ref();
+                        let offline=info.is_none()&&!state.index_busy;
+                        options.push(Section(Icon::Drive,"文件名与路径".into(),if state.index_busy{"正在读取卷状态…"}else if offline{"索引服务未响应"}else{"按卷跟踪名称与路径变化"}.into()));
+                        if let Some((volumes,pending))=info {
+                            for (drive,status) in volumes.iter().map(|v|(v.drive,v.state.as_str())).chain(pending.iter().filter(|d|!volumes.iter().any(|v|v.drive==**d)).map(|d|(*d,"Pending"))){
+                                let name=match status{
+                                    "Ready"=>"就绪","Building"=>"建立中","CatchingUp"=>"同步变更中","ReadOnly"=>"只读",
+                                    "Rebuilding"=>"重建中","Unsupported"=>"不支持该文件系统","AccessDenied"=>"权限不足",
+                                    "Offline"=>"离线","JournalUnavailable"=>"变更日志不可用","Error"=>"索引异常","Pending"=>"等待扫描",_=>"状态未知"
+                                };
+                                options.push(Section(Icon::Drive,format!("{drive}:"),name.into()));
+                            }
+                        }
+                        if !state.index_busy {
+                            options.push(ActionRow(if offline{"启动索引服务"}else{"刷新索引状态"}.into(),
+                                if offline{"文件名索引离线，仍可手动更新文档正文"}else{"重新读取各卷和正文索引的状态"}.into(),
+                                if offline{"启动并重试"}else{"刷新"},HitTarget::IndexRefresh(offline)));
+                        }
+                        options.push(Toggle("递归计算文件夹大小","关闭后仅使用索引估算，减少磁盘读取",state.recursive_folder_sizes,HitTarget::ToggleRecursiveFolderSizes));
+                    }
                     let content_h = match state.settings_tab {
-                        SettingsTab::Index => 158.+state.index_info.as_ref().map_or(0,|v|v.0.len()+v.1.len()) as f32*36.,
-                        SettingsTab::General | SettingsTab::View => PreferenceGroup::height(&options),
+                        SettingsTab::Index | SettingsTab::General | SettingsTab::View => PreferenceGroup::height(&options),
                         SettingsTab::ContextMenu => {
                             let ext_rows = all_exts.len().max(1) as f32;
                             38.0 + 22.0 + 6.0 * 29.0 + 4.0 + 30.0 + 22.0 + ext_rows * 28.0 + 16.0
@@ -5361,49 +5424,7 @@ pub mod win {
                     };
 
                     match state.settings_tab {
-                        SettingsTab::Index => if let Some(canvas)=self.menu_canvas.as_ref() {
-                            use luma_ui::{RectF,ButtonTone,widgets::TextStyle};
-                            let pal=crate::appearance::palette();
-                            let x=mx+18.;
-                            let w=content_r-x;
-                            let busy=state.index_busy;
-                            let info=state.index_info.as_ref();
-                            let offline=info.is_none() && !busy;
-                            let label=if busy {"正在读取…"}else if offline {"服务未响应"}else{"服务在线"};
-                            canvas.draw_text_vcenter(&format!("Luma 文件名索引 · {label}"),RectF::new(x,cy,w-95.,34.),TextStyle::BodyBold,pal.text_primary);
-                            let rect=RectF::new(content_r-88.,cy,88.,32.);
-                            let hot=rect.contains(state.hover_pos.0,state.hover_pos.1);
-                            canvas.draw_button(rect,"刷新",ButtonTone::Tinted,&pal,hot as u8 as f32,0.,if busy{0.5}else{1.});
-                            if !busy {push_clipped_hit(&mut self.hits,x+w-88.,cy,content_r,cy+32.,HitTarget::IndexRefresh(false));}
-                            cy+=40.;
-                            canvas.draw_text_vcenter("按卷更新文件名和路径，不包含文档正文",RectF::new(x,cy,w,24.),TextStyle::Body,pal.text_secondary);
-                            cy+=32.;
-                            if offline {
-                                let rect=RectF::new(x,cy,150.,32.);
-                                let hot=rect.contains(state.hover_pos.0,state.hover_pos.1);
-                                canvas.draw_button(rect,"启动服务并重试",ButtonTone::Secondary,&pal,hot as u8 as f32,0.,1.);
-                                push_clipped_hit(&mut self.hits,x,cy,x+150.,cy+32.,HitTarget::IndexRefresh(true));
-                            } else if let Some((volumes,pending))=info {
-                                if volumes.is_empty() && pending.is_empty(){
-                                    canvas.draw_text_vcenter("当前没有已登记的卷",RectF::new(x,cy,w,32.),TextStyle::Body,pal.text_muted);
-                                }
-                                for (drive,status) in volumes.iter().map(|v|(v.drive,v.state.as_str())).chain(pending.iter().filter(|d|!volumes.iter().any(|v|v.drive==**d)).map(|d|(*d,"Pending"))){
-                                    let name=match status{
-                                        "Ready"=>"就绪","Building"=>"建立中","CatchingUp"=>"同步变更中","ReadOnly"=>"只读",
-                                        "Rebuilding"=>"重建中","Unsupported"=>"不支持该文件系统","AccessDenied"=>"权限不足",
-                                        "Offline"=>"离线","JournalUnavailable"=>"变更日志不可用","Error"=>"索引异常","Pending"=>"等待扫描",_=>"状态未知"
-                                    };
-                                    canvas.draw_text_vcenter(&format!("{drive}:"),RectF::new(x,cy,54.,32.),TextStyle::BodyBold,pal.text_primary);
-                                    canvas.draw_text_vcenter(name,RectF::new(x+60.,cy,w-60.,32.),TextStyle::Body,if status=="Ready"{pal.success}else{pal.text_secondary});
-                                    cy+=36.;
-                                }
-                            }
-                            cy+=42.;
-                            let row=RectF::new(x,cy,w,32.);
-                            canvas.draw_checkbox(row,"索引缺失时递归计算文件夹大小",state.recursive_folder_sizes as u8 as f32,false,&pal,row.contains(state.hover_pos.0,state.hover_pos.1) as u8 as f32,1.);
-                            push_clipped_hit(&mut self.hits,x,cy,content_r,cy+32.,HitTarget::ToggleRecursiveFolderSizes);
-                        },
-                        SettingsTab::General | SettingsTab::View => if let Some(canvas)=&self.menu_canvas {
+                        SettingsTab::Index | SettingsTab::General | SettingsTab::View => if let Some(canvas)=&self.menu_canvas {
                             let viewport=luma_ui::RectF::new(mx+16.,body_t,content_r-mx-16.,body_h);
                             state.preferences.borrow_mut().draw(canvas,&crate::appearance::palette(),viewport,cy,
                                 state.hover_pos,state.pressed_pos,&options,|r,target|self.hits.push(HitRegion{rect:r.to_d2d(),target}));

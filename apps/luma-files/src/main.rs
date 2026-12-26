@@ -14,6 +14,8 @@ mod engine_worker;
 mod index_daemon;
 #[cfg(windows)]
 mod search_expr;
+#[cfg(windows)]
+mod fulltext;
 mod menu_model;
 #[cfg(windows)]
 mod image_queue;
@@ -4477,6 +4479,7 @@ mod win_app {
         ctx.state.next_req_gen += 1;
         let before = ctx.state.current_tab().pane(pane);
         let same_dir = !before.pending_navigation && before.current_path.eq_ignore_ascii_case(&path);
+        if same_dir && crate::state::gallery_page(&path).is_some(){crate::engine_worker::win::invalidate_gallery();}
         if same_dir && path.eq_ignore_ascii_case("shell:ThisPc") {
             ctx.renderer.invalidate_volume_images();
         }
@@ -7186,6 +7189,15 @@ mod win_app {
                                         }
                                     }
                                 }
+                                WorkerEvent::TextOverview{serial,done,result}=>{
+                                    if serial==ctx.state.text_serial {
+                                        ctx.state.text_busy=!done;
+                                        match result{
+                                            Ok(info)=>ctx.state.text_info=info,
+                                            Err(e)=>set_toast(ctx,e),
+                                        }
+                                    }
+                                }
                                 WorkerEvent::IndexOverview(info)=>{
                                     ctx.state.index_busy=false;
                                     ctx.state.index_info=info;
@@ -7260,9 +7272,9 @@ mod win_app {
                                     }
                                     let detected_tpl = detect_folder_template(&path, &entries);
                                     let template = ctx.state.template_for(&path, detected_tpl);
-                                    if template == FolderTemplate::Downloads || crate::state::gallery_page(&path).is_some() {
+                                    if template == FolderTemplate::Downloads && crate::state::gallery_page(&path).is_none() {
                                         entries.sort_by(|a, b| b.modified_epoch.cmp(&a.modified_epoch));
-                                    } else if path != "shell:ThisPc" && !path.eq_ignore_ascii_case("shell:Home") {
+                                    } else if path != "shell:ThisPc" && !path.eq_ignore_ascii_case("shell:Home") && crate::state::gallery_page(&path).is_none() {
                                         ctx.state.sort_rows(&mut entries);
                                     }
                                     tracing::debug!(target: "luma_files::template", ?template, count=entries.len(), "目录模板");
@@ -11303,7 +11315,25 @@ mod win_app {
         }
     }
 
+    fn text_action(ctx:&mut AppContext,action:crate::fulltext::Action){
+        use crate::fulltext::Action;
+        if ctx.state.text_busy && !matches!(action,Action::Pause(true)){return}
+        if action==Action::Clear && !ctx.state.text_clear{ctx.state.text_clear=true;return}
+        ctx.state.text_clear=false;
+        ctx.state.text_serial=ctx.state.text_serial.wrapping_add(1);
+        let serial=ctx.state.text_serial;
+        ctx.state.text_busy=true;
+        let sink=ctx.engine.event_handle();
+        let owner=ctx.hwnd.0 as isize;
+        if std::thread::Builder::new().name("files-text-index".into()).spawn(move||{
+            let result=crate::fulltext::run(action,owner,|info|sink.send(WorkerEvent::TextOverview{serial,done:false,result:Ok(info)}));
+            sink.send(WorkerEvent::TextOverview{serial,done:true,result});
+        }).is_err(){ctx.state.text_busy=false;set_toast(ctx,"无法启动索引线程");}
+    }
+
     fn refresh_index(ctx:&mut AppContext,start:bool) {
+        ctx.state.text_clear=false;
+        text_action(ctx,crate::fulltext::Action::Status);
         if ctx.state.index_busy {return}
         ctx.state.index_busy=true;
         let sink=ctx.engine.event_handle();
@@ -12647,6 +12677,7 @@ URL=https://
             }
             HitTarget::ScrollbarTrack { .. } | HitTarget::SidebarScrollbarTrack { .. } => {}
             HitTarget::IndexRefresh(start) => refresh_index(ctx,start),
+            HitTarget::TextAction(action) => text_action(ctx,action),
             HitTarget::SettingsPickTab(t) => {
                 if t==crate::state::SettingsTab::Index {refresh_index(ctx,false);}
                 ctx.state.preferences=Default::default();

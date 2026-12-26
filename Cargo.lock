@@ -690,6 +690,7 @@ dependencies = [
  "key-shell-file-engine",
  "luma-ui",
  "platform-win32",
+ "rusqlite",
  "serde",
  "serde_json",
  "shell-core",

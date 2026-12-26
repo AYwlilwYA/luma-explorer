@@ -867,6 +867,16 @@ mod win_impl {
             shutdown: AtomicBool::new(false),
         });
         start_index_coordinator(Arc::clone(&state));
+        let stop=Arc::clone(&state);
+        let _=std::thread::Builder::new().name("luma-fulltext".into()).spawn(move||{
+            while !stop.shutdown.load(Ordering::Relaxed) {
+                crate::fulltext::maintain();
+                for _ in 0..900 {
+                    if stop.shutdown.load(Ordering::Relaxed){return}
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        });
 
         let pipe_w = HSTRING::from(INDEX_PIPE_NAME);
         loop {

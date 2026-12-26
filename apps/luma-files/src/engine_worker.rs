@@ -307,6 +307,7 @@ pub mod win {
 
     #[derive(Debug, Clone)]
     pub enum WorkerEvent {
+        TextOverview{serial:u64,done:bool,result:Result<crate::fulltext::Overview,String>},
         IndexOverview(Option<(Vec<crate::index_daemon::VolumeIndexInfo>,Vec<char>)>),
         GalleryMonths{tab_id:u64,pane:PaneId,req_gen:u64,months:Vec<u32>},
         PlaybackEnd{id:u64,failed:bool},
@@ -3708,6 +3709,7 @@ pub mod win {
     }
 
     mod workspace { include!("workspace.rs"); }
+    pub(crate) use workspace::gallery::invalidate as invalidate_gallery;
 
     fn query_row(dir: &Path, name: String, is_dir: bool, placeholder: bool,
                  size: Option<u64>, modified: Option<SystemTime>, created: Option<SystemTime>) -> FileRow {
