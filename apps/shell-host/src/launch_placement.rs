@@ -332,24 +332,37 @@ pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<()> {
 
 // 保留原参数、Shell 默认操作和打包应用的系统激活路径。
 pub(crate) fn open(path: &str) {
-    let Some(origin) = Origin::capture() else {
+    let origin=Origin::capture();
+    if platform_win32::apps_index::packaged_id(path).is_some(){
+        let target=path.to_owned();
+        let job=std::thread::Builder::new().name("luma-app-activate".into()).spawn(move||{
+            let com=unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED)};
+            let result=if com.is_err(){
+                Err(windows::core::Error::from_hresult(com))
+            }else{
+                let result=platform_win32::apps_index::activate_packaged_app(&target);
+                unsafe{CoUninitialize();}
+                result
+            };
+            let hr=result.as_ref().err().map(|e|e.code().0 as u32);
+            if let Some(code)=hr{log_input_event("app_activate",&format!("stage=failed hr=0x{code:08X}"));}
+            crate::activation::report(&target,hr);
+            if let (Some(origin),Ok(Some(pid)))=(origin,result){track(origin,pid,None,true,false);}
+        });
+        if let Err(error)=job{
+            let hr=error.raw_os_error().map(|code|windows::core::HRESULT::from_win32(code as u32).0 as u32).unwrap_or(0x80004005);
+            crate::activation::report(path,Some(hr));
+        }
+        return
+    }
+    let Some(origin)=origin else{
         platform_win32::launch_app_path(path);
-        return;
+        return
     };
     let target = path.to_owned();
     let result = std::thread::Builder::new().name("luma-launch-screen".into()).spawn(move || {
         unsafe {
             let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            if platform_win32::apps_index::packaged_id(&target).is_some() {
-                if com.is_err() {
-                    log_input_event("app_activate", &format!("stage=com hr=0x{:08X}", com.0));
-                    return;
-                }
-                let pid = platform_win32::apps_index::activate_packaged_app(&target).ok().flatten();
-                CoUninitialize();
-                if let Some(pid) = pid { track(origin, pid, None, true, false); }
-                return;
-            }
             let file = HSTRING::from(target.as_str());
             let mut request = SHELLEXECUTEINFOW {
                 cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,

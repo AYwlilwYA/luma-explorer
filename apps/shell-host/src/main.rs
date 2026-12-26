@@ -80,6 +80,8 @@ mod ui_health;
 #[cfg(windows)]
 mod window_actions;
 #[cfg(windows)]
+mod activation;
+#[cfg(windows)]
 mod launch_placement;
 #[cfg(windows)]
 use launch_placement::{execute_system_action, launch_registered_task_manager_async, open_project_folder, open_project_terminal, open_url_or_path};
@@ -4093,6 +4095,7 @@ fn run_windows_host() {
         qs_state: Arc<std::sync::Mutex<QuickSettingsState>>,
         ddc_monitors: Arc<std::sync::Mutex<Vec<MonitorBrightnessInfo>>>,
         notifications: Arc<std::sync::Mutex<Vec<WindowsNotificationItem>>>,
+        activation_cards:Vec<WindowsNotificationItem>,
         snips: Vec<crate::snip_inbox::Entry>,
         notif_open: Option<notif_nav::Pending>,
         bt_devices_cache: Arc<std::sync::Mutex<Vec<QuickFlyoutEntry>>>,
@@ -5099,7 +5102,7 @@ fn run_windows_host() {
             let cc_open = self.is_control_center_open();
             let cp_open = self.is_clock_popup_open();
             let notif_mode = self.clock_popup.as_ref().is_some_and(|c| c.notif_mode);
-            let unread = self.snips.len() + self.notifications.lock().map(|g| g.iter().filter(|n| !self.dismissed_notif_ids.contains(&n.id)).count()).unwrap_or(0);
+            let unread = self.activation_cards.iter().filter(|n|!self.dismissed_notif_ids.contains(&n.id)).count() + self.snips.len() + self.notifications.lock().map(|g| g.iter().filter(|n| !self.dismissed_notif_ids.contains(&n.id)).count()).unwrap_or(0);
 
             let mut out = Vec::with_capacity(self.config.topbar_modules.len() + 2);
             for id in &self.config.topbar_modules {
@@ -9859,6 +9862,11 @@ fn run_windows_host() {
                 return;
             }
             log_input_event("notif", &format!("open_{} reason={reason}", if ok { "accepted" } else { "unavailable" }));
+            if ok && self.activation_cards.iter().any(|n|n.content_hash==id.1 && n.id==id.1){
+                self.activation_cards.retain(|n|n.id!=id.1);
+                self.sync_live_notifications_into_center();
+                for i in 0..self.bars.len(){self.repaint_bar_index(i);}
+            }
             if banner {
                 if ok {
                     self.begin_close_toast_banner();
@@ -9890,13 +9898,55 @@ fn run_windows_host() {
             LumaPalette::for_dark_mode(dark)
         }
 
+        fn settings_failure(&self,id:u64)->bool{
+            self.activation_cards.iter().any(|n|n.id==id && crate::activation::is_settings(&n.source_id))
+        }
+
+        fn launch_settings_fallback(&mut self,id:(u64,u64),banner:bool){
+            if self.notif_open.as_ref().is_some_and(|p|p.id==id && p.banner==banner){return}
+            self.notif_open=notif_nav::Pending::luma_settings(id,banner);
+            if self.notif_open.is_none(){self.finish_notification_open(id,banner,false,"settings_worker");}
+            else{self.ensure_anim_running();}
+        }
+
         fn local_actions(&self, id: u64) -> (Vec<String>, Option<u64>) {
+            if self.settings_failure(id){return (crate::activation::actions(),None)}
             self.snips.iter().find(|e| e.item.id == id)
                 .map(|e| (vec!["编辑".into(), "另存为".into()], Some(e.key))).unwrap_or_default()
         }
 
+        fn drain_launch_results(&mut self) {
+            let mut banner=None;
+            let mut changed=false;
+            for outcome in crate::activation::drain(){
+                if outcome.error.is_none() && !self.activation_cards.iter().any(|c|c.source_id.eq_ignore_ascii_case(&outcome.id)){continue}
+                let label=self.indexed_apps_slot.try_lock().ok().and_then(|slot|{
+                    slot.as_ref()?.iter().find(|entry|platform_win32::apps_index::packaged_id(&entry.path)
+                        .is_some_and(|id|id.eq_ignore_ascii_case(&outcome.id))).map(|entry|entry.name.clone())
+                });
+                if self.toast_banner.as_ref().is_some_and(|tb|tb.visible && self.activation_cards.iter().any(|n|Some(n.id)==tb.notif_id && n.source_id.eq_ignore_ascii_case(&outcome.id))){
+                    self.begin_close_toast_banner();
+                }
+                if let Some(item)=crate::activation::apply(&mut self.activation_cards,outcome,label.as_deref()){
+                    banner=Some(item);
+                }
+                changed=true;
+            }
+            if !changed{return}
+            self.dismissed_notif_ids.sync(&self.notification_snapshot());
+            self.sync_live_notifications_into_center();
+            if self.notif_center.as_ref().is_some_and(|nc|nc.visible && !nc.closing){
+                self.render_notif_center_internal();
+            }else if let Some(item)=banner{
+                self.show_notification_toast(item);
+            }
+            for i in 0..self.bars.len(){self.repaint_bar_index(i);}
+            self.ensure_anim_running();
+        }
+
         fn notification_snapshot(&self) -> Vec<WindowsNotificationItem> {
             let mut items: Vec<_> = self.snips.iter().map(|e| e.item.clone()).collect();
+            items.extend_from_slice(&self.activation_cards);
             if let Ok(list) = self.notifications.lock() { items.extend_from_slice(&list); }
             items
         }
@@ -10000,6 +10050,9 @@ fn run_windows_host() {
                 {
                     card.actions = vec!["编辑".into(), "另存为".into()];
                     card.thumbnail_key = Some(entry.key);
+                }else if self.activation_cards.iter().any(|n|n.id==item.id && crate::activation::is_settings(&n.source_id))
+                    && let Some(card)=nc.center.items.iter_mut().find(|c|c.id==ui_id){
+                    card.actions=crate::activation::actions();
                 }
                 nc.item_meta.insert(
                     ui_id,
@@ -18775,6 +18828,7 @@ fn run_windows_host() {
         let apps_slot = Arc::clone(&indexed_apps_slot);
         let proj_slot = Arc::clone(&indexed_projects_slot);
         let msg_raw = hidden.message_hwnd.0 as isize;
+        crate::activation::bind(msg_raw);
         let _ = std::thread::Builder::new()
             .name("start-menu-indexer".to_string())
             .spawn(move || {
@@ -18958,6 +19012,7 @@ fn run_windows_host() {
                     qs_state: Arc::new(std::sync::Mutex::new(QuickSettingsState::default())),
                     ddc_monitors: Arc::new(std::sync::Mutex::new(Vec::new())),
                     notifications: Arc::new(std::sync::Mutex::new(Vec::new())),
+                    activation_cards:Vec::new(),
                     snips: Vec::new(),
                     notif_open: None,
                     bt_devices_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -20784,6 +20839,7 @@ fn run_windows_host() {
                                 }
                                 app.sync_wifi_status_on_wake();
                                 app.check_and_show_new_notification_toast();
+                                app.drain_launch_results();
                                 app.drain_critical_and_plan()
                             } else {
                                 (false, false, Vec::new())
@@ -29264,6 +29320,7 @@ fn run_windows_host() {
                             let accent = app.notif_palette().accent;
                             let mut open_app_info = None;
                             let mut snip_action = None;
+                            let mut settings_action=None;
                             let mut dnd_changed: Option<bool> = None;
                             if let Some(nc) = &mut app.notif_center
                                 && nc.visible
@@ -29274,7 +29331,12 @@ fn run_windows_host() {
                                 let cy = y_px * scale;
                                 match nc.center.on_pointer_up(cx, cy, accent) {
                                     NotifEvent::Action { id, index } => {
-                                        if let Some(meta) = nc.item_meta.get(&id) { snip_action = Some((meta.0, index)); }
+                                        if let Some(meta) = nc.item_meta.get(&id) {
+                                            if app.activation_cards.iter().any(|n|n.id==meta.0 && crate::activation::is_settings(&n.source_id)){
+                                                if index==1{settings_action=Some((id,meta.4));}
+                                                else if index==0{open_app_info=Some(((id,meta.4),meta.2.clone(),None));}
+                                            }else{snip_action=Some((meta.0,index));}
+                                        }
                                     }
                                     NotifEvent::Opened { id, .. } => {
                                         if let Some((_, _, source, uri, version)) = nc.item_meta.get(&id) {
@@ -29319,7 +29381,9 @@ fn run_windows_host() {
                                 toggle_dnd_async(next);
                             }
                             app.prune_snips();
-                            if let Some((id, index)) = snip_action {
+                            if let Some(id)=settings_action{
+                                app.launch_settings_fallback(id,false);
+                            }else if let Some((id, index)) = snip_action {
                                 app.finish_snip(id, index);
                             } else if let Some((id, source, uri)) = open_app_info {
                                 app.activate_notification_app(id, false, &source, uri.as_deref());
@@ -29545,6 +29609,19 @@ fn run_windows_host() {
                             tb.update_timer();
                             match action {
                                 Some(BannerHit::Close) => app.begin_close_toast_banner(),
+                                Some(BannerHit::Body | BannerHit::Action(_)) if tb.notif_id.is_some_and(|id|
+                                    app.activation_cards.iter().any(|n|n.id==id && crate::activation::is_settings(&n.source_id)))=>{
+                                    let Some(id)=tb.notif_id else{return};
+                                    let key=(id,tb.version);
+                                    let source=tb.source_id.clone();
+                                    tb.pinned=true;
+                                    tb.failed=false;
+                                    tb.update_timer();
+                                    if matches!(action,Some(BannerHit::Action(1))){app.launch_settings_fallback(key,true);}
+                                    else{app.activate_notification_app(key,true,&source,None);}
+                                    let _=app.render_toast_banner_internal();
+                                    app.ensure_anim_running();
+                                }
                                 Some(BannerHit::Body | BannerHit::Action(_)) if !tb.actions.is_empty() => {
                                     let Some(id) = tb.notif_id else { return };
                                     let index = match action { Some(BannerHit::Action(index)) => index, _ => 0 };
@@ -32495,4 +32572,16 @@ mod desktop_drop_tests {
         assert!(disabled_all.is_empty());
     }
 
+}
+
+#[cfg(all(test,windows))]
+#[test]
+#[ignore="固定客机桌面会话"]
+fn activation_guest_probe(){
+    assert_eq!(std::env::var("LUMA_OPS_LAB").as_deref(),Ok("activation-guest"));
+    std::thread::spawn(||{
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        launch_placement::open(r"shell:AppsFolder\Luma.MissingGuest_123456789abcd!App");
+    });
+    run_windows_host();
 }

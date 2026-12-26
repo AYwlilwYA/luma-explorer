@@ -469,7 +469,9 @@ fn activate_with_manager(id: &str) -> windows::core::Result<u32> {
 
 #[cfg(windows)]
 fn retry_entry(hr: windows::core::HRESULT) -> bool {
+    use windows::Win32::Foundation::{E_APPLICATION_MANAGER_NOT_RUNNING, E_APPLICATION_NOT_REGISTERED};
     unavailable_manager(hr) || hr.0 as u32 == 0x87B20C15
+        || [E_APPLICATION_MANAGER_NOT_RUNNING, E_APPLICATION_NOT_REGISTERED].contains(&hr)
 }
 
 // WinRT 只返回启动结果，无进程标识时跳过窗口跟踪。
@@ -497,7 +499,8 @@ pub fn activate_packaged_app(path: &str) -> windows::core::Result<Option<u32>> {
                 }
                 Err(e) => {
                     crate::log_input_event("app_activate", &format!("stage=entry hr=0x{:08X}", e.code().0));
-                    Err(e)
+                    // 注册入口查询失败时保留原始桌面激活错误，便于判断宿主兼容性。
+                    if matches!(err.code().0 as u32, 0x87B20C15 | 0x80270257 | 0x80270254) { Err(err) } else { Err(e) }
                 }
             }
         }
@@ -565,7 +568,10 @@ mod tests {
         use windows::Win32::Foundation::{CO_E_SERVER_EXEC_FAILURE, E_ACCESSDENIED, E_FAIL, E_UNEXPECTED, S_OK};
         assert!(retry_entry(windows::core::HRESULT(0x87B20C15u32 as i32)));
         assert!(retry_entry(CO_E_SERVER_EXEC_FAILURE));
-        for hr in [E_ACCESSDENIED, E_FAIL, E_UNEXPECTED, S_OK] {
+        use windows::Win32::Foundation::{E_APPLICATION_MANAGER_NOT_RUNNING, E_APPLICATION_NOT_REGISTERED, E_APPLICATION_ACTIVATION_TIMED_OUT};
+        assert!(retry_entry(E_APPLICATION_MANAGER_NOT_RUNNING));
+        assert!(retry_entry(E_APPLICATION_NOT_REGISTERED));
+        for hr in [E_ACCESSDENIED, E_FAIL, E_UNEXPECTED, S_OK, E_APPLICATION_ACTIVATION_TIMED_OUT] {
             assert!(!retry_entry(hr));
         }
     }

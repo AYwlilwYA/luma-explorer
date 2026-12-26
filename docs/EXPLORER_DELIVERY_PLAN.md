@@ -250,3 +250,9 @@
 ### 第五批 · 路径与导航
 - 便携设备枚举保存共享的父级目录链，页签和路径段显示真实名称。上一级、Alt+↑ 共用导航动作并尝试选中刚离开的项目，退格回到历史位置。网络共享从“网络”进入，保留 UNC 前缀；共享根上一级回到网络。文件管理器 renderer.rs 调用 luma-ui/widgets.rs 的 breadcrumb_label 和 draw_button_rounded，按实际字体宽度缓存并限制点击反馈区域。
 - Win10 客机 guestlab/five-nav.cmd，2026-12-26 20:34 vm-out/five-nav/report.log 6 项通过。VMware UNC 共享从两级目录打开、Alt+↑、退格、工具栏上一级、再次上一级、点击路径段，均核对地址栏完整值。初次上一级按钮坐标偏向刷新，已修正。vm-out/four 常规 247 项通过，8 忽略中单独跑 ZIP 与 Shell 属性通过。未覆盖真实 SMB 授权及断线、实体手机和相机。
+
+### 第五批 · 打包应用激活与失败恢复
+- shell-host 的 launch_placement::open 在单屏和多屏调用同一后台激活流程。系统返回未注册、管理器未运行或桌面激活失败时才尝试精确匹配的 WinRT 入口，拒绝访问、超时等不盲目重发。注册入口也失败时保留首个桌面错误。shell-input.log 的 app_activate 记录阶段和错误码。
+- activation.rs 按应用替换失败提示，最多保留 8 条，直接启动成功或重试成功清除对应提示。main.rs 复用 luma-ui 的 notification_center.rs 和 notification_banner.rs 横幅、按钮和计时器。Windows 设置的失败卡片额外提供打开 Luma 设置按钮，只匹配系统设置 AUMID。设置 initial_bounds 避让同屏实际可见的状态栏，已预留工作区时不重复扣减。
+- Win10 17763 固定客机，guestlab/activation.cmd，vm-out/activation。缺失应用返回 0x80270254，注册入口返回 0x80070490，点击重试产生第二次激活，失败后移出 5254 ms 收起。平台 apps_index 6 项通过。guestlab/mixedact.cmd 与 pureact.cmd 使用同版 AF7615A1 的 Dock 系统设置固定项做对照，混合模式在前台实际打开 Windows 设置，独立模式退出 Explorer 后 shell-host 持有桌面，系统返回 0x87B20C15，WinRT 入口返回 0x80004005。随后加上设置替代入口，最终版 3B7230E8 的独立模式回归在 vm-out/activation-pure 20:57，点击通知后确认前台 luma-settings，矩形 16,42,980,653，explorer=False，原生设置未启动。shell-host 常规 119 通过 2 忽略，设置窗口定位单测通过。截图 after.png 和 late.png。
+- 独立模式仅在客机退出 Explorer 后用纯壳参数启动，没有改变登录策略。原生设置与商店在非受管独立桌面下的兼容仍未通过。未验证真实 Win11、设备管理登录、双屏、通知中心卡片内按钮及断网等场景。

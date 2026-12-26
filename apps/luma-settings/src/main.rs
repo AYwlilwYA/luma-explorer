@@ -1641,6 +1641,36 @@ mod win_app {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
+    // 完全接管时系统工作区可能仍沿用退出前的任务栏位置。
+    fn avoid_status_bar(work: &mut RECT, screen: RECT, bar: RECT) {
+        let height = bar.bottom - bar.top;
+        if height <= 0 || height > (screen.bottom - screen.top) / 4
+            || bar.right.min(screen.right) - bar.left.max(screen.left) < (screen.right - screen.left) / 2 {
+            return;
+        }
+        if (bar.top - screen.top).abs() <= height && bar.bottom < work.bottom {
+            work.top = work.top.max(bar.bottom);
+        } else if (bar.bottom - screen.bottom).abs() <= height && bar.top > work.top {
+            work.bottom = work.bottom.min(bar.top);
+        }
+    }
+
+    #[test]
+    fn settings_respects_visible_bar_once() {
+        let screen=RECT{left:-996,top:0,right:0,bottom:705};
+        let mut work=RECT{bottom:665,..screen};
+        for _ in 0..2 {
+            avoid_status_bar(&mut work,screen,RECT{bottom:30,..screen});
+            avoid_status_bar(&mut work,screen,RECT{left:0,right:996,bottom:70,..screen});
+        }
+        assert_eq!((work.top,work.bottom),(30,665));
+        avoid_status_bar(&mut work,screen,RECT{top:675,..screen});
+        assert_eq!(work.bottom,665);
+        let mut full=screen;
+        avoid_status_bar(&mut full,screen,RECT{top:670,..screen});
+        assert_eq!(full.bottom,670);
+    }
+
     fn initial_bounds() -> (i32,i32,i32,i32) {
         use windows::Win32::{Graphics::Gdi::*,UI::{HiDpi::*,WindowsAndMessaging::*}};
         unsafe {
@@ -1648,7 +1678,23 @@ mod win_app {
             let _=GetCursorPos(&mut point);
             let monitor=MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
             let mut info=MONITORINFO {cbSize: std::mem::size_of::<MONITORINFO>() as u32,..Default::default()};
-            let work=if GetMonitorInfoW(monitor,&mut info).as_bool(){info.rcWork}
+            let work=if GetMonitorInfoW(monitor,&mut info).as_bool(){
+                let mut area=info.rcWork;
+                let mut after=None;
+                for _ in 0..64 {
+                    let Ok(bar)=FindWindowExW(None,after,w!("MyShellZeroBarWindow"),None) else{break};
+                    if bar.0.is_null(){break}
+                    after=Some(bar);
+                    let mut rect=RECT::default();
+                    if IsWindowVisible(bar).as_bool() && GetWindowRect(bar,&mut rect).is_ok(){
+                        avoid_status_bar(&mut area,info.rcMonitor,rect);
+                    }
+                }
+                if std::env::var("LUMA_SETTINGS_TRACE").as_deref()==Ok("1"){
+                    eprintln!("settings bounds top={} bottom={}",area.top,area.bottom);
+                }
+                area
+            }
                 else{RECT{left:0,top:0,right:GetSystemMetrics(SM_CXSCREEN),bottom:GetSystemMetrics(SM_CYSCREEN)}};
             let mut dpi=GetDpiForSystem();
             let mut y=dpi;

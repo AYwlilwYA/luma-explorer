@@ -194,6 +194,15 @@ impl Pending {
         Some(Self { id, banner, result, start: std::time::Instant::now() })
     }
 
+    pub fn luma_settings(id:(u64,u64),banner:bool)->Option<Self>{
+        Self::spawn(id,banner,||{
+            let exe=shell_core::suite_apps::SuiteApp::Settings.installed_path().ok_or("settings_missing")?;
+            let page=shell_core::suite_apps::settings_page("ms-settings:").ok_or("settings_route")?;
+            crate::launch_placement::spawn(std::process::Command::new(exe).arg("--tab").arg(page.to_string()))
+                .map_err(|_|"settings_launch_failed")
+        })
+    }
+
     pub fn launch(id: (u64, u64), banner: bool, target: String) -> Option<Self> {
         Self::spawn(id, banner, move || unsafe {
             use windows::{Win32::{System::Com::*, UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL}}, core::{HSTRING, w}};
