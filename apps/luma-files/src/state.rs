@@ -1395,6 +1395,7 @@ pub struct PaneState {
     pub details_scroll_x: f32,
     /// Resolved Windows Property System values per file path (`canonical_name -> display_value`).
     pub property_sort:Option<(String,bool)>,
+    pub property_keys:crate::property_columns::SortValues,
     pub extra_props: HashMap<PathBuf, HashMap<String, String>>,
 }
 
@@ -1435,6 +1436,7 @@ impl PaneState {
             size_requests: HashMap::new(),
             details_scroll_x: 0.0,
             property_sort:None,
+            property_keys:HashMap::new(),
             extra_props: HashMap::new(),
         }
     }
@@ -1556,6 +1558,7 @@ impl PaneState {
         self.invalidate_layout();
         self.size_requests.clear();
         self.property_sort=None;
+        self.property_keys.clear();
         self.extra_props.clear();
         self.details_scroll_x = 0.0;
         self.pending_select = None;
@@ -4051,6 +4054,15 @@ mod tests {
         assert_eq!(p.selection_anchor,Some(1));
         p.property_sort=Some(("System.Rating".into(),false));
         p.apply_property_sort();
+        assert_eq!(p.entries[2].name,"c.csv");
+        for (row,display,raw) in [("a.txt","2 Mbps",2_000_000),("b.zip","900 kbps",900_000)]{
+            let path=p.entries.iter().find(|x|x.name==row).unwrap().full_path.clone();
+            p.extra_props.insert(path.clone(),HashMap::from([("System.Audio.EncodingBitrate".into(),display.into())]));
+            p.property_keys.insert(path,HashMap::from([("System.Audio.EncodingBitrate".into(),raw)]));
+        }
+        p.property_sort=Some(("System.Audio.EncodingBitrate".into(),true));
+        p.apply_property_sort();
+        assert_eq!(p.entries[0].name,"b.zip");
         assert_eq!(p.entries[2].name,"c.csv");
         p.property_sort=Some(("System.FileExtension".into(),true));
         p.apply_property_sort();

@@ -474,7 +474,8 @@ impl PaneState {
                 _=>values.get(&row.full_path).and_then(|props|props.get(name)).map(String::as_str).unwrap_or("")
             }.trim().to_lowercase();
             let missing=value.is_empty()||value=="—";
-            let numeric=value.parse::<u64>().ok();
+            let numeric=self.property_keys.get(&row.full_path).and_then(|v|v.get(name)).copied()
+                .or_else(||value.parse::<i128>().ok());
             let key=(numeric,value);
             let order=if *ascending{Ok(key)}else{Err(std::cmp::Reverse(key))};
             (!row.is_dir,missing,order,row.name.to_lowercase())

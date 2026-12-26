@@ -432,6 +432,7 @@ pub mod win {
             req_gen: u64,
             pane: PaneId,
             values: HashMap<PathBuf, HashMap<String, String>>,
+            keys:crate::property_columns::SortValues,
         },
     }
 
@@ -2649,11 +2650,27 @@ pub mod win {
             .filter(|n| n.len() > 2 && (n.starts_with("$R") || n.starts_with("$r")))
             .ok_or("回收站条目名称无效")?;
         let record = source.with_file_name(format!("$I{}", &name[2..]));
-        let mut file = std::fs::OpenOptions::new().read(true)
+        let open=|| std::fs::OpenOptions::new().read(true)
             .access_mode(FILE_GENERIC_READ.0 | DELETE.0)
             .share_mode(FILE_SHARE_READ.0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(record).map_err(|_| "无法锁定回收站元数据")?;
+            .open(&record);
+        let mut opened=open();
+        for delay in [15,30,60,120,240] {
+            let Err(err)=&opened else{break};
+            if !matches!(err.raw_os_error(),Some(32|33)){break}
+            tracing::debug!(target:"luma_files::recycle",delay,"metadata_busy");
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            opened=open();
+        }
+        let mut file=opened.map_err(|e|{
+            tracing::warn!(target:"luma_files::recycle",code=e.raw_os_error(),"metadata_unavailable");
+            match e.raw_os_error(){
+                Some(2|3)=>"回收站记录已不存在",
+                Some(32|33)=>"回收站记录仍被占用，请稍后重试",
+                _=>"无法锁定回收站元数据",
+            }
+        })?;
         let meta = file.metadata().map_err(|_| "元数据无法读取")?;
         if !meta.is_file() || is_reparse(&meta) || meta.len() > 65564 {
             return Err("元数据格式无效");
@@ -2711,6 +2728,21 @@ pub mod win {
             fs::write(&source, b"recovered").unwrap();
             fs::write(&record, meta).unwrap();
             (source, record, dest)
+        }
+
+        #[test]
+        fn restore_retries_transient_share() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let (source,record,dest)=fixture();
+            let held=std::fs::File::options().read(true).share_mode(0).open(&record).unwrap();
+            let release=std::thread::spawn(move||{
+                std::thread::sleep(std::time::Duration::from_millis(70));
+                drop(held);
+            });
+            restore_recycle_item(&source).unwrap();
+            release.join().unwrap();
+            assert_eq!(fs::read(dest).unwrap(),b"recovered");
+            assert!(!record.exists());
         }
 
         #[test]
@@ -5088,11 +5120,13 @@ pub mod win {
                     let _ = std::thread::Builder::new()
                         .name("luma-prop-cols".into())
                         .spawn(move || {
-                            let values = crate::property_columns::query_file_properties_for_dir(
+                            let mut keys=HashMap::new();
+                            let values = crate::property_columns::query_details(
                                 &dir_path,
                                 &files,
-                                &columns,
+                                &columns,&mut keys,true,
                             );
+                            tracing::debug!(target:"luma_files::properties",typed_rows=keys.len(),"sort_values");
                             if !values.is_empty() {
                                 emit(
                                     &ev_tx,
@@ -5101,7 +5135,7 @@ pub mod win {
                                         tab_id,
                                         req_gen,
                                         pane,
-                                        values,
+                                        values,keys,
                                     },
                                 );
                             }

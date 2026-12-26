@@ -279,6 +279,35 @@ pub fn query_file_properties_for_dir(
     files: &[PathBuf],
     canonical_names: &[String],
 ) -> HashMap<PathBuf, HashMap<String, String>> {
+    query_details(dir_path,files,canonical_names,&mut HashMap::new(),false)
+}
+
+pub type SortValues=HashMap<PathBuf,HashMap<String,i128>>;
+
+#[cfg(windows)]
+fn numeric_key(v:&windows::Win32::System::Variant::VARIANT)->Option<i128>{
+    use windows::Win32::System::Variant::*;
+    // 只读取当前类型对应的值，日期按 OLE 天数、浮点按有序位模式排列。
+    let inner=unsafe{&*v.Anonymous.Anonymous};
+    match inner.vt {
+        VT_I1|VT_I2|VT_I4|VT_I8|VT_INT=>i64::try_from(v).ok().map(i128::from),
+        VT_UI1|VT_UI2|VT_UI4|VT_UI8|VT_UINT=>u64::try_from(v).ok().map(i128::from),
+        VT_R4|VT_R8|VT_DATE=>{
+            let n=if inner.vt==VT_DATE{
+                let d=unsafe{inner.Anonymous.date};
+                d.trunc()+d.fract().abs()
+            }else{f64::try_from(v).ok()?};
+            if !n.is_finite(){return None}
+            let b=n.to_bits() as i64;
+            Some(i128::from(if b<0 {b^i64::MAX}else{b}))
+        }
+        _=>None,
+    }
+}
+
+#[cfg(windows)]
+pub fn query_details(dir_path:&Path,files:&[PathBuf],canonical_names:&[String],keys:&mut SortValues,typed:bool)
+    -> HashMap<PathBuf,HashMap<String,String>>{
     use std::ffi::c_void;
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Foundation::PROPERTYKEY;
@@ -336,7 +365,7 @@ pub fn query_file_properties_for_dir(
             return result;
         };
 
-        let mut col_map: Vec<(String, u32)> = Vec::new();
+        let mut col_map: Vec<(String, u32, PROPERTYKEY)> = Vec::new();
         for icol in 0..catalog::LIMIT {
             let mut scid = PROPERTYKEY::default();
             if folder2.MapColumnToSCID(icol, &mut scid).is_err() {
@@ -345,8 +374,8 @@ pub fn query_file_properties_for_dir(
             }
             for (cname, pkey) in &target_keys {
                 if scid.fmtid == pkey.fmtid && scid.pid == pkey.pid {
-                    if !col_map.iter().any(|(n, _)| n == cname) {
-                        col_map.push((cname.clone(), icol));
+                    if !col_map.iter().any(|(n, _, _)| n == cname) {
+                        col_map.push((cname.clone(), icol,*pkey));
                     }
                 }
             }
@@ -381,7 +410,7 @@ pub fn query_file_properties_for_dir(
                 }
 
                 let mut row_vals: HashMap<String, String> = HashMap::new();
-                for (cname, icol) in &col_map {
+                for (cname, icol, pkey) in &col_map {
                     let mut details = SHELLDETAILS::default();
                     if folder2
                         .GetDetailsOf(child_pidl as *const ITEMIDLIST, *icol, &mut details)
@@ -399,6 +428,10 @@ pub fn query_file_properties_for_dir(
                             let len = str_buf.iter().position(|&c| c == 0).unwrap_or(str_buf.len());
                             let val = String::from_utf16_lossy(&str_buf[..len]).trim().to_string();
                             if !val.is_empty() {
+                                if typed && let Ok(v)=folder2.GetDetailsEx(child_pidl,pkey)
+                                    && let Some(key)=numeric_key(&v){
+                                    keys.entry(file.clone()).or_default().insert(cname.clone(),key);
+                                }
                                 row_vals.insert(cname.clone(), val);
                             }
                         }
@@ -509,4 +542,19 @@ mod tests {
         assert_eq!(effective_extra_col_width("System.Video.FrameRate", &custom), 92.0);
         assert_eq!(compute_extra_columns_total_width(&enabled, &custom), 220.0 + 60.0 + 92.0);
     }
+}
+
+#[cfg(all(windows,test))]
+#[test]
+#[ignore="固定客机"]
+fn shell_property_keys(){
+    let dir=PathBuf::from(std::env::var_os("LUMA_OPS_LAB").unwrap()).join("typed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file=dir.join("demo.txt");
+    std::fs::write(&file,[b'a';2137]).unwrap();
+    let mut keys=HashMap::new();
+    let labels=query_details(&dir,std::slice::from_ref(&file),&["System.Size".into(),"System.DateModified".into()],&mut keys,true);
+    eprintln!("labels={:?} keys={:?}",labels.get(&file),keys.get(&file));
+    assert_eq!(keys[&file]["System.Size"],2137);
+    assert!(keys[&file].contains_key("System.DateModified"));
 }

@@ -7201,7 +7201,7 @@ mod win_app {
                                     tab_id,
                                     req_gen,
                                     pane,
-                                    values,
+                                    values,mut keys,
                                 } => {
                                     let target_tab_idx = if tab_id == 0 {
                                         Some(ctx.state.active_tab_idx)
@@ -7212,6 +7212,9 @@ mod win_app {
                                         let p = ctx.state.tabs[ti].pane_mut(pane);
                                         if req_gen == 0 || p.active_request_id == req_gen {
                                             for (fp, prop_map) in values {
+                                                let typed=p.property_keys.entry(fp.clone()).or_default();
+                                                for name in prop_map.keys(){typed.remove(name);}
+                                                if let Some(raw)=keys.remove(&fp){typed.extend(raw);}
                                                 p.extra_props.entry(fp).or_default().extend(prop_map);
                                             }
                                             p.apply_property_sort();

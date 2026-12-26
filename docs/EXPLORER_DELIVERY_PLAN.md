@@ -242,3 +242,7 @@
 ### 第四批 · ZIP 外部编辑
 - 打开 ZIP 成员以独立副本交给关联程序，预览仍用临时缓存。回到窗口或重新启动后后台检查，更多菜单提供手动检查与副本位置。复用 luma-ui/dialog.rs 的 open_guarded，由 main.rs 的 ZipPending 调用，默认取消。按同一版本抑制重复提醒，确认前复查并锁住副本，原包变更拒绝覆盖。副本在当前用户本地 LumaShell/ZIP Edits 下，未改且未占用的副本满一天后才清理。大于 2 MiB 且时间、长度、身份全未变时需手动检查全文。多份编辑基于同一旧包时后续写回拒绝，需手动合并。
 - Win10 客机 guestlab/four.cmd，vm-out/four/ui 验证记事本打开、脚本写入、取消保留、再次写回，确认图 prompt.png。单独运行 zip_external_roundtrip 覆盖同长度改写、再次保存、原包替换。常规回归另发现 session_recycle_roundtrip 偶发元数据锁失败。
+
+### 第四批 · 列排序与撤销回归
+- 系统详情列保留本地化标签并用 GetDetailsEx 读取有符号、无符号、日期与浮点原值，按原值排序，缺失项后置。无原值的第三方文本仍回落到字符串。回收站还原在工作线程对共享或锁冲突最多重试五次，累计等待上限 465 ms，维持原身份、路径与覆盖保护。
+- 2026-12-26 客机 guestlab/four.cmd，证据 vm-out/four。常规 246 通过，8 忽略，其中单跑 zip_external_roundtrip、shell_property_keys 通过。真实 Shell 显示 2.08 KB 的样本返回 2137，修改日期返回独立排序键。临时独占 70 ms 及实际回收撤销均通过。ui/report.log 最后一次 20:24，4 项通过。
