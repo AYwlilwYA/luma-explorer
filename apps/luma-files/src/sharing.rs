@@ -1,0 +1,374 @@
+use std::path::{Path, PathBuf};
+use windows::{
+    Win32::{
+        NetworkManagement::{NetManagement::NetApiBufferFree, WNet::*},
+        Security::*,
+        Storage::FileSystem::*,
+        System::WindowsProgramming::GetComputerNameW,
+    },
+    core::{BOOL, HSTRING, PCWSTR, PWSTR},
+};
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub unc: String,
+    pub inherited: bool,
+    pub rules: Vec<String>,
+    pub root: PathBuf,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Page {
+    pub request: u64,
+    pub result: Option<Result<Vec<Entry>, u32>>,
+    pub index: usize,
+    pub rule: usize,
+    selected: Option<String>,
+}
+
+impl Page {
+    pub fn current(&self) -> Option<&Entry> {
+        self.result.as_ref()?.as_ref().ok()?.get(self.index)
+    }
+    pub fn begin(&mut self) -> u64 {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.request = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.selected = self.current().map(|e| e.unc.clone());
+        self.result = None;
+        self.request
+    }
+    pub fn accept(&mut self, id: u64, result: Result<Vec<Entry>, u32>) {
+        if id != self.request {
+            return;
+        }
+        self.result = Some(result);
+        self.index = self
+            .selected
+            .take()
+            .and_then(|key| {
+                self.result
+                    .as_ref()?
+                    .as_ref()
+                    .ok()?
+                    .iter()
+                    .position(|e| e.unc == key)
+            })
+            .unwrap_or(0);
+        self.rule = 0;
+    }
+    pub fn advance(&mut self, rule: bool) {
+        if rule {
+            let n = self.current().map_or(0, |e| e.rules.len());
+            self.rule = (self.rule + 1) % n.max(1);
+        } else {
+            let n = self
+                .result
+                .as_ref()
+                .and_then(|v| v.as_ref().ok())
+                .map_or(0, Vec::len);
+            self.index = (self.index + 1) % n.max(1);
+            self.rule = 0;
+        }
+    }
+}
+
+pub fn message(code: u32) -> String {
+    match code {
+        5 => "当前账户无权查看本机共享详情".into(),
+        2114 => "本机文件共享服务未运行".into(),
+        2250 | 1201 => "网络驱动器已断开，请重新连接".into(),
+        _ => format!("未能读取共享信息（错误 {code}）"),
+    }
+}
+
+fn path_under(path: &Path, base: &Path, host: &str, name: &str) -> Option<String> {
+    if !base.is_absolute() || name.is_empty() {
+        return None;
+    }
+    let mut rest = path.components();
+    for part in base.components() {
+        if !part
+            .as_os_str()
+            .eq_ignore_ascii_case(rest.next()?.as_os_str())
+        {
+            return None;
+        }
+    }
+    if rest
+        .clone()
+        .any(|v| !matches!(v, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let mut unc = PathBuf::from(format!(r"\\{host}\{name}"));
+    unc.extend(rest);
+    unc.into_os_string().into_string().ok()
+}
+
+fn rights(mask: u32) -> String {
+    match mask {
+        0x1f01ff | 0x10000000 => "完全控制".into(),
+        0x1301bf => "更改".into(),
+        0x1200a9 | 0x120089 | 0x80000000 => "读取".into(),
+        _ => format!("自定义 0x{mask:08X}"),
+    }
+}
+
+fn rules(sd: PSECURITY_DESCRIPTOR) -> Vec<String> {
+    let mut result = vec![];
+    unsafe {
+        if sd.0.is_null() || !IsValidSecurityDescriptor(sd).as_bool() {
+            return result;
+        }
+        let (mut present, mut defaulted, mut acl) =
+            (BOOL::default(), BOOL::default(), std::ptr::null_mut());
+        if GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted).is_err() {
+            return result;
+        }
+        if !present.as_bool() || acl.is_null() {
+            return vec!["共享权限未设限制".into()];
+        }
+        if (*acl).AceCount == 0 {
+            return vec!["空权限列表 · 拒绝访问".into()];
+        }
+        for index in 0..(*acl).AceCount {
+            let mut raw = std::ptr::null_mut();
+            if GetAce(acl, index.into(), &mut raw).is_err() || raw.is_null() {
+                result.push("无法读取规则".into());
+                continue;
+            }
+            let ty = (*raw.cast::<ACE_HEADER>()).AceType;
+            if ty > 1 {
+                result.push("特殊规则 · 请在系统属性查看".into());
+                continue;
+            }
+            let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+            let sid = PSID(std::ptr::addr_of_mut!((*ace).SidStart).cast());
+            let (mut name, mut domain) = ([0u16; 256], [0u16; 256]);
+            let (mut n, mut m, mut kind) = (256, 256, SID_NAME_USE::default());
+            let who = if LookupAccountSidW(
+                PCWSTR::null(),
+                sid,
+                Some(PWSTR(name.as_mut_ptr())),
+                &mut n,
+                Some(PWSTR(domain.as_mut_ptr())),
+                &mut m,
+                &mut kind,
+            )
+            .is_ok()
+            {
+                let user = String::from_utf16_lossy(&name[..n as usize]);
+                if m > 0 {
+                    format!(
+                        "{}\\{user}",
+                        String::from_utf16_lossy(&domain[..m as usize])
+                    )
+                } else {
+                    user
+                }
+            } else {
+                "未知账户".into()
+            };
+            result.push(format!(
+                "{}{} · {who}",
+                if ty == 0 { "允许" } else { "拒绝" },
+                rights((*ace).Mask)
+            ));
+        }
+    }
+    result
+}
+
+struct Buffer(*mut u8);
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                NetApiBufferFree(Some(self.0.cast()));
+            }
+        }
+    }
+}
+
+fn remote(unc: String) -> Vec<Entry> {
+    vec![Entry {
+        unc,
+        inherited: false,
+        rules: vec![],
+        root: PathBuf::new(),
+    }]
+}
+
+pub fn inspect(path: &Path) -> Result<Vec<Entry>, u32> {
+    use std::path::{Component, Prefix};
+    match path.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => {
+                return Ok(remote(path.to_string_lossy().replacen(
+                    r"\\?\UNC\",
+                    r"\\",
+                    1,
+                )));
+            }
+            Prefix::Disk(drive) => {
+                let root = HSTRING::from(format!("{}:\\", drive as char));
+                if unsafe { GetDriveTypeW(&root) } == 4 {
+                    let mut buffer = vec![0usize; 8192];
+                    let mut size = std::mem::size_of_val(buffer.as_slice()) as u32;
+                    let code = unsafe {
+                        WNetGetUniversalNameW(
+                            &HSTRING::from(path.as_os_str()),
+                            UNIVERSAL_NAME_INFO_LEVEL,
+                            buffer.as_mut_ptr().cast(),
+                            &mut size,
+                        )
+                    };
+                    if code.0 != 0 {
+                        return Err(code.0);
+                    }
+                    let ptr = unsafe {
+                        (*buffer.as_ptr().cast::<UNIVERSAL_NAME_INFOW>()).lpUniversalName
+                    };
+                    if ptr.is_null() {
+                        return Err(13);
+                    }
+                    return Ok(remote(unsafe { ptr.to_string() }.map_err(|_| 13u32)?));
+                }
+            }
+            _ => return Err(87),
+        },
+        _ => return Err(87),
+    }
+    let mut name = [0u16; 256];
+    let mut size = name.len() as u32;
+    unsafe { GetComputerNameW(Some(PWSTR(name.as_mut_ptr())), &mut size) }
+        .map_err(|e| e.code().0 as u32)?;
+    let host = String::from_utf16_lossy(&name[..size as usize]);
+    let mut rows = Vec::new();
+    let mut resume = 0;
+    loop {
+        let mut buf = Buffer(std::ptr::null_mut());
+        let (mut read, mut total) = (0, 0);
+        let old = resume;
+        let code = unsafe {
+            NetShareEnum(
+                PCWSTR::null(),
+                502,
+                &mut buf.0,
+                u32::MAX,
+                &mut read,
+                &mut total,
+                Some(&mut resume),
+            )
+        };
+        if code != 0 && code != 234 {
+            return Err(code);
+        }
+        if read != 0 && buf.0.is_null() {
+            return Err(13);
+        }
+        for i in 0..read {
+            let item = unsafe { &*buf.0.cast::<SHARE_INFO_502>().add(i as usize) };
+            let kind = item.shi502_type.0;
+            if kind & (STYPE_MASK.0 | STYPE_SPECIAL.0) != 0
+                || item.shi502_path.is_null()
+                || item.shi502_netname.is_null()
+            {
+                continue;
+            }
+            let base = PathBuf::from(unsafe { item.shi502_path.to_string() }.map_err(|_| 13u32)?);
+            let share = unsafe { item.shi502_netname.to_string() }.map_err(|_| 13u32)?;
+            if let Some(unc) = path_under(path, &base, &host, &share) {
+                rows.push(Entry {
+                    unc,
+                    inherited: path.components().count() != base.components().count(),
+                    rules: rules(item.shi502_security_descriptor),
+                    root: base,
+                });
+            }
+        }
+        if code == 0 {
+            break;
+        }
+        if resume == old {
+            return Err(234);
+        }
+    }
+    rows.sort_by(|a, b| {
+        a.inherited
+            .cmp(&b.inherited)
+            .then_with(|| a.unc.cmp(&b.unc))
+    });
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refresh_follows_the_selected_share_not_its_index() {
+        let mut p = Page::default();
+        let first = p.begin();
+        p.accept(first, Ok(remote("B".into())));
+        let next = p.begin();
+        let mut entries = remote("A".into());
+        entries.extend(remote("B".into()));
+        p.accept(next, Ok(entries));
+        assert_eq!(p.current().unwrap().unc, "B");
+        let removed = p.begin();
+        p.accept(removed, Ok(vec![]));
+        assert!(p.current().is_none());
+    }
+
+    #[test]
+    fn paths_respect_component_boundaries() {
+        let base = Path::new(r"C:\Data");
+        let map = |p: &str| path_under(Path::new(p), base, "PC", "Share");
+        assert_eq!(map(r"c:\data\资料 甲").unwrap(), r"\\PC\Share\资料 甲");
+        assert_eq!(map(r"c:\data").unwrap(), r"\\PC\Share");
+        assert_eq!(map(r"C:\DataSet"), None);
+        assert_eq!(map(r"C:\Data\..\other"), None);
+        assert_eq!(map(r"D:\Data"), None);
+        let unc = r"\\server\docs\folder";
+        assert_eq!(inspect(Path::new(unc)).unwrap()[0].unc, unc);
+    }
+
+    #[test]
+    fn late_results_cannot_replace_another_directory() {
+        let mut p = Page::default();
+        let old = p.begin();
+        let new = p.begin();
+        p.accept(new, Ok(remote("correct".into())));
+        p.accept(old, Err(5));
+        assert_eq!(p.current().unwrap().unc, "correct");
+        p.advance(true);
+        p.advance(false);
+        assert_eq!(p.rule, 0);
+        assert_eq!(p.index, 0);
+        assert!(message(5).contains("无权"));
+        assert_eq!(rights(0x1f01ff), "完全控制");
+    }
+
+    #[test]
+    #[ignore = "专用客机临时共享目录"]
+    fn sharing_guest() {
+        let root = PathBuf::from(std::env::var_os("LUMA_SHARE_SAMPLE").unwrap());
+        let rows = inspect(&root.join("Folder")).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(!rows[0].inherited);
+        assert!(rows[1].inherited);
+        assert!(rows[0].unc.ends_with(r"\LumaDirect"));
+        assert!(rows[1].unc.ends_with(r"\LumaParent\Folder"));
+        assert!(
+            rows[0].rules.iter().any(|r| r.starts_with("允许读取")),
+            "{:?}",
+            rows[0].rules
+        );
+        assert!(
+            rows[1].rules.iter().any(|r| r.starts_with("允许更改")),
+            "{:?}",
+            rows[1].rules
+        );
+        assert!(inspect(&root.with_file_name("other")).unwrap().is_empty());
+    }
+}

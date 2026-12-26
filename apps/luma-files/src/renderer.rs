@@ -190,7 +190,11 @@ pub mod win {
         SettingsMotionLevel(MotionLevel),
         PropertiesClose,
         PropertiesCopyPath,
-        PropertiesTab(PropsTab),
+        PropertiesTab(PropsTab, usize),
+        ShareRefresh,
+        ShareNext(bool),
+        ShareCopy(bool),
+        ShareManage,
         PropertiesToggleReadonly,
         PropertiesToggleHidden,
         SortPick(SortField),
@@ -5711,25 +5715,16 @@ pub mod win {
                                 (PropsTab::Versions, "以前的版本"),
                             ]
                         };
-                        let tab_count = tabs.len() as f32;
-                        let tw = ((mw - 28.0 - (tab_count - 1.0) * 6.0) / tab_count).floor();
-                        let mut tbx = mx + 14.0;
                         let tby = my + 42.0;
-                        for (t_id, t_lbl) in tabs {
-                            let active = pm.tab == t_id;
-                            self.fill_rr(
-                                tbx,
-                                tby,
-                                tbx + tw,
-                                tby + 28.0,
-                                6.0,
-                                if active { file_accent(0.22) } else { crate::appearance::palette().text_primary.with_alpha(0.04).to_d2d() },
-                            );
-                            self.draw_text(t_lbl, &self.font_center, tbx, tby, tbx + tw, tby + 28.0, if active { accent } else { text_dim });
-                            self.push_hit(tbx, tby, tbx + tw, tby + 28.0, HitTarget::PropertiesTab(t_id));
-                            tbx += tw + 6.0;
+                        if let Some(canvas)=&self.menu_canvas {
+                            let labels=tabs.iter().map(|(_,label)|*label).collect::<Vec<_>>();
+                            let active=tabs.iter().position(|(tab,_)|*tab==pm.tab).unwrap_or(0);
+                            let hits=canvas.draw_segmented_control(luma_ui::RectF::new(mx+14.,tby,mw-28.,32.),6.,
+                                &labels,active,&pm.tab_indicator,&crate::appearance::palette(),1.);
+                            for (index,((tab,_),rect)) in tabs.into_iter().zip(hits).enumerate(){
+                                self.push_hit(rect.x,rect.y,rect.right(),rect.bottom(),HitTarget::PropertiesTab(tab,index));
+                            }
                         }
-                        self.draw_line(mx + 14.0, tby + 34.0, mx + mw - 14.0, tby + 34.0, border);
 
                         let path_s = pm.path.to_string_lossy().into_owned();
                         let parent_s = pm
@@ -5816,39 +5811,58 @@ pub mod win {
                                 self.draw_text("高级(D)...", &self.font_center, mx + mw - 110.0, cy, mx + mw - 20.0, cy + 26.0, accent);
                                 self.push_hit(mx + mw - 110.0, cy, mx + mw - 20.0, cy + 26.0, HitTarget::PropertiesNativeTab("常规"));
                             }
-                            PropsTab::Sharing => {
-                                // Card 1: 网络文件和文件夹共享
-                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 122.0, 8.0, crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d());
-                                self.stroke_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 122.0, 8.0, border);
-                                self.draw_text("网络文件和文件夹共享", &self.font_ui_bold, mx + 30.0, cy + 8.0, mx + mw - 30.0, cy + 28.0, text_main);
-                                self.draw_luma_folder_icon(mx + 34.0, cy + 36.0, 26.0);
-                                self.draw_text(&pm.name, &self.font_ui_bold, mx + 72.0, cy + 34.0, mx + mw - 30.0, cy + 52.0, text_main);
-                                self.draw_text("不共享", &self.font_small, mx + 72.0, cy + 52.0, mx + mw - 30.0, cy + 68.0, text_dim);
-                                self.draw_text("网络路径(N)：不共享", &self.font_small, mx + 32.0, cy + 72.0, mx + mw - 140.0, cy + 92.0, text_dim);
-                                self.fill_rr(mx + 32.0, cy + 92.0, mx + 124.0, cy + 114.0, 6.0, crate::appearance::palette().text_primary.with_alpha(0.08).to_d2d());
-                                self.draw_text("共享(S)...", &self.font_center, mx + 32.0, cy + 92.0, mx + 124.0, cy + 114.0, text_main);
-                                self.push_hit(mx + 32.0, cy + 92.0, mx + 124.0, cy + 114.0, HitTarget::PropertiesNativeTab("共享"));
-                                cy += 132.0;
-
-                                // Card 2: 高级共享
-                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 96.0, 8.0, crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d());
-                                self.stroke_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 96.0, 8.0, border);
-                                self.draw_text("高级共享", &self.font_ui_bold, mx + 30.0, cy + 8.0, mx + mw - 30.0, cy + 28.0, text_main);
-                                self.draw_text("设置自定义权限，创建多个共享，并设置其他高级共享选项。", &self.font_small, mx + 30.0, cy + 30.0, mx + mw - 30.0, cy + 52.0, text_dim);
-                                self.fill_rr(mx + 30.0, cy + 58.0, mx + 178.0, cy + 84.0, 6.0, file_accent(0.22));
-                                self.stroke_rr(mx + 30.0, cy + 58.0, mx + 178.0, cy + 84.0, 6.0, accent);
-                                self.draw_text("🛡 高级共享(D)...", &self.font_center, mx + 30.0, cy + 58.0, mx + 178.0, cy + 84.0, text_main);
-                                self.push_hit(mx + 30.0, cy + 58.0, mx + 178.0, cy + 84.0, HitTarget::PropertiesNativeTab("共享"));
-                                cy += 106.0;
-
-                                // Card 3: 密码保护
-                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 92.0, 8.0, crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d());
-                                self.stroke_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 92.0, 8.0, border);
-                                self.draw_text("密码保护", &self.font_ui_bold, mx + 30.0, cy + 8.0, mx + mw - 30.0, cy + 28.0, text_main);
-                                self.draw_text("用户必须具有此计算机的用户帐户和密码，才能访问共享文件夹。", &self.font_small, mx + 30.0, cy + 30.0, mx + mw - 30.0, cy + 52.0, text_dim);
-                                self.draw_text("若要更改此设置，请打开：网络和共享中心 ↗", &self.font_small, mx + 30.0, cy + 58.0, mx + mw - 30.0, cy + 80.0, accent);
-                                self.push_hit(mx + 30.0, cy + 56.0, mx + 290.0, cy + 82.0, HitTarget::PropertiesNativeTab("共享"));
-                            }
+                            PropsTab::Sharing => if let Some(canvas)=&self.menu_canvas {
+                                use luma_ui::{LumaIcon,preference_group::Item::*};
+                                let page=&pm.sharing;
+                                let mut rows=Vec::new();
+                                let mut manage=false;
+                                match &page.result {
+                                    None=>rows.push(Section(LumaIcon::Network,"正在读取共享信息…".into(),pm.name.clone())),
+                                    Some(Err(code))=>{
+                                        rows.push(Section(LumaIcon::Network,"共享状态未知".into(),crate::sharing::message(*code)));
+                                        manage=!path_s.starts_with("\\");
+                                    }
+                                    Some(Ok(entries))=>{
+                                        if let Some(entry)=page.current(){
+                                            let remote=entry.root.as_os_str().is_empty();
+                                            manage=!remote;
+                                            let title=if remote{"网络文件夹"}else if entry.inherited{"通过上级目录共享"}else{"已共享"};
+                                            rows.push(Section(LumaIcon::Network,title.into(),if remote{"访问权限由远程计算机管理".into()}else{"实际访问还受文件系统权限限制".into()}));
+                                            rows.push(ActionRow(format!("网络路径  ·  {} / {}",page.index+1,entries.len()),entry.unc.clone(),"复制路径",HitTarget::ShareCopy(false)));
+                                            if entries.len()>1{
+                                                rows.push(ActionRow("多个共享入口".into(),"切换后同步显示对应的访问规则".into(),"下一路径",HitTarget::ShareNext(false)));
+                                            }
+                                            if let Some(rule)=entry.rules.get(page.rule){
+                                                let n=entry.rules.len();
+                                                rows.push(ActionRow(format!("共享权限  ·  {} / {}",page.rule+1,n),rule.clone(),
+                                                    if n>1{"下一条"}else{"复制权限"},if n>1{HitTarget::ShareNext(true)}else{HitTarget::ShareCopy(true)}));
+                                                if n>1{
+                                                    rows.push(ActionRow("完整权限列表".into(),format!("共 {n} 条共享访问规则"),"复制全部",HitTarget::ShareCopy(true)));
+                                                }
+                                            }else if !remote{
+                                                rows.push(Section(LumaIcon::Network,"无法读取共享权限".into(),"请在 Windows 共享属性中核对".into()));
+                                            }
+                                        }else{
+                                            manage=true;
+                                            rows.push(Section(LumaIcon::Network,"未发现普通文件夹共享".into(),"不包含 Windows 管理共享".into()));
+                                        }
+                                    }
+                                }
+                                if manage{
+                                    let inherited=page.current().is_some_and(|e|e.inherited);
+                                    if inherited && matches!(&page.result,Some(Ok(entries)) if entries.len()==1){
+                                        rows.push(ActionRow("单独共享此文件夹".into(),"为当前目录设置独立入口".into(),"设置共享",HitTarget::PropertiesNativeTab("共享")));
+                                    }
+                                    rows.push(ActionRow(if inherited{"管理上级共享"}else{"管理共享"}.into(),
+                                        if inherited{"更改会影响该共享下的所有项目"}else{"在 Windows 中设置共享名称和访问权限"}.into(),"打开属性",HitTarget::ShareManage));
+                                }
+                                if page.result.is_some(){
+                                    rows.push(ActionRow("更新共享信息".into(),"在系统属性中更改后，可重新读取".into(),"刷新",HitTarget::ShareRefresh));
+                                }
+                                let viewport=luma_ui::RectF::new(mx+20.,cy,mw-40.,mh-140.);
+                                state.share_controls.borrow_mut().draw(canvas,&crate::appearance::palette(),viewport,cy,
+                                    state.hover_pos,state.pressed_pos,&rows,|rect,target|self.hits.push(HitRegion{rect:rect.to_d2d(),target}));
+                            },
                             PropsTab::Customize => {
                                 let key = normalize_path_key(&path_s);
                                 let picked = state.folder_templates.get(&key).copied();
@@ -6082,17 +6096,18 @@ pub mod win {
                         // Unified footer
                         let btn_y = my + mh - 44.0;
                         self.draw_line(mx + 14.0, btn_y - 10.0, mx + mw - 14.0, btn_y - 10.0, border);
-                        self.fill_rr(mx + 18.0, btn_y, mx + 140.0, btn_y + 30.0, 6.0, crate::appearance::palette().text_primary.with_alpha(0.06).to_d2d());
-                        self.draw_text("复制完整路径", &self.font_center, mx + 18.0, btn_y, mx + 140.0, btn_y + 30.0, text_main);
-                        self.push_hit(mx + 18.0, btn_y, mx + 140.0, btn_y + 30.0, HitTarget::PropertiesCopyPath);
-
-                        self.fill_rr(mx + mw - 196.0, btn_y, mx + mw - 112.0, btn_y + 30.0, 6.0, file_accent(0.24));
-                        self.draw_text("确定", &self.font_center, mx + mw - 196.0, btn_y, mx + mw - 112.0, btn_y + 30.0, accent);
-                        self.push_hit(mx + mw - 196.0, btn_y, mx + mw - 112.0, btn_y + 30.0, HitTarget::PropertiesClose);
-
-                        self.fill_rr(mx + mw - 104.0, btn_y, mx + mw - 18.0, btn_y + 30.0, 6.0, crate::appearance::palette().text_primary.with_alpha(0.06).to_d2d());
-                        self.draw_text("取消", &self.font_center, mx + mw - 104.0, btn_y, mx + mw - 18.0, btn_y + 30.0, text_main);
-                        self.push_hit(mx + mw - 104.0, btn_y, mx + mw - 18.0, btn_y + 30.0, HitTarget::PropertiesClose);
+                        if let Some(canvas)=&self.menu_canvas{
+                            for (left,w,label,tone,action) in [
+                                (mx+18.,122.,"复制完整路径",luma_ui::ButtonTone::Ghost,HitTarget::PropertiesCopyPath),
+                                (mx+mw-102.,84.,"关闭",luma_ui::ButtonTone::Tinted,HitTarget::PropertiesClose)
+                            ]{
+                                let r=luma_ui::RectF::new(left,btn_y,w,30.);
+                                let hot=r.contains(state.hover_pos.0,state.hover_pos.1);
+                                let down=hot && state.pressed_pos.is_some_and(|(x,y)|r.contains(x,y));
+                                canvas.draw_button(r,label,tone,&crate::appearance::palette(),hot as u8 as f32,down as u8 as f32,1.);
+                                self.hits.push(HitRegion{rect:r.to_d2d(),target:action});
+                            }
+                        }
                     }
                 }
                 ActivePopup::ConflictModal => {}

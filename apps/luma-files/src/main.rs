@@ -5,6 +5,7 @@ mod config;
 mod appearance;
 #[cfg(windows)]
 mod navigation;
+mod sharing;
 mod property_columns;
 mod property_summary;
 #[cfg(windows)]
@@ -4062,7 +4063,10 @@ mod win_app {
         };
         let template = ctx.state.folder_templates.get(&normalize_path_key(&path.to_string_lossy())).copied();
         let active = FolderTemplate::CHOICES.iter().position(|t| *t == template).unwrap_or(0);
+        ctx.state.share_controls=Default::default();
         ctx.state.properties_modal = Some(PropertiesModalState {
+            sharing:Default::default(),
+            tab_indicator:luma_ui::SlideIndicator::new(0.,1.),
             template_indicator: luma_ui::SlideIndicator::new(active as f32, 1.),
             tab: PropsTab::General,
             path: path.clone(),
@@ -7121,6 +7125,9 @@ mod win_app {
                                         *current = summary;
                                     }
                                 }
+                                WorkerEvent::Shares(id,result)=>{
+                                    if let Some(pm)=ctx.state.properties_modal.as_mut(){pm.sharing.accept(id,result);}
+                                }
                                 WorkerEvent::FolderStats { token, labels } => {
                                     if let Some(pm) = ctx.state.properties_modal.as_mut()
                                         && let Some(live) = &pm.scan_token
@@ -9911,7 +9918,19 @@ mod win_app {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_ACTIVATEAPP | windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE => {
-                if wparam.0 & 0xffff != 0 {schedule_zip_check(hwnd);}
+                if wparam.0 & 0xffff != 0 {
+                    schedule_zip_check(hwnd);
+                    if msg==windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE {
+                        APP.with(|cell|{
+                            if let Ok(mut guard)=cell.try_borrow_mut()
+                                && let Some(ctx)=guard.as_mut()
+                                && let Some(pm)=ctx.state.properties_modal.as_mut()
+                                && pm.tab==PropsTab::Sharing && pm.sharing.result.is_some() {
+                                ctx.engine.send(WorkerCmd::ReadShares{id:pm.sharing.begin(),path:pm.path.clone()});
+                            }
+                        });
+                    }
+                }
                 if wparam.0 & 0xffff == 0 {
                     APP.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut()
@@ -12057,9 +12076,38 @@ mod win_app {
                     }
                 }
             }
-            HitTarget::PropertiesTab(t) => {
+            HitTarget::PropertiesTab(t,index) => {
                 if let Some(pm) = ctx.state.properties_modal.as_mut() {
                     pm.tab = t;
+                    if motion_timer_ms(ctx.state.motion_level).is_none(){pm.tab_indicator.snap(index as f32,1.);}
+                    else{pm.tab_indicator.set_target(index as f32,1.);}
+                    if t==PropsTab::Sharing && (pm.sharing.request==0 || pm.sharing.result.is_some()){
+                        ctx.engine.send(WorkerCmd::ReadShares{id:pm.sharing.begin(),path:pm.path.clone()});
+                    }
+                }
+                kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
+            }
+            HitTarget::ShareRefresh=>{
+                if let Some(pm)=ctx.state.properties_modal.as_mut() {
+                    ctx.engine.send(WorkerCmd::ReadShares{id:pm.sharing.begin(),path:pm.path.clone()});
+                }
+            }
+            HitTarget::ShareNext(rule)=>{
+                if let Some(pm)=ctx.state.properties_modal.as_mut(){pm.sharing.advance(rule);}
+            }
+            HitTarget::ShareCopy(permissions)=>{
+                if let Some(entry)=ctx.state.properties_modal.as_ref().and_then(|pm|pm.sharing.current()){
+                    let text=if permissions{entry.rules.join("\r\n")}else{entry.unc.clone()};
+                    let ok=copy_text_to_clipboard(ctx.hwnd,&text);
+                    set_toast(ctx,if !ok{"无法写入剪贴板"}else if permissions{"已复制共享权限列表"}else{"已复制网络路径"});
+                }
+            }
+            HitTarget::ShareManage=>{
+                if let Some(pm)=ctx.state.properties_modal.as_ref(){
+                    let path=pm.sharing.current().map_or_else(||pm.path.clone(),|v|v.root.clone());
+                    if !path.as_os_str().is_empty(){
+                        ctx.engine.send(WorkerCmd::ShowProperties{path,owner_hwnd:ctx.hwnd.0 as isize,page:Some("共享".into())});
+                    }
                 }
             }
             HitTarget::PropertiesToggleReadonly => {

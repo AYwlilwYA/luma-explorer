@@ -20,6 +20,9 @@ workspace = true
 features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_NetworkManagement_WNet",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Controls",
     "Win32_System_Environment",
     "Win32_Graphics_Direct2D",

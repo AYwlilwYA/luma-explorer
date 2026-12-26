@@ -242,6 +242,7 @@ pub mod win {
             pane: PaneId,
         },
         Portable { paths:Vec<PathBuf>,dest:Option<PathBuf>,owner:isize },
+        ReadShares { id:u64, path:PathBuf },
         CloudAction { keep: bool, paths: Vec<PathBuf> },
         DeviceAction { action: &'static str, path: PathBuf, owner: isize },
         ShowProperties {
@@ -311,6 +312,7 @@ pub mod win {
 
     #[derive(Debug, Clone)]
     pub enum WorkerEvent {
+        Shares(u64,Result<Vec<crate::sharing::Entry>,u32>),
         TextOverview{serial:u64,done:bool,result:Result<crate::fulltext::Overview,String>},
         ZipPending(bool,Result<Vec<zip_external::Offer>,String>),
         ZipSaved(Result<(),String>),
@@ -6245,8 +6247,30 @@ pub mod win {
                         for side in [PaneId::Left,PaneId::Right] {emit(&queue,hwnd_raw,WorkerEvent::RefreshPane(side));}
                     }).is_err(){emit(&events,hwnd_raw,WorkerEvent::Toast("设备操作线程不可用".into()));}
                 }
+                Ok(WorkerCmd::ReadShares{id,path})=>{
+                    let queue=events.clone();
+                    if std::thread::Builder::new().name("luma-share-info".into()).spawn(move||{
+                        let result=crate::sharing::inspect(&path);
+                        tracing::debug!(target:"luma_files::sharing",id,count=result.as_ref().map_or(0,Vec::len),error=result.as_ref().err().copied().unwrap_or(0),"共享信息");
+                        emit(&queue,hwnd_raw,WorkerEvent::Shares(id,result));
+                    }).is_err(){emit(&events,hwnd_raw,WorkerEvent::Shares(id,Err(8)));}
+                }
                 Ok(WorkerCmd::ShowProperties { path, owner_hwnd, page }) => {
-                    if let Some(tab_name) = page {
+                    if page.as_deref()==Some("共享") {
+                        let queue=events.clone();
+                        if std::thread::Builder::new().name("luma-sharing-properties".into()).spawn(move||{
+                            use windows::Win32::{System::Ole::{OleInitialize,OleUninitialize},UI::Shell::{SHObjectProperties,SHOP_FILEPATH}};
+                            use windows::core::HSTRING;
+                            let ok=unsafe{
+                                if OleInitialize(None).is_ok(){
+                                    let result=SHObjectProperties(Some(HWND(owner_hwnd as _)),SHOP_FILEPATH,&HSTRING::from(path.as_os_str()),&HSTRING::from("共享")).as_bool();
+                                    OleUninitialize();
+                                    result
+                                }else{false}
+                            };
+                            if !ok {emit(&queue,hwnd_raw,WorkerEvent::Toast("无法打开 Windows 共享属性，请检查共享服务".into()));}
+                        }).is_err(){emit(&events,hwnd_raw,WorkerEvent::Toast("无法启动共享属性".into()));}
+                    } else if let Some(tab_name) = page {
                         use windows::core::{HSTRING, PCWSTR};
                         use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW};
                         use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;

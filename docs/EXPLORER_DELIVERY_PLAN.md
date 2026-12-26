@@ -270,3 +270,10 @@
 - 单个设备引用重新查询限时 12 秒，预检失败整批不提交。Windows 文件操作期间每个顶层项目持有独立 IFileOperationProgressSink，取消、跳过、失败和未确认分列。子项失败不会被随后成功的回调抹去。没有结果时不自动重试。操作本身受 Windows 与设备提供程序耗时影响。RUST_LOG=luma_files::portable=debug 配合 LUMA_MENU_LOG_FILE 查看批次计数。
 - 客机脚本 guestlab/portable5.cmd，证据 vm-out/portable5。专用测试通过同一 Shell 回调链复制两个本地样本，核对中文空格文件名和内容。第二轮独占第二个文件，第一份核对成功，第二份返回 0x80270027，对应源文件占用。没有连接实体手机，此项不代表真实 MTP 读写、拔线、目录嵌套回调、同名冲突对话框或设备删除已通过。
 - Win10 17763 客机 2026-12-26 21:23 最终版 luma_files_tests A269FE23 常规 251 通过 9 忽略，engine_tests E30BAED9 常规 46 通过 3 忽略，其中 portable_shell_receipts 单独通过。
+
+### 第五批 · 网络共享属性页
+
+- 文件夹属性 → 共享。原有三块固定文案和重复按钮迁至 crates/luma-ui/src/preference_group.rs 的 PreferenceGroup，属性分页由 widgets.rs 的 draw_segmented_control 与 motion.rs 的 SlideIndicator 控制，页脚用 draw_button。应用 renderer.rs 绑定行与命中，main.rs 处理切换与复制。共享查询用独立线程，按请求号丢弃过期回复，切回窗口和手动刷新均按 UNC 保持选中入口。RUST_LOG=luma_files::sharing=debug 搭配 LUMA_MENU_LOG_FILE 只记请求号、数量、错误码。
+- 本机按 NetShareEnum 502 读取普通磁盘共享，排除系统管理共享，区分直接共享与通过上级共享。显示共享 DACL 的允许、拒绝与自定义掩码并可复制；不代表 NTFS 有效访问权限。权限不足及服务未运行显示独立状态。UNC 与映射路径只显示远程地址，不读取远程主机的共享列表。更改共享由 Windows 的共享属性页处理，应用不直接改共享或权限。
+- 验收脚本 guestlab/share5.cmd，专用 Win10 17763 客机临时目录，当前客机用户直接共享只读、上级共享可更改。vm-out/share5 下 regular.log、sharing_guest.log、report.log、app.log 及 share、parent、native 截图。未验证双机网络登录、断网、映射盘重连、域用户、受限账户以及 Win11。该页未实现独立编辑共享 ACL。
+- 2026-12-26 21:36，51A542B5。常规 254 通过、10 忽略，其中 sharing_guest 单独通过。GUI 六项通过，回读数量 2 → 2 → 1 → 0，确认直接路径、上级路径、从原生共享页返回保留选择、撤销一个共享后刷新、复制权限与撤销全部后清空。第一次刷新断言未去除日志 ANSI 控制符误报，修正验收脚本后原二进制复测通过。

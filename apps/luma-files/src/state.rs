@@ -1976,6 +1976,8 @@ pub enum PropsTab {
 
 #[derive(Debug, Clone)]
 pub struct PropertiesModalState {
+    pub sharing: crate::sharing::Page,
+    pub tab_indicator: luma_ui::SlideIndicator,
     pub template_indicator: luma_ui::SlideIndicator,
     pub tab: PropsTab,
     pub path: PathBuf,
@@ -2255,6 +2257,7 @@ pub struct LumaFilesState {
     pub index_info: Option<(Vec<crate::index_daemon::VolumeIndexInfo>, Vec<char>)>,
     pub settings_scrollbar:std::cell::RefCell<luma_ui::ScrollBar>,
     pub restore_tabs:bool,
+    pub share_controls:std::cell::RefCell<luma_ui::preference_group::PreferenceGroup>,
     pub preferences:std::cell::RefCell<luma_ui::preference_group::PreferenceGroup>,
     pub settings_tab: SettingsTab,
     pub settings_indicator:luma_ui::SlideIndicator,
@@ -2468,6 +2471,7 @@ impl LumaFilesState {
             index_info:None,
             settings_scrollbar:Default::default(),
             restore_tabs:true,
+            share_controls:Default::default(),
             preferences:Default::default(),
             settings_tab: SettingsTab::General,
             settings_indicator:luma_ui::SlideIndicator::new(0.,1.),
@@ -3107,11 +3111,13 @@ impl LumaFilesState {
         active |= self.header.tick(dt_secs);
         if let Some(pm) = &mut self.properties_modal {
             active |= pm.template_indicator.tick(dt_secs);
+            active |= pm.tab_indicator.tick(dt_secs);
         }
         active |= self.sidebar_width_anim.step(dt_secs);
         active |= self.settings_scrollbar.get_mut().tick(dt_secs);
         active |= self.media.tick(dt_secs);
         active |= self.preferences.get_mut().tick(dt_secs);
+        active |= self.share_controls.get_mut().tick(dt_secs);
         active |= self.settings_indicator.tick(dt_secs);
         active |= self.suggestions.flyout.get_mut().tick(dt_secs);
         active |= self.suggestions.scroll.get_mut().tick(dt_secs);
@@ -3370,6 +3376,7 @@ impl LumaFilesState {
         self.header.animating() || self.sidebar_width_anim.active
             || self.settings_scrollbar.borrow().is_animating()
             || self.preferences.borrow().active()
+            || self.share_controls.borrow().active()
             || self.settings_indicator.is_animating()
             || self.suggestions.flyout.borrow().is_animating()
             || self.suggestions.scroll.borrow().is_animating()
@@ -3381,7 +3388,7 @@ impl LumaFilesState {
             || self.nav_axis_anim.active
             || self.view_switch_anim.active
             || self.this_pc_cards_anim.active
-            || self.properties_modal.as_ref().is_some_and(|p| p.template_indicator.is_animating())
+            || self.properties_modal.as_ref().is_some_and(|p| p.template_indicator.is_animating() || p.tab_indicator.is_animating())
             || !self.modal_anim.progress.is_settled()
             || self.conflict_dialog.is_animating()
             || (self.active_popup == ActivePopup::OpenWithModal
