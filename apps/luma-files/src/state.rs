@@ -2265,6 +2265,7 @@ pub struct LumaFilesState {
     pub registered_preview: Option<PreviewContentUi>,
     pub media:luma_ui::media_transport::Transport,
     pub preview_gen: u64,
+    pub preview_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub next_req_gen: u64,
     pub address_submit_seq: u64,
     pub address_pending: Option<AddressPending>,
@@ -2485,6 +2486,7 @@ impl LumaFilesState {
             registered_preview: None,
             media:Default::default(),
             preview_gen: 0,
+            preview_epoch: Default::default(),
             next_req_gen: 1,
             address_submit_seq: 0,
             address_pending: None,
@@ -4008,6 +4010,11 @@ impl LumaFilesState {
         let (lo, hi) = if a < b { (a, b) } else { (b, a) };
         let s: String = full.chars().skip(lo).take(hi - lo).collect();
         if s.is_empty() { None } else { Some(s) }
+    }
+
+    pub fn advance_preview(&mut self) {
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.preview_epoch.store(self.preview_gen, std::sync::atomic::Ordering::Release);
     }
 
     pub fn reset_preview_view(&mut self) {

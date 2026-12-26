@@ -169,6 +169,7 @@ pub mod win {
             owner_hwnd: isize,
         },
         PreviewFile {
+            epoch: Arc<std::sync::atomic::AtomicU64>,
             archive_folder: bool,
             req_gen: u64,
             path: PathBuf,
@@ -4515,6 +4516,22 @@ pub mod win {
         }
     }
 
+    // 过期时释放 Request，触发引擎的协作取消。
+    fn wait_preview<T>(request: file_engine::Request<T>, epoch: &std::sync::atomic::AtomicU64,
+        generation: u64, timeout: Duration) -> Result<Option<T>, Error> {
+        let start = std::time::Instant::now();
+        loop {
+            if epoch.load(std::sync::atomic::Ordering::Acquire) != generation {
+                tracing::debug!(target:"luma_files::pages",generation,"取消旧预览");
+                return Err(Error::Cancelled);
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() { return Ok(None); }
+            let value = request.wait(remaining.min(Duration::from_millis(24)))?;
+            if value.is_some() { return Ok(value); }
+        }
+    }
+
     fn worker_loop(
         rx: Receiver<WorkerCmd>,
         events: Arc<Mutex<Vec<WorkerEvent>>>,
@@ -5595,12 +5612,14 @@ pub mod win {
                     }
                 }
                 Ok(WorkerCmd::PreviewFile {
-                    archive_folder,
+                    epoch, archive_folder,
                     req_gen,
                     path,
                     pdf_page,
                     max_edge,
                 }) => {
+                    let stale = || epoch.load(std::sync::atomic::Ordering::Acquire) != req_gen;
+                    if stale() { continue; }
                     let mut _cache = None;
                     let path = if let Some((archive, member)) = crate::state::parse_archive_virtual_path(&path.to_string_lossy()) {
                         if archive_folder {
@@ -5630,6 +5649,7 @@ pub mod win {
                             }
                         }
                     } else {path};
+                    if stale() { continue; }
                     if path.is_dir() {
                         let mut folder_count = 0usize;
                         let mut file_count = 0usize;
@@ -5666,9 +5686,10 @@ pub mod win {
                     let extension = path.extension().and_then(|v| v.to_str()).unwrap_or_default().to_owned();
                     let target = match browser
                         .resolve_file_target(path)
-                        .and_then(|r| r.wait(Duration::from_secs(2)))
+                        .and_then(|r| wait_preview(r, &epoch, req_gen, Duration::from_secs(2)))
                     {
                         Ok(Some(t)) => t,
+                        _ if stale() => continue,
                         _ => {
                             emit(
                                 &events,
@@ -5682,8 +5703,9 @@ pub mod win {
                     };
                     match browser
                         .preview(target, PreviewOptions { max_edge, pdf_page })
-                        .and_then(|r| r.wait(Duration::from_secs(5)))
+                        .and_then(|r| wait_preview(r, &epoch, req_gen, Duration::from_secs(5)))
                     {
+                        _ if stale() => continue,
                         Ok(Some(Preview::Text { text, truncated })) => {
                             emit(
                                 &events,

@@ -1590,7 +1590,7 @@ mod win_app {
                 Action::DemoButtonClick(name) => self.toast = format!("按钮触发：{name}"),
                 Action::DemoSheet(action)=>{
                     match action {
-                        luma_ui::sheet_grid::Action::Sheet(page)=>{self.demo_sheet_page=page;self.demo_sheet_cursor=Default::default();}
+                        luma_ui::sheet_grid::Action::Sheet(page)=>{self.demo_pager.arrive(self.demo_sheet_page,page,2);self.demo_sheet_page=page;self.demo_sheet_cursor=Default::default();}
                         luma_ui::sheet_grid::Action::Copy=>self.toast="示例 · 文件管理器会复制单元格或表格".into(),
                         other=>self.demo_sheet_cursor.apply(other),
                     }

@@ -4591,7 +4591,7 @@ mod win_app {
         warm_active_selection(ctx);
         ctx.engine.registered.cancel();
         ctx.state.registered_preview = None;
-        ctx.state.preview_gen = ctx.state.preview_gen.wrapping_add(1);
+        ctx.state.advance_preview();
         if ctx.state.details_mode && !preview_visible(&ctx.state) {
             ctx.state.preview = PreviewContentUi::Empty;
             ctx.state.reset_preview_view();
@@ -4614,6 +4614,7 @@ mod win_app {
                 && ctx.state.current_tab().active().entries.iter()
                     .any(|row| row.is_dir && row.full_path == std::path::Path::new(&sel));
             ctx.engine.send(WorkerCmd::PreviewFile {
+                epoch: ctx.state.preview_epoch.clone(),
                 archive_folder,
                 req_gen,
                 path: PathBuf::from(sel),
@@ -4631,7 +4632,7 @@ mod win_app {
         ctx.state.search_input.set_all("", false);
         ctx.engine.registered.cancel();
         ctx.state.registered_preview = None;
-        ctx.state.preview_gen = ctx.state.preview_gen.wrapping_add(1);
+        ctx.state.advance_preview();
         ctx.state.preview = PreviewContentUi::Empty;
         ctx.state.reset_preview_view();
         close_popup_animated(ctx);
@@ -4645,7 +4646,7 @@ mod win_app {
     fn request_primary_preview(ctx: &mut AppContext) {
         ctx.engine.registered.cancel();
         ctx.state.registered_preview = None;
-        ctx.state.preview_gen = ctx.state.preview_gen.wrapping_add(1);
+        ctx.state.advance_preview();
         if ctx.state.details_mode && !preview_visible(&ctx.state) {
             ctx.state.preview = PreviewContentUi::Empty;
             ctx.state.reset_preview_view();
@@ -4672,6 +4673,7 @@ mod win_app {
                 && ctx.state.current_tab().active().entries.iter()
                     .any(|row| row.is_dir && row.full_path == std::path::Path::new(&sel));
             ctx.engine.send(WorkerCmd::PreviewFile {
+                epoch: ctx.state.preview_epoch.clone(),
                 archive_folder,
                 req_gen,
                 path: PathBuf::from(sel),
@@ -7613,7 +7615,6 @@ mod win_app {
                                 }
                                 WorkerEvent::PreviewReady { req_gen, preview } => {
                                     if req_gen == ctx.state.preview_gen {
-                                        ctx.renderer.invalidate_preview_bitmap();
                                         if let PreviewContentUi::Image { pdf_page, pdf_page_count: Some(_), .. } = &ctx.state.preview
                                             && !matches!(preview, PreviewContentUi::Image { pdf_page_count: Some(_), .. })
                                         {
@@ -7631,6 +7632,15 @@ mod win_app {
                                             tracing::debug!(target:"luma_files::workbook",page=*sheet_index,count=*sheet_count,rows=rows.len(),cols=rows.first().map_or(0,Vec::len),truncated,"工作表就绪");
                                             ctx.state.reset_preview_view();
                                         }
+                                        if let (PreviewContentUi::Image {pdf_page:from,pdf_page_count:Some(_),..},
+                                                PreviewContentUi::Image {pdf_page:to,pdf_page_count:Some(_),..}) = (&ctx.state.preview,&preview) {
+                                            tracing::debug!(target:"luma_files::pages",req_gen,from=*from,to=*to,"切换预览页");
+                                            for pager in &mut ctx.state.document_pagers[..2] {
+                                                pager.get_mut().arrive(*from,*to,ctx.state.motion_level as u8);
+                                            }
+                                            kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
+                                        }
+                                        ctx.renderer.invalidate_preview_bitmap();
                                         ctx.state.preview = preview;
                                         refresh_registered_preview(ctx);
                                     }
@@ -9518,6 +9528,23 @@ mod win_app {
                         if ctx.state.active_popup.floating_anchor().is_some() {
                             floating_key(ctx, vk, shift, is_repeat);
                             return;
+                        }
+                        if ctx.state.active_popup == ActivePopup::QuickLookModal
+                            && !ctrl && !shift && !ctx.ime_composing
+                            && let PreviewContentUi::Image {pdf_page_count:Some(count),..} = &ctx.state.preview
+                        {
+                            let page = i32::from(ctx.state.preview_pdf_page);
+                            let step = if vk == VK_LEFT.0 || vk == VK_PRIOR.0 { Some(-1) }
+                                else if vk == VK_RIGHT.0 || vk == VK_NEXT.0 { Some(1) }
+                                else if vk == VK_HOME.0 { Some(-page) }
+                                else if vk == VK_END.0 { Some(count.saturating_sub(1).min(u16::MAX as u32) as i32 - page) }
+                                else { None };
+                            if let Some(delta) = step {
+                                if !ctx.state.closing_quicklook {
+                                    dispatch_hit_target(ctx, HitTarget::PdfStep(delta), 0., 0.);
+                                }
+                                return;
+                            }
                         }
                         if vk == VK_ESCAPE.0 {
                             let cancelled_drag = cancel_all_pointer_drags(ctx);
@@ -12850,9 +12877,9 @@ URL=https://
                         if u32::from(index)>=*sheet_count{return;}
                         let Some(path)=ctx.state.current_tab().active().primary_selected.clone() else{return};
                         ctx.engine.registered.cancel();
-                        ctx.state.preview_gen=ctx.state.preview_gen.wrapping_add(1);
+                        ctx.state.advance_preview();
                         ctx.state.sheet_cursor.apply(action);
-                        ctx.engine.send(WorkerCmd::PreviewFile{archive_folder:false,req_gen:ctx.state.preview_gen,path:path.into(),max_edge:1440,pdf_page:index});
+                        ctx.engine.send(WorkerCmd::PreviewFile{epoch:ctx.state.preview_epoch.clone(),archive_folder:false,req_gen:ctx.state.preview_gen,path:path.into(),max_edge:1440,pdf_page:index});
                     }
                     Action::Copy=>{
                         let value=ctx.state.sheet_cursor.value(rows).map(str::to_owned).or_else(||ctx.state.copyable_preview_text());
@@ -12871,10 +12898,13 @@ URL=https://
                 if let Some(sel) = ctx.state.current_tab().active().primary_selected.clone() {
                     let PreviewContentUi::Image { pdf_page_count: Some(count), .. } = &ctx.state.preview else {return};
                     let Some(next)=luma_ui::document::next_page(ctx.state.preview_pdf_page,*count,delta) else {return};
+                    let restored = matches!(ctx.state.preview, PreviewContentUi::Image{pdf_page,..} if pdf_page == next);
                     ctx.state.preview_pdf_page = next;
-                    ctx.state.preview_gen = ctx.state.preview_gen.wrapping_add(1);
+                    ctx.state.advance_preview();
+                    if restored { return; }
                     let pg = ctx.state.preview_gen;
                     ctx.engine.send(WorkerCmd::PreviewFile {
+                        epoch: ctx.state.preview_epoch.clone(),
                         archive_folder: false,
                         req_gen: pg,
                         path: PathBuf::from(sel),

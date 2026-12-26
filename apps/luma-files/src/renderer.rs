@@ -1562,6 +1562,7 @@ pub mod win {
                 !state.closing_quicklook && !state.modal_anim.active
             } else { state.active_popup == ActivePopup::None };
             let pointer = if interactive { state.hover_pos } else { (-1., -1.) };
+            state.document_pagers[large as usize].borrow_mut().pending(*page, state.preview_pdf_page);
             let controls = state.document_pagers[large as usize].borrow_mut().draw(
                 &crate::appearance::palette(), state.pressed_pos, c, l, r, y, *page, *total, pointer,
             );
@@ -1654,6 +1655,11 @@ pub mod win {
         }
 
         fn draw_bitmap_fitted(&self, bmp: &ID2D1Bitmap, l: f32, t: f32, r: f32, b: f32) {
+            self.draw_page_bitmap(bmp,l,t,r,b,(0.,1.));
+        }
+
+        fn draw_page_bitmap(&self, bmp:&ID2D1Bitmap,l:f32,t:f32,r:f32,b:f32,(dx,opacity):(f32,f32)) {
+            if r<=l || b<=t {return;}
             let bw = (r - l).max(1.0);
             let bh = (b - t).max(1.0);
             let sz = unsafe { bmp.GetSize() };
@@ -1663,18 +1669,20 @@ pub mod win {
             let scale = (bw / sz.width).min(bh / sz.height).min(1.0);
             let dw = sz.width * scale;
             let dh = sz.height * scale;
-            let dl = l + (bw - dw) * 0.5;
+            let dl = l + dx + (bw - dw) * 0.5;
             let dt = t + (bh - dh) * 0.5;
             let dst = rect_f(dl, dt, dl + dw, dt + dh);
+            if dx != 0. { self.push_clip(l,t,r,b); }
             unsafe {
                 self.target.DrawBitmap(
                     bmp,
                     Some(&dst),
-                    1.0,
+                    opacity,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     None,
                 );
             }
+            if dx != 0. { self.pop_clip(); }
         }
 
         fn push_clip(&self, l: f32, t: f32, r: f32, b: f32) {
@@ -4353,7 +4361,7 @@ pub mod win {
                     if self.transport_layout.is_some() {
                         if txt_b>txt_t {self.draw_bitmap_fitted(&bmp,txt_l,txt_t,txt_r,txt_b);}
                     } else if matches!(state.preview, PreviewContentUi::Image {pdf_page_count:Some(_),..}) {
-                        self.draw_bitmap_fitted(&bmp, l+12., box_t+8., r-12., box_b-42.);
+                        self.draw_page_bitmap(&bmp, l+12., box_t+8., r-12., box_b-42.,state.document_pagers[0].borrow().frame());
                         self.document_controls(state,false,l+14.,r-14.,box_b-36.);
                     } else {
                         self.draw_bitmap_fitted(&bmp, l + 18.0, box_t + 10.0, r - 18.0, box_b - 28.0);
@@ -5259,7 +5267,7 @@ pub mod win {
                         self.quick_look_max_scroll=max;
                     } else if let PreviewContentUi::Image { width: iw, height: ih, png_bytes, .. } = state.displayed_preview() {
                         if let Some(bmp) = self.ensure_preview_bitmap(png_bytes, *iw, *ih) {
-                            self.draw_bitmap_fitted(&bmp, mx + 20.0, my + 48.0, mx + mw - 20.0, my + mh - 48.0);
+                            self.draw_page_bitmap(&bmp, mx + 20.0, my + 48.0, mx + mw - 20.0, my + mh - 48.0,state.document_pagers[1].borrow().frame());
                             if !matches!(state.preview, PreviewContentUi::Image {pdf_page_count:Some(_),..}) {
                                 self.draw_text(&ql_body, &self.font_center, mx + 100.0, my + mh - 36.0, mx + mw - 100.0, my + mh - 10.0, text_dim);
                             }

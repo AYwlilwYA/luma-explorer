@@ -333,3 +333,9 @@
 - 对照 rollback/slides-5105add。PPTX 及其放映、模板和宏格式按演示文稿关系表翻页。读取页面尺寸、背景、主题色、布局占位、文本框、组合变换、简单表格和内嵌图片。禁用外部资源、宏和 OLE。首屏无法排版时沿用封面或文本，翻页失败保留上一页。静态排版不保证字体、图表、SmartArt、动画、母版装饰及复杂表格保真。
 - 两个预览入口复用 crates/luma-ui/src/document.rs 的 Pager，由 apps/luma-files/src/renderer.rs 绘制和 main.rs 的 PdfStep 处理，沿用控件交互。分页结果优先于系统处理器的单帧回调。RUST_LOG=file_engine::preview::slides=debug 查看页码和对象计数。
 - 仅编译通过，cargo test --offline --release -p luma-files -p key-shell-file-engine --lib --bins --no-run 和 cargo build --offline --release -p luma-files。待固定客机运行 guestlab/slides7.cmd，核对 vm-out/slides7 下 engine_tests、files_tests、report.log 与截图。样本按 3、1、2 页排列，应依次红绿蓝，末页不越界，速览保持页码，缺页仍保留红色首页。客机尚未运行本批。
+
+### 第四批 · 分页预览连翻与反向
+
+- 还原点 rollback/page-b5e5632。PDF、多页 TIFF 和演示文稿复用 crates/luma-ui/src/document.rs 的 Pager。等待时按目标页决定上下页可用性，回到当前页则取消在途请求。新页就绪再做 155 ms 短距离平移与淡入。应用或系统关闭动画后直接落位。UI Studio 的工作表示例用同一页码动效。
+- apps/luma-files/src/main.rs 将速览左右、PageUp/Down、Home/End 接入 PdfStep。state.rs 发布请求代次，engine_worker.rs 跳过旧排队项，等待解析及预览期间每 24 ms 检查取消。归档提取和已进入外部解码器的工作不保证即时终止。renderer.rs 对移动的图片按预览边界裁剪。luma_files::pages=debug 追踪代次与页号。
+- 编译通过，cargo test --offline --release -p luma-files -p luma-ui -p luma-ui-studio -p key-shell-file-engine --lib --bins --no-run 及 cargo build --offline --release -p luma-files。固定客机 slides7 增加 Home、End、上下翻页和连续左左右左右，预期依次红、蓝、绿、蓝、绿。UE 运行期间未启客机，尚待运行和截图核对。
