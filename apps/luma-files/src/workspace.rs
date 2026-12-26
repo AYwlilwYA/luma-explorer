@@ -87,7 +87,7 @@ pub(super) fn load(
     path: &str,
     stale: impl Fn() -> bool,
     partial: impl Fn(&[FileRow]),
-    months_ready:impl FnOnce(Vec<u32>),
+    months_ready:impl FnOnce(crate::state::GallerySummary),
 ) -> Vec<FileRow> {
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
     let home = path.eq_ignore_ascii_case("shell:Home");

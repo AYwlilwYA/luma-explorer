@@ -1725,7 +1725,10 @@ mod win_app {
                 if pane == PaneId::Right && !tab.dual_pane {
                     continue;
                 }
-                let current = &tab.pane(pane).current_path;
+                let view=tab.pane(pane);
+                let current = &view.current_path;
+                if crate::state::gallery_page(current).is_some()
+                    && (view.pending_navigation || view.loading || view.search_active || view.handoff.is_some()) {continue}
                 if normalize_path_key(current) == key {
                     jobs.push((tab.id, pane, current.clone()));
                 }
@@ -4501,7 +4504,7 @@ mod win_app {
             };
             let prev_depth = crate::state::path_depth(prev_path);
             let next_depth = crate::state::path_depth(&path);
-            let dir: i8 = match next_depth.cmp(&prev_depth) {
+            let dir: i8 = match crate::state::gallery_direction(prev_path,&path).unwrap_or_else(||next_depth.cmp(&prev_depth)) {
                 std::cmp::Ordering::Greater => 1,
                 std::cmp::Ordering::Less => -1,
                 std::cmp::Ordering::Equal => 0,
@@ -7374,6 +7377,11 @@ mod win_app {
                                     {
                                         continue;
                                     }
+                                    let path=if done && error.is_none() && let Some(page)=crate::state::gallery_page(&path)
+                                        && page>=ctx.state.tabs[ti].pane(pane).gallery.pages() {
+                                        let last=ctx.state.tabs[ti].pane(pane).gallery.pages()-1;
+                                        crate::state::gallery_path(last,crate::state::gallery_month(&path))
+                                    } else {path};
                                     let is_active_tab = ti == ctx.state.active_tab_idx;
                                     for row in &mut entries {
                                         let key = normalize_path_key(&row.full_path.to_string_lossy());
@@ -7567,10 +7575,26 @@ mod win_app {
                                         m.local_exe_status = Some(msg);
                                     }
                                 }
+                                WorkerEvent::GalleryChanged=>{
+                                    if ctx.state.active_popup==ActivePopup::None && ctx.state.rename_target_path.is_none() {
+                                        let mut paths=std::collections::HashSet::new();
+                                        for tab in &ctx.state.tabs {
+                                            for side in [PaneId::Left,PaneId::Right] {
+                                                if side==PaneId::Right && !tab.dual_pane {continue}
+                                                let p=tab.pane(side);
+                                                if !p.pending_navigation && !p.loading && !p.search_active && p.handoff.is_none()
+                                                    && crate::state::gallery_page(&p.current_path).is_some(){
+                                                    paths.insert(p.current_path.clone());
+                                                }
+                                            }
+                                        }
+                                        for path in paths {refresh_panes_at_dir(ctx,std::path::Path::new(&path));}
+                                    }
+                                }
                                 WorkerEvent::GalleryMonths{tab_id,pane,req_gen,months}=>{
                                     if let Some(tab)=ctx.state.tabs.iter_mut().find(|t|t.id==tab_id){
                                         let p=tab.pane_mut(pane);
-                                        if p.active_request_id==req_gen {p.gallery_months=months;}
+                                        if p.active_request_id==req_gen {p.gallery=months;}
                                     }
                                 }
                                 WorkerEvent::PlaybackProgress{id,paused,position,duration}=>{
@@ -12467,7 +12491,7 @@ URL=https://
                 trigger_preview_for_primary(ctx);
             }
             HitTarget::MoreAction(act) => {
-                close_popup_animated(ctx);
+                if ctx.state.active_popup!=ActivePopup::None {close_popup_animated(ctx);}
                 match act {
                     "devices"=>{
                         let pane=ctx.state.current_tab().active_pane;
@@ -12479,7 +12503,7 @@ URL=https://
                         let tab=ctx.state.current_tab();
                         if let Some(i)=crate::state::gallery_page(&tab.active().current_path) {
                             let current=crate::state::gallery_month(&tab.active().current_path);
-                            let months=&tab.active().gallery_months;
+                            let months=&tab.active().gallery.months;
                             let (j,month)=match act {
                                 "gallery_prev"=>(i.saturating_sub(1),current),
                                 "gallery_next" if tab.active().gallery_more=>(i+1,current),
@@ -12488,8 +12512,7 @@ URL=https://
                                 "gallery_newer"=>(0,months.iter().rev().copied().find(|m|current.is_some_and(|c|*m>c))),
                                 _=>return,
                             };
-                            let path=if let Some(key)=month {format!("shell:Gallery?page={}&month={key:06}",j+1)}
-                                else if j==0 {"shell:Gallery".into()} else {format!("shell:Gallery?page={}",j+1)};
+                            let path=crate::state::gallery_path(j,month);
                             let pane=tab.active_pane;
                             ctx.state.current_tab_mut().pane_mut(pane).navigate_to(path.clone());
                             send_navigate(ctx,pane,path,None);

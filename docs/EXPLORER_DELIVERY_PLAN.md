@@ -320,3 +320,10 @@
 
 - 正式版本 8CAA3C51 客机独立运行 --daemon，vm-out/text6/ui/report.log 四项通过。管理页 live.png 61 份，暂停期间另存后 pause-check.png 仍 61 份，resume.png 62 份，卷状态由同步变更中变为就绪。重建记录 changed=62，正文查询 found=3 skipped=0 index_checks=62。重建成功时客机已复位，不能据此判断低磁盘下能继续写入。未覆盖 15 分钟长时运行、多根上限、真实海量变更和空间耗尽后的长期退避时序。
 - 最终客机 engine_tests 55 通过 3 忽略，luma_files_tests 255 通过 11 忽略，另选其中两个隔离用例 persistent_body_lifecycle 与 live_tree_changes 均通过。单次小样本各类操作 409–414 ms（测试驱动每 80 ms 检查一次，实际服务每 250 ms 检查，不作性能承诺）。界面由 crates/luma-ui/src/preference_group.rs 的 PreferenceGroup 在 apps/luma-files/src/renderer.rs 索引页复用。
+
+### 图库增量与时间轴翻页
+
+- 回退点 rollback/gallery-1957ffe。apps/luma-files/src/gallery.rs 复用 file_engine::watch_tree，单文件变化重新读取本项日期，整目录移入扫描新子树，移出剔除相应前缀。目录订阅上限和溢出仍可能退回全量；队列清空、手动刷新、来源变更和十分钟有效期触发重新核对。目录变化后仍需内存重排及重建月份范围。没有新增持久缓存。
+- engine_worker 的工作区线程空闲时按 750 ms 检查变化。main.rs 只在无弹层和重命名时通知图库窗格，跳过搜索、交接和正在加载的页面。renderer.rs 底栏复用 crates/luma-ui/src/document.rs 的 Pager，单独保存悬停按压动画，窄窗和临时通知时保留更多菜单入口。页数按当前月份计算。日期取时间轴字段，优先拍摄时间，缺失时用修改时间。末页移空后回退到最近有效页。
+- 客机复测脚本 guestlab/album7.cmd 和 album7g.cmd，分别验证 10000 个模拟路径的分页、真实变更与队列过载，以及 518 张小图的 GUI、日期、底栏翻页与末页回退。模拟路径仅测编目，不能证明万张高分辨率图的解码吞吐。待固定客机实际运行。
+- 主机仅编译通过，正式程序 9CBBC6B7、文件管理器测试 8EAF3708、文件引擎测试 F1407AA6。两份脚本通过 PowerShell 解析。检测到 Unreal Editor，未启客机。

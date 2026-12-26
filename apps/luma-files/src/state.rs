@@ -1074,6 +1074,42 @@ fn normalize_lexical_path(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 pub const GALLERY_LIMIT: usize = 512;
+#[derive(Clone,Debug,Default)]
+pub struct GallerySummary {
+    pub months:Vec<u32>,
+    pub total:usize,
+    pub dates:Option<(u64,u64)>,
+}
+impl GallerySummary {
+    pub fn pages(&self)->usize {self.total.div_ceil(GALLERY_LIMIT).max(1)}
+}
+pub fn gallery_path(index:usize,month:Option<u32>)->String{
+    let number=index.saturating_add(1);
+    if let Some(key)=month {format!("shell:Gallery?page={number}&month={key:06}")}
+    else if index==0 {"shell:Gallery".into()} else {format!("shell:Gallery?page={number}")}
+}
+pub fn gallery_direction(from:&str,to:&str)->Option<std::cmp::Ordering>{
+    let a=gallery_page(from)?;
+    let b=gallery_page(to)?;
+    Some(gallery_month(from).unwrap_or(u32::MAX).cmp(&gallery_month(to).unwrap_or(u32::MAX))
+        .then_with(||b.cmp(&a)))
+}
+#[test]
+fn gallery_navigation_follows_timeline(){
+    use std::cmp::Ordering::*;
+    let jan="shell:Gallery?page=1&month=202501";
+    let feb="shell:Gallery?page=1&month=202502";
+    assert_eq!(gallery_path(0,Some(202501)),jan);
+    assert_eq!(gallery_path(0,None),"shell:Gallery");
+    assert_eq!(gallery_page(&gallery_path(19,None)),Some(19));
+    assert_eq!(gallery_direction(feb,jan),Some(Greater));
+    assert_eq!(gallery_direction(jan,feb),Some(Less));
+    assert_eq!(gallery_direction("shell:Gallery","shell:Gallery?page=2"),Some(Greater));
+    assert_eq!(gallery_direction("shell:Home",jan),None);
+    for (total,n) in [(0,1),(512,1),(513,2),(10000,20)]{
+        assert_eq!(GallerySummary{total,..Default::default()}.pages(),n);
+    }
+}
 pub fn gallery_page(path: &str) -> Option<usize> {
     if path.eq_ignore_ascii_case("shell:Gallery") {return Some(0);}
     let (name,index)=path.split_once('?')?;
@@ -1435,7 +1471,7 @@ pub struct PaneState {
     pub active_request_id: u64,
     layouts: std::cell::RefCell<Vec<std::rc::Rc<RowLayout>>>,
     pub pending_select: Option<String>,
-    pub gallery_months:Vec<u32>,
+    pub gallery:GallerySummary,
     pub gallery_more: bool,
     pub pending_navigation: bool,
     pub rename_created_folder: Option<String>,
@@ -1478,7 +1514,7 @@ impl PaneState {
             active_request_id: 0,
             layouts: Default::default(),
             pending_select: None,
-            gallery_months:Vec::new(),
+            gallery:Default::default(),
             gallery_more: false,
             pending_navigation: true,
             rename_created_folder: None,
@@ -2238,7 +2274,7 @@ pub struct LumaFilesState {
     pub delete_report: Option<DeleteReport>,
     pub sheet_cursor: luma_ui::sheet_grid::Cursor,
     pub sheet_grids: [std::cell::RefCell<luma_ui::sheet_grid::Grid>;2],
-    pub document_pagers: [std::cell::RefCell<luma_ui::document::Pager>; 2],
+    pub document_pagers: [std::cell::RefCell<luma_ui::document::Pager>; 3],
     pub preview_pdf_page: u16,
     pub preview_scroll_y: f32,
     pub preview_scroll_target_y: f32,

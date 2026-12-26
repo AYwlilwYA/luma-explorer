@@ -92,6 +92,11 @@ pub struct WatchSubscription {
 }
 
 impl WatchSubscription {
+    pub fn has_changes(&self) -> bool {
+        let state = self.queue.0.lock().unwrap_or_else(|error| error.into_inner());
+        !state.queue.is_empty() || state.closed
+    }
+
     pub fn try_next(&self) -> Result<Option<WatchEvent>, Error> {
         self.queue
             .0
@@ -220,11 +225,14 @@ fn watch_directory(
             hEvent: event.0,
             ..Default::default()
         };
-        let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+        let mut filter = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
             | FILE_NOTIFY_CHANGE_ATTRIBUTES
             | FILE_NOTIFY_CHANGE_SIZE
             | FILE_NOTIFY_CHANGE_LAST_WRITE;
+        if tree {
+            filter |= windows::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE_SECURITY;
+        }
         let begin = unsafe {
             ReadDirectoryChangesW(
                 directory.0,

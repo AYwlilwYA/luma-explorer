@@ -3004,7 +3004,29 @@ pub mod win {
                     &crate::appearance::palette(), amount, pressed as u8 as f32, 1.);
                 self.push_hit(x, rect.y, x+rect.w, rect.y+rect.h, HitTarget::ShowCategory);
             }
-            let path_avail_w = (width - status_copy_w - category_w - 32.0).max(80.0);
+            let page=crate::state::gallery_page(&active_pane.current_path);
+            let pages=active_pane.gallery.pages();
+            let mut footer_end=width-status_copy_w-category_w-12.;
+            let mut pager_visible=false;
+            if let Some(i)=page && pages>1 && i<pages && !active_pane.loading && !active_pane.search_active
+                && state.toast_message.is_none() && footer_end>=355.
+                && let Ok(idx)=u16::try_from(i) && let Some(canvas)=&self.menu_canvas {
+                let left=footer_end-if footer_end>=520.{226.}else{162.};
+                let interactive=state.active_popup==ActivePopup::None;
+                let pointer=if interactive{state.hover_pos}else{(-1.,-1.)};
+                let controls=state.document_pagers[2].borrow_mut().draw(
+                    &crate::appearance::palette(),state.pressed_pos,canvas,left,footer_end,foot_t+8.,
+                    idx,pages as u32,pointer);
+                if interactive {
+                    for (rect,delta) in controls {
+                        let action=if delta<0{"gallery_prev"}else{"gallery_next"};
+                        self.push_hit(rect.x,rect.y,rect.right(),rect.bottom(),HitTarget::MoreAction(action));
+                    }
+                }
+                pager_visible=true;
+                footer_end=left-10.;
+            }
+            let path_avail_w = (footer_end - 20.0).max(80.0);
             let max_chars = ((path_avail_w / 6.6) as usize).max(20);
             let path_display = middle_ellipsis_path(hint.unwrap_or(raw_path_display), max_chars);
             self.draw_text(
@@ -3012,7 +3034,7 @@ pub mod win {
                 &self.font_small,
                 12.0,
                 foot_t + 3.0,
-                (width - status_copy_w - category_w - 20.0).max(80.0),
+                (footer_end - 8.).max(80.0),
                 foot_t + 22.0,
                 text_dim,
             );
@@ -3065,12 +3087,14 @@ pub mod win {
                     status_left.push_str(&format!(" · Luma 标记「{}」", state.tag_catalog.label(tag)));
                 }
             }
-            if let Some(index)=crate::state::gallery_page(&active_pane.current_path) {
-                status_left.push_str(&format!(" · 第 {} 页",index+1));
-                if let (Some(a),Some(b))=(active_pane.entries.first(),active_pane.entries.last()) {
-                    status_left.push_str(&format!(" · {} 至 {}",a.modified_display.split_whitespace().next().unwrap_or(""),b.modified_display.split_whitespace().next().unwrap_or("")));
+            if let Some(index)=page && !active_pane.loading && !active_pane.search_active {
+                status_left.push_str(&format!(" · 共 {} 张",active_pane.gallery.total));
+                if !pager_visible {status_left.push_str(&format!(" · 第 {} / {} 页",index+1,pages));}
+                if let Some((a,b))=active_pane.gallery.dates {
+                    let date=|v:u64|format!("{}-{:02}-{:02}",v/10000,v/100%100,v%100);
+                    status_left.push_str(&format!(" · {}",date(a)));
+                    if a!=b {status_left.push_str(&format!(" 至 {}",date(b)));}
                 }
-                if active_pane.gallery_more {status_left.push_str(" · 更多 → 下一页");}
             }
             if active_pane.property_sort.is_some(){status_left.push_str(" · Ctrl + 单击属性列筛选");}
             if !active_pane.search_query.is_empty() && !active_pane.search_status.is_empty() {
@@ -3092,7 +3116,7 @@ pub mod win {
                     &self.font_small,
                     12.0 + rev.dx,
                     foot_t + 23.0 + rev.dy,
-                    width * 0.65,
+                    (width * 0.65).min(footer_end),
                     height - 3.0 + rev.dy,
                     hint_col,
                 );
@@ -3102,7 +3126,7 @@ pub mod win {
                     &self.font_small,
                     12.0,
                     foot_t + 23.0,
-                    width * 0.65,
+                    (width * 0.65).min(footer_end),
                     height - 3.0,
                     text_dim,
                 );
@@ -5034,7 +5058,7 @@ pub mod win {
                     if let Some(index)=crate::state::gallery_page(&pane.current_path) {
                         let current=crate::state::gallery_month(&pane.current_path);
                         if current.is_some(){items.insert(0,("显示所有月份".into(),"gallery_all",false,true));}
-                        let months=&pane.gallery_months;
+                        let months=&pane.gallery.months;
                         if let Some(m)=months.iter().rev().copied().find(|m|current.is_some_and(|c|*m>c)){
                             items.insert(0,(format!("下一月 · {} 年 {} 月",m/100,m%100),"gallery_newer",false,true));
                         }

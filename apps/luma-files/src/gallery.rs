@@ -5,44 +5,48 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Instant, SystemTime},
 };
-use windows::{
-    Win32::{
-        Foundation::{HANDLE, WAIT_TIMEOUT},
-        Storage::FileSystem::*,
-        System::Threading::WaitForSingleObject,
-    },
-    core::HSTRING,
-};
+use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn invalidate() {
     EPOCH.fetch_add(1, Ordering::Relaxed);
 }
-struct Watch(HANDLE);
+struct Watch(file_engine::WatchSubscription);
 impl Watch {
     fn new(path: &Path) -> Option<Self> {
-        unsafe {
-            FindFirstChangeNotificationW(
-                &HSTRING::from(path.as_os_str()),
-                true,
-                FILE_NOTIFY_CHANGE_FILE_NAME
-                    | FILE_NOTIFY_CHANGE_DIR_NAME
-                    | FILE_NOTIFY_CHANGE_ATTRIBUTES
-                    | FILE_NOTIFY_CHANGE_LAST_WRITE
-                    | FILE_NOTIFY_CHANGE_SIZE
-                    | FILE_NOTIFY_CHANGE_SECURITY,
-            )
-            .ok()
-            .map(Self)
-        }
+        let sub = file_engine::watch_tree(path.to_owned()).ok()?;
+        matches!(sub.wait(std::time::Duration::from_millis(250)),Ok(Some(event)) if event.change==file_engine::DirectoryChange::Ready).then_some(Self(sub))
     }
 }
-impl Drop for Watch {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = FindCloseChangeNotification(self.0);
+
+// 工作区线程只发变更提示，不在无图库窗口时扫描磁盘。
+pub(crate) fn needs_refresh() -> bool {
+    CACHE.with(|slot| {
+        let mut cache = slot.borrow_mut();
+        let Some(c) = cache.as_mut() else {
+            return false;
+        };
+        if c.touched.elapsed().as_secs() >= 630 {
+            *cache = None;
+            return false;
         }
-    }
+        if c.notified.is_some_and(|t| t.elapsed().as_secs() < 3) {
+            return false;
+        }
+        if c.started.elapsed().as_secs() >= 600 || c.watches.iter().any(|w| w.0.has_changes()) {
+            c.notified = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn visible_directory(path: &Path) -> bool {
+    path.ancestors().filter(|p| p.parent().is_some()).all(|p| {
+        p.symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && visible(&m))
+    })
 }
 
 struct Photo {
@@ -53,6 +57,31 @@ struct Photo {
     date: u64,
 }
 impl Photo {
+    fn read(
+        path: PathBuf,
+        meta: &std::fs::Metadata,
+        previous: Option<(Option<SystemTime>, Option<SystemTime>, u64, u64)>,
+    ) -> Self {
+        let modified = meta.modified().ok();
+        let created = meta.created().ok();
+        let len = meta.len();
+        let date = previous
+            .filter(|v| (v.0, v.1, v.2) == (modified, created, len))
+            .map(|v| v.3)
+            .or_else(|| taken(&path))
+            .unwrap_or_else(|| {
+                modified
+                    .and_then(crate::search_expr::local)
+                    .map_or(0, |(y, m, d)| (y * 10000 + m * 100 + d) * 1000000)
+            });
+        Photo {
+            path,
+            modified,
+            created,
+            len,
+            date,
+        }
+    }
     fn row(&self) -> Option<FileRow> {
         Some(query_row(
             self.path.parent()?,
@@ -73,23 +102,146 @@ struct Catalog {
     photos: Vec<Photo>,
     months: BTreeMap<u32, std::ops::Range<usize>>,
     watches: Vec<Watch>,
+    dirs: HashSet<PathBuf>,
+    touched: Instant,
+    notified: Option<Instant>,
+    last_scan: usize,
     epoch: u64,
     started: Instant,
 }
 thread_local! {static CACHE:std::cell::RefCell<Option<Catalog>>=const{std::cell::RefCell::new(None)};}
 impl Catalog {
-    fn fresh(&self, roots: &[PathBuf]) -> bool {
-        self.roots == roots
-            && self.epoch == EPOCH.load(Ordering::Relaxed)
-            && self.watches.len() == roots.len()
-            && self.started.elapsed().as_secs() < 600
-            && self
-                .watches
-                .iter()
-                .all(|w| unsafe { WaitForSingleObject(w.0, 0) == WAIT_TIMEOUT })
+    fn refresh(&mut self, roots: &[PathBuf], stale: &impl Fn() -> bool) -> bool {
+        use file_engine::DirectoryChange::*;
+        if self.roots != roots
+            || self.epoch != EPOCH.load(Ordering::Relaxed)
+            || self.watches.len() != roots.len()
+            || self.started.elapsed().as_secs() >= 600
+        {
+            return false;
+        }
+        self.touched = Instant::now();
+        self.notified = None;
+        let mut changed = std::collections::HashMap::new();
+        let mut departed = HashSet::new();
+        let mut count = 0;
+        for (root, watch) in roots.iter().zip(&self.watches) {
+            loop {
+                let event = match watch.0.try_next() {
+                    Ok(Some(e)) => e.change,
+                    Ok(None) => break,
+                    Err(_) => return false,
+                };
+                count += 1;
+                if count > 512 || stale() {
+                    return false;
+                }
+                match event {
+                    Ready => (),
+                    ResetRequired => return false,
+                    Renamed { from, to } => {
+                        departed.insert(root.join(&from));
+                        changed.insert(root.join(from), false);
+                        changed.insert(root.join(to), true);
+                    }
+                    Removed(name) => {
+                        departed.insert(root.join(&name));
+                        changed.insert(root.join(name), false);
+                    }
+                    Upserted(name) => {
+                        changed.insert(root.join(name), true);
+                    }
+                }
+            }
+        }
+        if changed.is_empty() {
+            return true;
+        }
+        let mut removed = HashSet::new();
+        let mut subtrees = HashSet::new();
+        let mut add = Vec::new();
+        let mut todo = Vec::new();
+        for (path, exists) in changed {
+            let was_dir = self.dirs.contains(&path);
+            let meta = exists
+                .then(|| path.symlink_metadata().ok())
+                .flatten()
+                .filter(visible);
+            if let Some(meta) = meta
+                && path.parent().is_some_and(visible_directory)
+            {
+                if meta.is_dir() {
+                    // 子项写入也会触发已知父目录的时间变化。
+                    if was_dir && departed.contains(&path) {
+                        subtrees.insert(path.clone());
+                    }
+                    if !was_dir || departed.contains(&path) {
+                        todo.push(path);
+                    }
+                    continue;
+                }
+                if picture(&path) {
+                    add.push(Photo::read(path.clone(), &meta, None));
+                }
+            }
+            if was_dir {
+                subtrees.insert(path);
+            } else if picture(&path) {
+                removed.insert(path);
+            }
+        }
+        if subtrees.is_empty() && removed.is_empty() && todo.is_empty() {
+            return true;
+        }
+        let mut dirs = HashSet::new();
+        let mut scanned = 0usize;
+        while let Some(folder) = todo.pop() {
+            if stale() {
+                return false;
+            }
+            if !dirs.insert(folder.clone()) || !visible_directory(&folder) {
+                continue;
+            }
+            let Ok(list) = folder.read_dir() else {
+                continue;
+            };
+            for entry in list.flatten() {
+                if stale() {
+                    return false;
+                }
+                scanned += 1;
+                let Ok(meta) = entry.metadata() else { continue };
+                if !visible(&meta) {
+                    continue;
+                }
+                let path = entry.path();
+                if meta.is_dir() {
+                    todo.push(path)
+                } else if picture(&path) {
+                    add.push(Photo::read(path, &meta, None));
+                }
+            }
+        }
+        let below = |p: &Path| !subtrees.is_empty() && p.ancestors().any(|a| subtrees.contains(a));
+        if !subtrees.is_empty() {
+            self.dirs.retain(|p| !below(p));
+        }
+        self.dirs.extend(dirs);
+        let mut unique = HashSet::new();
+        add.retain(|p| unique.insert(p.path.clone()));
+        removed.extend(unique);
+        self.photos
+            .retain(|p| !removed.contains(&p.path) && !below(&p.path));
+        let updated = add.len();
+        self.photos.extend(add);
+        self.finish();
+        self.last_scan = scanned;
+        tracing::debug!(target:"luma_files::gallery",count,scanned,updated,total=self.photos.len(),ms=self.touched.elapsed().as_millis() as u64,"incremental");
+        true
     }
     fn finish(&mut self) {
-        self.photos.sort_unstable_by(|a, b| {
+        self.months.clear();
+        self.photos.sort_by(|a, b| {
             b.date
                 .cmp(&a.date)
                 .then_with(|| b.modified.cmp(&a.modified))
@@ -101,8 +253,12 @@ impl Catalog {
             }
         }
     }
-    fn page(&self, page: usize, month: Option<u32>, months: impl FnOnce(Vec<u32>)) -> Vec<FileRow> {
-        months(self.months.keys().rev().copied().collect());
+    fn page(
+        &self,
+        page: usize,
+        month: Option<u32>,
+        months: impl FnOnce(crate::state::GallerySummary),
+    ) -> Vec<FileRow> {
         let n = crate::state::GALLERY_LIMIT;
         let photos = match month {
             Some(m) => self
@@ -111,9 +267,22 @@ impl Catalog {
                 .map_or(&[][..], |range| &self.photos[range.clone()]),
             None => &self.photos[..],
         };
+        // 最后一页被移空后落到仍存在的末页。
+        let first = page.min(photos.len().saturating_sub(1) / n) * n;
+        let last = first.saturating_add(n).min(photos.len()).saturating_sub(1);
+        let dates = photos
+            .get(first)
+            .zip(photos.get(last))
+            .map(|(a, b)| (a.date / 1000000, b.date / 1000000))
+            .filter(|(a, b)| *a > 0 && *b > 0);
+        months(crate::state::GallerySummary {
+            months: self.months.keys().rev().copied().collect(),
+            total: photos.len(),
+            dates,
+        });
         photos
             .iter()
-            .skip(page.saturating_mul(n))
+            .skip(first)
             .take(n + 1)
             .filter_map(Photo::row)
             .collect()
@@ -125,19 +294,18 @@ pub(super) fn load(
     month: Option<u32>,
     stale: impl Fn() -> bool,
     partial: impl Fn(&[FileRow]),
-    months: impl FnOnce(Vec<u32>),
+    months: impl FnOnce(crate::state::GallerySummary),
 ) -> Vec<FileRow> {
     roots.sort();
     roots.dedup();
-    roots.retain(|p| {
-        safe_local(p)
-            && p.symlink_metadata()
-                .is_ok_and(|m| m.is_dir() && visible(&m))
-    });
+    roots.retain(|p| safe_local(p) && visible_directory(p));
     let mut months = Some(months);
     if let Some(rows) = CACHE.with(|slot| {
-        let hold = slot.borrow();
-        let old = hold.as_ref().filter(|c| c.fresh(&roots))?;
+        let mut hold = slot.borrow_mut();
+        let old = hold.as_mut()?;
+        if !old.refresh(&roots, &stale) {
+            return None;
+        }
         tracing::debug!(target:"luma_files::gallery",page,total=old.photos.len(),"cache_hit");
         Some(old.page(page, month, months.take()?))
     }) {
@@ -145,6 +313,7 @@ pub(super) fn load(
     }
     let mut previous = CACHE
         .with(|slot| slot.take())
+        .filter(|c| c.epoch == EPOCH.load(Ordering::Relaxed))
         .map(|c| {
             c.photos
                 .into_iter()
@@ -155,6 +324,10 @@ pub(super) fn load(
     let mut todo = std::collections::VecDeque::from(roots.clone());
     let mut visited = HashSet::new();
     let mut cat = Catalog {
+        dirs: HashSet::new(),
+        touched: Instant::now(),
+        notified: None,
+        last_scan: 0,
         watches: roots.iter().filter_map(|p| Watch::new(p)).collect(),
         roots,
         photos: vec![],
@@ -174,8 +347,10 @@ pub(super) fn load(
         {
             continue;
         }
+        cat.dirs.insert(folder.clone());
         let Ok(dir) = folder.read_dir() else { continue };
         for entry in dir.flatten() {
+            cat.last_scan += 1;
             if stale() {
                 return Vec::new();
             }
@@ -191,26 +366,8 @@ pub(super) fn load(
             if !picture(&path) {
                 continue;
             }
-            let modified = meta.modified().ok();
-            let created = meta.created().ok();
-            let len = meta.len();
-            let date = previous
-                .remove(&path)
-                .filter(|v| (v.0, v.1, v.2) == (modified, created, len))
-                .map(|v| v.3)
-                .or_else(|| taken(&path))
-                .unwrap_or_else(|| {
-                    modified
-                        .and_then(crate::search_expr::local)
-                        .map_or(0, |(y, m, d)| (y * 10000 + m * 100 + d) * 1000000)
-                });
-            let item = Photo {
-                path,
-                modified,
-                created,
-                len,
-                date,
-            };
+            let prev = previous.remove(&path);
+            let item = Photo::read(path, &meta, prev);
             if page == 0
                 && early.len() < 48
                 && month.is_none_or(|m| m == item.month())
@@ -376,11 +533,110 @@ mod tests {
         let stamp = || CACHE.with(|c| c.borrow().as_ref().unwrap().started);
         let before = stamp();
         assert_eq!(get(1, None).len(), 9);
+        assert_eq!(get(usize::MAX, None).len(), 9);
+        assert_eq!(get(12, Some(201902)).len(), 1);
         assert_eq!(get(0, Some(201902)).len(), 1);
+        load(
+            vec![root.clone()],
+            0,
+            Some(201902),
+            || false,
+            |_| {},
+            |summary| {
+                assert_eq!(summary.total, 1);
+                assert_eq!(summary.dates, Some((20190228, 20190228)));
+            },
+        );
         assert_eq!(stamp(), before);
         std::fs::write(root.join("added.png"), b"x").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(150));
         assert_eq!(get(1, None).len(), 10);
-        assert_ne!(stamp(), before);
+        assert_eq!(stamp(), before);
+        assert_eq!(CACHE.with(|c| c.borrow().as_ref().unwrap().last_scan), 0);
+    }
+    #[test]
+    #[ignore = "固定 Windows 客机万张相册"]
+    fn large_live_gallery() {
+        use std::{fs, time::Duration};
+        let lab = PathBuf::from(std::env::var_os("LUMA_OPS_LAB").unwrap()).join("album-large");
+        let root = lab.join("图片");
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..100 {
+            let dir = root.join(format!("组{i}"));
+            fs::create_dir_all(&dir).unwrap();
+            for j in 0..100 {
+                fs::write(dir.join(format!("p{j}.png")), b"fixture").unwrap();
+            }
+        }
+        let get = |page, month| load(vec![root.clone()], page, month, || false, |_| {}, |_| {});
+        let stats = || {
+            CACHE.with(|c| {
+                let h = c.borrow();
+                let c = h.as_ref().unwrap();
+                (c.started, c.photos.len(), c.last_scan)
+            })
+        };
+        let sync = || {
+            let start = Instant::now();
+            while !needs_refresh() {
+                assert!(start.elapsed() < Duration::from_secs(5), "未收到变更");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        };
+        let t = Instant::now();
+        assert_eq!(get(0, None).len(), 513);
+        let first = stats();
+        assert_eq!(first.1, 10000);
+        println!("cold_ms={} entries={}", t.elapsed().as_millis(), first.2);
+        let t = Instant::now();
+        let mut seen = HashSet::new();
+        for page in 0..20 {
+            for row in get(page, None).into_iter().take(512) {
+                assert!(seen.insert(row.full_path));
+            }
+        }
+        println!("pages_ms={} unique={}", t.elapsed().as_millis(), seen.len());
+        assert_eq!(seen.len(), 10000);
+        assert_eq!(first, stats());
+        let pic = root.join("组7").join("相机.tif");
+        fs::write(&pic, tiff()).unwrap();
+        sync();
+        let t = Instant::now();
+        assert_eq!(get(0, Some(201902)).len(), 1);
+        println!("add_ms={} scanned={}", t.elapsed().as_millis(), stats().2);
+        assert_eq!(stats(), (first.0, 10001, 0));
+        let mut update = tiff();
+        update[44..51].copy_from_slice(b"2020:03");
+        fs::write(&pic, &update).unwrap();
+        sync();
+        assert!(get(0, Some(201902)).is_empty());
+        assert_eq!(get(0, Some(202003)).len(), 1);
+        assert_eq!(stats(), (first.0, 10001, 0));
+        let old = root.join("组7");
+        let renamed = root.join("改名");
+        fs::rename(&old, &renamed).unwrap();
+        sync();
+        let rows = get(0, Some(202003));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].full_path, renamed.join("相机.tif"));
+        assert_eq!(stats(), (first.0, 10001, 101));
+        fs::rename(&renamed, lab.join("移出")).unwrap();
+        fs::rename(root.join("组8"), &renamed).unwrap();
+        sync();
+        assert!(get(0, Some(202003)).is_empty());
+        assert_eq!(stats(), (first.0, 9900, 100));
+        println!("replacement_total={} scanned={}", stats().1, stats().2);
+        for i in 0..400 {
+            fs::write(root.join(format!("burst{i}.png")), b"x").unwrap();
+        }
+        sync();
+        get(0, None);
+        assert_eq!(stats().1, 10300);
+        assert_ne!(stats().0, first.0);
+        println!("overflow_rebuilt={}", stats().1);
+        invalidate();
+        assert!(load(vec![root.clone()], 0, None, || true, |_| {}, |_| {}).is_empty());
+        assert_eq!(get(20, None).len(), 60);
     }
 }

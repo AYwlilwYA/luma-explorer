@@ -318,7 +318,8 @@ pub mod win {
         ZipPending(bool,Result<Vec<zip_external::Offer>,String>),
         ZipSaved(Result<(),String>),
         IndexOverview(Option<(Vec<crate::index_daemon::VolumeIndexInfo>,Vec<char>)>),
-        GalleryMonths{tab_id:u64,pane:PaneId,req_gen:u64,months:Vec<u32>},
+        GalleryChanged,
+        GalleryMonths{tab_id:u64,pane:PaneId,req_gen:u64,months:crate::state::GallerySummary},
         PlaybackEnd{id:u64,failed:bool},
         PlaybackProgress{id:u64,paused:bool,position:u32,duration:u32},
         AddressChoices { query: crate::navigation::AddressQuery, paths: Vec<String> },
@@ -4637,7 +4638,20 @@ pub mod win {
         };
 
         let (workspace_tx, workspace_rx) = mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(32);
-        std::thread::spawn(move || { for job in workspace_rx { job(); } });
+        let gallery_events=events.clone();
+        std::thread::spawn(move || {
+            loop {
+                match workspace_rx.recv_timeout(std::time::Duration::from_millis(750)) {
+                    Ok(job)=>job(),
+                    Err(mpsc::RecvTimeoutError::Disconnected)=>break,
+                    Err(mpsc::RecvTimeoutError::Timeout)=>{
+                        if workspace::gallery::needs_refresh(){
+                            emit(&gallery_events,hwnd_raw,WorkerEvent::GalleryChanged);
+                        }
+                    }
+                }
+            }
+        });
         let load_pane = |tab_id: u64,
                          req_gen: u64,
                          pane: PaneId,
