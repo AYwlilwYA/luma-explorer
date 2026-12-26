@@ -4577,6 +4577,7 @@ mod win_app {
         {
             request_primary_preview(ctx);
         } else if ctx.state.registered_preview.is_none()
+            && !matches!(ctx.state.preview, PreviewContentUi::Image{pdf_page_count:Some(_),..})
             && !matches!(ctx.state.preview, PreviewContentUi::Empty | PreviewContentUi::Loading | PreviewContentUi::Folder { .. })
             && let Some(path) = ctx.state.current_tab().active().primary_selected.as_deref()
         {
@@ -7636,6 +7637,7 @@ mod win_app {
                                 }
                                 WorkerEvent::RegisteredPreview { req_gen, preview } => {
                                     if req_gen == ctx.state.preview_gen && preview_visible(&ctx.state)
+                                        && !matches!(ctx.state.preview,PreviewContentUi::Image{pdf_page_count:Some(_),..})
                                         && ctx.state.preview_sel_anchor.is_none()
                                     {
                                         ctx.renderer.invalidate_preview_bitmap();

@@ -327,3 +327,9 @@
 - engine_worker 的工作区线程空闲时按 750 ms 检查变化。main.rs 只在无弹层和重命名时通知图库窗格，跳过搜索、交接和正在加载的页面。renderer.rs 底栏复用 crates/luma-ui/src/document.rs 的 Pager，单独保存悬停按压动画，窄窗和临时通知时保留更多菜单入口。页数按当前月份计算。日期取时间轴字段，优先拍摄时间，缺失时用修改时间。末页移空后回退到最近有效页。
 - 客机复测脚本 guestlab/album7.cmd 和 album7g.cmd，分别验证 10000 个模拟路径的分页、真实变更与队列过载，以及 518 张小图的 GUI、日期、底栏翻页与末页回退。模拟路径仅测编目，不能证明万张高分辨率图的解码吞吐。待固定客机实际运行。
 - 主机仅编译通过，正式程序 9CBBC6B7、文件管理器测试 8EAF3708、文件引擎测试 F1407AA6。两份脚本通过 PowerShell 解析。检测到 Unreal Editor，未启客机。
+
+### 第四批 · 演示文稿静态翻页
+
+- 对照 rollback/slides-5105add。PPTX 及其放映、模板和宏格式按演示文稿关系表翻页。读取页面尺寸、背景、主题色、布局占位、文本框、组合变换、简单表格和内嵌图片。禁用外部资源、宏和 OLE。首屏无法排版时沿用封面或文本，翻页失败保留上一页。静态排版不保证字体、图表、SmartArt、动画、母版装饰及复杂表格保真。
+- 两个预览入口复用 crates/luma-ui/src/document.rs 的 Pager，由 apps/luma-files/src/renderer.rs 绘制和 main.rs 的 PdfStep 处理，沿用控件交互。分页结果优先于系统处理器的单帧回调。RUST_LOG=file_engine::preview::slides=debug 查看页码和对象计数。
+- 仅编译通过，cargo test --offline --release -p luma-files -p key-shell-file-engine --lib --bins --no-run 和 cargo build --offline --release -p luma-files。待固定客机运行 guestlab/slides7.cmd，核对 vm-out/slides7 下 engine_tests、files_tests、report.log 与截图。样本按 3、1、2 页排列，应依次红绿蓝，末页不越界，速览保持页码，缺页仍保留红色首页。客机尚未运行本批。

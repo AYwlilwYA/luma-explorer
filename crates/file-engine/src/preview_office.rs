@@ -115,10 +115,10 @@ pub fn registered_preview_png(rgba: &[u8], width: u32, height: u32) -> Option<Ve
 
 #[cfg(test)]
 fn preview(data: &[u8], ext: &str, edge: u32) -> Result<Preview, Error> {
-    preview_page(data,ext,edge,0)
+    preview_page(data,ext,edge,0,&std::sync::atomic::AtomicBool::new(false))
 }
 
-pub(super) fn preview_page(data: &[u8], ext: &str, edge: u32, page:u16) -> Result<Preview, Error> {
+pub(super) fn preview_page(data: &[u8], ext: &str, edge: u32, page:u16, cancel:&std::sync::atomic::AtomicBool) -> Result<Preview, Error> {
     let format = family(ext).ok_or(Error::Unsupported)?;
     if format == "legacy" {
         let summary = read_summary(data)?;
@@ -126,6 +126,10 @@ pub(super) fn preview_page(data: &[u8], ext: &str, edge: u32, page:u16) -> Resul
     }
     if data.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
         return Err(Error::PreviewUnavailable);
+    }
+    if format=="pptx" {
+        let slide=super::slides::preview(data,edge,page,cancel);
+        if page!=0 || slide.is_ok() || matches!(slide, Err(Error::Cancelled)){return slide;}
     }
     let table_error = if matches!(format,"xlsx"|"xlsb") {
         match spreadsheet_preview(data,format,page) {
@@ -265,6 +269,38 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
+    #[test]
+    fn slide_order_images_layout_and_cancellation() {
+        use std::sync::atomic::AtomicBool;
+        let cancel=AtomicBool::new(false);
+        let mut png=Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[8u8, 144, 201, 255].repeat(32),8,4,image::ExtendedColorType::Rgba8).unwrap();
+        let data=package(&[
+            ("ppt/presentation.xml",br#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId id="257" r:id="two"/><p:sldId id="256" r:id="one"/><p:sldId id="258" r:id="bad"/></p:sldIdLst><p:sldSz cx="5080000" cy="2540000"/></p:presentation>"#),
+            ("ppt/_rels/presentation.xml.rels",br#"<Relationships><Relationship Id="one" Type="x/slide" Target="slides/slide1.xml"/><Relationship Id="two" Type="x/slide" Target="slides/slide2.xml"/><Relationship Id="bad" Type="x/slide" TargetMode="External" Target="https://invalid.example/slide.xml"/></Relationships>"#),
+            ("ppt/slides/slide2.xml",br#"<p:sld xmlns:p="p" xmlns:a="a"><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="445566"/></a:solidFill></p:bgPr></p:bg><p:spTree><p:grpSp><p:grpSpPr><a:xfrm><a:off x="1270000" y="0"/><a:ext cx="2540000" cy="2540000"/><a:chOff x="0" y="0"/><a:chExt cx="2540000" cy="2540000"/></a:xfrm></p:grpSpPr><p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2540000" cy="2540000"/></a:xfrm><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></p:spPr><p:txBody><a:p><a:r><a:t>Title &amp; &lt;safe&gt;</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp></p:spTree></p:cSld></p:sld>"#),
+            ("ppt/theme/theme1.xml",br#"<theme><clrScheme><accent1><srgbClr val="CB3920"/></accent1></clrScheme></theme>"#),
+            ("ppt/slides/slide1.xml",br#"<sld xmlns:r="r"><cSld><spTree><pic><blipFill><blip r:embed="photo"/></blipFill><spPr><xfrm><off x="0" y="0"/><ext cx="2540000" cy="1270000"/></xfrm></spPr></pic></spTree></cSld></sld>"#),
+            ("ppt/slides/_rels/slide1.xml.rels",br#"<Relationships><Relationship Id="photo" Type="x/image" Target="../media/image1.png"/></Relationships>"#),
+            ("ppt/media/image1.png",&png),("docProps/thumbnail.png",&png),
+        ]);
+        let read=|page|{
+            let Preview::Png{width,height,bytes,pdf_page_count,..}=preview_page(&data,"pptx",400,page,&cancel).unwrap() else{panic!()};
+            assert_eq!((width,height,pdf_page_count),(400,200,Some(3)));
+            image::load_from_memory(&bytes).unwrap().into_rgba8()
+        };
+        let first=read(0);
+        assert_eq!(first.get_pixel(12,120).0,[68,85,102,255]);
+        assert_eq!(first.get_pixel(180,120).0,[203,57,32,255]);
+        let second=read(1);
+        assert_eq!(second.get_pixel(80,40).0,[8,144,201,255]);
+        assert_eq!(second.get_pixel(360,150).0,[255;4]);
+        assert!(preview_page(&data,"pptx",400,2,&cancel).is_err());
+        assert!(preview_page(&data,"pptx",400,3,&cancel).is_err());
+        cancel.store(true,std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(preview_page(&data,"pptx",400,0,&cancel),Err(Error::Cancelled)));
+    }
     #[test]
     fn worksheet_navigation_skips_hidden_and_non_grid_tabs() {
         use calamine::{Sheet, SheetType::*, SheetVisible::*};

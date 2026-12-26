@@ -32,6 +32,8 @@ fn raw_extension(extension: &str) -> bool {
 mod images;
 #[path = "preview_photoshop.rs"]
 mod photoshop;
+#[path = "preview_slides.rs"]
+mod slides;
 #[path = "preview_office.rs"]
 mod office;
 pub use office::{is_office_document, registered_document_format, registered_document_safe, registered_preview_png};
@@ -145,7 +147,7 @@ impl Browser {
                 "tif" | "tiff" => images::tiff_page(&data, options.max_edge, options.pdf_page, cancel),
                 "zip" | "cbz" | "jar" => archive_preview(&data),
                 ext if images::supports(ext) => images::preview(&data, ext, options.max_edge, cancel),
-                ext if office::supports(ext) => office::preview_page(&data, ext, options.max_edge, options.pdf_page),
+                ext if office::supports(ext) => office::preview_page(&data, ext, options.max_edge, options.pdf_page,cancel),
                 _ => raster_preview(&data, &extension, options.max_edge),
             }
         })
@@ -498,6 +500,10 @@ fn encode_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Preview, Error> {
 }
 
 fn svg_preview(data: &[u8], edge: u32) -> Result<Preview, Error> {
+    render_svg(data, edge, None)
+}
+
+fn render_svg(data: &[u8], edge:u32, pictures:Option<Vec<Arc<Vec<u8>>>>)->Result<Preview, Error>{
     static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     if data.starts_with(&[0x1f, 0x8b]) {
         return Err(Error::Unsupported);
@@ -510,7 +516,10 @@ fn svg_preview(data: &[u8], edge: u32) -> Result<Preview, Error> {
     let options = usvg::Options {
         fontdb: fonts.clone(),
         image_href_resolver: usvg::ImageHrefResolver {
-            resolve_string: Box::new(|_, _| None),
+            resolve_string: Box::new(move |name, _| {
+                let i=name.strip_prefix("slide-")?.parse::<usize>().ok()?;
+                Some(usvg::ImageKind::PNG(pictures.as_ref()?.get(i)?.clone()))
+            }),
             ..Default::default()
         },
         ..Default::default()

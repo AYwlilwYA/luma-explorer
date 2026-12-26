@@ -3960,6 +3960,7 @@ impl LumaFilesState {
         }
         if !file_engine::preview::is_office_document(ext) { return None; }
         match self.preview {
+            PreviewContentUi::Image { pdf_page_count: Some(_), .. } => Some("幻灯片 · 静态排版"),
             PreviewContentUi::Image { pdf_page_count: None, .. } => Some("文档内嵌封面"),
             PreviewContentUi::Text { .. } => Some("文档文本摘录"),
             PreviewContentUi::Table { .. } => Some("工作表摘录"),
