@@ -7552,6 +7552,13 @@ mod win_app {
                                 WorkerEvent::PreviewReady { req_gen, preview } => {
                                     if req_gen == ctx.state.preview_gen {
                                         ctx.renderer.invalidate_preview_bitmap();
+                                        if let PreviewContentUi::Image { pdf_page, pdf_page_count: Some(_), .. } = &ctx.state.preview
+                                            && !matches!(preview, PreviewContentUi::Image { pdf_page_count: Some(_), .. })
+                                        {
+                                            ctx.state.preview_pdf_page = *pdf_page;
+                                            set_toast(ctx, "无法读取目标页，已保留当前页");
+                                            continue;
+                                        }
                                         let switching=ctx.state.sheet_cursor.pending.is_some();
                                         if switching && !matches!(preview,PreviewContentUi::Table{..}){
                                             ctx.state.sheet_cursor.pending=None;
@@ -10921,6 +10928,7 @@ mod win_app {
                 | HitTarget::OpenWith(_)
                 | HitTarget::PreviewOpen(_)
                 | HitTarget::PreviewOpenWith
+                | HitTarget::PdfStep(_)
                 | HitTarget::SheetAction(_)
                 | HitTarget::QuickLookClose
                 | HitTarget::CopyStatusPath | HitTarget::ShowCategory | HitTarget::TemplateDefault(..)

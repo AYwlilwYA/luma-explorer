@@ -283,3 +283,9 @@
 - XLSX/XLSB 工作簿优先展示可见工作表，隐藏表与图表页跳过。侧栏和空格预览共用 crates/luma-ui/src/sheet_grid.rs 的 Grid，apps/luma-files/src/renderer.rs 的 draw_sheet 绑定操作，luma-ui-studio 的 DemoSheet 可切表、翻列、选格。支持单元格复制和保持空格位的 TSV，不把表名插进数据。页切换失败保留上一表。截取上限 100 行、40 列、单元格 1024 字节。系统处理器的静态画面可选，工作表不做公式重算或样式还原。
 - Win10 17763 客机运行 guestlab/book5.cmd。样本含缩略图、109 行、隐藏表和 8 行尾表。vm-out/book5 内 engine、files、ui、studio 各通过 47、255、265、12，合计 579，忽略 13。未实测 XLSB、Office 插件原版式或加密工作簿。
 - 9D59354E 初跑遇客机存储通知，interrupted 保留截图。复位后 guestlab/bookgui.cmd 同一程序重跑 7/7 通过。report.log 与 app.log 记录可见页序号 0→1→0、滚动复制 Q1-010、切页 Ctrl+C 及第二张可见表 8 行 TSV。
+
+### 第四批 · 多页 TIFF 和文档翻页
+
+- file-engine 的 preview_images::tiff_page 调 WIC 逐帧读取，不用固定封面替换页面。侧栏和放大的文档页码共享，独立保存悬停和按压动画。文件管理器 renderer::document_controls 与 UI Studio 示例复用 crates/luma-ui/src/document.rs 的 Pager，颜色读取当前调色板。损坏页弹出读取失败提示并保持当前页。
+- Win10 17763，guestlab/tiff5.cmd 的四套常规单测 48 + 255 + 12 + 265 = 580 通过、13 忽略。初次手工样本偏移多 6 字节，保留在 vm-out/tiff5/invalid 的为失败截图和报告。纠正样本后同一 31AF8578 用 guestlab/tifgui.cmd 复测，vm-out/tiff5/report.log 9/9 通过。三页红绿蓝，翻至末页再点不越界，回第二页放大仍为绿，再翻页蓝。第二个样本故意破坏第二帧，app.log 返回失败，bad2.png 仍为 1/3 红色且显示提示。
+- 未测扫描仪厂商私有压缩、超大 TIFF、浅色视觉、混合 DPI、实际 PDF 翻页回归。单测另覆盖取消和越界。

@@ -27,6 +27,18 @@ pub(super) fn preview(data: &[u8], ext: &str, edge: u32, cancel: &AtomicBool) ->
 }
 
 fn wic(data: &[u8], edge: u32, cancel: &AtomicBool) -> Result<Preview, Error> {
+    decode(data, edge, cancel, None)
+}
+
+pub(super) fn tiff_page(data: &[u8], edge: u32, page: u16, cancel: &AtomicBool) -> Result<Preview, Error> {
+    match decode(data, edge, cancel, Some(page)) {
+        Err(Error::PreviewUnavailable) if page == 0 && !cancel.load(Relaxed) => raster_preview(data, "tiff", edge),
+        result => result,
+    }
+}
+
+fn decode(data: &[u8], edge: u32, cancel: &AtomicBool, page: Option<u16>) -> Result<Preview, Error> {
+    if cancel.load(Relaxed) { return Err(Error::Cancelled); }
     let _sta = crate::shell::Sta::enter().map_err(|_| Error::PreviewUnavailable)?;
     let unavailable = |_| Error::PreviewUnavailable;
     unsafe {
@@ -35,6 +47,23 @@ fn wic(data: &[u8], edge: u32, cancel: &AtomicBool) -> Result<Preview, Error> {
         let stream = SHCreateMemStream(Some(data)).ok_or(Error::PreviewUnavailable)?;
         let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .map_err(unavailable)?;
+        if let Some(page) = page {
+            if decoder.GetContainerFormat().map_err(unavailable)? != GUID_ContainerFormatTiff {
+                return Err(Error::InvalidRecord);
+            }
+            let count = decoder.GetFrameCount().map_err(unavailable)?;
+            if u32::from(page) >= count { return Err(Error::InvalidInput); }
+            if count > u32::from(u16::MAX) + 1 { return Err(Error::PreviewTooLarge); }
+            // 封面和缩略图可能始终对应第一页，只解码目标帧。
+            let frame = decoder.GetFrame(u32::from(page)).map_err(unavailable)?;
+            let source = frame.cast().map_err(unavailable)?;
+            let mut result = render_source(&factory, &source, edge, cancel)?;
+            if let Preview::Png { pdf_page_count, .. } = &mut result {
+                *pdf_page_count = (count > 1).then_some(count);
+            }
+            tracing::debug!(page, count, "TIFF page ready");
+            return Ok(result);
+        }
         let mut failure = Error::PreviewUnavailable;
         let mut try_source = |source: windows::core::Result<IWICBitmapSource>| {
             let source = source.ok()?;
@@ -151,6 +180,34 @@ fn embedded_images(data: &[u8]) -> Vec<&[u8]> {
 mod tests {
     use super::*;
     use image::ImageEncoder;
+
+    #[test]
+    fn tiff_decodes_requested_frame_only() {
+        // 两个单像素灰度页，各有独立的 IFD 和条带。
+        let mut data = vec![73, 73, 42, 0, 8, 0, 0, 0];
+        for i in 0..2u32 {
+            data.extend(9u16.to_le_bytes());
+            for (tag, kind, value) in [(256u16,4u16,1u32),(257,4,1),(258,3,8),(259,3,1),
+                (262,3,1),(273,4,236+i),(277,3,1),(278,4,1),(279,4,1)] {
+                data.extend(tag.to_le_bytes());
+                data.extend(kind.to_le_bytes());
+                data.extend(1u32.to_le_bytes());
+                data.extend(value.to_le_bytes());
+            }
+            data.extend((if i == 0 {122u32} else {0}).to_le_bytes());
+        }
+        data.extend([0, 255]);
+        let cancel = AtomicBool::new(false);
+        for page in [1, 0] {
+            let Preview::Png { bytes, pdf_page_count: Some(2), .. } =
+                tiff_page(&data, 128, page, &cancel).unwrap() else { panic!() };
+            let frame = image::load_from_memory(&bytes).unwrap().into_rgba8();
+            assert_eq!(frame.get_pixel(0, 0)[0], page as u8 * 255);
+        }
+        assert!(matches!(tiff_page(&data,128,2,&cancel),Err(Error::InvalidInput)));
+        cancel.store(true, Relaxed);
+        assert!(matches!(tiff_page(&data,128,0,&cancel),Err(Error::Cancelled)));
+    }
 
     #[test]
     fn preview_wic_decodes_png_and_scales_without_upscaling() {

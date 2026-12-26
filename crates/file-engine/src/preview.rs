@@ -135,6 +135,7 @@ impl Browser {
             match extension.as_str() {
                 "svg" => svg_preview(&data, options.max_edge),
                 "pdf" => pdf_preview(&data, options),
+                "tif" | "tiff" => images::tiff_page(&data, options.max_edge, options.pdf_page, cancel),
                 "zip" | "cbz" | "jar" => archive_preview(&data),
                 ext if images::supports(ext) => images::preview(&data, ext, options.max_edge, cancel),
                 ext if office::supports(ext) => office::preview_page(&data, ext, options.max_edge, options.pdf_page),

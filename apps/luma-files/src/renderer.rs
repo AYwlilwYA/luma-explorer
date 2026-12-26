@@ -1555,10 +1555,17 @@ pub mod win {
             }
         }
 
-        fn pdf_controls(&mut self, state:&LumaFilesState, l:f32, r:f32, y:f32) {
+        fn document_controls(&mut self, state:&LumaFilesState, large:bool, l:f32, r:f32, y:f32) {
             let PreviewContentUi::Image {pdf_page:page,pdf_page_count:Some(total),..} = &state.preview else {return};
             let Some(c) = self.menu_canvas.as_ref() else {return};
-            let controls = luma_ui::document::pager(c,l,r,y,*page,*total,state.hover_pos);
+            let interactive = if large {
+                !state.closing_quicklook && !state.modal_anim.active
+            } else { state.active_popup == ActivePopup::None };
+            let pointer = if interactive { state.hover_pos } else { (-1., -1.) };
+            let controls = state.document_pagers[large as usize].borrow_mut().draw(
+                &crate::appearance::palette(), state.pressed_pos, c, l, r, y, *page, *total, pointer,
+            );
+            if !interactive { return; }
             for (rect,delta) in controls {
                 self.push_hit(rect.x,rect.y,rect.x+rect.w,rect.y+rect.h,HitTarget::PdfStep(delta));
             }
@@ -4287,7 +4294,7 @@ pub mod win {
                     if let Some(source) = state.document_source() {
                         source.to_owned()
                     } else if let Some(total) = pdf_page_count {
-                        format!("PDF 第 {}/{} 页 ({width}×{height})", pdf_page + 1, total)
+                        format!("第 {}/{} 页 ({width}×{height})", u32::from(*pdf_page) + 1, total)
                     } else {
                         format!("图像预览 ({width}×{height})")
                     }
@@ -4323,7 +4330,7 @@ pub mod win {
                         if txt_b>txt_t {self.draw_bitmap_fitted(&bmp,txt_l,txt_t,txt_r,txt_b);}
                     } else if matches!(state.preview, PreviewContentUi::Image {pdf_page_count:Some(_),..}) {
                         self.draw_bitmap_fitted(&bmp, l+12., box_t+8., r-12., box_b-42.);
-                        self.pdf_controls(state,l+14.,r-14.,box_b-36.);
+                        self.document_controls(state,false,l+14.,r-14.,box_b-36.);
                     } else {
                         self.draw_bitmap_fitted(&bmp, l + 18.0, box_t + 10.0, r - 18.0, box_b - 28.0);
                         self.draw_text(&body, &self.font_center, l + 16.0, box_b - 24.0, r - 16.0, box_b - 4.0, text_dim);
@@ -5216,7 +5223,7 @@ pub mod win {
                             if let Some(source) = state.document_source() {
                                 source.to_owned()
                             } else if let Some(total) = pdf_page_count {
-                                format!("PDF 第 {}/{} 页 ({width}×{height})", pdf_page + 1, total)
+                                format!("第 {}/{} 页 ({width}×{height})", u32::from(*pdf_page) + 1, total)
                             } else {
                                 format!("图像 ({width}×{height})")
                             }
@@ -5268,7 +5275,7 @@ pub mod win {
                     }
 
                     self.sheet_return(state,luma_ui::RectF::new(mx+20.,my+46.,84.,28.));
-                    self.pdf_controls(state, mx + 20., mx + mw - 20., my + mh - 40.);
+                    self.document_controls(state,true, mx + 20., mx + mw - 20., my + mh - 40.);
                     if _ql_layer_guard.is_some() {
                         unsafe { self.target.PopLayer(); }
                     }
