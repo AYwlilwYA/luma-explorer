@@ -1,5 +1,76 @@
 use crate::widgets::RectF;
 
+/// 字母矩阵在覆盖列表时阻止底层命中，退出时用有界过渡，避免弹簧尾段挡住输入。
+#[derive(Default)]
+pub struct LetterZoom {
+    pub value: f32,
+    from: f32,
+    target: f32,
+    elapsed: f32,
+    duration: f32,
+}
+
+impl LetterZoom {
+    pub fn snap(&mut self, value: f32) {
+        self.value = value;
+        self.target = value;
+        self.elapsed = 0.;
+    }
+    pub fn set_target(&mut self, target: f32) {
+        self.retarget(target, crate::effective_motion_level());
+    }
+    fn retarget(&mut self, target: f32, motion: u8) {
+        if motion == 0 {
+            self.snap(target);
+            return;
+        }
+        if self.target == target {
+            return;
+        }
+        self.from = self.value;
+        self.target = target;
+        self.elapsed = 0.;
+        self.duration = if motion == 1 {
+            0.075
+        } else if target > self.from {
+            0.145
+        } else {
+            0.115
+        };
+    }
+    pub fn step(&mut self, dt: f32) -> bool {
+        if self.value == self.target {
+            return false;
+        }
+        self.elapsed += dt.max(0.);
+        let t = (self.elapsed / self.duration).min(1.);
+        self.value = if t >= 1. {
+            self.target
+        } else {
+            self.target + (self.from - self.target) * (1. - t).powi(2)
+        };
+        true
+    }
+}
+
+#[test]
+fn letter_zoom_interruption_restores_hits_without_spring_tail() {
+    let mut z = LetterZoom::default();
+    z.retarget(1., 2);
+    z.step(0.052);
+    let half = z.value;
+    assert!(half > 0. && half < 1.);
+    z.retarget(0., 2);
+    assert_eq!(z.value, half);
+    z.step(0.040);
+    assert!(z.value < half);
+    z.step(0.076);
+    assert_eq!(z.value, 0.);
+    assert!(!z.step(0.01));
+    z.retarget(1., 0);
+    assert_eq!(z.value, 1.);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StartMenu2Hit {
     None,

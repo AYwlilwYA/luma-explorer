@@ -29,6 +29,8 @@ mod desktop_wallpaper;
 #[cfg(windows)]
 mod desktop_icons;
 #[cfg(windows)]
+mod folder_click;
+#[cfg(windows)]
 mod start_icons;
 #[cfg(any(windows, test))]
 mod settings_routes;
@@ -672,6 +674,12 @@ fn run_windows_host() {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if code >= 0 && lparam.0 != 0 {
+            let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            if folder_click::paired(wparam.0 as u32, info.time, (info.pt.x,info.pt.y)) {
+                return LRESULT(1);
+            }
+        }
         if code >= 0 && (CTX_MENU_OPEN_FLAG.load(Ordering::Relaxed)
             || (TRAY_DRAWER_OPEN.load(Ordering::Relaxed)
                 && matches!(wparam.0 as u32, WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCRBUTTONDOWN))) {
@@ -1952,7 +1960,7 @@ fn run_windows_host() {
         open_spring: luma_ui::motion::MenuTransition,
         tab_spring: SpringValue,
         sel_y_spring: SpringValue,
-        letter_grid_spring: SpringValue,
+        letter_zoom: luma_ui::menu::start_frame::LetterZoom,
         scroll_y_spring: SpringValue,
         tile_scroll: SpringValue,
         scroll_overscroll: SpringValue,
@@ -2057,6 +2065,21 @@ fn run_windows_host() {
             for tile in &mut self.cached_tile_vis {
                 tile.is_hovered = false;
             }
+        }
+
+        fn jump_letter(&mut self, ci: usize, has_clip: bool) {
+            if !self.alpha_mask.get(ci).copied().unwrap_or(false) { return; }
+            let Some(row) = self.cached_letter_row_idx[ci] else { return };
+            let Some(&y) = self.cached_alpha_prefix_y.get(row) else { return };
+            let height = start_menu_v2_list_viewport_h_dip(has_clip);
+            let limit = (self.cached_alpha_prefix_y.last().copied().unwrap_or(0.) - height).max(0.);
+            self.scroll_overscroll.snap(0.);
+            self.scroll_y_spring.snap(y.clamp(0.,limit));
+            self.letter_grid_open = false;
+            self.letter_zoom.set_target(0.);
+            self.hovered_hit = StartMenu2Hit::None;
+            self.dirty = true;
+            log_input_event("start_letter", "jump");
         }
 
         fn frame_hit(&self, x: f32, y: f32) -> StartMenu2Hit {
@@ -2630,7 +2653,7 @@ fn run_windows_host() {
             open_spring: Default::default(),
             tab_spring: SpringValue::snappy(0.0),
             sel_y_spring: SpringValue::snappy(MENU_ROWS_TOP_DIP),
-            letter_grid_spring: SpringValue::entrance(0.0),
+            letter_zoom: Default::default(),
             scroll_y_spring: SpringValue::scroll(0.0),
             tile_scroll: SpringValue::scroll(0.),
             scroll_overscroll: SpringValue::hover_wave(0.0),
@@ -4105,7 +4128,7 @@ fn run_windows_host() {
         dock_ring_anim: DockTransferRingAnim, 
         desktop_rclick_anchor: Option<(i32, i32, f32, f32)>,
         desktop_hovered_child: Option<(usize, usize)>,
-        pending_folder_child_drag: Option<(usize, usize, f32, f32)>,
+        pending_folder_child_drag: Option<folder_click::Press>,
         tray_overflow: Option<TrayOverflowInstance>,
         clock_popup: Option<ClockPopupInstance>,
         notif_center: Option<NotifCenterInstance>,
@@ -11076,19 +11099,10 @@ fn run_windows_host() {
                             let has_clip = self.build_sm2_clip_visual().is_some_and(|(v, _)| !v.actions.is_empty());
                             if let Some(launcher) = &mut self.launcher {
                                 if let Some(ci) = cell_idx {
-                                    if ci < 30 && launcher.alpha_mask[ci]
-                                        && let Some(row_idx) = launcher.cached_letter_row_idx[ci]
-                                    {
-                                        let total_h = *launcher.cached_alpha_prefix_y.last().unwrap_or(&0.0);
-                                        let max_scroll = (total_h - start_menu_v2_list_viewport_h_dip(has_clip)).max(0.0);
-                                        let target_y = launcher.cached_alpha_prefix_y.get(row_idx).copied().unwrap_or(0.0);
-                                        launcher.scroll_y_spring.snap(target_y.clamp(0.0, max_scroll));
-                                    }
-                                    launcher.letter_grid_open = false;
-                                    launcher.letter_grid_spring.set_target(0.0);
+                                    launcher.jump_letter(ci, has_clip);
                                 } else {
                                     launcher.letter_grid_open = true;
-                                    launcher.letter_grid_spring.set_target(1.0);
+                                    launcher.letter_zoom.set_target(1.0);
                                 }
                                 launcher.dirty = true;
                             }
@@ -11099,7 +11113,7 @@ fn run_windows_host() {
                             if let Some(launcher) = &mut self.launcher {
                                 launcher.scroll_y_spring.set_target(0.0);
                                 launcher.letter_grid_open = false;
-                                launcher.letter_grid_spring.set_target(0.0);
+                                launcher.letter_zoom.set_target(0.0);
                                 launcher.dirty = true;
                             }
                             self.ensure_anim_running();
@@ -13438,7 +13452,6 @@ fn run_windows_host() {
                 tracing::debug!(target: "luma::start", total, uploaded, "开始菜单图标回填");
             }
             if changed && let Some(l) = &mut self.launcher {
-                l.visuals_dirty = true;
                 l.dirty = true;
             }
             changed
@@ -13513,7 +13526,7 @@ fn run_windows_host() {
                 self.app_icons.insert(path, icon.key);
             }
             if let Some(l) = &mut self.launcher {
-                l.visuals_dirty = true;
+                l.dirty = true;
             }
             true
         }
@@ -13682,6 +13695,21 @@ fn run_windows_host() {
             self.queue_visible_start_icons();
             if let Some(l) = &mut self.launcher {
                 if l.state.visible && !l.closing { l.poll_file_refresh(); }
+                // 图标回填不改变行高与命中，直接刷新可见行，避免重建完整应用列表。
+                if l.state.visible && !l.state.is_typing_mode() {
+                    let top = l.scroll_y_spring.value + l.scroll_overscroll.value;
+                    let start = l.cached_alpha_prefix_y.partition_point(|&v| v < top).saturating_sub(1);
+                    let bottom = top + start_menu_v2_list_viewport_h_dip(false);
+                    for (i, visual) in l.cached_alpha_vis.iter_mut().enumerate().skip(start) {
+                        if l.cached_alpha_prefix_y.get(i).is_none_or(|y| *y > bottom) { break; }
+                        if let Some(AlphaListRow::App { path, .. }) = l.alpha_rows.get(i) {
+                            visual.icon_key = self.app_icons.get(path).copied();
+                        }
+                    }
+                    for (visual,tile) in l.cached_tile_vis.iter_mut().zip(&self.config.pinned_tiles) {
+                        visual.icon_key = self.app_icons.get(&tile.target_path).copied();
+                    }
+                }
                 l.pane.update(l.hovered_hit, l.pressed_hit.as_ref().map(|target| target.hit));
             }
             let Some(launcher) = &self.launcher else {
@@ -13723,7 +13751,7 @@ fn run_windows_host() {
                 &launcher.alpha_mask,
                 &ALPHA_JUMP_SLOTS,
                 launcher.scroll_y_spring.value + launcher.scroll_overscroll.value,
-                launcher.letter_grid_spring.value,
+                launcher.letter_zoom.value,
                 launcher.hovered_hit,
                 &search_vis,
                 launcher.right_tab,
@@ -16819,7 +16847,8 @@ fn run_windows_host() {
                     any_active = true;
                     sm_dirty = true;
                 }
-                if launcher.letter_grid_spring.step(dt) {
+                if launcher.letter_zoom.step(dt) {
+                    if launcher.letter_zoom.value == 0. { log_input_event("start_letter", "list ready"); }
                     any_active = true;
                     sm_dirty = true;
                 }
@@ -23388,7 +23417,7 @@ fn run_windows_host() {
                     launcher.closing_folders.clear();
                     launcher.folder_expand_springs.clear();
                     launcher.tracking_leave = false;
-                    launcher.letter_grid_spring.snap(0.0);
+                    launcher.letter_zoom.snap(0.0);
                     launcher.scroll_y_spring = SpringValue::scroll(0.0);
                     launcher.tile_scroll.snap(0.);
                     launcher.scroll_overscroll.snap(0.);
@@ -28225,7 +28254,7 @@ fn run_windows_host() {
                     });
                     LRESULT(0)
                 }
-                WM_CAPTURECHANGED => {
+                WM_CAPTURECHANGED | windows::Win32::UI::WindowsAndMessaging::WM_CANCELMODE => {
                     gpu_raw::set_shell_pointer_pressed(false);
                     UI_APP.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut()
@@ -28290,11 +28319,11 @@ fn run_windows_host() {
                             let scale = 96.0 / d.surface.dpi.max(96.0);
                             let x_dip = x_px * scale;
                             let y_dip = y_px * scale;
-                            if let Some((fidx, slot, sx0, sy0)) = app.pending_folder_child_drag
-                                && ((x_dip - sx0).abs() > 6.0 || (y_dip - sy0).abs() > 6.0)
+                            if app.pending_folder_child_drag.as_ref().is_some_and(|p|p.moved(x_dip,y_dip))
+                                && let Some(press) = app.pending_folder_child_drag.take()
                             {
-                                app.pending_folder_child_drag = None;
-                                if app.desktop_grid.extract_child_for_drag(fidx, slot, x_dip, y_dip) {
+                                if !press.overlay && press.valid(&app.desktop_grid)
+                                    && app.desktop_grid.extract_child_for_drag(press.folder, press.slot, x_dip, y_dip) {
                                     app.desktop_dirty = true;
                                     app.ensure_anim_running();
                                 }
@@ -28409,6 +28438,10 @@ fn run_windows_host() {
                                     app.render_desktop_internal();
                                 }
                             } else if vk == VK_ESCAPE {
+                                if app.pending_folder_child_drag.take().is_some() {
+                                    release_mouse_capture();
+                                    gpu_raw::set_shell_pointer_pressed(false);
+                                }
                                 app.desktop_grid.resizing_folder_idx = None;
                                 if app.desktop_grid.is_folder_overlay_open() {
                                     app.desktop_grid.close_folder_animated();
@@ -28519,14 +28552,10 @@ fn run_windows_host() {
                                     && y_dip <= ov.y_dip + ov.h_dip;
                                 if let Some(slot) = hit_test_desktop_folder_overlay(x_dip, y_dip, &ov)
                                     && let Some(fidx) = app.desktop_grid.open_folder_idx
-                                    && let Some(f) = app.desktop_grid.nodes.get(fidx)
-                                    && let Some(cid) = f.folder_item_ids.get(slot)
-                                    && let Some(it) = app.desktop_grid.all_items.get(cid)
                                 {
-                                    open_url_or_path(&it.path);
-                                    app.desktop_grid.close_folder_animated();
-                                    app.ensure_anim_running();
-                                    app.render_desktop_internal();
+                                    app.pending_folder_child_drag = folder_click::Press::begin(
+                                        &app.desktop_grid, fidx, slot, true, (x_dip,y_dip));
+                                    if app.pending_folder_child_drag.is_some() { capture_mouse(hwnd); }
                                     return;
                                 }
                                 if !inside_ov {
@@ -28546,8 +28575,9 @@ fn run_windows_host() {
                                         capture_mouse(hwnd);
                                     }
                                     DesktopHit::FolderInnerItem(fidx, slot) => {
-                                        app.pending_folder_child_drag = Some((fidx, slot, x_dip, y_dip));
-                                        capture_mouse(hwnd);
+                                        app.pending_folder_child_drag = folder_click::Press::begin(
+                                            &app.desktop_grid, fidx, slot, false, (x_dip,y_dip));
+                                        if app.pending_folder_child_drag.is_some() { capture_mouse(hwnd); }
                                     }
                                     DesktopHit::FolderMore(fidx) => {
                                         app.desktop_grid.resizing_folder_idx = None;
@@ -28585,13 +28615,37 @@ fn run_windows_host() {
                 }
                 WM_LBUTTONUP => {
                     gpu_raw::set_shell_pointer_pressed(false);
-                    release_mouse_capture();
+                    // 先取出按下目标，ReleaseCapture 会同步触发 WM_CAPTURECHANGED。
+                    let mut launch = None;
                     UI_APP.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut()
                             && let Some(app) = guard.as_mut()
                         {
-                            if app.pending_folder_child_drag.take().is_some() {
-                                // Single click on a large-folder inner icon does not launch; double-click launches it directly.
+                            if let Some(press) = app.pending_folder_child_drag.take() {
+                                if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture()!=hwnd {return;}
+                                let Some(d) = app.desktops.iter().find(|d|d.hwnd==hwnd && d.is_primary) else{return};
+                                let scale=96.0 / d.surface.dpi.max(96.);
+                                let x=lparam.0 as i16 as f32 * scale;
+                                let y=(lparam.0>>16) as i16 as f32 * scale;
+                                let expanded=press.overlay;
+                                let hit=if expanded && app.desktop_grid.is_folder_overlay_open() {
+                                    app.build_desktop_folder_overlay().and_then(|ov|
+                                        app.desktop_grid.open_folder_idx.zip(hit_test_desktop_folder_overlay(x,y,&ov)))
+                                } else if !expanded && app.desktop_grid.open_folder_idx.is_none()
+                                    && let DesktopHit::FolderInnerItem(fi,slot)=app.desktop_grid.hit_test_detailed(x,y) {
+                                    Some((fi,slot))
+                                } else {None};
+                                launch=press.finish(&app.desktop_grid,hit,x,y);
+                                if launch.is_some() {
+                                    let pos=windows::Win32::UI::WindowsAndMessaging::GetMessagePos();
+                                    folder_click::arm(windows::Win32::UI::WindowsAndMessaging::GetMessageTime() as u32,
+                                        (pos as i16 as i32,(pos>>16) as i16 as i32));
+                                    if expanded {
+                                        app.desktop_grid.close_folder_animated();
+                                        app.ensure_anim_running();
+                                    }
+                                    log_input_event("desktop_folder",if expanded {"launch overlay"} else {"launch tile"});
+                                }
                                 app.render_desktop_internal();
                             } else if app.desktop_grid.end_folder_resize_drag() {
                                 app.save_desktop_layout();
@@ -28629,6 +28683,8 @@ fn run_windows_host() {
                             }
                         }
                     });
+                    release_mouse_capture();
+                    if let Some(path) = launch { open_url_or_path(&path); }
                     LRESULT(0)
                 }
                 windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK => {
@@ -28640,29 +28696,19 @@ fn run_windows_host() {
                             && app.config.show_desktop_icons
                             && let Some(d) = app.desktops.iter().find(|d| d.hwnd == hwnd && d.is_primary)
                         {
-                            if app.desktop_grid.is_folder_overlay_open() {
+                            if app.desktop_grid.open_folder_idx.is_some() {
                                 return None;
                             }
                             let scale = 96.0 / d.surface.dpi.max(96.0);
                             match app.desktop_grid.hit_test_detailed(x_px * scale, y_px * scale) {
-                                DesktopHit::FolderInnerItem(fidx, slot) => {
-                                    if let Some(f) = app.desktop_grid.nodes.get(fidx)
-                                        && let Some(cid) = f.folder_item_ids.get(slot)
-                                        && let Some(it) = app.desktop_grid.all_items.get(cid)
-                                    {
-                                        return Some(it.path.clone());
-                                    }
-                                }
+                                DesktopHit::FolderInnerItem(..) => return None,
                                 DesktopHit::FolderMore(fidx) => {
                                     return Some(format!("__open_folder__:{fidx}"));
                                 }
                                 DesktopHit::Node(hit) => {
                                     if let Some(n) = app.desktop_grid.nodes.get(hit) {
                                         if n.is_folder {
-                                            if n.span_cols == 1 && n.span_rows == 1 {
-                                                return Some(format!("__open_folder__:{hit}"));
-                                            }
-                                            return None;
+                                            return Some(format!("__open_folder__:{hit}"));
                                         }
                                         return Some(n.path.clone());
                                     }
@@ -28761,7 +28807,7 @@ fn run_windows_host() {
                             let mut target_mode = if let Some(ov) = app.build_desktop_folder_overlay()
                                 && let Some(slot) = hit_test_desktop_folder_overlay(x_px * scale, y_px * scale, &ov)
                                 && let Some(fidx) = app.desktop_grid.open_folder_idx
-                                && let Some(cid) = app.desktop_grid.nodes.get(fidx).and_then(|f| f.folder_item_ids.get(slot)).cloned()
+                                && let Some(cid) = folder_click::Press::child(&app.desktop_grid,fidx,slot,true).cloned()
                                 && let Some(it) = app.desktop_grid.all_items.get(&cid).cloned()
                             {
                                 let (scope, entries) = if it.is_dir {
@@ -30647,7 +30693,7 @@ fn run_windows_host() {
                                 VK_ESCAPE => {
                                     if launcher.letter_grid_open {
                                         launcher.letter_grid_open = false;
-                                        launcher.letter_grid_spring.set_target(0.0);
+                                        launcher.letter_zoom.set_target(0.0);
                                         app.ensure_anim_running();
                                         let _ = app.render_launcher_internal();
                                     } else {
@@ -30849,7 +30895,7 @@ fn run_windows_host() {
                                 } else {
                                     if launcher.letter_grid_open {
                                         launcher.letter_grid_open = false;
-                                        launcher.letter_grid_spring.set_target(0.0);
+                                        launcher.letter_zoom.set_target(0.0);
                                     }
                                     let total_h = *launcher.cached_alpha_prefix_y.last().unwrap_or(&0.0);
                                     let max_scroll = (total_h - vp_h).max(0.0);
@@ -31160,7 +31206,8 @@ fn run_windows_host() {
                                 StartMenu2Hit::AlphaHeader(_) => {
                                     if let Some(launcher) = &mut app.launcher {
                                         launcher.letter_grid_open = true;
-                                        launcher.letter_grid_spring.set_target(1.0);
+                                        launcher.letter_zoom.set_target(1.0);
+                                        launcher.dirty = true;
                                         launcher.hovered_hit = StartMenu2Hit::None;
                                     }
                                     app.ensure_anim_running();
@@ -31168,23 +31215,7 @@ fn run_windows_host() {
                                 }
                                 StartMenu2Hit::AlphaJumpCell(ci) => {
                                     if let Some(launcher) = &mut app.launcher {
-                                        if ci < 30 && launcher.alpha_mask[ci] {
-                                            if let Some(row_idx) = launcher.cached_letter_row_idx[ci] {
-                                                let total_h = *launcher.cached_alpha_prefix_y.last().unwrap_or(&0.0);
-                                                let max_scroll = (total_h - start_menu_v2_list_viewport_h_dip(clip_cnt > 0)).max(0.0);
-                                                let target_y = launcher
-                                                    .cached_alpha_prefix_y
-                                                    .get(row_idx)
-                                                    .copied()
-                                                    .unwrap_or(0.0);
-                                                launcher.scroll_y_spring.snap(target_y.clamp(0.0, max_scroll));
-                                            }
-                                        }
-                                        // Smoothly dismiss A–Z jump matrix and glide to target row via 180Hz spring.
-                                        launcher.letter_grid_open = false;
-                                        launcher.letter_grid_spring.set_target(0.0);
-                                        launcher.hovered_hit = StartMenu2Hit::None;
-                                        launcher.dirty = true;
+                                        launcher.jump_letter(ci, clip_cnt > 0);
                                     }
                                     app.ensure_anim_running();
                                 }
@@ -31320,7 +31351,7 @@ fn run_windows_host() {
                                         && launcher.letter_grid_open
                                     {
                                         launcher.letter_grid_open = false;
-                                        launcher.letter_grid_spring.set_target(0.0);
+                                        launcher.letter_zoom.set_target(0.0);
                                         launcher.hovered_hit = StartMenu2Hit::None;
                                         app.ensure_anim_running();
                                         let _ = app.render_launcher_internal();

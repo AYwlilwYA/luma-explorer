@@ -51,3 +51,9 @@
 - 库内实现见 crates/luma-ui/src/color_picker.rs 的 Picker::draw、input、tick，以及 control_panel.rs 的 ColorButton。复用 TextFieldState 和弹簧。设置的 win_app/panels.rs、view.rs、accent.rs 负责入口、画布和保存。UI Studio 左侧调色板复用同一 Picker。
 - theme.rs 读取 24 位 accent_rgb，旧版 accent_idx 仍可读。原色独立于 surface_idx，恢复默认配色清除两种强调色值。设置保存后沿用 ReloadColors 广播。每个消费者需要包含新版主题库。
 - Win10 客机 vm-out/zipfix/palette53 三套单测 370 通过、2 忽略。gui53 搜索“强调色”按回车打开，超界值未写入，RGB 保存后浅色文件管理器同步。gui54 拖动、切换预设、原色回退、#F80 应用、取消、Esc 和重置。未逐帧量测动画、混合 DPI、窄窗、触控及其他应用联动。
+
+### 桌面文件夹与开始菜单字母跳转
+
+- 大文件夹预览和展开层中，按下、松开须命中同一成员。单击松开即启动，按系统双击时间及位置合并第二击，避免展开层收起后误触。双击外围打开文件夹。拖动、取消或目标变化不得启动。
+- 字母矩阵复用 crates/luma-ui/src/start_frame.rs 的 LetterZoom。标准展开 145 ms、收起 115 ms，减弱动效 75 ms，关闭动效时直接切换。允许中途反向。apps/shell-host/src/main.rs 的 jump_letter 统一跳转并清除滚动余量。图标到达仅更新可见项。桌面点击判定见同目录 folder_click.rs。
+- Win10 客机证据在 vm-out/zipfix/desk55*。右键打开后双击第二项只新增一次启动，拖出或 Esc 不启动。展开长应用组后依次跳 S、A、M、A，输入日志 jump 至 list ready 用时 122、110、112、118 ms。未测大规模应用列表及逐帧呈现。UI 256 项通过，宿主 111 项通过、1 项忽略、1 项 Dock 临时槽位横坐标偏差 1 px。
