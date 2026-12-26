@@ -3571,6 +3571,8 @@ pub mod win {
         }
     }
 
+    mod workspace { include!("workspace.rs"); }
+
     fn query_row(dir: &Path, name: String, is_dir: bool, placeholder: bool,
                  size: Option<u64>, modified: Option<SystemTime>, created: Option<SystemTime>) -> FileRow {
         let mut row = fast_entry_to_file_row(dir, FastFindEntry {
@@ -4453,6 +4455,8 @@ pub mod win {
             latest != 0 && latest != req_gen
         };
 
+        let (workspace_tx, workspace_rx) = mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(32);
+        std::thread::spawn(move || { for job in workspace_rx { job(); } });
         let load_pane = |tab_id: u64,
                          req_gen: u64,
                          pane: PaneId,
@@ -4474,6 +4478,34 @@ pub mod win {
             }
             if let Some(old_w) = pane_watches.remove(&(tab_id, pane)) {
                 old_w.cancel();
+            }
+
+            if crate::state::workspace_label(path_str).is_some() {
+                pane_locs.remove(&(tab_id, pane));
+                let path = path_str.to_string();
+                let gens = latest_gens.clone();
+                let queue = events.clone();
+                let reader = browser.clone();
+                let job = move || {
+                    let stale = || req_gen != 0 && gens.lock().is_ok_and(|g| g.get(&(tab_id,pane)).is_some_and(|v| *v != req_gen));
+                    if stale() { return; }
+                    let entries = workspace::load(&reader, &path, stale, |rows| {
+                        emit(&queue, hwnd_raw, WorkerEvent::PaneLoaded {
+                            done:false,tab_id,req_gen,pane,path:path.clone(),entries:rows.to_vec(),
+                            select_file:select_file.clone(),error:None,
+                        });
+                    });
+                    if stale() { return; }
+                    tracing::debug!(target:"luma_files::workspace",count=entries.len(),page=?crate::state::workspace_label(&path),"工作区已加载");
+                    emit(&queue, hwnd_raw, WorkerEvent::PaneLoaded {
+                        done:true,tab_id,req_gen,pane,path,entries,select_file,error:None,
+                    });
+                };
+                if workspace_tx.try_send(Box::new(job)).is_err() {
+                    emit(events,hwnd_raw,WorkerEvent::PaneLoaded { done:true,tab_id,req_gen,pane,
+                        path:path_str.into(),entries:vec![],select_file:None,error:Some("工作区正忙，请刷新重试".into()) });
+                }
+                return;
             }
 
             if let Some((arch_path, inner_dir)) = crate::state::parse_archive_virtual_path(&path_str) {

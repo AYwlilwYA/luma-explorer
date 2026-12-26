@@ -48,7 +48,7 @@ pub fn normalize_path_key(raw: &str) -> String {
 
 /// All 8 Windows 11 native display styles + macOS Finder Miller Columns.
 /// Windows Explorer FolderType templates (mirrors HKLM\...\Explorer\FolderTypes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FolderTemplate {
     Generic,
     Devices,
@@ -90,6 +90,7 @@ impl FolderTemplate {
 
 /// Detects the Windows FolderType template from known folder path or file-type sniffing.
 pub fn detect_folder_template(path: &str, entries: &[FileRow]) -> FolderTemplate {
+    if path.eq_ignore_ascii_case("shell:Gallery") { return FolderTemplate::Pictures; }
     let low = path.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase();
     if low == "shell:thispc"
         || low == "此电脑"
@@ -1056,8 +1057,15 @@ fn normalize_lexical_path(path: &std::path::Path) -> std::path::PathBuf {
     out
 }
 
-/// Splits a Windows path into clean clickable breadcrumb segments: `(label, full_target_path)`.
+pub const GALLERY_LIMIT: usize = 8192;
+
+pub fn workspace_label(path: &str) -> Option<&'static str> {
+    [("shell:Home","主页"),("shell:Gallery","图库"),("shell:Libraries","库")]
+        .into_iter().find(|(id,_)| path.eq_ignore_ascii_case(id)).map(|(_,name)| name)
+}
+
 pub fn path_breadcrumbs(raw: &str) -> Vec<(String, String)> {
+    if let Some(label) = workspace_label(raw) { return vec![(label.into(),raw.into())]; }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "shell:ThisPc" {
         return vec![("此电脑".to_string(), "shell:ThisPc".to_string())];
@@ -1575,6 +1583,7 @@ impl PaneState {
     }
 
     pub fn display_title(&self) -> String {
+        if let Some(label) = workspace_label(&self.current_path) { return label.into(); }
         if self.current_path.eq_ignore_ascii_case("shell:RecycleBinFolder") {
             return "回收站".to_string();
         }
@@ -2039,12 +2048,15 @@ pub struct LumaFilesState {
     pub next_tab_id: u64,
     pub default_view: ViewStyle,
     pub folder_templates: HashMap<String, FolderTemplate>,
+    pub template_views: HashMap<FolderTemplate, ViewStyle>,
     pub folder_view_overrides: std::collections::HashMap<String, ViewStyle>,
     pub item_aliases: std::collections::HashMap<String, String>,
     pub alias_editing: bool,
     pub compact_rows: bool,
     pub show_nav_pane: bool,
     pub show_checkboxes: bool,
+    pub hide_recent: bool,
+    pub icons_only: bool,
     pub show_extensions: bool,
     pub show_hidden: bool,
     pub show_system: bool,
@@ -2065,6 +2077,8 @@ pub struct LumaFilesState {
     pub col_chooser_search: TextInputState,
     pub col_chooser_scroll_y: f32,
     pub preview_open: bool,
+    pub details_mode: bool,
+    pub startup: u8,
     pub motion_level: MotionLevel,
     pub quick_access_collapsed: bool,
     pub this_pc_collapsed: bool,
@@ -2102,6 +2116,7 @@ pub struct LumaFilesState {
     pub quick_look_scroll_y: f32,
     pub settings_scroll_y: f32,
     pub sidebar_scroll_y: f32,
+    pub workspace_rows: [std::cell::RefCell<luma_ui::SideNavRow>; 3],
     pub printer_nav_row: std::cell::RefCell<luma_ui::SideNavRow>,
     pub pending_auto_rename: bool,
     pub settings_tab: SettingsTab,
@@ -2231,12 +2246,15 @@ impl LumaFilesState {
             next_tab_id: 2,
             default_view: ViewStyle::Details,
             folder_templates: HashMap::new(),
+            template_views: HashMap::new(),
             folder_view_overrides: std::collections::HashMap::new(),
             item_aliases: std::collections::HashMap::new(),
             alias_editing: false,
             compact_rows: true,
             show_nav_pane: true,
             show_checkboxes: false,
+            hide_recent: false,
+            icons_only: false,
             show_extensions: true,
             show_hidden: false,
             show_system: false,
@@ -2257,6 +2275,8 @@ impl LumaFilesState {
             col_chooser_search: TextInputState::default(),
             col_chooser_scroll_y: 0.0,
             preview_open: true,
+            details_mode: false,
+            startup: 0,
             motion_level: MotionLevel::Full,
             quick_access_collapsed: false,
             this_pc_collapsed: false,
@@ -2294,6 +2314,7 @@ impl LumaFilesState {
             quick_look_scroll_y: 0.0,
             settings_scroll_y: 0.0,
             sidebar_scroll_y: 0.0,
+            workspace_rows: std::array::from_fn(|_| std::cell::RefCell::new(luma_ui::SideNavRow::new())),
             printer_nav_row: std::cell::RefCell::new(luma_ui::SideNavRow::new()),
             pending_auto_rename: false,
             settings_tab: SettingsTab::General,
@@ -2925,6 +2946,7 @@ impl LumaFilesState {
             active |= pm.template_indicator.tick(dt_secs);
         }
         active |= self.sidebar_width_anim.step(dt_secs);
+        for row in &mut self.workspace_rows { active |= row.get_mut().tick(dt_secs); }
         active |= self.printer_nav_row.get_mut().tick(dt_secs);
         active |= self.preview_width_anim.step(dt_secs);
         active |= self.dual_split_anim.step(dt_secs);
@@ -3176,6 +3198,7 @@ impl LumaFilesState {
 
     pub fn has_active_ui_anims(&self) -> bool {
         self.header.animating() || self.sidebar_width_anim.active
+            || self.workspace_rows.iter().any(|r| r.borrow().is_animating())
             || self.printer_nav_row.borrow().is_animating()
             || self.preview_width_anim.active
             || self.dual_split_anim.active
@@ -3304,9 +3327,18 @@ impl LumaFilesState {
             .filter(|t| FolderTemplate::CHOICES.contains(&Some(*t))).unwrap_or(detected)
     }
 
+    pub fn local_template(&self, pane: &PaneState) -> Option<FolderTemplate> {
+        if pane.search_active || !std::path::Path::new(&pane.current_path).is_absolute() { return None; }
+        let template = self.template_for(&pane.current_path, pane.active_template);
+        FolderTemplate::CHOICES.contains(&Some(template)).then_some(template)
+    }
+
     pub fn pane_view(&self, pane: &PaneState) -> ViewStyle {
         let key = normalize_path_key(&pane.current_path);
         if let Some(&view) = self.folder_view_overrides.get(&key) { return view; }
+        if !pane.search_active && (pane.current_path.eq_ignore_ascii_case("shell:Libraries")
+            || pane.current_path.eq_ignore_ascii_case("shell:Home")) { return ViewStyle::Tiles; }
+        if let Some(view) = self.local_template(pane).and_then(|t| self.template_views.get(&t)) { return *view; }
         match self.template_for(&pane.current_path, pane.active_template) {
             FolderTemplate::Generic => self.default_view,
             template => template.default_view_style(),
@@ -3816,6 +3848,44 @@ mod tests {
         assert_eq!(medium.wheel_zoom(&mut fraction, 60), ViewStyle::LargeIcons);
         assert_eq!(medium.wheel_zoom(&mut fraction, 240), ViewStyle::ExtraLargeIcons);
         assert_eq!(medium.wheel_zoom(&mut fraction, -240), ViewStyle::List);
+    }
+
+    #[test]
+    fn template_view_is_scoped_and_preserves_explicit_choices() {
+        let mut st = LumaFilesState::new(r"C:\Demo".into());
+        let template = st.local_template(st.current_tab().active()).unwrap();
+        st.template_views.insert(template,ViewStyle::Tiles);
+        assert_eq!(st.active_view(), ViewStyle::Tiles);
+        let key = normalize_path_key(&st.current_tab().active().current_path);
+        st.folder_view_overrides.insert(key,ViewStyle::List);
+        assert_eq!(st.active_view(), ViewStyle::List);
+        st.current_tab_mut().active_mut().current_path = "shell:Gallery".into();
+        assert_eq!(st.local_template(st.current_tab().active()),None);
+        let bytes=serde_json::to_vec(&st.template_views).unwrap();
+        assert_eq!(serde_json::from_slice::<HashMap<FolderTemplate,ViewStyle>>(&bytes).unwrap(),st.template_views);
+    }
+
+    #[test]
+    fn workspace_titles_and_templates_match_navigation() {
+        for (path,label) in [("shell:Home","主页"),("shell:Gallery","图库"),("shell:Libraries","库")] {
+            assert_eq!(path_breadcrumbs(path),vec![(label.to_string(),path.to_string())]);
+            assert_eq!(LumaFilesState::new(path.into()).current_tab().active().display_title(),label);
+        }
+        assert_eq!(detect_folder_template("shell:gallery",&[]),FolderTemplate::Pictures);
+    }
+
+    #[test]
+    fn inspector_does_not_invent_missing_folder_sizes() {
+        let rows = vec![mk_row("empty",true,0,0,None),mk_row("test.txt",false,91,0,None)];
+        let mut selection = HashSet::new();
+        selection.insert(rows[1].full_path.to_string_lossy().into_owned());
+        let file=Inspection::from_rows(&rows,&selection,String::new());
+        assert_eq!(file.name,"test.txt");
+        assert_eq!(file.stats[1].1,"TXT");
+        selection.insert(rows[0].full_path.to_string_lossy().into_owned());
+        let summary=Inspection::from_rows(&rows,&selection,String::new());
+        assert_eq!(summary.stats[1].1,format_bytes_adaptive(91));
+        assert!(summary.fields[1].1.starts_with("1 项"));
     }
 
     fn mk_row(name: &str, is_dir: bool, size: u64, modified: i64, tag: Option<FileTag>) -> FileRow {
@@ -4864,3 +4934,5 @@ mod tests {
     }
 }
 
+
+include!("inspection.rs");

@@ -48,6 +48,7 @@ pub mod snip_save;
 pub mod scheme_picker;
 pub mod scrollbar;
 pub mod settings;
+pub mod file_inspector;
 pub mod side_nav;
 pub mod split_pane;
 pub mod tab_bar;

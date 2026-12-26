@@ -142,10 +142,14 @@ pub struct LumaFilesConfig {
     pub show_nav_pane: bool,
     pub compact_rows: bool,
     pub show_checkboxes: bool,
+    pub hide_recent: bool,
+    pub icons_only: bool,
     pub show_extensions: bool,
     pub show_hidden: bool,
     pub show_system: bool,
     pub preview_open: bool,
+    pub details_mode: bool,
+    pub startup: u8,
     pub default_view: ViewStyle,
     pub open_with_grid: bool,
     pub visible_cols: VisibleColumns,
@@ -169,10 +173,14 @@ impl Default for LumaFilesConfig {
             show_nav_pane: true,
             compact_rows: true,
             show_checkboxes: false,
+            hide_recent: false,
+            icons_only: false,
             show_extensions: true,
             show_hidden: false,
             show_system: false,
             preview_open: true,
+            details_mode: false,
+            startup: 0,
             default_view: ViewStyle::Details,
             open_with_grid: false,
             visible_cols: VisibleColumns::default(),
@@ -277,6 +285,8 @@ pub fn update_config_field_atomic(mutate: impl FnOnce(&mut LumaFilesConfig)) -> 
 /// persisted to `%LOCALAPPDATA%\LumaShell\folder-views.json` without polluting target directories.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FolderViewsStore {
+    #[serde(default)]
+    pub template_views: std::collections::HashMap<crate::state::FolderTemplate, ViewStyle>,
     #[serde(default)]
     device_grid_version: u8,
     #[serde(default)]
@@ -419,6 +429,14 @@ fn update_views(mutate: impl FnOnce(&mut FolderViewsStore)) -> bool {
         mutate(&mut merged);
         serde_json::to_string_pretty(&merged).is_ok_and(|json| write_json_atomic(&path, &json))
     }).unwrap_or(false)
+}
+
+pub fn set_template_view(key: &str, template: crate::state::FolderTemplate, view: Option<ViewStyle>) -> bool {
+    update_views(|store| {
+        store.views.remove(key);
+        if let Some(v) = view { store.template_views.insert(template, v); }
+        else { store.template_views.remove(&template); }
+    })
 }
 
 pub fn update_folder_template(key: &str, template: Option<crate::state::FolderTemplate>) -> bool {

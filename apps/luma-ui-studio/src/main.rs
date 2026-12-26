@@ -3768,6 +3768,13 @@ mod win_app {
                     palette.text_muted.mul_alpha(a),
                 );
                 y += sn_card_h + 16.0;
+                let inspector = luma_ui::file_inspector::Inspector {
+                    name: "旅行计划.pdf", kind: "PDF 文档", icon: luma_ui::LumaIcon::File,
+                    stats: [("大小", "2.4 MiB"), ("扩展名", "PDF")],
+                    fields: &[("位置", "文档"), ("修改时间", "2026/12/26 09:00")],
+                };
+                canvas.draw_file_inspector(RectF::new(gx,y+dy,gw.min(286.),288.),&inspector,&palette,a);
+                y += 304.;
             }
 
             let total_h = (y + scroll_y - page_dy) - TOP_BAR_H + 36.0;

@@ -133,6 +133,7 @@ pub mod win {
         BtnViewMenu,
         BtnToggleDual,
         BtnTogglePreview,
+        BtnToggleDetails,
         BtnMoreMenu,
         ToggleSidebarGroup(SidebarGroup),
         ToggleSidebarDir(String),
@@ -170,6 +171,9 @@ pub mod win {
         ToggleNavPane,
         ToggleCompact,
         ToggleCheckboxes,
+        ToggleRecent,
+        ToggleIconsOnly,
+        TemplateDefault(bool),
         ToggleExtensions,
         ToggleHidden,
         ToggleSystem,
@@ -2289,7 +2293,7 @@ pub mod win {
             let prev_c = if state.preview_open { accent } else { text_main };
             self.draw_ui_icon(luma_ui::icons::LumaIcon::PreviewPane, rx - prev_w + 14.0, 98.5 + pdy, 13.5, prev_c);
             self.draw_text(
-                "预览",
+                if state.details_mode { "详情" } else { "预览" },
                 &self.font_center,
                 rx - prev_w + 22.0,
                 86.0 + pdy,
@@ -2301,8 +2305,9 @@ pub mod win {
             if state.kb_focus_idx == Some(p_slot) {
                 self.draw_focus_ring(rx - prev_w, 86.0, rx, 111.0, 6.0);
             }
-            self.focusable_hits.push(HitTarget::BtnTogglePreview);
-            self.push_hit(rx - prev_w, 86.0, rx, 111.0, HitTarget::BtnTogglePreview);
+            let pane_button = if state.details_mode { HitTarget::BtnToggleDetails } else { HitTarget::BtnTogglePreview };
+            self.focusable_hits.push(pane_button.clone());
+            self.push_hit(rx - prev_w, 86.0, rx, 111.0, pane_button);
             rx -= prev_w + 6.0;
 
             let dual_w = 62.0;
@@ -2393,6 +2398,7 @@ pub mod win {
             let active_norm = normalize_path_key(&active_pane.current_path);
             let sb_vis_h = (body_bottom - body_top).max(40.0);
             let mut est_h = 8.0 + 22.0;
+            est_h += 3. * luma_ui::SIDE_NAV_ROW_STRIDE + 6.;
             if !state.quick_access_collapsed {
                 est_h += (state.sidebar_places.len() as f32) * 27.0;
             }
@@ -2423,6 +2429,51 @@ pub mod win {
             let sb_scroll = state.sidebar_scroll_y.clamp(0.0, self.sidebar_max_scroll);
             let mut sy = body_top + 8.0 - sb_scroll + state.overscroll_sidebar.offset_dip;
 
+            for (index,(path,label,icon)) in [
+                ("shell:Home","主页",luma_ui::LumaIcon::ShowDesktop),
+                ("shell:Gallery","图库",luma_ui::LumaIcon::ViewGrid),
+                ("shell:Libraries","库",luma_ui::LumaIcon::Folder),
+            ].into_iter().enumerate() {
+                let pr_bounds = luma_ui::RectF::new(8.0, sy, (sidebar_w - 16.0).max(0.0), luma_ui::SIDE_NAV_ROW_HEIGHT);
+                let sidebar_viewport = luma_ui::RectF::new(0.0, body_top, sidebar_w, (body_bottom - body_top).max(0.0));
+                let pr_sel = active_norm == normalize_path_key(path);
+                {
+                    let mut pr_row = state.workspace_rows[index].borrow_mut();
+                    let pr_visible = luma_ui::SideNavRow::visible_rect(pr_bounds, sidebar_viewport);
+                    let popup_none = matches!(state.active_popup, ActivePopup::None);
+                    let pr_hov = popup_none
+                        && pr_visible.is_some_and(|r| r.contains(state.hover_pos.0, state.hover_pos.1));
+                    let pr_prs = pr_hov
+                        && state.pressed_pos.is_some_and(|(px, py)| {
+                            pr_visible.is_some_and(|r| r.contains(px, py))
+                        });
+                    pr_row.set_hover(pr_hov);
+                    pr_row.set_pressed(pr_prs);
+                    if let Some(canvas) = self.menu_canvas.as_ref() {
+                        let spec = luma_ui::SideNavRowSpec {
+                            label,
+                            icon,
+                            selected: pr_sel,
+                        };
+                        if let Some(visible) =
+                            canvas.draw_side_nav_row(pr_bounds, sidebar_viewport, &spec, &pr_row, &pal, 1.0)
+                        {
+                            if let Some(surface) = luma_ui::SideNavRow::click_surface(pr_bounds, sidebar_viewport) {
+                                self.ink.borrow_mut().rows.push(surface);
+                            }
+                            self.push_hit(
+                                visible.x,
+                                visible.y,
+                                visible.right(),
+                                visible.bottom(),
+                                HitTarget::SidebarPlace(path.to_string()),
+                            );
+                        }
+                    }
+                }
+                sy += luma_ui::SIDE_NAV_ROW_STRIDE;
+            }
+            sy += 6.;
             // Group 1: 快速访问
             let qa_arrow = if state.quick_access_collapsed { "▸" } else { "▾" };
             let qa_ht = sy.max(body_top);
@@ -2865,10 +2916,19 @@ pub mod win {
                 .primary_selected
                 .as_deref()
                 .unwrap_or(&active_pane.current_path);
-            let status_copy_w = 84.0;
+            let hint = active_pane.primary_selected.is_none().then(|| {
+                match crate::state::workspace_label(&active_pane.current_path)? {
+                    "图库" => Some("图库  ·  图片库及子文件夹中的本地图片"),
+                    "主页" if state.hide_recent => Some("主页  ·  常用位置"),
+                    "主页" => Some("主页  ·  常用位置与最近访问"),
+                    "库" => Some("库  ·  文档、音乐、图片和视频的本地位置"),
+                    _ => None,
+                }
+            }).flatten();
+            let status_copy_w = if hint.is_some() { 0. } else { 84.0 };
             let path_avail_w = (width - status_copy_w - 32.0).max(80.0);
             let max_chars = ((path_avail_w / 6.6) as usize).max(20);
-            let path_display = middle_ellipsis_path(raw_path_display, max_chars);
+            let path_display = middle_ellipsis_path(hint.unwrap_or(raw_path_display), max_chars);
             self.draw_text(
                 &path_display,
                 &self.font_small,
@@ -2878,31 +2938,33 @@ pub mod win {
                 foot_t + 22.0,
                 text_dim,
             );
-            self.fill_rr(
-                width - status_copy_w - 10.0,
-                foot_t + 3.0,
-                width - 10.0,
-                foot_t + 22.0,
-                4.0,
-                rgba(1.0, 1.0, 1.0, 0.06),
-            );
-            self.draw_text(
-                "⧉ 复制路径",
-                &self.font_center,
-                width - status_copy_w - 10.0,
-                foot_t + 2.0,
-                width - 10.0,
-                foot_t + 22.0,
-                accent,
-            );
-            self.push_hit(
-                width - status_copy_w - 10.0,
-                foot_t + 2.0,
-                width - 10.0,
-                foot_t + 23.0,
-                HitTarget::CopyStatusPath,
-            );
+            if hint.is_none() {
+                self.fill_rr(
+                    width - status_copy_w - 10.0,
+                    foot_t + 3.0,
+                    width - 10.0,
+                    foot_t + 22.0,
+                    4.0,
+                    rgba(1.0, 1.0, 1.0, 0.06),
+                );
+                self.draw_text(
+                    "⧉ 复制路径",
+                    &self.font_center,
+                    width - status_copy_w - 10.0,
+                    foot_t + 2.0,
+                    width - 10.0,
+                    foot_t + 22.0,
+                    accent,
+                );
+                self.push_hit(
+                    width - status_copy_w - 10.0,
+                    foot_t + 2.0,
+                    width - 10.0,
+                    foot_t + 23.0,
+                    HitTarget::CopyStatusPath,
+                );
 
+            }
             let visible_cnt = state.row_layout(active_pane, state.pane_view(active_pane)).count();
             let sel_cnt = active_pane.selected_paths.len();
             let mut status_left = if active_pane.loading && visible_cnt == 0 {
@@ -2924,6 +2986,9 @@ pub mod win {
                 {
                     status_left.push_str(&format!(" · Luma 标记「{}」", state.tag_catalog.label(tag)));
                 }
+            }
+            if active_pane.current_path.eq_ignore_ascii_case("shell:Gallery") && active_pane.entries.len() >= crate::state::GALLERY_LIMIT {
+                status_left.push_str(" · 已达图库上限，请在图片目录查看全部");
             }
             if !active_pane.search_query.is_empty() && !active_pane.search_status.is_empty() {
                 status_left.push_str(" · ");
@@ -3564,6 +3629,10 @@ pub mod win {
                     "未检测到已安装的 WSL Linux 发行版"
                 } else if pane.current_path.eq_ignore_ascii_case("shell:PrintersFolder") {
                     "未检测到打印机，请先在系统设置中添加打印机"
+                } else if pane.current_path.eq_ignore_ascii_case("shell:Gallery") {
+                    "图片库中暂无本地图片"
+                } else if pane.current_path.eq_ignore_ascii_case("shell:Libraries") {
+                    "暂无可访问的本地库位置"
                 } else {
                     "此文件夹为空"
                 };
@@ -3856,7 +3925,7 @@ pub mod win {
                                 luma_ui::LumaCanvas::from_render_target(self._d2d_factory.clone(), self._dw_factory.clone(), target).ok());
                         }
                         let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd) } as f32 / 96.;
-                        let requested = grid.thumbnail_px(scale);
+                        let requested = if state.icons_only { 0 } else { grid.thumbnail_px(scale) };
                         let first = ((scroll / cell_h).floor() as usize).saturating_sub(1) * cols;
                         let end = total_items.min(first + ((list_h / cell_h).ceil() as usize + 3) * cols);
                         for vis_idx in first..end {
@@ -3890,7 +3959,7 @@ pub mod win {
                             let zones = if let Some(canvas) = &self.menu_canvas {
                                 self.ink.get_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(cell, 7.));
                                 Some(grid.draw(canvas, &palette, cell, luma_ui::file_grid::FileTile {
-                                    label: state.format_display_name(row),
+                                    label: state.effective_alias(&row.full_path).as_deref().unwrap_or_else(|| state.format_display_name(row)),
                                     fallback: if row.drive_root().is_some() {
                                         luma_ui::icons::LumaIcon::Drive
                                     } else if row.is_dir {
@@ -4020,6 +4089,20 @@ pub mod win {
         }
 
         fn render_preview_pane(&mut self, state: &LumaFilesState, l: f32, t: f32, r: f32, b: f32) {
+            if state.details_mode {
+                self.preview_pane_rect = (0.,0.,0.,0.);
+                if let Some(canvas) = self.menu_canvas.as_ref() {
+                    let pane = state.current_tab().active();
+                    let summary = crate::state::Inspection::from_rows(&pane.entries, &pane.selected_paths, pane.display_title());
+                    let fields: Vec<_> = summary.fields.iter().map(|(k,v)| (*k,v.as_str())).collect();
+                    canvas.draw_file_inspector(luma_ui::RectF::new(l,t,r-l,b-t), &luma_ui::file_inspector::Inspector {
+                        icon: summary.icon, name: &summary.name, kind: &summary.kind,
+                        stats: [(summary.stats[0].0,&summary.stats[0].1),(summary.stats[1].0,&summary.stats[1].1)],
+                        fields: &fields,
+                    }, &luma_ui::theme::LumaPalette::dark(), 1.);
+                }
+                return;
+            }
             let border = rgba(1.0, 1.0, 1.0, 0.08);
             let text_main = rgba(0.94, 0.96, 0.99, 1.0);
             let text_dim = rgba(0.62, 0.67, 0.76, 1.0);
@@ -4033,7 +4116,7 @@ pub mod win {
             // Header
             let has_copyable = state.copyable_preview_text().is_some();
             self.draw_text(
-                state.document_source().unwrap_or("预览与详细信息"),
+                state.document_source().unwrap_or("预览"),
                 &self.font_ui_bold,
                 l + 12.0,
                 t + 10.0,
@@ -4797,6 +4880,9 @@ pub mod win {
                     let undo = state.last_undo_label.as_ref().map(|label| format!("撤销：{label}"))
                         .unwrap_or_else(|| "撤销（暂无可撤销操作）".into());
                     let items = [
+                        ("预览窗格".into(), "preview_pane", false, true),
+                        ("详细信息窗格".into(), "details_pane", false, true),
+                        (format!("启动时打开 · {}", ["默认","此电脑","主页"][state.startup as usize]), "startup", false, true),
                         (undo, "undo", false, state.last_undo_label.is_some()),
                         (state.last_redo_label.as_ref().map(|label| format!("重做：{label}")).unwrap_or_else(|| "重做".into()), "redo", false, state.last_redo_label.is_some()),
                         ("替换备份与恢复…".into(), "review_replacements", false, true),
@@ -4809,7 +4895,7 @@ pub mod win {
                         ("系统文件夹选项…".into(), "folder_options", true, true),
                         ("系统索引选项…".into(), "index_options", false, true),
                         ("选项（Luma Files 设置）".into(), "luma_settings", false, true),
-                    ].map(|(label, action, sep, enabled)| (label, match action { "redo" => "Ctrl+Y", "undo" => "Ctrl+Z", _ => "" }, sep, enabled, false, HitTarget::MoreAction(action)));
+                    ].map(|(label, action, sep, enabled)| (label, match action { "preview_pane" => "Alt+P", "details_pane" => "Alt+Shift+P", "redo" => "Ctrl+Y", "undo" => "Ctrl+Z", _ => "" }, sep, enabled, false, HitTarget::MoreAction(action)));
                     self.draw_unified_menu(state, ((width - 274.).max(12.), 114.), 264., &items, None);
                 }
                 ActivePopup::TabContextMenu { .. } | ActivePopup::ColumnMenu { .. } => {}
@@ -5085,8 +5171,10 @@ pub mod win {
                         CtxScopeTab::Folder => state.shell_ext_catalog.directory.iter().collect(),
                         CtxScopeTab::Background | CtxScopeTab::Desktop => state.shell_ext_catalog.background.iter().collect(),
                     };
+                    let template = state.local_template(state.current_tab().active());
+                    let template_height = if template.is_some() { 48. } else { 0. };
                     let content_h = match state.settings_tab {
-                        SettingsTab::General => 8.0 * 38.0 + 8.0 + 38.0 + 36.0 + 12.0,
+                        SettingsTab::General => template_height + 10.0 * 38.0 + 8.0 + 38.0 + 36.0 + 12.0,
                         SettingsTab::ContextMenu => {
                             let ext_rows = all_exts.len().max(1) as f32;
                             38.0 + 22.0 + 6.0 * 29.0 + 4.0 + 30.0 + 22.0 + ext_rows * 28.0 + 16.0
@@ -5107,29 +5195,49 @@ pub mod win {
 
                     match state.settings_tab {
                         SettingsTab::General => {
-                            let toggles: [(bool, &str, HitTarget); 8] = [
+                            if let Some(template) = template {
+                                if let Some(canvas) = self.menu_canvas.as_ref() {
+                                    use luma_ui::widgets::{ButtonTone, TextStyle};
+                                    let palette = luma_ui::theme::LumaPalette::dark();
+                                    let (x, w) = (mx + 16., content_r - mx - 16.);
+                                    let bw = (w * 0.42).min(178.);
+                                    let reset = (w * 0.2).min(82.);
+                                    canvas.draw_text_vcenter(&format!("{} · {}", template.label(), state.active_view().label()),
+                                        luma_ui::RectF::new(x, cy, (w - bw - reset - 16.).max(0.), 32.), TextStyle::BodyBold, palette.text_primary);
+                                    for (left, width, label, clear, tone) in [
+                                        (content_r-reset-bw-6., bw, "应用到同类文件夹", false, ButtonTone::Tinted),
+                                        (content_r-reset, reset, "重置", true, ButtonTone::Secondary),
+                                    ] {
+                                        let rect = luma_ui::RectF::new(left,cy,width,32.);
+                                        let over = rect.contains(state.hover_pos.0,state.hover_pos.1);
+                                        let down = over && state.pressed_pos.is_some_and(|(x,y)| rect.contains(x,y));
+                                        canvas.draw_button(rect,label,tone,&palette,if over {1.} else {0.},if down {1.} else {0.},1.);
+                                        push_clipped_hit(&mut self.hits,left,cy,left+width,cy+32.,HitTarget::TemplateDefault(clear));
+                                    }
+                                }
+                                cy += template_height;
+                            }
+                            let toggles: [(bool, &str, HitTarget); 10] = [
+                                (!state.hide_recent, "在主页显示最近访问的项目", HitTarget::ToggleRecent),
+                                (state.icons_only, "始终显示图标，不显示缩略图", HitTarget::ToggleIconsOnly),
                                 (state.show_hidden, "显示隐藏的文件和文件夹", HitTarget::ToggleHidden),
                                 (state.show_system, "显示受保护的操作系统文件", HitTarget::ToggleSystem),
                                 (state.show_extensions, "显示已知文件类型的扩展名", HitTarget::ToggleExtensions),
                                 (state.show_checkboxes, "使用复选框选择项目", HitTarget::ToggleCheckboxes),
                                 (state.show_nav_pane, "显示左侧导航窗格", HitTarget::ToggleNavPane),
                                 (state.compact_rows, "使用紧凑行距视图", HitTarget::ToggleCompact),
-                                (state.preview_open, "显示右侧预览与详细信息窗格", HitTarget::BtnTogglePreview),
+                                (state.preview_open, "显示右侧窗格", if state.details_mode { HitTarget::BtnToggleDetails } else { HitTarget::BtnTogglePreview }),
                                 (state.recursive_folder_sizes, "递归计算文件夹大小（关闭时仅读索引）", HitTarget::ToggleRecursiveFolderSizes),
                             ];
                             for (on, lbl, tgt) in toggles {
                                 if cy + 32.0 >= body_t && cy <= body_b {
-                                    self.fill_rr(mx + 16.0, cy, content_r, cy + 32.0, 7.0, rgba(1.0, 1.0, 1.0, 0.04));
-                                    self.draw_vector_checkbox(mx + 26., cy + 9., 14., on, accent, text_dim);
-                                    self.draw_text(
-                                        lbl,
-                                        &self.font_ui,
-                                        mx + 49.0,
-                                        cy,
-                                        content_r - 10.0,
-                                        cy + 32.0,
-                                        if on { text_main } else { text_dim },
-                                    );
+                                    if let Some(canvas) = &self.menu_canvas {
+                                        let row = luma_ui::RectF::new(mx + 16., cy, content_r - mx - 16., 32.);
+                                        let hovered = row.contains(state.hover_pos.0, state.hover_pos.1);
+                                        let palette = luma_ui::theme::LumaPalette::dark();
+                                        canvas.draw_checkbox(row, lbl, if on {1.} else {0.}, false,
+                                            &palette, if hovered {1.} else {0.}, 1.);
+                                    }
                                     push_clipped_hit(&mut self.hits, mx + 16.0, cy, content_r, cy + 32.0, tgt);
                                 }
                                 cy += 38.0;

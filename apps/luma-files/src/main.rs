@@ -2174,10 +2174,10 @@ mod win_app {
             let modal = ctx.state.active_popup != ActivePopup::None
                 || ctx.state.conflict_dialog.is_visible() || ctx.preview_text_drag;
             let Some(toggle) = super::preview_shortcut(key.0, is_alt_down() || flags.0 & (1 << 29) != 0,
-                is_ctrl_down() || is_shift_down() || win, flags.0 & (1 << 30) != 0,
+                is_ctrl_down() || win, flags.0 & (1 << 30) != 0,
                 ctx.state.input_focus, ctx.ime_composing, modal) else { return false };
             if toggle {
-                dispatch_hit_target(ctx, HitTarget::BtnTogglePreview, 0., 0.);
+                dispatch_hit_target(ctx, if is_shift_down() { HitTarget::BtnToggleDetails } else { HitTarget::BtnTogglePreview }, 0., 0.);
                 tracing::debug!(target:"luma_files::preview", open=ctx.state.preview_open, "切换预览窗格");
                 repaint(hwnd);
             }
@@ -2591,6 +2591,11 @@ mod win_app {
             let engine = EngineController::start(hwnd);
             let cfg = load_config();
             let has_open_cli = std::env::args().skip(1).any(|a| a == "--open" || a == "--select" || !a.starts_with("--"));
+            let initial_path = match (has_open_cli, cfg.startup) {
+                (false,1) => "shell:ThisPc".to_owned(),
+                (false,2) => "shell:Home".to_owned(),
+                _ => initial_path,
+            };
             let mut state = LumaFilesState::new(initial_path.clone());
             if let Some(ref right_p) = dual_right {
                 state.tabs[0].dual_pane = true;
@@ -2607,7 +2612,7 @@ mod win_app {
                     path: right_p.clone(),
                     select_file: None,
                 });
-            } else if !has_open_cli && cfg.restore_tabs_on_startup && !cfg.saved_tabs.is_empty() {
+            } else if !has_open_cli && cfg.startup == 0 && cfg.restore_tabs_on_startup && !cfg.saved_tabs.is_empty() {
                 let sanitize = |p: &str| -> String {
                     if p.to_ascii_lowercase().starts_with("shell:") || std::path::Path::new(p).exists() {
                         p.to_string()
@@ -2654,15 +2659,20 @@ mod win_app {
         let fv_store = crate::config::load_folder_views();
         state.folder_view_overrides = fv_store.views;
         state.folder_templates = fv_store.templates;
+        state.template_views = fv_store.template_views;
         state.item_aliases = fv_store.aliases;
             sync_os_reduce_motion(None);
             state.show_nav_pane = cfg.show_nav_pane;
             state.compact_rows = cfg.compact_rows;
             state.show_checkboxes = cfg.show_checkboxes;
+            state.hide_recent = cfg.hide_recent;
+            state.icons_only = cfg.icons_only;
             state.show_extensions = cfg.show_extensions;
             state.show_hidden = cfg.show_hidden;
             state.show_system = cfg.show_system;
             state.preview_open = cfg.preview_open;
+            state.details_mode = cfg.details_mode;
+            state.startup = cfg.startup.min(2);
             state.visible_cols = cfg.visible_cols;
             state.col_widths = cfg.col_widths;
             state.col_widths.migrate_legacy_defaults();
@@ -4046,6 +4056,7 @@ mod win_app {
             HitTarget::BtnSortMenu => Some("排序与分组".to_string()),
             HitTarget::BtnViewMenu => Some("查看样式与显示项".to_string()),
             HitTarget::BtnToggleDual => Some("切换 MT 双栏模式".to_string()),
+            HitTarget::BtnToggleDetails => Some("详细信息窗格 (Alt+Shift+P)".into()),
             HitTarget::BtnTogglePreview => Some("切换右侧预览窗格".to_string()),
             HitTarget::BtnMoreMenu => Some("更多选项（撤销、网络驱动器、属性、选项）".to_string()),
             HitTarget::PaneSwap => Some("交换左右两栏目录".to_string()),
@@ -4360,14 +4371,14 @@ mod win_app {
     }
 
     fn preview_visible(state: &LumaFilesState) -> bool {
-        state.preview_open || (state.active_popup == ActivePopup::QuickLookModal && !state.closing_quicklook)
+        (state.preview_open && !state.details_mode) || (state.active_popup == ActivePopup::QuickLookModal && !state.closing_quicklook)
     }
 
     fn refresh_registered_preview(ctx: &mut AppContext) {
         if !preview_visible(&ctx.state) {
             ctx.engine.registered.cancel();
         } else if matches!(ctx.state.preview, PreviewContentUi::Empty)
-            && ctx.state.current_tab().active().primary_selected.as_deref().is_some_and(crate::state::is_archive_virtual_path)
+            && ctx.state.current_tab().active().primary_selected.as_deref().is_some_and(|p| ctx.state.details_mode || crate::state::is_archive_virtual_path(p))
         {
             request_primary_preview(ctx);
         } else if ctx.state.registered_preview.is_none()
@@ -4385,6 +4396,11 @@ mod win_app {
         ctx.engine.registered.cancel();
         ctx.state.registered_preview = None;
         ctx.state.preview_gen = ctx.state.preview_gen.wrapping_add(1);
+        if ctx.state.details_mode && !preview_visible(&ctx.state) {
+            ctx.state.preview = PreviewContentUi::Empty;
+            ctx.state.reset_preview_view();
+            return;
+        }
         ctx.state.preview = PreviewContentUi::Empty;
         ctx.state.preview_pdf_page = 0;
         ctx.state.reset_preview_view();
@@ -4433,6 +4449,11 @@ mod win_app {
         ctx.engine.registered.cancel();
         ctx.state.registered_preview = None;
         ctx.state.preview_gen = ctx.state.preview_gen.wrapping_add(1);
+        if ctx.state.details_mode && !preview_visible(&ctx.state) {
+            ctx.state.preview = PreviewContentUi::Empty;
+            ctx.state.reset_preview_view();
+            return;
+        }
         if let Some(sel) = ctx.state.current_tab().active().primary_selected.clone() {
             let req_gen = ctx.state.preview_gen;
             ctx.state.preview = PreviewContentUi::Loading;
@@ -4631,6 +4652,7 @@ mod win_app {
             HitTarget::NavUp => "返回上一级目录 (Alt+Up)",
             HitTarget::NavRefresh => "刷新当前目录 (F5)",
             HitTarget::ToggleNavPane => "切换左侧导航窗格",
+            HitTarget::BtnToggleDetails => "详细信息窗格 (Alt+Shift+P)",
             HitTarget::BtnTogglePreview => "切换右侧预览窗格 (Alt+P)",
             HitTarget::SearchBox => "按文件名快速搜索（支持按需 MFT 索引与目录实时遍历）",
             HitTarget::CopyStatusPath => "点击复制当前路径到剪贴板",
@@ -6818,9 +6840,9 @@ mod win_app {
                                     }
                                     let detected_tpl = detect_folder_template(&path, &entries);
                                     let template = ctx.state.template_for(&path, detected_tpl);
-                                    if template == FolderTemplate::Downloads {
+                                    if template == FolderTemplate::Downloads || path.eq_ignore_ascii_case("shell:Gallery") {
                                         entries.sort_by(|a, b| b.modified_epoch.cmp(&a.modified_epoch));
-                                    } else if path != "shell:ThisPc" {
+                                    } else if path != "shell:ThisPc" && !path.eq_ignore_ascii_case("shell:Home") {
                                         ctx.state.sort_rows(&mut entries);
                                     }
                                     tracing::debug!(target: "luma_files::template", ?template, count=entries.len(), "目录模板");
@@ -7340,7 +7362,7 @@ mod win_app {
                             }
                         }
                         // 4. Right Preview Pane captures wheel events to scroll preview content
-                        if ctx.state.preview_open {
+                        if ctx.state.preview_open && !ctx.state.details_mode {
                             let (pl, pt_y, pr, pb) = ctx.renderer.preview_pane_rect;
                             if fx >= pl && fx <= pr && fy >= pt_y && fy <= pb {
                                 let max_p = ctx.renderer.preview_max_scroll.max(0.0);
@@ -9624,10 +9646,14 @@ mod win_app {
                             ctx.state.show_nav_pane = cfg.show_nav_pane;
                             ctx.state.compact_rows = cfg.compact_rows;
                             ctx.state.show_checkboxes = cfg.show_checkboxes;
+                            ctx.state.hide_recent = cfg.hide_recent;
+                            ctx.state.icons_only = cfg.icons_only;
                             ctx.state.show_extensions = cfg.show_extensions;
                             ctx.state.show_hidden = cfg.show_hidden;
                             ctx.state.show_system = cfg.show_system;
                             ctx.state.preview_open = cfg.preview_open;
+                            ctx.state.details_mode = cfg.details_mode;
+                            ctx.state.startup = cfg.startup.min(2);
                             refresh_registered_preview(ctx);
                             ctx.state.visible_cols = cfg.visible_cols;
                             ctx.state.col_widths = cfg.col_widths;
@@ -10331,7 +10357,7 @@ mod win_app {
                 | HitTarget::BtnSortMenu
                 | HitTarget::BtnViewMenu
                 | HitTarget::BtnToggleDual
-                | HitTarget::BtnTogglePreview
+                | HitTarget::BtnTogglePreview | HitTarget::BtnToggleDetails
                 | HitTarget::BtnMoreMenu
                 | HitTarget::AddTab
                 | HitTarget::CloseTab(_)
@@ -10362,7 +10388,7 @@ mod win_app {
                 | HitTarget::NewItem(_)
                 | HitTarget::ToggleNavPane
                 | HitTarget::ToggleCompact
-                | HitTarget::ToggleCheckboxes
+                | HitTarget::ToggleCheckboxes | HitTarget::ToggleRecent | HitTarget::ToggleIconsOnly
                 | HitTarget::ToggleExtensions
                 | HitTarget::ToggleHidden
                 | HitTarget::MoreAction(_)
@@ -10658,7 +10684,7 @@ mod win_app {
             state.sidebar_expanded_dirs.insert(key.clone());
             state.sidebar_tree_anim.remove(&key);
         }
-        let mut y = 36. + if state.quick_access_collapsed {0.} else {state.sidebar_places.len() as f32 * 27.};
+        let mut y = 42. + 3. * luma_ui::SIDE_NAV_ROW_STRIDE + if state.quick_access_collapsed {0.} else {state.sidebar_places.len() as f32 * 27.};
         let target = normalize_path_key(path);
         if !path.eq_ignore_ascii_case("shell:ThisPc") {
             y += 24.;
@@ -10837,6 +10863,8 @@ mod win_app {
                     close_popup_animated(ctx);
                 } else {
                     let ox = (ctx.state.hover_pos.0).max(12.0);
+                    // 新一轮菜单从首项开始，避免上次滚动后点到完全不同的命令。
+                    ctx.renderer.embedded_menus = Default::default();
                     ctx.state.open_animated_popup(ActivePopup::MoreMenu, ox, 114.0);
                     kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
                 }
@@ -10851,13 +10879,16 @@ mod win_app {
                 ctx.state.sync_panel_anim_targets();
                 kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
             }
-            HitTarget::BtnTogglePreview => {
-                ctx.state.preview_open = !ctx.state.preview_open;
+            HitTarget::BtnTogglePreview | HitTarget::BtnToggleDetails => {
+                let details = matches!(hit, HitTarget::BtnToggleDetails);
+                ctx.state.preview_open = !ctx.state.preview_open || ctx.state.details_mode != details;
+                ctx.state.details_mode = details;
+                sync_preview_for_active_tab(ctx);
                 refresh_registered_preview(ctx);
                 ctx.state.sync_panel_anim_targets();
                 kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
                 let value = ctx.state.preview_open;
-                check_saved(ctx, crate::config::update_config_field_atomic(|c| c.preview_open = value));
+                check_saved(ctx, crate::config::update_config_field_atomic(|c| { c.preview_open = value; c.details_mode = details; }));
             }
             HitTarget::ToggleSidebarGroup(g) => ctx.state.toggle_sidebar_group(g),
             HitTarget::ToggleSidebarDir(path) => {
@@ -11042,6 +11073,48 @@ mod win_app {
                     close_popup_animated(ctx);
                 }
                 check_saved(ctx, crate::config::update_config_field_atomic(|c| c.compact_rows = v));
+            }
+            HitTarget::TemplateDefault(reset) => {
+                let pane = ctx.state.current_tab().active();
+                let Some(template) = ctx.state.local_template(pane) else { return };
+                let key = normalize_path_key(&pane.current_path);
+                let old = ctx.state.active_view();
+                let next = (!reset).then_some(old);
+                if check_saved(ctx, crate::config::set_template_view(&key, template, next)) {
+                    ctx.state.folder_view_overrides.remove(&key);
+                    if reset { ctx.state.template_views.remove(&template); }
+                    else { ctx.state.template_views.insert(template, old); }
+                    ctx.state.invalidate_layouts();
+                    if ctx.state.active_view() != old { ctx.state.trigger_view_anim(old); }
+                    tracing::debug!(target:"luma_files::template", ?template, ?next, "同类文件夹默认视图");
+                    set_toast(ctx, if reset { "已重置此类文件夹默认视图" } else { "已应用到同类文件夹，保留其他目录的单独设置" });
+                    kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
+                }
+            }
+            HitTarget::ToggleIconsOnly => {
+                let next = !ctx.state.icons_only;
+                if check_saved(ctx, crate::config::update_config_field_atomic(|c| c.icons_only = next)) {
+                    ctx.state.icons_only = next;
+                }
+            }
+            HitTarget::ToggleRecent => {
+                let next = !ctx.state.hide_recent;
+                if check_saved(ctx, crate::config::update_config_field_atomic(|c| c.hide_recent = next)) {
+                    ctx.state.hide_recent = next;
+                    if next {
+                        for tab in &mut ctx.state.tabs {
+                            for p in [&mut tab.left, &mut tab.right] {
+                                if p.current_path.eq_ignore_ascii_case("shell:Home") {
+                                    p.entries.clear();
+                                    p.clear_selection();
+                                    p.reset_content();
+                                }
+                            }
+                        }
+                        sync_preview_for_active_tab(ctx);
+                    }
+                    refresh_panes_at_dir(ctx, std::path::Path::new("shell:Home"));
+                }
             }
             HitTarget::ToggleCheckboxes => {
                 ctx.state.show_checkboxes = !ctx.state.show_checkboxes;
@@ -11394,6 +11467,14 @@ URL=https://
             HitTarget::MoreAction(act) => {
                 close_popup_animated(ctx);
                 match act {
+                    "details_pane" => dispatch_hit_target(ctx, HitTarget::BtnToggleDetails,0.,0.),
+                    "preview_pane" => dispatch_hit_target(ctx, HitTarget::BtnTogglePreview,0.,0.),
+                    "startup" => {
+                        let value = (ctx.state.startup + 1) % 3;
+                        ctx.state.startup = value;
+                        check_saved(ctx, crate::config::update_config_field_atomic(|c| c.startup = value));
+                        set_toast(ctx, ["启动时使用原有设置","启动时打开此电脑","启动时打开主页"][value as usize].to_owned());
+                    }
                     "redo" => ctx.engine.send(WorkerCmd::RedoLast),
                     "undo" => ctx.engine.send(WorkerCmd::UndoLast),
                     "review_replacements" => ctx.engine.send(WorkerCmd::ReviewReplacements),
