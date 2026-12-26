@@ -5993,7 +5993,7 @@ mod win_app {
         let state = &mut ctx.state;
         if state.conflict_dialog.open || !state.conflicts.is_empty() { return; }
         if !state.transfer_history.available() {
-            set_toast(ctx, "本窗口还没有已结束的复制或移动任务");
+            set_toast(ctx, "本窗口还没有已结束的传输或设备操作");
             return;
         }
         state.transfer_history.open(ctx.height);

@@ -263,3 +263,10 @@
 - cloud.rs 在后台以不召回内容的句柄检查文件和同步状态，同一句柄设置并回读保留意图。未同步拒绝释放。不递归目录，不强制移除本地数据。RUST_LOG=luma_files::cloud=debug 配合 LUMA_MENU_LOG_FILE 记录数量、出错阶段、错误码。
 - 2026-12-26 固定 Win10 17763 客机，release 单测文件管理器 249 通过 9 忽略，文件引擎 45 通过 2 忽略。另跑忽略项 cloud_guest_roundtrip 通过。仅限专用客机，用 guestlab/cloud.cmd 创建临时 NTFS 同步目录，预置完整目录列表，创建 8192 字节的在线占位文件。vm-out/cloud 下 run.log 与 cloud_guest_roundtrip.log 可核对。首次未显式请求标签时 tag=0，按需枚举无提供程序时返回 0x8007016A。最终 Browser 和 FindFirstFileW 均得到 9000401a，属性依次 401620、481620、501620。保留位变更且文件始终在线，未把请求误报成下载完成。
 - 尚未覆盖真实同步客户端传输、释放后实际空间变化、同步中断、目录递归和不同云商的独立扩展。没有带标签的查询结果不推断可操作。混选与菜单条件为代码测试，未做 GUI 手感验收。
+
+### 第五批 · 便携设备逐项反馈
+
+- 设备复制、确认删除复用本窗口最近 8 份操作记录。更多菜单“最近操作记录”或 Ctrl+Shift+J 调用 main.rs 的 show_transfer_reports，transfer_report.rs 调用 crates/luma-ui/src/dialog.rs 的 LumaDialog::open_report，继承翻页、复制清单与弹窗动画。记录展示设备目录链，不存内部令牌，不写入跨会话历史。
+- 单个设备引用重新查询限时 12 秒，预检失败整批不提交。Windows 文件操作期间每个顶层项目持有独立 IFileOperationProgressSink，取消、跳过、失败和未确认分列。子项失败不会被随后成功的回调抹去。没有结果时不自动重试。操作本身受 Windows 与设备提供程序耗时影响。RUST_LOG=luma_files::portable=debug 配合 LUMA_MENU_LOG_FILE 查看批次计数。
+- 客机脚本 guestlab/portable5.cmd，证据 vm-out/portable5。专用测试通过同一 Shell 回调链复制两个本地样本，核对中文空格文件名和内容。第二轮独占第二个文件，第一份核对成功，第二份返回 0x80270027，对应源文件占用。没有连接实体手机，此项不代表真实 MTP 读写、拔线、目录嵌套回调、同名冲突对话框或设备删除已通过。
+- Win10 17763 客机 2026-12-26 21:23 最终版 luma_files_tests A269FE23 常规 251 通过 9 忽略，engine_tests E30BAED9 常规 46 通过 3 忽略，其中 portable_shell_receipts 单独通过。

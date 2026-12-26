@@ -1,4 +1,4 @@
-use luma_ui::{dialog::ReportTone, LumaDialog};
+use luma_ui::{LumaDialog, dialog::ReportTone};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7,6 +7,8 @@ pub(crate) enum Outcome {
     Partial(u64),
     Skipped,
     Failed,
+    DeviceError(u32),
+    Unknown,
     Stopped,
     Pending,
 }
@@ -17,7 +19,8 @@ impl Outcome {
             Self::Complete => "已完成",
             Self::Partial(_) => "部分完成",
             Self::Skipped => "已跳过",
-            Self::Failed => "失败",
+            Self::Failed | Self::DeviceError(_) => "失败",
+            Self::Unknown => "未确认",
             Self::Stopped => "已中止",
             Self::Pending => "未开始",
         }
@@ -44,25 +47,34 @@ impl Report {
         outcomes: Vec<Outcome>,
         reason: Option<String>,
     ) -> Self {
-        let mut counts = [0usize; 6];
+        let mut counts = [0usize; 7];
         for item in &outcomes {
             counts[match item {
                 Outcome::Complete => 0,
                 Outcome::Partial(_) => 1,
                 Outcome::Skipped => 2,
-                Outcome::Failed => 3,
+                Outcome::Failed | Outcome::DeviceError(_) => 3,
+                Outcome::Unknown => 6,
                 Outcome::Stopped => 4,
                 Outcome::Pending => 5,
             }] += 1;
         }
         counts[5] += sources.len().saturating_sub(outcomes.len());
-        let summary = ["已完成", "部分完成", "跳过", "失败", "中止", "未开始"]
-            .into_iter()
-            .zip(counts)
-            .filter(|(_, n)| *n > 0)
-            .map(|(label, n)| format!("{label} {n}"))
-            .collect::<Vec<_>>()
-            .join("  ·  ");
+        let summary = [
+            "已完成",
+            "部分完成",
+            "跳过",
+            "失败",
+            "中止",
+            "未开始",
+            "未确认",
+        ]
+        .into_iter()
+        .zip(counts)
+        .filter(|(_, n)| *n > 0)
+        .map(|(label, n)| format!("{label} {n}"))
+        .collect::<Vec<_>>()
+        .join("  ·  ");
         tracing::debug!(target:"luma_files::results", id, ?counts, "finished");
         Self {
             id,
@@ -93,7 +105,29 @@ impl Report {
                 .reason
                 .clone()
                 .unwrap_or_else(|| "操作中断，请核对已写入内容".into()),
-            Outcome::Pending => "任务已停止，未处理此项".into(),
+            Outcome::Pending => self
+                .reason
+                .clone()
+                .filter(|_| self.verb.starts_with("设备"))
+                .unwrap_or_else(|| "任务已停止，未处理此项".into()),
+            Outcome::Unknown => "设备未确认，请核对两端内容后再试".into(),
+            Outcome::DeviceError(code) => {
+                let why = match code {
+                    0x80070070 | 0x80270032 | 0x80270033 => "目标空间不足",
+                    0x80070005 | 0x80270021 | 0x80270022 => "无权访问，请解锁设备并允许文件传输",
+                    0x80070002 | 0x80070003 | 0x80270023 => "文件或目录已移除",
+                    0x80070015 | 0x8007048f | 0x8007001f => "设备未就绪，请检查连接",
+                    0x80070020 => "文件被占用",
+                    0x80270027 => "源文件被占用，请关闭后重试",
+                    0x80270028 => "目标文件被占用，请关闭后重试",
+                    0x80270024 => "目标目录已移除，请重新选择",
+                    0x8027000d => "文件超过目标存储支持的大小",
+                    0x8027003f => "目标只读，请检查写入权限",
+                    0x80070050 | 0x800700b7 => "同名项目已存在",
+                    _ => "传输失败，请检查设备连接和剩余空间",
+                };
+                format!("{why} (0x{code:08X})")
+            }
             _ => parent(),
         }
     }
@@ -113,7 +147,10 @@ impl Report {
         for (i, path) in self.sources.iter().enumerate() {
             let status = self.outcome(i);
             let _ = write!(text, "{}\t{}", status.label(), path.display());
-            if matches!(status, Outcome::Partial(_)) {
+            if matches!(
+                status,
+                Outcome::Partial(_) | Outcome::Unknown | Outcome::DeviceError(_)
+            ) {
                 let _ = write!(text, "\t{}", self.detail(i));
             }
             text.push_str("\r\n");
@@ -184,8 +221,10 @@ impl History {
             .map(|(i, path)| {
                 let outcome = r.outcome(i);
                 let tone = match outcome {
-                    Outcome::Failed => ReportTone::Danger,
-                    Outcome::Partial(_) | Outcome::Stopped => ReportTone::Warning,
+                    Outcome::Failed | Outcome::DeviceError(_) => ReportTone::Danger,
+                    Outcome::Partial(_) | Outcome::Stopped | Outcome::Unknown => {
+                        ReportTone::Warning
+                    }
                     Outcome::Complete => ReportTone::Success,
                     _ => ReportTone::Muted,
                 };
@@ -219,6 +258,28 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn device_failure_lists_unconfirmed_and_translates_error_codes() {
+        let mut r = Report::new(
+            17,
+            "设备复制",
+            "手机".into(),
+            Arc::new(vec!["一".into(), "二".into(), "三".into()]),
+            vec![
+                Outcome::Complete,
+                Outcome::DeviceError(0x80070070),
+                Outcome::Unknown,
+            ],
+            None,
+        );
+        let text = r.text();
+        assert!(text.contains("已完成 1") && text.contains("失败 1") && text.contains("未确认 1"));
+        assert!(text.contains("目标空间不足 (0x80070070)"));
+        assert!(text.contains("未确认\t三"));
+        r.outcomes[1] = Outcome::DeviceError(0x80270027);
+        assert!(r.text().contains("源文件被占用，请关闭后重试 (0x80270027)"));
+    }
+
     fn sample(id: u64) -> Arc<Report> {
         let paths = (0..9)
             .map(|i| PathBuf::from(format!("dir/{i}.txt")))

@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 struct DeviceItem {
     entry: ShellEntry,
     level: u32,
-    parents: Arc<Vec<(String,String)>>,
+    parents: Arc<Vec<(String, String)>>,
 }
 static INDEX: LazyLock<Mutex<HashMap<String, DeviceItem>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -21,24 +21,24 @@ fn key(item: &ShellRef) -> String {
     item.hash(&mut h);
     format!("shell:Devices/{:016x}", h.finish())
 }
-fn trail(path:&str,item:Option<&DeviceItem>)->Vec<(String,String)>{
-    if let Some(item)=item {
-        let mut parts=(*item.parents).clone();
-        parts.push((item.entry.display_name.clone(),path.to_owned()));
-        return parts
+fn trail(path: &str, item: Option<&DeviceItem>) -> Vec<(String, String)> {
+    if let Some(item) = item {
+        let mut parts = (*item.parents).clone();
+        parts.push((item.entry.display_name.clone(), path.to_owned()));
+        return parts;
     }
-    vec![("便携设备".into(),ROOT.into())]
+    vec![("便携设备".into(), ROOT.into())]
 }
-pub(crate) fn breadcrumbs(path:&str)->Vec<(String,String)>{
-    trail(path,lookup(path).as_ref())
+pub(crate) fn breadcrumbs(path: &str) -> Vec<(String, String)> {
+    trail(path, lookup(path).as_ref())
 }
 pub(super) fn rows(browser: &Browser, path: &str) -> Result<Vec<FileRow>, String> {
     let (parent, level, ancestors) = if path == ROOT {
-        (ShellLocation::Root(ShellRoot::ThisPc), 0,trail(ROOT,None))
+        (ShellLocation::Root(ShellRoot::ThisPc), 0, trail(ROOT, None))
     } else {
         let item = lookup(path).ok_or("设备会话已过期，请从便携设备重新打开")?;
-        let chain=trail(path,Some(&item));
-        (ShellLocation::Item(item.entry.item), item.level + 1,chain)
+        let chain = trail(path, Some(&item));
+        (ShellLocation::Item(item.entry.item), item.level + 1, chain)
     };
     let task = browser
         .shell_children(parent)
@@ -50,7 +50,7 @@ pub(super) fn rows(browser: &Browser, path: &str) -> Result<Vec<FileRow>, String
         task.cancel();
         return Err("连接超时，请解锁设备并允许文件传输".into());
     };
-    let parents=Arc::new(ancestors);
+    let parents = Arc::new(ancestors);
     let mut out = Vec::new();
     let mut batch = Vec::new();
     for entry in entries {
@@ -74,15 +74,22 @@ pub(super) fn rows(browser: &Browser, path: &str) -> Result<Vec<FileRow>, String
         if level == 0 {
             row.file_type = "便携设备".into();
         }
-        batch.push((id, DeviceItem { entry, level, parents:parents.clone() }));
+        batch.push((
+            id,
+            DeviceItem {
+                entry,
+                level,
+                parents: parents.clone(),
+            },
+        ));
         out.push(row);
     }
     tracing::debug!(target:"luma_files::portable",level,items=batch.len(),"enumerated");
     let mut index = INDEX.lock().map_err(|_| "设备索引不可用")?;
-    for (n,(id, item)) in batch.into_iter().enumerate() {
-        if n>0 && n%128==0 {
+    for (n, (id, item)) in batch.into_iter().enumerate() {
+        if n > 0 && n % 128 == 0 {
             drop(index);
-            index=INDEX.lock().map_err(|_|"设备索引不可用")?;
+            index = INDEX.lock().map_err(|_| "设备索引不可用")?;
         }
         if let Some(old) = index.get(&id) {
             if old.entry.item != item.entry.item || old.level != item.level {
@@ -95,12 +102,74 @@ pub(super) fn rows(browser: &Browser, path: &str) -> Result<Vec<FileRow>, String
     }
     Ok(out)
 }
+fn display_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.into();
+    }
+    let token = path.to_string_lossy();
+    if lookup(&token).is_none() {
+        return "设备项目（会话已过期）".into();
+    }
+    breadcrumbs(&token)
+        .into_iter()
+        .map(|(label, _)| label)
+        .collect()
+}
+
 pub(super) fn run(
     browser: &Browser,
     paths: Vec<PathBuf>,
     dest: Option<PathBuf>,
     owner: isize,
-) -> Result<(), String> {
+) -> Arc<crate::transfer_report::Report> {
+    use crate::transfer_report::{Outcome, Report};
+    use file_engine::shell::PortableOutcome;
+    let id = TRANSFER_JOB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sources = Arc::new(paths.iter().map(|p| display_path(p)).collect::<Vec<_>>());
+    let destination = dest
+        .as_deref()
+        .map(display_path)
+        .unwrap_or_else(|| PathBuf::from("从设备永久删除"));
+    let verb = if dest.is_some() {
+        "设备复制"
+    } else {
+        "设备删除"
+    };
+    let (outcomes, reason) = match perform(browser, paths, dest, owner) {
+        Ok(results) => {
+            let outcomes = results
+                .into_iter()
+                .map(|r| match r {
+                    PortableOutcome::Done => Outcome::Complete,
+                    PortableOutcome::Cancelled => Outcome::Stopped,
+                    PortableOutcome::Skipped => Outcome::Skipped,
+                    PortableOutcome::Failed(code) => Outcome::DeviceError(code),
+                    PortableOutcome::Unknown => Outcome::Unknown,
+                })
+                .collect::<Vec<_>>();
+            let reason = outcomes
+                .contains(&Outcome::Stopped)
+                .then(|| "操作已取消，请先核对设备上的文件".to_owned());
+            (outcomes, reason)
+        }
+        Err(msg) => (vec![Outcome::Pending; sources.len()], Some(msg)),
+    };
+    Arc::new(Report::new(
+        id,
+        verb,
+        destination,
+        sources,
+        outcomes,
+        reason,
+    ))
+}
+
+fn perform(
+    browser: &Browser,
+    paths: Vec<PathBuf>,
+    dest: Option<PathBuf>,
+    owner: isize,
+) -> Result<Vec<file_engine::shell::PortableOutcome>, String> {
     let resolve = |path: PathBuf, is_source: bool| -> Result<ShellLocation, String> {
         if path.is_absolute() {
             return Ok(ShellLocation::Path(path));
@@ -113,10 +182,16 @@ pub(super) fn run(
             return Err("请选择设备存储空间内的文件或文件夹".into());
         }
         let loc = ShellLocation::Item(item.entry.item.clone());
-        let fresh = browser
+        let request = browser
             .shell_entry(loc.clone())
-            .and_then(wait_result)
-            .map_err(|_| "设备已断开或项目已移除")?;
+            .map_err(|_| "无法查询设备项目")?;
+        let Some(fresh) = request
+            .wait(Duration::from_secs(12))
+            .map_err(|_| "设备已断开或项目已移除")?
+        else {
+            request.cancel();
+            return Err("设备响应超时，请检查连接并解锁设备".into());
+        };
         if fresh.item != item.entry.item
             || fresh.display_name != item.entry.display_name
             || fresh.is_directory != item.entry.is_directory
@@ -131,13 +206,30 @@ pub(super) fn run(
         .map(|p| resolve(p, true))
         .collect::<Result<Vec<_>, _>>()?;
     let to = dest.map(|d| resolve(d, false)).transpose()?;
-    file_engine::shell::portable_operation(&sources, to.as_ref(), HWND(owner as _))
+    file_engine::shell::portable_results(&sources, to.as_ref(), HWND(owner as _))
         .map_err(|e| friendly_error(&e))
 }
 pub(super) fn open(path: &str) -> Result<(), Error> {
     let dev = lookup(path).ok_or(Error::NotFound)?;
     file_engine::shell::invoke_native(&ShellLocation::Item(dev.entry.item), NativeVerb::Open, None)
 }
+#[test]
+fn expired_device_batch_never_reaches_shell() {
+    let browser = Browser::start().unwrap();
+    let r = run(
+        &browser,
+        vec![
+            "shell:Devices/invalid".into(),
+            "shell:Devices/expired".into(),
+        ],
+        None,
+        0,
+    );
+    assert!(r.summary.contains("未开始 2"));
+    assert!(r.text().contains("会话已过期"));
+    assert!(!r.text().contains("shell:Devices/"));
+}
+
 #[test]
 fn forged_device_keys_are_never_parsed() {
     for key in [
@@ -149,4 +241,6 @@ fn forged_device_keys_are_never_parsed() {
     }
 }
 
-pub(crate) fn can_transfer(path:&str)->bool {lookup(path).is_some_and(|item|item.level>=2)}
+pub(crate) fn can_transfer(path: &str) -> bool {
+    lookup(path).is_some_and(|item| item.level >= 2)
+}

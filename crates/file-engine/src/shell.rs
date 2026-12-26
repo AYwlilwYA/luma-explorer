@@ -507,29 +507,6 @@ pub fn portable_root(entry: &ShellEntry) -> bool {
     })
 }
 
-/// 只接收已枚举的设备项。设备删除不走磁盘回收站，调用者必须先确认。
-pub fn portable_operation(items:&[ShellLocation],dest:Option<&ShellLocation>,owner:HWND)->Result<(),Error>{
-    use windows::Win32::System::Com::{CoCreateInstance,CLSCTX_INPROC_SERVER};
-    if items.is_empty()||items.iter().any(|src| !matches!(src,ShellLocation::Item(_)) && !matches!(dest,Some(ShellLocation::Item(_)))) {
-        return Err(Error::InvalidInput);
-    }
-    let _sta=Sta::enter()?;
-    let folder=dest.map(item_at).transpose()?;
-    let op:IFileOperation=unsafe{CoCreateInstance(&FileOperation,None,CLSCTX_INPROC_SERVER)}.map_err(browse_error)?;
-    unsafe {
-        op.SetOwnerWindow(owner).map_err(browse_error)?;
-        op.SetOperationFlags(FOFX_EARLYFAILURE).map_err(browse_error)?;
-        for src in items{
-            let item=item_at(src)?;
-            if matches!(src,ShellLocation::Item(_))&&describe(&item)?.file_system_path.is_some(){return Err(Error::InvalidInput);}
-            if let Some(to)=&folder{
-                op.CopyItem(&item,to,PCWSTR::null(),None::<&IFileOperationProgressSink>).map_err(browse_error)?;
-            }else{
-                op.DeleteItem(&item,None::<&IFileOperationProgressSink>).map_err(browse_error)?;
-            }
-        }
-        op.PerformOperations().map_err(browse_error)?;
-        if op.GetAnyOperationsAborted().map_err(browse_error)?.as_bool(){return Err(Error::Cancelled);}
-    }
-    Ok(())
-}
+#[path = "portable_transfer.rs"]
+mod portable_transfer;
+pub use portable_transfer::{portable_operation, portable_results, PortableOutcome};

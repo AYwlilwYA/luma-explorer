@@ -6216,9 +6216,13 @@ pub mod win {
                     let (reader,queue)=(browser.clone(),events.clone());
                     let _=std::thread::Builder::new().name("luma-portable".into()).spawn(move||{
                         let deleting=dest.is_none();
-                        let result=portable::run(&reader,paths,dest,owner);
-                        tracing::debug!(target:"luma_files::portable",deleting,ok=result.is_ok(),"设备操作");
-                        if let Err(e)=result{emit(&queue,hwnd_raw,WorkerEvent::Toast(format!("设备操作未完成：{e}")));}
+                        let report=portable::run(&reader,paths,dest,owner);
+                        let complete=report.outcomes.iter().all(|r|*r==crate::transfer_report::Outcome::Complete);
+                        tracing::debug!(target:"luma_files::portable",deleting,complete,count=report.sources.len(),"设备操作");
+                        let suffix=if complete{""}else{" · 查看最近操作记录"};
+                        let msg=format!("{}：{}{}{}",report.verb,report.summary,report.reason.as_ref().map(|r|format!(" · {r}")).unwrap_or_default(),suffix);
+                        emit(&queue,hwnd_raw,WorkerEvent::TransferReport(report));
+                        emit(&queue,hwnd_raw,WorkerEvent::Toast(msg));
                         for pane in [PaneId::Left,PaneId::Right]{emit(&queue,hwnd_raw,WorkerEvent::RefreshPane(pane));}
                     }).map_err(|_|emit(&events,hwnd_raw,WorkerEvent::Toast("无法启动设备操作".into())));
                 }

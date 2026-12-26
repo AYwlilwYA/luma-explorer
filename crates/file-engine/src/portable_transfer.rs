@@ -1,0 +1,343 @@
+use super::*;
+use std::sync::{Arc, Mutex};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::core::{HRESULT, Ref, implement};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortableOutcome {
+    Done,
+    Skipped,
+    Cancelled,
+    Failed(u32),
+    Unknown,
+}
+
+#[derive(Default)]
+struct Receipt {
+    complete: bool,
+    problem: Option<PortableOutcome>,
+}
+
+impl Receipt {
+    fn record(&mut self, hr: HRESULT) {
+        use PortableOutcome::*;
+        let outcome = match hr {
+            HRESULT(0) => {
+                self.complete = true;
+                return;
+            }
+            COPYENGINE_S_USER_IGNORED => Skipped,
+            COPYENGINE_E_USER_CANCELLED | COPYENGINE_E_CANCELLED | HRESULT(-2147023673) => {
+                Cancelled
+            }
+            value if value.is_err() => Failed(value.0 as u32),
+            _ => Unknown,
+        };
+        // 子项跳过或失败时，目录末尾的成功回调不能掩盖它。
+        if self.problem.is_none() || matches!(outcome, Failed(_)) {
+            self.problem = Some(outcome);
+        }
+    }
+    fn outcome(&self) -> PortableOutcome {
+        self.problem.unwrap_or(if self.complete {
+            PortableOutcome::Done
+        } else {
+            PortableOutcome::Unknown
+        })
+    }
+}
+
+#[implement(IFileOperationProgressSink)]
+struct Sink(Arc<Mutex<Receipt>>);
+
+#[allow(non_snake_case, unused_variables)]
+impl IFileOperationProgressSink_Impl for Sink_Impl {
+    fn StartOperations(&self) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, hrresult: HRESULT) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(
+        &self,
+        dwflags: u32,
+        psiitem: Ref<'_, IShellItem>,
+        psznewname: &PCWSTR,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(
+        &self,
+        dwflags: u32,
+        psiitem: Ref<'_, IShellItem>,
+        psznewname: &PCWSTR,
+        hrrename: HRESULT,
+        psinewlycreated: Ref<'_, IShellItem>,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(
+        &self,
+        dwflags: u32,
+        psiitem: Ref<'_, IShellItem>,
+        psidestinationfolder: Ref<'_, IShellItem>,
+        psznewname: &PCWSTR,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn PostMoveItem(
+        &self,
+        dwflags: u32,
+        psiitem: Ref<'_, IShellItem>,
+        psidestinationfolder: Ref<'_, IShellItem>,
+        psznewname: &PCWSTR,
+        hrmove: HRESULT,
+        psinewlycreated: Ref<'_, IShellItem>,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn PreCopyItem(
+        &self,
+        dwflags: u32,
+        psiitem: Ref<'_, IShellItem>,
+        psidestinationfolder: Ref<'_, IShellItem>,
+        psznewname: &PCWSTR,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn PostCopyItem(
+        &self,
+        dwflags: u32,
+        psiitem: Ref<'_, IShellItem>,
+        psidestinationfolder: Ref<'_, IShellItem>,
+        psznewname: &PCWSTR,
+        hrcopy: HRESULT,
+        psinewlycreated: Ref<'_, IShellItem>,
+    ) -> windows_core::Result<()> {
+        if let Ok(mut r) = self.0.lock() {
+            r.record(hrcopy);
+        }
+        Ok(())
+    }
+    fn PreDeleteItem(
+        &self,
+        dwflags: u32,
+        psiitem: Ref<'_, IShellItem>,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn PostDeleteItem(
+        &self,
+        dwflags: u32,
+        psiitem: Ref<'_, IShellItem>,
+        hrdelete: HRESULT,
+        psinewlycreated: Ref<'_, IShellItem>,
+    ) -> windows_core::Result<()> {
+        if let Ok(mut r) = self.0.lock() {
+            r.record(hrdelete);
+        }
+        Ok(())
+    }
+    fn PreNewItem(
+        &self,
+        dwflags: u32,
+        psidestinationfolder: Ref<'_, IShellItem>,
+        psznewname: &PCWSTR,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(
+        &self,
+        dwflags: u32,
+        psidestinationfolder: Ref<'_, IShellItem>,
+        psznewname: &PCWSTR,
+        psztemplatename: &PCWSTR,
+        dwfileattributes: u32,
+        hrnew: HRESULT,
+        psinewitem: Ref<'_, IShellItem>,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, iworktotal: u32, iworksofar: u32) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows_core::Result<()> {
+        Ok(())
+    }
+}
+
+/// 设备删除无回收站，由调用者确认。拒绝本地删除及本地间复制。
+pub fn portable_results(
+    items: &[ShellLocation],
+    dest: Option<&ShellLocation>,
+    owner: HWND,
+) -> Result<Vec<PortableOutcome>, Error> {
+    if items.is_empty()
+        || items.iter().any(|src| match src {
+            ShellLocation::Item(_) => false,
+            ShellLocation::Path(_) => !matches!(dest, Some(ShellLocation::Item(_))),
+            _ => true,
+        })
+        || matches!(dest, Some(ShellLocation::Root(_)))
+    {
+        return Err(Error::InvalidInput);
+    }
+    let _sta = Sta::enter()?;
+    let folder = dest.map(item_at).transpose()?;
+    if let (Some(ShellLocation::Item(_)), Some(to)) = (dest, &folder) {
+        let info = describe(to)?;
+        if !info.is_directory || info.file_system_path.is_some() {
+            return Err(Error::InvalidInput);
+        }
+    }
+    let sources = items
+        .iter()
+        .map(|src| {
+            let item = item_at(src)?;
+            if matches!(src, ShellLocation::Item(_)) && describe(&item)?.file_system_path.is_some()
+            {
+                return Err(Error::InvalidInput);
+            }
+            Ok(item)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    execute(&sources, folder.as_ref(), owner, FOFX_EARLYFAILURE)
+}
+
+fn execute(
+    items: &[IShellItem],
+    folder: Option<&IShellItem>,
+    owner: HWND,
+    flags: FILEOPERATION_FLAGS,
+) -> Result<Vec<PortableOutcome>, Error> {
+    let op: IFileOperation =
+        unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }
+            .map_err(browse_error)?;
+    let mut results = Vec::with_capacity(items.len());
+    unsafe {
+        if !owner.0.is_null() {
+            op.SetOwnerWindow(owner).map_err(browse_error)?;
+        }
+        op.SetOperationFlags(flags).map_err(browse_error)?;
+        for item in items {
+            let slot = Arc::new(Mutex::new(Receipt::default()));
+            let sink: IFileOperationProgressSink = Sink(slot.clone()).into();
+            if let Some(to) = folder {
+                op.CopyItem(item, to, PCWSTR::null(), &sink)
+                    .map_err(browse_error)?;
+            } else {
+                op.DeleteItem(item, &sink).map_err(browse_error)?;
+            }
+            results.push((slot, sink));
+        }
+        // 即使整批被取消，也保留 Windows 已明确回报的逐项结果。
+        let result = op.PerformOperations();
+        let aborted = op.GetAnyOperationsAborted();
+        let mut outcomes = results
+            .iter()
+            .map(|(slot, _)| {
+                slot.lock()
+                    .map(|r| r.outcome())
+                    .unwrap_or(PortableOutcome::Unknown)
+            })
+            .collect::<Vec<_>>();
+        if (result.is_err() || aborted.map_or(true, |v| v.as_bool()))
+            && outcomes.iter().all(|r| *r == PortableOutcome::Done)
+        {
+            outcomes.fill(PortableOutcome::Unknown);
+        }
+        Ok(outcomes)
+    }
+}
+
+pub fn portable_operation(
+    items: &[ShellLocation],
+    dest: Option<&ShellLocation>,
+    owner: HWND,
+) -> Result<(), Error> {
+    let outcomes = portable_results(items, dest, owner)?;
+    if outcomes.contains(&PortableOutcome::Cancelled) {
+        return Err(Error::Cancelled);
+    }
+    if outcomes.iter().any(|r| *r != PortableOutcome::Done) {
+        return Err(Error::OutcomeUnknown);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn receipt_preserves_skips_and_partial_failures() {
+        let mut r = Receipt::default();
+        assert_eq!(r.outcome(), PortableOutcome::Unknown);
+        r.record(COPYENGINE_S_USER_IGNORED);
+        r.record(HRESULT(0));
+        assert_eq!(r.outcome(), PortableOutcome::Skipped);
+        r.record(HRESULT::from_win32(5));
+        r.record(HRESULT(0));
+        assert_eq!(r.outcome(), PortableOutcome::Failed(0x80070005));
+        let local = [ShellLocation::Path("sample.txt".into())];
+        assert!(portable_results(&local, None, HWND::default()).is_err());
+    }
+
+    #[test]
+    #[ignore = "隔离客机，实际 Shell 复制回调"]
+    fn portable_shell_receipts() {
+        let _sta = Sta::enter().unwrap();
+        let root = PathBuf::from(std::env::var_os("LUMA_OPS_LAB").unwrap()).join("shell-copy");
+        let dest = root.join("out");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        let folder = item_at(&ShellLocation::Path(dest.clone())).unwrap();
+        let mut items = Vec::new();
+        for name in ["one.txt", "二 号.txt"] {
+            let path = root.join(name);
+            std::fs::write(&path, name).unwrap();
+            items.push(item_at(&ShellLocation::Path(path)).unwrap());
+        }
+        let results = execute(
+            &items,
+            Some(&folder),
+            HWND::default(),
+            FOF_NO_UI | FOFX_EARLYFAILURE,
+        )
+        .unwrap();
+        assert_eq!(results, vec![PortableOutcome::Done; 2]);
+        for name in ["one.txt", "二 号.txt"] {
+            assert_eq!(std::fs::read_to_string(dest.join(name)).unwrap(), name);
+        }
+
+        // 第二项独占，核对先前完成项未被整批错误覆盖。
+        use std::os::windows::fs::OpenOptionsExt;
+        let partial = root.join("partial");
+        std::fs::create_dir(&partial).unwrap();
+        let folder = item_at(&ShellLocation::Path(partial.clone())).unwrap();
+        let _lock = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(root.join("二 号.txt"))
+            .unwrap();
+        let results = execute(
+            &items,
+            Some(&folder),
+            HWND::default(),
+            FOF_NO_UI | FOFX_EARLYFAILURE,
+        )
+        .unwrap();
+        println!("partial={results:?}");
+        assert_eq!(
+            std::fs::read_to_string(partial.join("one.txt")).unwrap(),
+            "one.txt"
+        );
+        assert_eq!(results[0], PortableOutcome::Done);
+        assert_ne!(results[1], PortableOutcome::Done);
+    }
+}

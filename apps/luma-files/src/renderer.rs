@@ -4975,7 +4975,7 @@ pub mod win {
                         (state.last_redo_label.as_ref().map(|label| format!("重做：{label}")).unwrap_or_else(|| "重做".into()), "redo", false, state.last_redo_label.is_some()),
                         ("检查 ZIP 编辑…".into(), "zip_check", false, true),
                         ("打开 ZIP 编辑副本".into(), "zip_copies", false, true),
-                        ("最近复制与移动…".into(), "transfer_reports", false, state.transfer_history.available()),
+                        ("最近操作记录…".into(), "transfer_reports", false, state.transfer_history.available()),
                         ("替换备份与恢复…".into(), "review_replacements", false, true),
                         ("跨卷移动备份管理…".into(), "cross_vol_backups", false, true),
                         ("连接到媒体服务器".into(), "media_server", true, true),
