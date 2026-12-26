@@ -5719,6 +5719,7 @@ pub mod win {
                             width,
                             height,
                             bytes,
+                            embedded_thumbnail,
                             pdf_page_count,
                         })) => {
                             emit(
@@ -5728,6 +5729,7 @@ pub mod win {
                                     width,
                                     height,
                                     png_bytes: bytes,
+                                    embedded_thumbnail,
                                     pdf_page,
                                     pdf_page_count,
                                 } },
@@ -5735,7 +5737,12 @@ pub mod win {
                         }
                         Err(e) => {
                             let raw_msg = friendly_error(&e);
-                            let msg = if matches!(e, Error::PreviewUnavailable) {
+                            let photoshop = extension.eq_ignore_ascii_case("psd") || extension.eq_ignore_ascii_case("psb");
+                            let msg = if photoshop && matches!(e, Error::InvalidRecord) {
+                                "无法读取 Photoshop 文档，文件可能已损坏或未保存完整。".to_string()
+                            } else if photoshop && matches!(e, Error::PreviewTooLarge) {
+                                "合并画面超出预览上限，且没有可用的缩略图。请使用“打开方式”查看。".to_string()
+                            } else if matches!(e, Error::PreviewUnavailable) {
                                 file_engine::preview::preview_unavailable_hint(&extension).to_owned()
                             } else if matches!(e, Error::Unsupported)
                                 || raw_msg.contains("占位符")

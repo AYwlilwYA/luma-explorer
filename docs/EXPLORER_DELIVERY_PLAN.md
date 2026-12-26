@@ -289,3 +289,10 @@
 - file-engine 的 preview_images::tiff_page 调 WIC 逐帧读取，不用固定封面替换页面。侧栏和放大的文档页码共享，独立保存悬停和按压动画。文件管理器 renderer::document_controls 与 UI Studio 示例复用 crates/luma-ui/src/document.rs 的 Pager，颜色读取当前调色板。损坏页弹出读取失败提示并保持当前页。
 - Win10 17763，guestlab/tiff5.cmd 的四套常规单测 48 + 255 + 12 + 265 = 580 通过、13 忽略。初次手工样本偏移多 6 字节，保留在 vm-out/tiff5/invalid 的为失败截图和报告。纠正样本后同一 31AF8578 用 guestlab/tifgui.cmd 复测，vm-out/tiff5/report.log 9/9 通过。三页红绿蓝，翻至末页再点不越界，回第二页放大仍为绿，再翻页蓝。第二个样本故意破坏第二帧，app.log 返回失败，bad2.png 仍为 1/3 红色且显示提示。
 - 未测扫描仪厂商私有压缩、超大 TIFF、浅色视觉、混合 DPI、实际 PDF 翻页回归。单测另覆盖取消和越界。
+
+### 第四批 · Photoshop 合并画面
+
+- 依据 [Adobe Photoshop 文件格式](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/)，PSD、PSB 从已确认身份的只读句柄跳过图层区，按扫描线读取合并画面。支持 8/16 位灰度、RGB、近似 CMYK，原始、PackBits、ZIP 和 ZIP 预测。按图层计数符号区分合并透明度与额外选区。源图按区域平均缩小，不放大。合并通道按 384 MiB 和 200 万通道行限制，层数据不计入此预算。没有可用合并图时尝试 1033/1036 内嵌 JPEG，并显示来源。
+- 沿用文件管理器侧栏和空格预览，不增加独立窗口或控件。源标签和尺寸通过 state::document_source、renderer::render_preview_pane、render_popups 输出。RUST_LOG=key_shell_file_engine=debug 查看格式、颜色模式、尺寸和解码记录。
+- 不重新合成图层、执行智能对象或加载外部资源。无 ICC 软打样，32 位 HDR、Lab 等仅尝试缩略图。客机使用合成样本，真实 Photoshop 输出及多 GB PSB 待验。
+- Win10 17763，guestlab/psd5.cmd，vm-out/psd5，最终程序 22617FB1。engine_tests 54 通过、3 忽略，files_tests 255 通过、10 忽略。report.log 9/9 通过。逐像素检查原始 PSD、PSB RLE、放大、ZIP、ZIP 预测、坏文件清屏、跳过 40 MiB 图层区、无合并标记改用绿色缩略图和快速切换。thumbnail.png 与 broken.png 复核来源、尺寸和错误文案。样本验证读取逻辑，不能替代真实工程兼容性验收。

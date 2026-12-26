@@ -1842,7 +1842,7 @@ pub enum PreviewContentUi {
     Table { sheet: String, sheet_index:u16, sheet_count:u32, rows: Vec<Vec<String>>, truncated: bool },
     Archive { entries: Vec<String>, total_entries: usize },
     Media { mime_type: String, size_bytes: u64 },
-    Image { width: u32, height: u32, png_bytes: Vec<u8>, pdf_page: u16, pdf_page_count: Option<u32> },
+    Image { width: u32, height: u32, png_bytes: Vec<u8>, embedded_thumbnail: bool, pdf_page: u16, pdf_page_count: Option<u32> },
     Unavailable(String),
 }
 
@@ -3914,6 +3914,13 @@ impl LumaFilesState {
         if self.registered_preview.is_some() { return Some("系统预览 · 静态画面"); }
         let path = self.current_tab().active().primary_selected.as_deref()?;
         let ext = std::path::Path::new(path).extension()?.to_str()?;
+        if ext.eq_ignore_ascii_case("psd") || ext.eq_ignore_ascii_case("psb") {
+            return match self.displayed_preview() {
+                PreviewContentUi::Image { embedded_thumbnail: true, .. } => Some("内嵌缩略图"),
+                PreviewContentUi::Image { .. } => Some("合并画面"),
+                _ => None,
+            };
+        }
         if !file_engine::preview::is_office_document(ext) { return None; }
         match self.preview {
             PreviewContentUi::Image { pdf_page_count: None, .. } => Some("文档内嵌封面"),
@@ -4077,7 +4084,7 @@ mod tests {
         state.preview = PreviewContentUi::Text { text: "正文".into(), truncated: false };
         assert_eq!(state.document_source(), Some("文档文本摘录"));
         let image = PreviewContentUi::Image {
-            width: 8, height: 8, png_bytes: vec![], pdf_page: 0, pdf_page_count: None,
+            width: 8, height: 8, png_bytes: vec![], embedded_thumbnail: false, pdf_page: 0, pdf_page_count: None,
         };
         state.registered_preview = Some(image.clone());
         assert!(matches!(state.displayed_preview(), PreviewContentUi::Image { .. }));

@@ -4291,8 +4291,8 @@ pub mod win {
                     format!("媒体文件: {mime_type}\n{} KB", size_bytes / 1024)
                 }
                 PreviewContentUi::Image { width, height, pdf_page, pdf_page_count, .. } => {
-                    if let Some(source) = state.document_source() {
-                        source.to_owned()
+                    if state.document_source().is_some() {
+                        format!("预览尺寸  {width} × {height}")
                     } else if let Some(total) = pdf_page_count {
                         format!("第 {}/{} 页 ({width}×{height})", u32::from(*pdf_page) + 1, total)
                     } else {
@@ -5221,7 +5221,7 @@ pub mod win {
                         }
                         PreviewContentUi::Image { width, height, pdf_page, pdf_page_count, .. } => {
                             if let Some(source) = state.document_source() {
-                                source.to_owned()
+                                format!("{source}  ·  {width} × {height}")
                             } else if let Some(total) = pdf_page_count {
                                 format!("第 {}/{} 页 ({width}×{height})", u32::from(*pdf_page) + 1, total)
                             } else {

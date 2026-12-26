@@ -590,6 +590,7 @@ dependencies = [
  "calamine",
  "crc32fast",
  "encoding_rs",
+ "flate2",
  "image",
  "pdfium-render",
  "quick-xml",

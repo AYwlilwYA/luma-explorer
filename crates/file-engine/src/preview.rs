@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 pub fn preview_unavailable_hint(extension: &str) -> &'static str {
     match extension.trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "psd" | "psb" => "此文档没有可读取的合并画面或内嵌缩略图。请在 Photoshop 中启用最大兼容性后另存。",
         "pdf" => "当前未部署 PDF 预览组件（preview-runtime/pdfium.dll）。",
         "heic" | "heif" | "heics" | "heifs" | "hif" | "avif" =>
             "系统图像解码器无法预览此文件。请检查 HEIF 或 AVIF 图像扩展及相应视频解码器。",
@@ -29,6 +30,8 @@ fn raw_extension(extension: &str) -> bool {
 
 #[path = "preview_images.rs"]
 mod images;
+#[path = "preview_photoshop.rs"]
+mod photoshop;
 #[path = "preview_office.rs"]
 mod office;
 pub use office::{is_office_document, registered_document_format, registered_document_safe, registered_preview_png};
@@ -59,6 +62,7 @@ pub enum Preview {
         width: u32,
         height: u32,
         bytes: Vec<u8>,
+        embedded_thumbnail: bool,
         pdf_page_count: Option<u32>,
     },
     Text {
@@ -110,6 +114,9 @@ impl Browser {
                     mime_type,
                     size: file.metadata()?.len(),
                 });
+            }
+            if matches!(extension.as_str(), "psd" | "psb") {
+                return photoshop::preview(std::io::BufReader::new(file), options.max_edge, cancel);
             }
             let limit = match extension.as_str() {
                 "svg" => MAX_SVG,
@@ -485,6 +492,7 @@ fn encode_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Preview, Error> {
         width,
         height,
         bytes,
+        embedded_thumbnail: false,
         pdf_page_count: None,
     })
 }
@@ -524,6 +532,7 @@ fn svg_preview(data: &[u8], edge: u32) -> Result<Preview, Error> {
         width: pixmap.width(),
         height: pixmap.height(),
         bytes,
+        embedded_thumbnail: false,
         pdf_page_count: None,
     })
 }
@@ -630,6 +639,7 @@ fn pdf_preview(data:&[u8],options:PreviewOptions)->Result<Preview,Error>{
         width,
         height,
         bytes,
+        embedded_thumbnail: false,
         pdf_page_count: Some(pages.len() as u32),
     })
 }

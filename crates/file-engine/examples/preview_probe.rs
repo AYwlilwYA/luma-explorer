@@ -44,6 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             height,
             bytes,
             pdf_page_count,
+            ..
         } = ready(browser.preview(target(name)?, options)?)?
         else {
             return Err(format!("{name} did not produce PNG").into());

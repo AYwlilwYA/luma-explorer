@@ -66,7 +66,7 @@ impl Controller {
                     elapsed_ms = start.elapsed().as_millis() as u64, "registered preview");
                 if let Ok(png_bytes) = result && current() {
                     emit(generation, PreviewContentUi::Image {
-                        width: WIDTH, height: HEIGHT, png_bytes, pdf_page: 0, pdf_page_count: None,
+                        width: WIDTH, height: HEIGHT, png_bytes, embedded_thumbnail: false, pdf_page: 0, pdf_page_count: None,
                     });
                 }
             }
