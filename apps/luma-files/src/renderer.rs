@@ -149,7 +149,7 @@ pub mod win {
         PaneMoveToOther(PaneId),
         PaneSelectDiff(PaneId),
         ColHeader(SortField),
-        UnsortedHeader,
+        PropertyHeader(String),
         ColDivider { pane: PaneId, col: DetailsColKind, start_w: f32 },
         ExtraColDivider { pane: PaneId, canonical: String, start_w: f32 },
         OpenColumnChooser,
@@ -163,6 +163,7 @@ pub mod win {
         CopyStatusPath,
         PreviewOpen(std::path::PathBuf),
         PreviewOpenWith,
+        PreviewPlay,
         PreviewQuickLook,
         PreviewCopyText,
         PreviewSetTag(Option<FileTag>),
@@ -174,6 +175,9 @@ pub mod win {
         ToggleNavPane,
         ToggleCompact,
         ToggleCheckboxes,
+        ToggleSingleClick,
+        ToggleHoverSelect,
+        EditSelection,
         ToggleRecent,
         ToggleIconsOnly,
         TemplateDefault(bool),
@@ -455,6 +459,16 @@ pub mod win {
         }
     }
 
+    fn system_text_scale() -> f32 {
+        use windows::Win32::System::Registry::*;
+        let mut percent=100u32;
+        let mut bytes=4;
+        let result=unsafe{RegGetValueW(HKEY_CURRENT_USER,w!("Software\\Microsoft\\Accessibility"),w!("TextScaleFactor"),
+            RRF_RT_REG_DWORD,None,Some((&mut percent as *mut u32).cast()),Some(&mut bytes))};
+        // 固定高度的工具栏和 24 像素紧凑行需要保留上下内边距。
+        if result.is_ok(){percent.clamp(100,135) as f32/100.0}else{1.0}
+    }
+
     fn make_font(
         dw: &IDWriteFactory,
         size: f32,
@@ -531,8 +545,9 @@ pub mod win {
                 };
                 let target = d2d_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
                 target.SetDpi(96.0, 96.0);
-                let font_ui = make_font(&dw_factory, 12.5, false, false, false, false)?;
-                let font_ui_bold = make_font(&dw_factory, 12.5, true, false, false, false)?;
+                let text_factor=system_text_scale();
+                let font_ui = make_font(&dw_factory, 12.5 * text_factor, false, false, false, false)?;
+                let font_ui_bold = make_font(&dw_factory, 12.5 * text_factor, true, false, false, false)?;
                 let font_ui_italic = {
                     let fmt = dw_factory.CreateTextFormat(
                         w!("Segoe UI Variable"),
@@ -540,7 +555,7 @@ pub mod win {
                         DWRITE_FONT_WEIGHT_NORMAL,
                         DWRITE_FONT_STYLE_ITALIC,
                         DWRITE_FONT_STRETCH_NORMAL,
-                        12.0,
+                        12.0 * text_factor,
                         w!("zh-CN"),
                     )?;
                     let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -556,10 +571,10 @@ pub mod win {
                     }
                     fmt
                 };
-                let font_small = make_font(&dw_factory, 11.0, false, false, false, false)?;
-                let font_small_wrap = make_font(&dw_factory, 11.5, false, false, false, true)?;
-                let font_center = make_font(&dw_factory, 12.0, false, true, false, false)?;
-                let font_right = make_font(&dw_factory, 11.5, false, false, true, false)?;
+                let font_small = make_font(&dw_factory, 11.0 * text_factor, false, false, false, false)?;
+                let font_small_wrap = make_font(&dw_factory, 11.5 * text_factor, false, false, false, true)?;
+                let font_center = make_font(&dw_factory, 12.0 * text_factor, false, true, false, false)?;
+                let font_right = make_font(&dw_factory, 11.5 * text_factor, false, false, true, false)?;
 
                 Ok(Self {
                     hwnd,
@@ -1430,15 +1445,14 @@ pub mod win {
                     .unwrap_or_default()
             };
             let is_media_thumb = large && thumb_px > 0
-                && !is_dir
-                && matches!(
+                && (is_dir || matches!(
                     ext.as_str(),
                     "mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm" | "flv" | "m4v"
                         | "ts" | "mts" | "3gp" | "mpeg" | "mpg"
                         | "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"
                         | "avif" | "heic" | "heif" | "tif" | "tiff" | "jpe" | "jfif"
-                        | "dng" | "cr2" | "cr3" | "nef" | "arw" | "orf" | "raf" | "rw2"
-                );
+                        | "dng" | "cr2" | "cr3" | "nef" | "arw" | "orf" | "raf" | "rw2" | "pdf" | "docx" | "pptx" | "xlsx" | "svg"
+                ));
             let size_tag = if large { "L:" } else { "S:" };
             let per_file = matches!(ext.as_str(), "exe" | "lnk" | "ico" | "url" | "msi");
             let mut specific = None;
@@ -3007,9 +3021,14 @@ pub mod win {
                     status_left.push_str(&format!(" · Luma 标记「{}」", state.tag_catalog.label(tag)));
                 }
             }
-            if active_pane.current_path.eq_ignore_ascii_case("shell:Gallery") && active_pane.entries.len() >= crate::state::GALLERY_LIMIT {
-                status_left.push_str(" · 已达图库上限，请在图片目录查看全部");
+            if let Some(index)=crate::state::gallery_page(&active_pane.current_path) {
+                status_left.push_str(&format!(" · 第 {} 页",index+1));
+                if let (Some(a),Some(b))=(active_pane.entries.first(),active_pane.entries.last()) {
+                    status_left.push_str(&format!(" · {} 至 {}",a.modified_display.split_whitespace().next().unwrap_or(""),b.modified_display.split_whitespace().next().unwrap_or("")));
+                }
+                if active_pane.gallery_more {status_left.push_str(" · 更多 → 下一页");}
             }
+            if active_pane.property_sort.is_some(){status_left.push_str(" · Ctrl + 单击属性列筛选");}
             if !active_pane.search_query.is_empty() && !active_pane.search_status.is_empty() {
                 status_left.push_str(" · ");
                 status_left.push_str(&active_pane.search_status);
@@ -3156,9 +3175,10 @@ pub mod win {
             }
 
             let list=&state.suggestions;
-            if addr_focused && state.active_popup==ActivePopup::None && !list.paths.is_empty() {
+            if (addr_focused||state.search_focused()) && state.active_popup==ActivePopup::None && !list.paths.is_empty() {
                 let n=list.paths.len().min(list.rows.len());
-                let panel=luma_ui::RectF::new(addr_l,76.,addr_r-addr_l,12.+n as f32*32.);
+                let (l,r)=if state.search_focused(){(sb_l.min(sb_r-286.).max(6.),sb_r)}else{(addr_l,addr_r)};
+                let panel=luma_ui::RectF::new(l,76.,r-l,12.+n as f32*32.);
                 if let Some(canvas)=&self.menu_canvas {canvas.draw_flyout_glass_shell(panel,10.,&pal,1.);}
                 self.push_hit(panel.x,panel.y,panel.right(),panel.bottom(),HitTarget::AddressChoice(usize::MAX));
                 for (j,path) in list.paths.iter().skip(list.first).take(n).enumerate() {
@@ -3173,7 +3193,7 @@ pub mod win {
                     if let Some((cut,_))=path.char_indices().rev().nth(max-1) {
                         label=std::borrow::Cow::Owned(format!("…{}",&path[cut..]));
                     }
-                    let spec=luma_ui::SideNavRowSpec{label:&label,icon:if list.history || path.ends_with(['/', '\\'])||path.starts_with("shell:"){luma_ui::LumaIcon::Folder}else{luma_ui::LumaIcon::File},selected:list.highlight==Some(i)};
+                    let spec=luma_ui::SideNavRowSpec{label:&label,icon:if state.search_focused(){luma_ui::LumaIcon::Search}else if list.history || path.ends_with(['/', '\\'])||path.starts_with("shell:"){luma_ui::LumaIcon::Folder}else{luma_ui::LumaIcon::File},selected:list.highlight==Some(i)};
                     if let Some(canvas)=&self.menu_canvas && let Some(b)=canvas.draw_side_nav_row(r,panel,&spec,&row,&pal,1.) {
                         self.push_hit(b.x,b.y,b.right(),b.bottom(),HitTarget::AddressChoice(i));
                     }
@@ -3422,7 +3442,7 @@ pub mod win {
                 self.fill_rr(l, cur_y, r, cur_y + hdr_h, 0.0, rgba(1.0, 1.0, 1.0, 0.03));
                 self.draw_line(l, cur_y + hdr_h - 0.5, r, cur_y + hdr_h - 0.5, border);
                 let arrow = |f: SortField| -> &'static str {
-                    if state.sort_field == f {
+                    if pane.property_sort.is_none() && state.sort_field == f {
                         if state.sort_asc { " ▴" } else { " ▾" }
                     } else {
                         ""
@@ -3462,10 +3482,10 @@ pub mod win {
                         }
                     };
                     columns.push(luma_ui::details_header::Column {
-                        id:key.to_owned(), title:format!("{label}{}",sort.map(&arrow).unwrap_or("")),
+                        id:key.to_owned(), title:format!("{label}{}",pane.property_sort.as_ref().filter(|(id,_)|id==key).map(|(_,asc)|if *asc{" ▴"}else{" ▾"}).unwrap_or_else(||sort.map(&arrow).unwrap_or(""))),
                         rect:luma_ui::RectF::new(x,cur_y,w,hdr_h),
                     });
-                    let target = sort.map(HitTarget::ColHeader).unwrap_or(HitTarget::UnsortedHeader);
+                    let target = sort.map(HitTarget::ColHeader).unwrap_or_else(||HitTarget::PropertyHeader(key.to_owned()));
                     push_hdr_hit(&mut self.hits,x,x+w,target);
                     if let Some(kind) = kind {
                         dividers.push((x+w,kind,w));
@@ -3680,7 +3700,9 @@ pub mod win {
                     "未检测到已安装的 WSL Linux 发行版"
                 } else if pane.current_path.eq_ignore_ascii_case("shell:PrintersFolder") {
                     "未检测到打印机，请先在系统设置中添加打印机"
-                } else if pane.current_path.eq_ignore_ascii_case("shell:Gallery") {
+                } else if pane.current_path=="shell:Devices" {
+                    "未发现手机或相机，请解锁设备并允许文件传输"
+                } else if crate::state::gallery_page(&pane.current_path).is_some() {
                     "图片库中暂无本地图片"
                 } else if pane.current_path.eq_ignore_ascii_case("shell:Libraries") {
                     "暂无可访问的本地库位置"
@@ -4249,6 +4271,13 @@ pub mod win {
             let txt_r = r - 24.0;
             let txt_b = box_b - 12.0;
             self.preview_box_rect = (txt_l, txt_t, txt_r, txt_b);
+            if matches!(state.displayed_preview(),PreviewContentUi::Media{..}) && let Some(canvas)=&self.menu_canvas
+                && txt_b-txt_t>=76. && selected_row.is_some_and(|row|row.full_path.is_absolute()) {
+                let area=luma_ui::RectF::new(txt_l,txt_b-30.,txt_r-txt_l,30.);
+                let (hover,pressed)=self.btn_hover_t(state,area.x,area.y,area.right(),area.bottom());
+                canvas.draw_button(area,if state.playing{"停止播放"}else{"播放预览"},luma_ui::ButtonTone::Tinted,&luma_ui::LumaPalette::dark(),hover,pressed as u8 as f32,1.);
+                self.push_hit(area.x,area.y,area.right(),area.bottom(),HitTarget::PreviewPlay);
+            }
             self.cached_preview_body = body.clone();
             self.preview_max_scroll = 0.0;
 
@@ -4312,7 +4341,8 @@ pub mod win {
                     }
                 }
                 self.pop_clip();
-                self.push_hit(l + 12.0, box_t, r - 12.0, box_b, HitTarget::PreviewTextArea);
+                let text_bottom=if matches!(state.displayed_preview(),PreviewContentUi::Media{..}){txt_b-32.}else{box_b};
+                self.push_hit(l + 12.0, box_t, r - 12.0, text_bottom, HitTarget::PreviewTextArea);
             }
 
             // Bottom-Anchored Metadata & Tag Card
@@ -4935,7 +4965,7 @@ pub mod win {
                 ActivePopup::MoreMenu => {
                     let undo = state.last_undo_label.as_ref().map(|label| format!("撤销：{label}"))
                         .unwrap_or_else(|| "撤销（暂无可撤销操作）".into());
-                    let items = [
+                    let mut items = vec![
                         ("预览窗格".into(), "preview_pane", false, true),
                         ("详细信息窗格".into(), "details_pane", false, true),
                         (format!("启动时打开 · {}", ["默认","此电脑","主页"][state.startup as usize]), "startup", false, true),
@@ -4945,6 +4975,7 @@ pub mod win {
                         ("替换备份与恢复…".into(), "review_replacements", false, true),
                         ("跨卷移动备份管理…".into(), "cross_vol_backups", false, true),
                         ("连接到媒体服务器".into(), "media_server", true, true),
+                        ("手机与相机".into(),"devices",true,true),
                         ("添加一个网络位置".into(), "add_network", false, true),
                         ("映射网络驱动器".into(), "map_drive", false, true),
                         ("断开网络驱动器的连接".into(), "disconnect_drive", false, true),
@@ -4952,7 +4983,26 @@ pub mod win {
                         ("系统文件夹选项…".into(), "folder_options", true, true),
                         ("系统索引选项…".into(), "index_options", false, true),
                         ("选项（Luma Files 设置）".into(), "luma_settings", false, true),
-                    ].map(|(label, action, sep, enabled)| (label, match action { "transfer_reports" => "Ctrl+Shift+J", "preview_pane" => "Alt+P", "details_pane" => "Alt+Shift+P", "redo" => "Ctrl+Y", "undo" => "Ctrl+Z", _ => "" }, sep, enabled, false, HitTarget::MoreAction(action)));
+                    ];
+                    let pane=state.current_tab().active();
+                    if let Some(index)=crate::state::gallery_page(&pane.current_path) {
+                        let current=crate::state::gallery_month(&pane.current_path);
+                        if current.is_some(){items.insert(0,("显示所有月份".into(),"gallery_all",false,true));}
+                        let months=&pane.gallery_months;
+                        if let Some(m)=months.iter().rev().copied().find(|m|current.is_some_and(|c|*m>c)){
+                            items.insert(0,(format!("下一月 · {} 年 {} 月",m/100,m%100),"gallery_newer",false,true));
+                        }
+                        if let Some(m)=months.iter().copied().find(|m|current.is_none_or(|c|*m<c)){
+                            let title=if current.is_none(){"按月浏览"}else{"上一月"};
+                            items.insert(0,(format!("{title} · {} 年 {} 月",m/100,m%100),"gallery_older",false,true));
+                        }
+                        items.insert(0,("下一页 · 更早的照片".into(),"gallery_next",false,pane.gallery_more));
+                        items.insert(0,(format!("上一页 · 当前第 {} 页",index+1),"gallery_prev",false,index>0));
+                    }
+                    if pane.current_path.eq_ignore_ascii_case("shell:Home") && !state.quick.config.hidden_recent.is_empty() {
+                        items.insert(0,("恢复隐藏的最近记录".into(),"recent_reset",false,true));
+                    }
+                    let items:Vec<_>=items.into_iter().map(|(label, action, sep, enabled)| (label, match action { "transfer_reports" => "Ctrl+Shift+J", "preview_pane" => "Alt+P", "details_pane" => "Alt+Shift+P", "redo" => "Ctrl+Y", "undo" => "Ctrl+Z", _ => "" }, sep, enabled, false, HitTarget::MoreAction(action))).collect();
                     self.draw_unified_menu(state, ((width - 274.).max(12.), 114.), 264., &items, None);
                 }
                 ActivePopup::TabContextMenu { .. } | ActivePopup::ColumnMenu { .. } => {}
@@ -5231,7 +5281,7 @@ pub mod win {
                     let template = state.local_template(state.current_tab().active());
                     let template_height = if template.is_some() { 48. } else { 0. };
                     let content_h = match state.settings_tab {
-                        SettingsTab::General => template_height + 10.0 * 38.0 + 8.0 + 38.0 + 36.0 + 12.0,
+                        SettingsTab::General => template_height + 12.0 * 38.0 + 8.0 + 38.0 + 36.0 + 12.0,
                         SettingsTab::ContextMenu => {
                             let ext_rows = all_exts.len().max(1) as f32;
                             38.0 + 22.0 + 6.0 * 29.0 + 4.0 + 30.0 + 22.0 + ext_rows * 28.0 + 16.0
@@ -5274,7 +5324,9 @@ pub mod win {
                                 }
                                 cy += template_height;
                             }
-                            let toggles: [(bool, &str, HitTarget); 10] = [
+                            let toggles: [(bool, &str, HitTarget); 12] = [
+                                (state.single_click,"单击打开项目",HitTarget::ToggleSingleClick),
+                                (state.hover_select,"鼠标停留时选中项目",HitTarget::ToggleHoverSelect),
                                 (!state.hide_recent, "在主页显示最近访问的项目", HitTarget::ToggleRecent),
                                 (state.icons_only, "始终显示图标，不显示缩略图", HitTarget::ToggleIconsOnly),
                                 (state.show_hidden, "显示隐藏的文件和文件夹", HitTarget::ToggleHidden),
@@ -5556,6 +5608,13 @@ pub mod win {
                             self.push_hit(panel.x, panel.y, panel.right(), panel.bottom(), HitTarget::ModalBody);
                             if let Some(r) = copy {
                                 self.push_hit(r.x, r.y, r.right(), r.bottom(), HitTarget::PropertiesCopyPath);
+                            }
+                            if summary.paths.len()>1 && summary.paths.iter().all(|p|p.is_absolute()&&p.file_name().is_some()) && panel.w>380.{
+                                let r=luma_ui::RectF::new(panel.x+156.,close.y,108.,close.h);
+                                if let Some(c)=self.menu_canvas.as_ref(){
+                                    c.draw_button(r,"批量编辑…",luma_ui::ButtonTone::Secondary,&luma_ui::LumaPalette::dark(),if r.contains(state.hover_pos.0,state.hover_pos.1){1.}else{0.},0.,1.);
+                                    self.push_hit(r.x,r.y,r.right(),r.bottom(),HitTarget::EditSelection);
+                                }
                             }
                             self.push_hit(close.x, close.y, close.right(), close.bottom(), HitTarget::PropertiesClose);
                         }

@@ -87,12 +87,22 @@ pub(super) fn load(
     path: &str,
     stale: impl Fn() -> bool,
     partial: impl Fn(&[FileRow]),
+    months_ready:impl FnOnce(Vec<u32>),
 ) -> Vec<FileRow> {
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
     let home = path.eq_ignore_ascii_case("shell:Home");
-    let gallery = path.eq_ignore_ascii_case("shell:Gallery");
+    let page=crate::state::gallery_page(path);
+    let gallery=page.is_some();
+    let month=crate::state::gallery_month(path);
+    let mut months=std::collections::BTreeSet::new();
+    let mut photos=std::collections::BinaryHeap::new();
+    let take=page.unwrap_or(0).saturating_add(1).saturating_mul(crate::state::GALLERY_LIMIT).saturating_add(1);
     let mut paths = vec![];
     if home {
+        let quick=crate::config::load_folder_views().quick;
+        let mut pins=quick.pins;
+        pins.sort_by_cached_key(|p|quick.order.iter().position(|k|k==&crate::state::normalize_path_key(&p.path)).unwrap_or(usize::MAX));
+        paths.extend(pins.into_iter().map(|pin|PathBuf::from(pin.path)));
         paths.extend(
             [
                 FOLDERID_Desktop,
@@ -103,7 +113,7 @@ pub(super) fn load(
                 FOLDERID_Videos,
             ]
             .into_iter()
-            .filter_map(known),
+            .filter_map(known).filter(|path|!quick.hidden.contains(&crate::state::normalize_path_key(&path.to_string_lossy()))),
         );
         if !crate::config::load_config().hide_recent
             && let Some(dir) = known(FOLDERID_Recent).and_then(|p| std::fs::read_dir(p).ok())
@@ -125,6 +135,7 @@ pub(super) fn load(
                 }
                 if let Ok(req) = browser.read_shortcut(e.path())
                     && let Ok(Some(p)) = req.wait(Duration::from_millis(180))
+                    && !quick.hidden_recent.contains(&crate::state::normalize_path_key(&p.to_string_lossy()))
                     && safe_local(&p)
                     && is_local_fixed_non_cloud_drive(p.to_string_lossy().chars().next().unwrap())
                 {
@@ -134,7 +145,9 @@ pub(super) fn load(
         }
     } else {
         paths.extend(folders(FOLDERID_PicturesLibrary, FOLDERID_Pictures));
-        if !gallery {
+        if gallery {
+            paths.extend(crate::config::load_folder_views().quick.gallery_roots.into_iter().map(PathBuf::from));
+        } else {
             paths.extend(folders(FOLDERID_DocumentsLibrary, FOLDERID_Documents));
             paths.extend(folders(FOLDERID_MusicLibrary, FOLDERID_Music));
             paths.extend(folders(FOLDERID_VideosLibrary, FOLDERID_Videos));
@@ -170,7 +183,7 @@ pub(super) fn load(
         } else {
             break;
         };
-        if stale() || rows.len() >= crate::state::GALLERY_LIMIT {
+        if stale() {
             break;
         }
         if !safe_local(&p) || !seen.insert(p.to_string_lossy().to_lowercase()) {
@@ -191,6 +204,17 @@ pub(super) fn load(
             }
             continue;
         }
+        if gallery {
+            if picture(&p) {
+                let stamp=m.modified().ok();
+                let bucket=stamp.and_then(crate::search_expr::local).map(|(y,m,_)|(y*100+m) as u32);
+                if let Some(key)=bucket {months.insert(key);}
+                if month.is_some() && month!=bucket {continue;}
+                photos.push((std::cmp::Reverse(stamp),p.clone(),m.created().ok(),m.len()));
+                if photos.len()>take {photos.pop();}
+                if page!=Some(0) || rows.len()>=48 { continue; }
+            } else {continue;}
+        }
         if let (Some(parent), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) {
             rows.push(query_row(
                 parent,
@@ -205,6 +229,13 @@ pub(super) fn load(
                 partial(&rows);
             }
         }
+    }
+    if let Some(index)=page {
+        if stale() {return Vec::new();}
+        let n=crate::state::GALLERY_LIMIT;
+        months_ready(months.into_iter().rev().collect());
+        rows=photos.into_sorted_vec().into_iter().skip(index.saturating_mul(n)).take(n+1)
+            .filter_map(|(modified,path,created,len)|Some(query_row(path.parent()?,path.file_name()?.to_str()?.into(),false,false,Some(len),modified.0,created))).collect();
     }
     rows
 }

@@ -620,6 +620,16 @@ pub fn build_item_menu(
             }
         }
     };
+    if crate::state::portable_path(&p.current_path) {
+        let mut menu=CommandMenu::default();
+        let mut add=|action,label|menu.commands.push(core_command(action,label,"",false,CommandSource::Object,HitTarget::CtxAction(action)));
+        if selected.len()==1{add("open","打开");}
+        if p.current_path!="shell:Devices" && !selected.is_empty() && selected.iter().all(|v|crate::engine_worker::win::portable::can_transfer(v)){
+            if state.current_tab().dual_pane {add("device_copy","复制到另一窗格");}
+            add("device_delete","从设备删除…");
+        }
+        return menu;
+    }
     let sel_cnt = selected.len();
     let primary_path = target
         .map(|target| target.primary.clone())
@@ -713,6 +723,12 @@ pub fn build_item_menu(
             );
         }
         if sel_cnt == 1 {
+            if let Some(row)=p.entries.iter().find(|r|r.id.eq_ignore_ascii_case(&selected[0])) {
+                if matches!(row.file_type.as_str(),"可移动磁盘"|"光驱") {
+                    push("drive_eject","弹出".into(),"",true,CommandSource::Object);
+                }
+                if row.file_type=="可移动磁盘" {push("drive_format","格式化…".into(),"",false,CommandSource::Object);}
+            }
             push("drive_properties", "系统驱动器属性…".into(), "", true, CommandSource::Core);
             push("optimize", "优化驱动器…".into(), "", false, CommandSource::Core);
             push("bitlocker", "管理 BitLocker…".into(), "", false, CommandSource::Core);
@@ -856,16 +872,38 @@ pub fn build_item_menu(
 
     if !drives && !in_recycle && sel_cnt == 1 {
         let mut specials: Vec<(&'static str, &'static str, CommandSource)> = Vec::new();
+        if !is_archive_virtual_path(active_path) && std::path::Path::new(&selected[0]).is_absolute() {
+            if primary_is_dir {
+                specials.push(("folder_sharing","共享与权限…",CommandSource::Object));
+            }else if matches!(primary_ext.as_str(),"iso"|"vhd"|"vhdx") {
+                specials.push(("image_mount","只读挂载",CommandSource::Object));
+                specials.push(("image_unmount","卸载映像",CommandSource::Object));
+            }else if let Some(row)=p.entries.iter().find(|r|r.id.eq_ignore_ascii_case(&selected[0])) {
+                if row.file_type.ends_with(" · 联机占位")||row.file_type.ends_with(" · 按需下载") {specials.push(("cloud_keep","始终保留在此设备上",CommandSource::Object));}
+                if row.file_type.ends_with(" · 保留在设备") {specials.push(("cloud_release","释放空间",CommandSource::Object));}
+            }
+        }
+        if active_path.eq_ignore_ascii_case("shell:Home") && !primary_is_dir && !state.quick.config.file(&selected[0]) {
+            specials.push(("recent_hide","从最近记录中隐藏",CommandSource::Object));
+        }
         if p.search_active && std::path::Path::new(&selected[0]).is_absolute() {
             specials.push(("search_location", "打开所在文件夹", CommandSource::Object));
         }
         if primary_is_dir {
+            if selected[0].as_bytes().get(1)==Some(&b':') {
+                let exists=state.quick.config.gallery_roots.iter().any(|v|crate::state::normalize_path_key(v)==crate::state::normalize_path_key(&selected[0]));
+                specials.push(("gallery_source",if exists {"从图库来源移除"}else{"添加到图库"},CommandSource::Object));
+            }
             specials.push(("open_in_terminal", "在终端中打开", CommandSource::Object));
             specials.push(("new_window", "在新窗口中打开", CommandSource::Object));
         } else if matches!(primary_ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp") {
             specials.push(("set_wallpaper", "设置为桌面背景", CommandSource::Object));
         } else if primary_ext == "zip" {
-            specials.push(("unzip_here", "全部提取到当前目录", CommandSource::Object));
+            if !is_archive_virtual_path(active_path) {
+                specials.push(("unzip_here", "提取到同名新文件夹", CommandSource::Object));
+                specials.push(("unzip_merge", "解压到当前位置…", CommandSource::Object));
+                if state.current_tab().dual_pane {specials.push(("unzip_other","解压到另一窗格…",CommandSource::Object));}
+            }
         } else if matches!(primary_ext.as_str(), "exe" | "msi" | "bat" | "cmd" | "ps1" | "lnk") {
             specials.push(("run_as_admin", "以管理员身份运行", CommandSource::Object));
             if shift {

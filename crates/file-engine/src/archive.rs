@@ -263,9 +263,15 @@ fn write_archive(
     cancel: &AtomicBool,
 ) -> Result<usize, Error> {
     let mut zip = ZipWriter::new(output);
+    append_members(&mut zip,&mut pending,cancel).and_then(|count|{
+        zip.finish().map_err(zip_error)?.sync_all()?;
+        Ok(count)
+    })
+}
+
+fn append_members(zip:&mut ZipWriter<File>,pending:&mut Vec<(PathBuf,PathBuf)>,cancel:&AtomicBool)->Result<usize,Error>{
     let options = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .large_file(true);
+        .compression_method(CompressionMethod::Deflated);
     let mut count = 0;
     while let Some((source, relative)) = pending.pop() {
         if cancel.load(Relaxed) {
@@ -291,11 +297,10 @@ fn write_archive(
                 pending.push((entry.path(), relative.join(entry.file_name())));
             }
         } else {
-            zip.start_file(name, options).map_err(zip_error)?;
-            transfer(&mut File::open(source)?, &mut zip, metadata.len(), cancel)?;
+            zip.start_file(name, options.large_file(metadata.len() >= 4_280_000_000)).map_err(zip_error)?;
+            transfer(&mut File::open(source)?, zip, metadata.len(), cancel)?;
         }
     }
-    zip.finish().map_err(zip_error)?.sync_all()?;
     Ok(count)
 }
 
@@ -541,4 +546,51 @@ mod tests {
             matches!(error, Error::ArchiveStaging { staging: path, cause } if path == staging && matches!(*cause, Error::InvalidRecord))
         );
     }
+}
+
+/// 输入和输出由调用方锁定。保留条目原压缩内容，重写时统一中文路径编码。
+pub fn rewrite_zip(input:File,output:File,prefix:&Path,add:&[PathBuf],remove:&[PathBuf])->Result<usize,Error>{
+    if add.is_empty()==remove.is_empty() || remove.iter().any(|p|!valid_member_path(p))
+        || !prefix.as_os_str().is_empty()&&!valid_member_path(prefix){return Err(Error::InvalidInput)}
+    let mut original=ZipArchive::new(input).map_err(zip_error)?;
+    if original.len()>MAX_ENTRIES || original.offset()!=0{return Err(Error::Unsupported)}
+    let mut writer=ZipWriter::new(output);
+    writer.set_raw_comment(original.comment().into()).map_err(zip_error)?;
+    let mut pending=Vec::new();
+    let mut names=std::collections::HashSet::new();
+    for f in add{
+        let name=prefix.join(f.file_name().ok_or(Error::InvalidInput)?);
+        if !valid_member_path(&name)||!names.insert(name.to_string_lossy().to_lowercase()){return Err(Error::Conflict)}
+        pending.push((f.clone(),name));
+    }
+    let mut found=vec![false;remove.len()];
+    let mut count=0;
+    let mut seen=std::collections::HashSet::new();
+    for i in 0..original.len(){
+        let entry=original.by_index_raw(i).map_err(zip_error)?;
+        if entry.is_symlink()||entry.encrypted(){return Err(Error::Unsupported)}
+        let path=zip_member_path(entry.name_raw(),entry.name())?;
+        let key=path.to_string_lossy().replace('\\',"/").trim_end_matches('/').to_lowercase();
+        if !seen.insert(key.clone()){return Err(Error::Conflict)}
+        let mut skip=false;
+        for (i,r) in remove.iter().enumerate(){
+            if path.starts_with(r){found[i]=true;skip=true;}
+        }
+        for (source,dest) in &pending{
+            let other=dest.to_string_lossy().replace('\\',"/").to_lowercase();
+            if key==other{
+                if entry.is_dir()||!source.is_file(){return Err(Error::Conflict)}
+                skip=true;
+            }else if key.starts_with(&(other+"/"))||!entry.is_dir()&&dest.starts_with(&path){return Err(Error::Conflict)}
+        }
+        if skip{count+=1;continue}
+        let mut name=path.to_str().ok_or(Error::InvalidInput)?.replace('\\',"/");
+        if entry.is_dir()&&!name.ends_with('/'){name.push('/');}
+        writer.raw_copy_file_rename(entry,name).map_err(zip_error)?;
+    }
+    if found.contains(&false){return Err(Error::NotFound)}
+    let added=append_members(&mut writer,&mut pending,&AtomicBool::new(false))?;
+    if original.len()-count+added>MAX_ENTRIES{return Err(Error::InvalidInput)}
+    writer.finish().map_err(zip_error)?.sync_all()?;
+    Ok(if add.is_empty(){count}else{added})
 }

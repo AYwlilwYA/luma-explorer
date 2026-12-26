@@ -24,8 +24,11 @@ mod tags;
 mod transfer_sources;
 mod transfer_report;
 mod daily;
+mod handoff;
 #[cfg(windows)]
 mod registered_preview;
+#[cfg(windows)]
+mod playback;
 
 #[cfg(not(windows))]
 fn main() {
@@ -218,6 +221,8 @@ pub(crate) const LUMA_FILES_MERGE_TAB_MAGIC: usize = 0x4C46_4D54; // "LFMT"
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MergeTabPayload {
+    #[serde(default)]
+    pub panes:Option<[crate::handoff::Snapshot;2]>,
     pub left_path: String,
     pub right_path: String,
     pub dual_pane: bool,
@@ -383,6 +388,7 @@ mod win_app {
     }
     const TIMER_TAGS: usize = 111;
     const TIMER_MENU_AIM: usize = 0x6D41;
+    const TIMER_SELECT:usize=114;
     const TIMER_VOLUMES: usize = 112;
     const WM_PRINT_FAILURE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 36;
     const WM_MENU_READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 34;
@@ -942,6 +948,7 @@ mod win_app {
     ) -> Option<crate::MergeTabPayload> {
         let tab = state.tabs.get(tab_idx)?;
         Some(crate::MergeTabPayload {
+            panes:Some([crate::handoff::Snapshot::capture(&tab.left),crate::handoff::Snapshot::capture(&tab.right)]),
             left_path: tab.left.current_path.clone(),
             right_path: tab.right.current_path.clone(),
             dual_pane: tab.dual_pane,
@@ -1022,6 +1029,7 @@ mod win_app {
         let Ok(bytes) = serde_json::to_vec(payload) else {
             return false;
         };
+        if bytes.len()>crate::handoff::LIMIT{return false;}
         let cds = COPYDATASTRUCT {
             dwData: crate::LUMA_FILES_MERGE_TAB_MAGIC,
             cbData: bytes.len() as u32,
@@ -1080,8 +1088,10 @@ mod win_app {
         search_history: crate::search_expr::History,
         pending_menu: Option<PendingMenu>,
         tag_job: Option<std::sync::mpsc::Receiver<tags::Reply>>,
+        guarded_action:Option<WorkerCmd>,
         batch_edit:Option<crate::daily::RenameSet>,
         tag_edit: Option<tags::Edit>,
+        player:Option<crate::playback::Player>,
         view_wheel_remainder: i32,
         hwnd: HWND,
         state: LumaFilesState,
@@ -1436,6 +1446,7 @@ mod win_app {
                 (PathBuf::from(&p.current_path), p.display_title())
             }
         };
+        if zip_target(&dest).is_some(){return Some((dest,label))}
         let lower = dest.to_string_lossy().to_ascii_lowercase();
         if lower.starts_with("shell:") || !dest.is_absolute() || !dest.is_dir() {
             return None;
@@ -1506,6 +1517,7 @@ mod win_app {
     }
 
     fn drop_allowed_mask(category: &str, real: &[PathBuf], dest_dir: &std::path::Path) -> u32 {
+        if zip_target(dest_dir).is_some(){return u32::from(category=="real"&&!real.is_empty())}
         match category {
             "real" => {
                 let mut mask = 1u32;
@@ -2053,7 +2065,7 @@ mod win_app {
                         let Ok(mut guard) = cell.try_borrow_mut() else { return false };
                         let Some(ctx) = guard.as_mut() else { return false };
                         let ok = start_copy_or_move(ctx, real.clone(), dest_dir.clone(), false);
-                        if ok {
+                        if ok && zip_target(&dest_dir).is_none(){
                             set_toast(
                                 ctx,
                                 format!("正在复制 {} 个外部项目到 {dest_label}", real.len()),
@@ -2403,6 +2415,10 @@ mod win_app {
         crate::engine_worker::init_archive_cache_lifecycle();
         // Ensure resident background MFT+USN index daemon is active even when launched standalone.
         std::thread::spawn(crate::index_daemon::ensure_daemon_running);
+        let detached=if raw_args.iter().any(|s|s=="--tab-stdin"){
+            use std::io::Read;
+            serde_json::from_reader::<_,crate::MergeTabPayload>(std::io::stdin().take(crate::handoff::LIMIT as u64+1)).ok()
+        }else{None};
         let (initial_path, select_file, init_pos, dual_right) = parse_initial_args();
         if crate::should_forward_to_native_explorer(&initial_path) {
             let arg = if initial_path.starts_with("::{") {
@@ -2671,7 +2687,7 @@ mod win_app {
             state.show_nav_pane = cfg.show_nav_pane;
             state.compact_rows = cfg.compact_rows;
             state.show_checkboxes = cfg.show_checkboxes;
-            state.hide_recent = cfg.hide_recent;
+            state.single_click=cfg.single_click; state.hover_select=cfg.hover_select; state.hide_recent = cfg.hide_recent;
             state.icons_only = cfg.icons_only;
             state.show_extensions = cfg.show_extensions;
             state.show_hidden = cfg.show_hidden;
@@ -2757,8 +2773,10 @@ mod win_app {
                     ctx_menu_hwnd,
                     pending_menu: None,
                     tag_job: None,
+                    guarded_action:None,
                     batch_edit:None,
                     tag_edit: None,
+                    player:None,
                     view_wheel_remainder: 0,
                     floating_ctx_hits: Vec::new(),
                     floating_menu_bars: Default::default(),
@@ -2790,7 +2808,10 @@ mod win_app {
                     menu_first_rows: 0,
                     menu_source: "",
                 });
-                if let Some(ctx) = cell.borrow_mut().as_mut() { submit_tags(ctx, None); }
+                if let Some(ctx) = cell.borrow_mut().as_mut() {
+                    submit_tags(ctx, None);
+                    if let Some(payload)=detached {resume_tab(ctx,payload);}
+                }
             });
             APP.with(|cell| {
                 if let Ok(guard) = cell.try_borrow() && let Some(ctx) = guard.as_ref() {
@@ -3707,6 +3728,26 @@ mod win_app {
         sync_floating_ctx_menu(ctx);
     }
 
+    fn activate_row(ctx:&mut AppContext,pane:PaneId,idx:usize){
+                            ctx.state.activate_pane(pane);
+                            if let Some(row) = ctx.state.current_tab().pane(pane).entries.get(idx).cloned() {
+                                if row.is_dir {
+                                    let next = row.full_path.to_string_lossy().into_owned();
+                                    ctx.state.current_tab_mut().pane_mut(pane).navigate_to(next.clone());
+                                    send_navigate(ctx, pane, next, None);
+                                } else if crate::state::is_supported_archive_path(&row.full_path) {
+                                    let virt = crate::state::format_archive_virtual_path(
+                                        &row.full_path.to_string_lossy(),
+                                        "",
+                                    );
+                                    ctx.state.current_tab_mut().pane_mut(pane).navigate_to(virt.clone());
+                                    send_navigate(ctx, pane, virt, None);
+                                } else {
+                                    ctx.engine.send(WorkerCmd::OpenDefault { path: row.full_path });
+                                }
+                            }
+    }
+
     fn open_selection_properties(ctx: &mut AppContext) {
         let pane = ctx.state.current_tab().active();
         let paths = ctx.state.selection_for_action(pane);
@@ -4088,8 +4129,58 @@ mod win_app {
         }
     }
 
+    fn zip_target(path:&std::path::Path)->Option<(PathBuf,PathBuf)>{
+        let (file,inner)=crate::state::parse_archive_virtual_path(&path.to_string_lossy())?;
+        let file=PathBuf::from(file);
+        (file.is_absolute()&&file.extension().is_some_and(|e|e.eq_ignore_ascii_case("zip"))).then(||(file,PathBuf::from(inner)))
+    }
+
+    fn prepare_zip(ctx:&mut AppContext,file:PathBuf,prefix:PathBuf,add:Vec<PathBuf>,remove:Vec<PathBuf>)->bool{
+        if ctx.state.conflict_dialog.open||ctx.guarded_action.is_some(){return false}
+        let Ok(stamp)=crate::engine_worker::win::capture_delete_identity(&file) else{
+            set_toast(ctx,"无法读取压缩包，请检查文件是否存在");return false;
+        };
+        let (label,message)=if add.is_empty(){
+            ("移除",format!("从 ZIP 中移除 {} 个项目及其内容？\n保留原压缩包备份。",remove.len()))
+        }else{
+            ("更新",format!("将 {} 个项目复制到 ZIP？同名文件将被替换。\n源文件保留，原压缩包会备份。",add.len()))
+        };
+        let title=file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        ctx.guarded_action=Some(WorkerCmd::UpdateZip{file,stamp,prefix,add,remove});
+        ctx.state.clear_input_focus();
+        ctx.state.open_popup(ActivePopup::ConflictModal);
+        ctx.state.conflict_dialog.open_guarded(title,message,label);
+        if motion_timer_ms(ctx.state.motion_level).is_none(){ctx.state.conflict_dialog.anim.snap(1.);}
+        kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
+        repaint(ctx.hwnd);
+        true
+    }
+
     fn dispatch_delete_selected(ctx: &mut AppContext, paths: Vec<PathBuf>, permanent: bool) {
         if paths.is_empty() {
+            return;
+        }
+        if paths.iter().any(|p|crate::state::portable_path(&p.to_string_lossy())){
+            if ctx.state.conflict_dialog.open || ctx.guarded_action.is_some() || !paths.iter().all(|p|crate::state::portable_path(&p.to_string_lossy())){return;}
+            let message=format!("将从设备永久删除 {} 个项目，文件夹中的内容也会删除，不能通过回收站恢复。",paths.len());
+            ctx.guarded_action=Some(WorkerCmd::Portable{paths,dest:None,owner:ctx.hwnd.0 as isize});
+            ctx.state.clear_input_focus();
+            ctx.state.open_popup(ActivePopup::ConflictModal);
+            ctx.state.conflict_dialog.open_guarded("从便携设备删除？",message,"永久删除");
+            if motion_timer_ms(ctx.state.motion_level).is_none(){ctx.state.conflict_dialog.anim.snap(1.);}
+            kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
+            repaint(ctx.hwnd);
+            return;
+        }
+        if paths.iter().any(|p|crate::state::is_archive_virtual_path(&p.to_string_lossy())){
+            let Some((file,_))=zip_target(&paths[0]) else{set_toast(ctx,"该压缩格式不支持更新");return};
+            let mut remove=Vec::new();
+            for p in paths{
+                let Some((archive,member))=zip_target(&p) else{return};
+                if archive!=file||member.as_os_str().is_empty(){return}
+                remove.push(member);
+            }
+            prepare_zip(ctx,file,PathBuf::new(),vec![],remove);
             return;
         }
         let pane_id = ctx.state.current_tab().active_pane;
@@ -4218,7 +4309,7 @@ mod win_app {
 
     // 展示逐项失败清单；已有模态占用时留到下一次空档。
     fn maybe_show_delete_report(ctx: &mut AppContext) {
-        if ctx.tag_edit.is_some() || ctx.batch_edit.is_some() || ctx.state.delete_pending.is_some() || ctx.state.conflict_dialog.open {
+        if ctx.guarded_action.is_some() || ctx.tag_edit.is_some() || ctx.batch_edit.is_some() || ctx.state.delete_pending.is_some() || ctx.state.conflict_dialog.open {
             return;
         }
         let Some(report) = ctx.state.delete_report.clone() else { return };
@@ -4300,6 +4391,22 @@ mod win_app {
         if std::env::var_os("LUMA_LOCATION_PROBE").is_some() {
             tracing::info!(drives = mask.count_ones(), "volume_images_invalidated");
         }
+    }
+
+    fn resume_tab(ctx:&mut AppContext,payload:crate::MergeTabPayload) {
+        let Some(panes)=payload.panes else{return};
+        let dual=ctx.state.current_tab().dual_pane;
+        let active=if dual{payload.active_pane}else{PaneId::Left};
+        ctx.state.current_tab_mut().active_pane=active;
+        for (side,snapshot) in [PaneId::Left,PaneId::Right].into_iter().zip(panes){
+            if side==PaneId::Right && !dual{break}
+            if !snapshot.query.is_empty(){
+                let base=ctx.state.current_tab().pane(side).current_path.clone();
+                send_search(ctx,side,snapshot.query.clone(),snapshot.local.then(||PathBuf::from(base)));
+            }
+            snapshot.queue(ctx.state.current_tab_mut().pane_mut(side));
+        }
+        ctx.state.search_input.set_all(ctx.state.current_tab().active().search_query.clone(),false);
     }
 
     fn send_navigate(ctx: &mut AppContext, pane: PaneId, path: String, select_file: Option<String>) {
@@ -4664,7 +4771,7 @@ mod win_app {
             HitTarget::ToggleNavPane => "切换左侧导航窗格",
             HitTarget::BtnToggleDetails => "详细信息窗格 (Alt+Shift+P)",
             HitTarget::BtnTogglePreview => "切换右侧预览窗格 (Alt+P)",
-            HitTarget::SearchBox => "按文件名快速搜索（支持按需 MFT 索引与目录实时遍历）",
+            HitTarget::SearchBox => "按名称、类型、时间、大小、作者和正文搜索，例：ext:pdf content:报价",
             HitTarget::CopyStatusPath => "点击复制当前路径到剪贴板",
             _ => "",
         }
@@ -5418,7 +5525,7 @@ mod win_app {
         let result = match effect {
             DragEffect::Link => start_create_shortcuts(ctx, sources, dest_dir, category),
             DragEffect::Copy | DragEffect::Move => {
-                let moved = effect == DragEffect::Move;
+                let moved = effect == DragEffect::Move && zip_target(&dest_dir).is_none();
                 start_copy_or_move(ctx, sources, dest_dir, moved)
             }
         };
@@ -5434,6 +5541,16 @@ mod win_app {
         if sources.is_empty() {
             return false;
         }
+        if crate::state::portable_path(&dest_dir.to_string_lossy())||sources.iter().any(|p|crate::state::portable_path(&p.to_string_lossy())){
+            if is_move {set_toast(ctx,"便携设备仅支持复制，源项目会保留");return false;}
+            ctx.engine.send(WorkerCmd::Portable{paths:sources,dest:Some(dest_dir),owner:ctx.hwnd.0 as isize});
+            set_toast(ctx,"正在请求设备复制…");return true;
+        }
+        if let Some((file,prefix))=zip_target(&dest_dir){
+            if is_move{set_toast(ctx,"ZIP 只接受复制，请用 Ctrl+C 或按住 Ctrl 拖动");return false}
+            return prepare_zip(ctx,file,prefix,sources,vec![]);
+        }
+        if crate::state::is_archive_virtual_path(&dest_dir.to_string_lossy()){set_toast(ctx,"该压缩格式暂不支持写入");return false}
         let sources = match TransferSources::new(sources) {
             Ok(sources) => sources,
             Err(reason) => {
@@ -5733,6 +5850,7 @@ mod win_app {
         });
         if check_saved(ctx,saved) && let Some(next)=next {
             ctx.state.quick.config=next;ctx.state.rebuild_quick();
+            refresh_panes_at_dir(ctx,std::path::Path::new("shell:Home"));
             tracing::debug!(target:"luma_files::daily",remove,file,"pin");
             set_toast(ctx,match (remove,file){(true,true)=>"已取消收藏",(true,false)=>"已取消固定",(false,true)=>"已收藏到快速访问",(false,false)=>"已固定到快速访问"});
         }
@@ -5806,7 +5924,7 @@ mod win_app {
     }
 
     fn show_next_conflict(ctx: &mut AppContext) {
-        if ctx.tag_edit.is_some() || ctx.batch_edit.is_some() || ctx.state.delete_pending.is_some() || ctx.state.delete_report.is_some() { return; }
+        if ctx.guarded_action.is_some() || ctx.tag_edit.is_some() || ctx.batch_edit.is_some() || ctx.state.delete_pending.is_some() || ctx.state.delete_report.is_some() { return; }
         if let Some(next) = ctx.state.conflicts.front() {
             let name = &next.file_name;
             let folder = &next.folder;
@@ -5952,7 +6070,16 @@ mod win_app {
                 }
                 _ => return true,
             };
-            if let Some(set)=&ctx.batch_edit {
+            if ctx.guarded_action.is_some(){
+                if let Some(choice)=answer{
+                    if let Some(cmd)=ctx.guarded_action.take() && choice==luma_ui::DialogHit::Confirm{
+                        let msg=if matches!(cmd,WorkerCmd::Portable{..}){"正在请求设备删除…"}else{"正在更新 ZIP…"};
+                        ctx.engine.send(cmd);
+                        set_toast(ctx,msg);
+                    }
+                    show_next_conflict(ctx);
+                }
+            }else if let Some(set)=&ctx.batch_edit {
                 let text=dialog.prompt_input.as_ref().map(|f|f.text.as_str()).unwrap_or_default();
                 dialog.message=set.preview(text);
                 if let Some(hit)=answer{
@@ -6186,6 +6313,22 @@ mod win_app {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == windows::Win32::UI::WindowsAndMessaging::WM_GETOBJECT {
+            let name=APP.with(|cell|{
+                let guard=cell.try_borrow().ok()?;
+                let ctx=guard.as_ref()?;
+                let p=ctx.state.current_tab().active();
+                let mut title=format!("Luma 文件管理器，{}，{} 个项目",p.display_title(),p.entries.len());
+                if let Some(key)=&p.primary_selected {
+                    if let Some(r)=p.entries.iter().find(|r|r.id==*key) {
+                        title.push_str(&format!("，已选择 {}，{}，{}",r.name,r.file_type,r.size_display));
+                    }
+                    if p.selected_paths.len()>1 {title.push_str(&format!("，共选中 {} 项",p.selected_paths.len()));}
+                }
+                Some(title)
+            });
+            if let Some(result)=platform_win32::win32_impl::handle_wm_getobject(hwnd,wparam,lparam,platform_win32::UiaWindowRole::Files,name.as_deref()){return result;}
+        }
         use luma_ui::touch::{self, Mode};
         let mode = touch::target_point(hwnd, msg, wparam).and_then(|((x, y), _)| {
             APP.with(|cell| {
@@ -6198,8 +6341,9 @@ mod win_app {
                 Some(match hit {
                     Some(HitTarget::FileNameZone { pane, idx } | HitTarget::FileRow { pane, idx }) => {
                         let entry = ctx.state.current_tab().pane(pane).entries.get(idx)?;
-                        Mode::File(touch::target_key((&entry.full_path, pane == PaneId::Right)))
+                        Mode::FileCell(touch::target_key((&entry.full_path, pane == PaneId::Right)),pane==PaneId::Right)
                     }
+                    Some(HitTarget::PaneBlank(side))=>Mode::FileSurface(side==PaneId::Right),
                     Some(HitTarget::FileCheckbox { pane, idx }) => {
                         let entry = ctx.state.current_tab().pane(pane).entries.get(idx)?;
                         Mode::Target(touch::target_key((&entry.full_path, pane == PaneId::Right)))
@@ -6399,7 +6543,12 @@ mod win_app {
                                     dir_path:PathBuf::from(&p.current_path),files:p.entries.iter().map(|r|r.full_path.clone()).collect(), columns:ctx.state.extra_columns.clone() });
                             }
                         }
+                        if ctx.player.as_ref().is_some_and(|p|p.generation!=ctx.state.preview_gen ||
+                            ctx.state.current_tab().active().primary_selected.as_deref().map(std::path::Path::new)!=Some(p.path.as_path())||
+                            !matches!(ctx.state.active_popup,ActivePopup::None)|| !ctx.state.preview_open||ctx.state.details_mode) {ctx.player=None;}
+                        ctx.state.playing=ctx.player.is_some();
                         ctx.renderer.render(&ctx.state, ctx.width, ctx.height);
+                        if ctx.player.as_ref().is_some_and(|p|p.rect!=ctx.renderer.preview_box_rect){ctx.player=None;ctx.state.playing=false;repaint(hwnd);}
                         schedule_visible_dir_sizes(ctx);
                         if ctx.renderer.has_deferred_icons && motion_timer_ms(ctx.state.motion_level).is_none() {
                             unsafe { let _ = SetTimer(Some(hwnd), TIMER_DEFERRED_ICONS, 24, None); }
@@ -6474,6 +6623,22 @@ mod win_app {
                 if tid == TIMER_TAGS {
                     let changed = APP.with(|cell| cell.try_borrow_mut().ok().and_then(|mut state| state.as_mut().map(poll_tags)).unwrap_or(false));
                     if changed { repaint(hwnd); }
+                    return LRESULT(0);
+                }
+                if tid==TIMER_SELECT{
+                    unsafe{let _=KillTimer(Some(hwnd),TIMER_SELECT);}
+                    APP.with(|cell|{
+                        let Ok(mut guard)=cell.try_borrow_mut()else{return};
+                        let Some(ctx)=guard.as_mut()else{return};
+                        if !ctx.state.hover_select||ctx.state.active_popup!=ActivePopup::None||ctx.state.input_focus!=InputFocus::None
+                            ||ctx.drag_start.is_some()||is_ctrl_down()||is_shift_down()||unsafe{windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()}!=hwnd{return}
+                        let (x,y)=ctx.state.hover_pos;
+                        if let Some(HitTarget::FileRow{pane,idx}|HitTarget::FileNameZone{pane,idx})=ctx.renderer.hit_test(x,y)
+                            && ctx.state.current_tab().pane(pane).selected_paths.len()<2{
+                            dispatch_hit_target(ctx,HitTarget::FileRow{pane,idx},x,y);
+                            repaint(hwnd);
+                        }
+                    });
                     return LRESULT(0);
                 }
                 if tid == TIMER_HOVER_PREWARM {
@@ -6930,6 +7095,7 @@ mod win_app {
                                             for (fp, prop_map) in values {
                                                 p.extra_props.entry(fp).or_default().extend(prop_map);
                                             }
+                                            p.apply_property_sort();
                                         }
                                     }
                                 }
@@ -7003,7 +7169,7 @@ mod win_app {
                                     }
                                     let detected_tpl = detect_folder_template(&path, &entries);
                                     let template = ctx.state.template_for(&path, detected_tpl);
-                                    if template == FolderTemplate::Downloads || path.eq_ignore_ascii_case("shell:Gallery") {
+                                    if template == FolderTemplate::Downloads || crate::state::gallery_page(&path).is_some() {
                                         entries.sort_by(|a, b| b.modified_epoch.cmp(&a.modified_epoch));
                                     } else if path != "shell:ThisPc" && !path.eq_ignore_ascii_case("shell:Home") {
                                         ctx.state.sort_rows(&mut entries);
@@ -7012,11 +7178,16 @@ mod win_app {
                                     let active = is_active_tab && ctx.state.tabs[ti].active_pane == pane;
                                     let p = ctx.state.tabs[ti].pane_mut(pane);
                                     let changed = p.pending_navigation || normalize_path_key(&p.current_path) != normalize_path_key(&path);
+                                    let keep_order=(!changed).then(||p.property_sort.take()).flatten();
                                     p.pending_navigation = false;
                                     p.reset_content();
+                                    p.property_sort=keep_order;
                                     p.pending_select = select_file;
+                                    p.gallery_more = crate::state::gallery_page(&path).is_some() && entries.len()>crate::state::GALLERY_LIMIT;
+                                    if p.gallery_more { entries.truncate(crate::state::GALLERY_LIMIT); }
                                     p.current_path = path;
                                     p.entries = entries;
+                                    p.apply_property_sort();
                                     p.finish_loading();
                                     p.error_message = error;
                                     p.active_template = detected_tpl;
@@ -7101,6 +7272,7 @@ mod win_app {
                                             p.scroll_target_y = 0.0;
                                         }
                                     }
+                                    crate::handoff::Snapshot::restore(ctx.state.tabs[ti].pane_mut(pane));
                                     let _ = prune_selection_to_visible(ctx, ti, pane);
                                     if ti == ctx.state.active_tab_idx && pane == ctx.state.current_tab().active_pane {
                                         sync_preview_for_active_tab(ctx);
@@ -7164,6 +7336,19 @@ mod win_app {
                                         else { m.chooser.loading = false; }
                                         m.chooser.message = Some(msg.clone());
                                         m.local_exe_status = Some(msg);
+                                    }
+                                }
+                                WorkerEvent::GalleryMonths{tab_id,pane,req_gen,months}=>{
+                                    if let Some(tab)=ctx.state.tabs.iter_mut().find(|t|t.id==tab_id){
+                                        let p=tab.pane_mut(pane);
+                                        if p.active_request_id==req_gen {p.gallery_months=months;}
+                                    }
+                                }
+                                WorkerEvent::PlaybackEnd{id,failed}=>{
+                                    if ctx.player.as_ref().is_some_and(|p|p.id==id){
+                                        ctx.player=None;ctx.state.playing=false;
+                                        if failed{set_toast(ctx,"系统解码器无法播放此文件，可选择打开方式");}
+                                        repaint(hwnd);
                                     }
                                 }
                                 WorkerEvent::PreviewReady { req_gen, preview } => {
@@ -7743,7 +7928,7 @@ mod win_app {
                         ctx.state.sidebar_scrollbar_dragging = false;
                         ctx.col_resize_drag = None;
                         ctx.extra_col_resize_drag = None;
-                        if matches!(pre_hit,Some(HitTarget::ColHeader(_) | HitTarget::UnsortedHeader)) {
+                        if matches!(pre_hit,Some(HitTarget::ColHeader(_) | HitTarget::PropertyHeader(_))) {
                             for (pane,cols) in &ctx.renderer.headers {
                                 if ctx.state.header.press(cols,x,y) {
                                     ctx.state.header_pane=*pane;
@@ -7863,6 +8048,9 @@ mod win_app {
                                     let srcs = selected_path_list(ctx);
                                     if !srcs.is_empty() {
                                         ctx.drag_start = Some((x, y, pane, srcs));
+                                    }
+                                    if ctx.state.single_click && sel_cnt==1 && !is_ctrl_down() && !is_shift_down(){
+                                        ctx.pending_row_click=Some((pane,idx));
                                     }
                                     if defer_collapse {
                                         ctx.pending_collapse_click = Some((pane, clicked_path, vis_pos));
@@ -8076,6 +8264,9 @@ mod win_app {
                         if ctx.state.set_active_hover_key(hkey) {
                             need_paint = true;
                             kick_motion_timer(hwnd, ctx.state.motion_level);
+                        }
+                        if ctx.state.hover_select && !lbtn_down && ctx.state.active_popup==ActivePopup::None{
+                            unsafe{let _=SetTimer(Some(hwnd),TIMER_SELECT,450,None);}
                         }
                         if matches!(ctx.state.active_popup, ActivePopup::None)
                             && !lbtn_down
@@ -8703,6 +8894,9 @@ mod win_app {
                                 && idx == armed_idx
                             {
                                 dispatch_hit_target(ctx, HitTarget::FileRow { pane: armed_pane, idx: armed_idx }, x, y);
+                                if ctx.state.single_click && !is_ctrl_down()&&!is_shift_down()&&!is_alt_down(){
+                                    activate_row(ctx,pane,idx);
+                                }
                                 need_paint = true;
                             }
                         } else if let Some((pane, path, vis_pos)) = pending_collapse {
@@ -8774,8 +8968,12 @@ mod win_app {
                                     if payload.dual_pane {
                                         cmd.arg("--dual").arg(&payload.right_path);
                                     }
-                                    let _ = cmd.spawn();
-                                }
+                                    use std::io::Write;
+                                    let Ok(bytes)=serde_json::to_vec(&payload) else{return LRESULT(0)};
+                                    if bytes.len()>crate::handoff::LIMIT{return LRESULT(0)}
+                                    let Ok(mut child)=cmd.arg("--tab-stdin").stdin(std::process::Stdio::piped()).spawn() else{return LRESULT(0)};
+                                    if !child.stdin.take().is_some_and(|mut input|input.write_all(&bytes).is_ok()){return LRESULT(0)}
+                                }else{return LRESULT(0)}
                             }
                             APP.with(|cell| {
                                 if let Ok(mut guard) = cell.try_borrow_mut()
@@ -8844,23 +9042,7 @@ mod win_app {
                             let widths = ctx.state.col_widths;
                             let saved = ctx.state.save_directory_layout(|c| c.col_widths = widths); check_saved(ctx, saved);
                         } else if let Some(HitTarget::FileRow { pane, idx } | HitTarget::FileNameZone { pane, idx }) = dbl_hit {
-                            ctx.state.activate_pane(pane);
-                            if let Some(row) = ctx.state.current_tab().pane(pane).entries.get(idx).cloned() {
-                                if row.is_dir {
-                                    let next = row.full_path.to_string_lossy().into_owned();
-                                    ctx.state.current_tab_mut().pane_mut(pane).navigate_to(next.clone());
-                                    send_navigate(ctx, pane, next, None);
-                                } else if crate::state::is_supported_archive_path(&row.full_path) {
-                                    let virt = crate::state::format_archive_virtual_path(
-                                        &row.full_path.to_string_lossy(),
-                                        "",
-                                    );
-                                    ctx.state.current_tab_mut().pane_mut(pane).navigate_to(virt.clone());
-                                    send_navigate(ctx, pane, virt, None);
-                                } else {
-                                    ctx.engine.send(WorkerCmd::OpenDefault { path: row.full_path });
-                                }
-                            }
+                            if !ctx.state.single_click {activate_row(ctx,pane,idx);}
                         }
                     }
                 });
@@ -8928,7 +9110,7 @@ mod win_app {
                             }
                         }
                         match hit {
-                            Some(HitTarget::ColHeader(_) | HitTarget::UnsortedHeader) => {
+                            Some(HitTarget::ColHeader(_) | HitTarget::PropertyHeader(_)) => {
                                 reset_overlay(ctx);
                                 ctx.state.open_animated_popup(ActivePopup::ColumnMenu { x, y }, x as f32, y as f32);
                                 kick_motion_timer(hwnd, ctx.state.motion_level);
@@ -9244,6 +9426,7 @@ mod win_app {
                             }
                         } else if ctx.state.search_focused() && !ctx.ime_composing && ctrl && shift && vk == VK_DELETE.0 {
                             ctx.search_history = Default::default();
+                            ctx.state.suggestions.search_draft=None;
                             set_toast(ctx, "已清除本窗口搜索历史");
                         } else if ctx.state.search_focused() && !ctx.ime_composing && !ctrl && matches!(vk,0x26|0x28) {
                             if let Some(q) = ctx.search_history.recall(&ctx.state.search_input.text, vk == VK_UP.0) {
@@ -9664,7 +9847,7 @@ mod win_app {
                 }
                 let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
                 if cds.dwData != crate::LUMA_FILES_MERGE_TAB_MAGIC
-                    || cds.cbData == 0
+                    || cds.cbData as usize > crate::handoff::LIMIT || cds.cbData == 0
                     || cds.lpData.is_null()
                 {
                     return LRESULT(0);
@@ -9708,6 +9891,7 @@ mod win_app {
                             ctx.state.current_tab_mut().pane_mut(PaneId::Right).start_loading();
                             send_navigate(ctx, PaneId::Right, right_path, None);
                         }
+                        resume_tab(ctx,payload);
                         accepted = true;
                     }
                 });
@@ -9835,7 +10019,7 @@ mod win_app {
                             ctx.state.show_nav_pane = cfg.show_nav_pane;
                             ctx.state.compact_rows = cfg.compact_rows;
                             ctx.state.show_checkboxes = cfg.show_checkboxes;
-                            ctx.state.hide_recent = cfg.hide_recent;
+                            ctx.state.single_click=cfg.single_click; ctx.state.hover_select=cfg.hover_select; ctx.state.hide_recent = cfg.hide_recent;
                     if ctx.state.hide_recent {ctx.state.quick.visits.clear();}
                     ctx.state.rebuild_quick();
                             ctx.state.icons_only = cfg.icons_only;
@@ -9924,6 +10108,8 @@ mod win_app {
                 }
                 let pane = ctx.state.current_tab().active_pane;
                 let q = ctx.state.search_input.text.clone();
+                ctx.state.suggestions.replace(vec![]);
+                ctx.state.suggestions.search_draft=Some(q.clone());
                 ctx.search_history.push(&q);
                 let root = ctx.state.current_tab().active().current_path.clone();
                 send_search(ctx, pane, q, Some(PathBuf::from(root)));
@@ -9973,6 +10159,7 @@ mod win_app {
 
     fn finish_listing(ctx: &mut AppContext, ti: usize, side: PaneId) {
         let pane = ctx.state.tabs[ti].pane_mut(side);
+        crate::handoff::Snapshot::restore(pane);
         let requested = pane.pending_select.is_some();
         let folder_rename = pane.rename_created_folder.take()
             .is_some_and(|created| pane.pending_select.as_deref() == Some(created.as_str()));
@@ -10569,7 +10756,7 @@ mod win_app {
                 | HitTarget::TagAction(_)
                 | HitTarget::ToggleSidebarGroup(_)
                 | HitTarget::ToggleSidebarDir(_)
-                | HitTarget::ColHeader(_) | HitTarget::UnsortedHeader
+                | HitTarget::ColHeader(_) | HitTarget::PropertyHeader(_)
                 | HitTarget::OpenWith(_)
                 | HitTarget::PreviewOpen(_)
                 | HitTarget::PreviewOpenWith
@@ -10592,7 +10779,7 @@ mod win_app {
                 | HitTarget::NewItem(_)
                 | HitTarget::ToggleNavPane
                 | HitTarget::ToggleCompact
-                | HitTarget::ToggleCheckboxes | HitTarget::ToggleRecent | HitTarget::ToggleIconsOnly
+                | HitTarget::ToggleSingleClick | HitTarget::ToggleHoverSelect | HitTarget::ToggleCheckboxes | HitTarget::ToggleRecent | HitTarget::ToggleIconsOnly
                 | HitTarget::ToggleExtensions
                 | HitTarget::ToggleHidden
                 | HitTarget::MoreAction(_)
@@ -10732,6 +10919,15 @@ mod win_app {
 
     fn suggest_address(ctx:&mut AppContext,dirs_only:bool) {
         let s=&mut ctx.state;
+        if s.search_focused() && !ctx.ime_composing && s.active_popup==ActivePopup::None {
+            if s.suggestions.search_draft.as_ref()!=Some(&s.search_input.text){
+                s.suggestions.seen=None;
+                s.suggestions.search_draft=Some(s.search_input.text.clone());
+                s.suggestions.replace(ctx.search_history.suggest(&s.search_input.text));
+            }
+            return;
+        }
+        if s.suggestions.search_draft.take().is_some(){s.suggestions.replace(vec![]);}
         if !s.editing_address() || ctx.ime_composing || s.active_popup!=ActivePopup::None {
             if s.suggestions.seen.take().is_some(){s.suggestions.replace(vec![]);}
             return;
@@ -10758,7 +10954,7 @@ mod win_app {
             let Some(ctx)=guard.as_mut() else{return false};
             if ctx.state.active_popup!=ActivePopup::None || ctx.ime_composing{return false}
             let s=&mut ctx.state;
-            let open=s.editing_address()&&!s.suggestions.paths.is_empty();
+            let open=(s.editing_address()||s.search_focused())&&!s.suggestions.paths.is_empty();
             if open && let Some(m)=s.suggestions.metrics.get() {
                 let (x,y)=(lp.0 as i16 as f32,(lp.0>>16) as i16 as f32);
                 let list=&mut s.suggestions;
@@ -10807,7 +11003,8 @@ mod win_app {
                     Some(HitTarget::AddressHistory)=>{
                         s.invalidate_address_submit();
                         s.suggestions.replace(vec![]);
-                        if !open {
+                        if !open || s.search_focused() {
+                            s.suggestions.search_draft=None;
                             if !s.editing_address(){s.address_input.set_all(s.current_tab().active().current_path.clone(),true);}
                             s.input_focus=InputFocus::AddressBar;
                             let mut recent=crate::navigation::recent(s.current_tab().active(),&s.address_input.text);
@@ -10833,10 +11030,17 @@ mod win_app {
             if let Some(i)=chosen {
                 if let Some(value)=s.suggestions.paths.get(i).cloned(){
                     s.suggestions.replace(vec![]);
-                    s.address_input.set_all(value,false);
+                    if s.search_focused(){s.search_input.set_all(value,false);}else{s.address_input.set_all(value,false);}
                     commit_active_input(ctx);
                 }
                 return true;
+            }
+            if s.search_focused() && matches!(msg,WM_KILLFOCUS|WM_RBUTTONDOWN|WM_LBUTTONDOWN){
+                s.suggestions.replace(vec![]);
+                if msg==WM_LBUTTONDOWN && matches!(ctx.renderer.hit_test(lp.0 as i16 as f32,(lp.0>>16) as i16 as f32),Some(HitTarget::SearchBox)){
+                    s.suggestions.search_draft=None;
+                }
+                repaint(hwnd);
             }
             if s.editing_address() && matches!(msg,WM_KILLFOCUS|WM_RBUTTONDOWN|WM_LBUTTONDOWN){
                 s.suggestions.replace(vec![]);
@@ -11298,7 +11502,21 @@ mod win_app {
                 let cnt = p.selected_paths.len();
                 set_toast(ctx, format!("已选中 {cnt} 个对侧不存在的差异项"));
             }
-            HitTarget::UnsortedHeader => {}
+            HitTarget::PropertyHeader(key)=>{
+                if is_ctrl_down(){
+                    ctx.state.search_input.set_all(format!("{key}:"),false);
+                    ctx.state.input_focus=InputFocus::SearchBox;
+                    return;
+                }
+                let side=ctx.state.current_tab().active_pane;
+                ctx.state.capture_reorder_snapshot(side);
+                let p=ctx.state.current_tab_mut().active_mut();
+                let asc=!p.property_sort.as_ref().is_some_and(|(k,a)|k==&key&&*a);
+                p.property_sort=Some((key,asc));
+                p.apply_property_sort();
+                let saved=ctx.state.save_directory_layout(|_|{});check_saved(ctx,saved);
+                kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
+            }
             HitTarget::ColHeader(field) => {
                 let ap = ctx.state.current_tab().active_pane;
                 ctx.state.capture_reorder_snapshot(ap);
@@ -11435,6 +11653,27 @@ mod win_app {
                 let next = !ctx.state.icons_only;
                 if check_saved(ctx, crate::config::update_config_field_atomic(|c| c.icons_only = next)) {
                     ctx.state.icons_only = next;
+                }
+            }
+            HitTarget::ToggleSingleClick=>{
+                let next=!ctx.state.single_click;
+                if check_saved(ctx,crate::config::update_config_field_atomic(|c|c.single_click=next)){ctx.state.single_click=next;}
+            }
+            HitTarget::ToggleHoverSelect=>{
+                let next=!ctx.state.hover_select;
+                if check_saved(ctx,crate::config::update_config_field_atomic(|c|c.hover_select=next)){ctx.state.hover_select=next;}
+            }
+            HitTarget::EditSelection=>{
+                if let Some(summary)=&ctx.state.property_summary{
+                    let paths=summary.paths.clone();
+                    let sink=ctx.engine.event_handle();
+                    let _=std::thread::Builder::new().name("files-multi-props".into()).spawn(move||{
+                        let selection=paths.iter().cloned().map(file_engine::shell::ShellLocation::Path).collect::<Vec<_>>();
+                        let result=file_engine::interop::with_transfer_data(&selection,|data|{
+                            unsafe {windows::Win32::UI::Shell::SHMultiFileProperties(data,0)}.map_err(|_|file_engine::Error::Unsupported)
+                        });
+                        if result.is_err(){sink.send(WorkerEvent::Toast("系统不支持一起编辑这些项目，请选择同类文件".into()));}
+                    });
                 }
             }
             HitTarget::ToggleRecent => {
@@ -11816,6 +12055,39 @@ URL=https://
             HitTarget::MoreAction(act) => {
                 close_popup_animated(ctx);
                 match act {
+                    "devices"=>{
+                        let pane=ctx.state.current_tab().active_pane;
+                        let path="shell:Devices".to_owned();
+                        ctx.state.current_tab_mut().active_mut().navigate_to(path.clone());
+                        send_navigate(ctx,pane,path,None);
+                    }
+                    "gallery_next" | "gallery_prev" | "gallery_older" | "gallery_newer" | "gallery_all" => {
+                        let tab=ctx.state.current_tab();
+                        if let Some(i)=crate::state::gallery_page(&tab.active().current_path) {
+                            let current=crate::state::gallery_month(&tab.active().current_path);
+                            let months=&tab.active().gallery_months;
+                            let (j,month)=match act {
+                                "gallery_prev"=>(i.saturating_sub(1),current),
+                                "gallery_next" if tab.active().gallery_more=>(i+1,current),
+                                "gallery_all"=>(0,None),
+                                "gallery_older"=>(0,months.iter().copied().find(|m|current.is_none_or(|c|*m<c))),
+                                "gallery_newer"=>(0,months.iter().rev().copied().find(|m|current.is_some_and(|c|*m>c))),
+                                _=>return,
+                            };
+                            let path=if let Some(key)=month {format!("shell:Gallery?page={}&month={key:06}",j+1)}
+                                else if j==0 {"shell:Gallery".into()} else {format!("shell:Gallery?page={}",j+1)};
+                            let pane=tab.active_pane;
+                            ctx.state.current_tab_mut().pane_mut(pane).navigate_to(path.clone());
+                            send_navigate(ctx,pane,path,None);
+                        }
+                    }
+                    "recent_reset" => {
+                        if crate::config::update_views(|v|v.quick.hidden_recent.clear()){
+                            ctx.state.quick.config.hidden_recent.clear();
+                            let pane=ctx.state.current_tab().active_pane;
+                            send_navigate(ctx,pane,"shell:Home".into(),None);
+                        }else{set_toast(ctx,"无法保存主页设置");}
+                    }
                     "details_pane" => dispatch_hit_target(ctx, HitTarget::BtnToggleDetails,0.,0.),
                     "preview_pane" => dispatch_hit_target(ctx, HitTarget::BtnTogglePreview,0.,0.),
                     "startup" => {
@@ -12058,6 +12330,15 @@ URL=https://
                     });
                 }
             }
+            HitTarget::PreviewPlay=>{
+                if ctx.player.take().is_none() && let PreviewContentUi::Media{mime_type,..}=ctx.state.displayed_preview()
+                    && let Some(path)=ctx.state.current_tab().active().primary_selected.as_ref(){
+                    let video=mime_type.starts_with("video/");
+                    ctx.player=crate::playback::Player::start(PathBuf::from(path),video,ctx.hwnd.0 as isize,ctx.renderer.preview_box_rect,ctx.state.preview_gen,ctx.engine.event_handle());
+                    if ctx.player.is_none(){set_toast(ctx,"无法启动播放线程");}
+                }
+                repaint(ctx.hwnd);
+            }
             HitTarget::PreviewQuickLook => {
                 ctx.state.quick_look_hold_mode = false;
                 ctx.state.open_popup(ActivePopup::QuickLookModal);
@@ -12272,6 +12553,34 @@ URL=https://
                 let paths = selected_path_list(ctx);
                 let sel_opt = ctx.state.current_tab().active().primary_selected.clone();
                 match act {
+                    "device_copy" if ctx.state.current_tab().dual_pane=>{
+                        let tab=ctx.state.current_tab();
+                        let other=if tab.active_pane==PaneId::Left{PaneId::Right}else{PaneId::Left};
+                        let dest=PathBuf::from(&tab.pane(other).current_path);
+                        start_copy_or_move(ctx,paths,dest,false);
+                    }
+                    "device_delete"=>dispatch_delete_selected(ctx,paths,true),
+                    "folder_sharing" if paths.len()==1 => ctx.engine.send(WorkerCmd::ShowProperties{path:paths[0].clone(),owner_hwnd:ctx.hwnd.0 as isize,page:Some("共享".into())}),
+                    "image_mount"|"image_unmount"|"cloud_keep"|"cloud_release"|"drive_eject"|"drive_format" if paths.len()==1 => {
+                        ctx.engine.send(WorkerCmd::DeviceAction{action:act,path:paths[0].clone(),owner:ctx.hwnd.0 as isize});
+                    }
+                    "gallery_source" | "recent_hide" if paths.len()==1 => {
+                        let path=paths[0].to_string_lossy().to_string();
+                        let key=normalize_path_key(&path);
+                        let mut added=false;
+                        let mut quick=ctx.state.quick.config.clone();
+                        if !crate::config::update_views(|v|{
+                            if act=="gallery_source" {
+                                let roots=&mut v.quick.gallery_roots;
+                                added=!roots.iter().any(|p|normalize_path_key(p)==key);
+                                if added {roots.push(path);} else {roots.retain(|p|normalize_path_key(p)!=key);}
+                            }else if !v.quick.hidden_recent.contains(&key) {v.quick.hidden_recent.push(key);}
+                            quick=v.quick.clone();
+                        }){set_toast(ctx,"无法保存设置");return;}
+                        ctx.state.quick.config=quick;
+                        if act=="gallery_source" {set_toast(ctx,if added {"已添加图库来源"}else{"已移除自定义来源，图片库仍保留"});}
+                        else {let pane=ctx.state.current_tab().active_pane;send_navigate(ctx,pane,"shell:Home".into(),None);}
+                    }
                     "drive_properties" | "bitlocker" | "optimize" => {
                         if paths.len() != 1 || !paths[0].to_str().is_some_and(crate::shell_ext::is_drive_root) {
                             set_toast(ctx, "请重新选择一个驱动器");
@@ -12408,11 +12717,24 @@ URL=https://
                             }
                         }
                     }
+                    "unzip_merge"|"unzip_other" if paths.len()==1=>{
+                        let archive=paths[0].clone();
+                        let tab=ctx.state.current_tab();
+                        let dest_dir=if act=="unzip_other" && tab.dual_pane {
+                            let other=if tab.active_pane==PaneId::Left{PaneId::Right}else{PaneId::Left};
+                            PathBuf::from(&tab.pane(other).current_path)
+                        }else if act=="unzip_merge" {
+                            let Some(parent)=archive.parent() else{return};parent.to_owned()
+                        }else{return};
+                        if !dest_dir.is_absolute(){set_toast(ctx,"请先在目标窗格打开文件夹");return;}
+                        ctx.engine.send(WorkerCmd::ZipMerge{archive,dest_dir});
+                        set_toast(ctx,"正在解压，重名时将询问处理方式…");
+                    }
                     "unzip_here" => {
                         if let Some(sel) = sel_opt {
                             let cur = ctx.state.current_tab().active().current_path.clone();
                             let archive = PathBuf::from(&sel);
-                            let base_dir = PathBuf::from(&cur);
+                            let base_dir = archive.parent().map(PathBuf::from).unwrap_or_else(||PathBuf::from(&cur));
                             let dest_dir = crate::pick_non_conflicting_extract_dir(&base_dir, &archive);
                             let folder_label = dest_dir
                                 .file_name()
@@ -12869,6 +13191,7 @@ mod tests {
     #[test]
     fn merge_tab_payload_json_roundtrip_preserves_all_fields() {
         let payload = MergeTabPayload {
+            panes:None,
             left_path: r"C:\Users\Demo\Documents".to_string(),
             right_path: r"D:\Projects\Luma".to_string(),
             dual_pane: true,

@@ -12,6 +12,14 @@ pub struct History {
     draft: String,
 }
 impl History {
+    pub fn suggest(&self,draft:&str)->Vec<String>{
+        let mut out=Vec::new();
+        let query=draft.trim().to_lowercase();
+        for q in self.items.iter().rev().map(String::as_str).chain(["kind:picture","kind:document","ext:pdf","date:today","date:last7days","size:>100MB","kind:video","kind:music","kind:archive","created:thismonth"]) {
+            if q!=draft && q.to_lowercase().starts_with(&query) && !out.iter().any(|s|s==q){out.push(q.to_owned());}
+        }
+        out
+    }
     pub fn push(&mut self, q: &str) {
         let q = q.trim();
         if q.is_empty() {
@@ -112,6 +120,8 @@ enum Field {
     Kind(String),
     Size(Bounds),
     Modified(Bounds),
+    Created(Bounds),
+    Metadata(String,String),
     Body(String),
 }
 type Bounds = std::ops::RangeInclusive<u64>;
@@ -200,6 +210,15 @@ fn field(s: &str) -> Parse<Field> {
         "date" | "modified" | "datemodified" | "修改日期" | "日期" | "system.datemodified" => {
             Field::Modified(bounds(v, date)?)
         }
+        "created"|"datecreated"|"创建日期"|"system.datecreated"=>Field::Created(bounds(v,date)?),
+        "author"|"作者"|"system.author"=>Field::Metadata("System.Author".into(),v.into()),
+        "title"|"标题"|"system.title"=>Field::Metadata("System.Title".into(),v.into()),
+        "tags"|"keywords"|"标记"|"关键词"|"system.keywords"=>Field::Metadata("System.Keywords".into(),v.into()),
+        "rating"|"评分"|"system.rating"=>Field::Metadata("System.Rating".into(),v.into()),
+        k if k.starts_with("system.") && k!="system.search.contents"=>{
+            let prop=crate::property_columns::property_column_catalog().iter().find(|p|p.canonical_name.eq_ignore_ascii_case(k)).ok_or("未知属性列")?;
+            Field::Metadata(prop.canonical_name.to_string(),v.into())
+        },
         "content" | "contents" | "内容" | "正文" | "system.search.contents" => {
             Field::Body(v.into())
         }
@@ -278,7 +297,7 @@ fn day(y: u64, m: u64, d: u64) -> Option<u64> {
     let a = y - 1;
     Some(a * 365 + a / 4 - a / 100 + a / 400 + months[..m as usize - 1].iter().sum::<u64>() + d)
 }
-fn local(t: SystemTime) -> Option<(u64, u64, u64)> {
+pub(crate) fn local(t: SystemTime) -> Option<(u64, u64, u64)> {
     let ticks = (t.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() + 11644473600)
         .checked_mul(10000000)?;
     let ft = FILETIME {
@@ -312,6 +331,9 @@ fn date(s: &str) -> Option<(u64, u64)> {
                 },
             ));
         }
+        "lastmonth"|"上月"=>return Some((if m==1{day(y-1,12,1)?}else{day(y,m-1,1)?},day(y,m,1)?-1)),
+        "lastyear"|"去年"=>return Some((day(y-1,1,1)?,day(y-1,12,31)?)),
+        "last7days"|"最近7天"=>return Some((now-6,now)),
         "thisyear" | "今年" => return Some((day(y, 1, 1)?, day(y, 12, 31)?)),
         _ => {
             let mut parts = s.split(['-', '/']);
@@ -453,8 +475,17 @@ impl Node {
                         let (y, m, d) = local(item.modified?)?;
                         b.contains(&day(y, m, d)?)
                     }
+                    Field::Created(b)=>{
+                        let (y,m,d)=local(item.path.symlink_metadata().ok()?.created().ok()?)?;
+                        b.contains(&day(y,m,d)?)
+                    }
+                    Field::Metadata(key,phrase)=>{
+                        if !item.local_file{return None}
+                        let values=crate::property_columns::query_file_properties_for_dir(item.path.parent()?,&[item.path.to_owned()],std::slice::from_ref(key));
+                        text(&values.get(item.path)?.get(key)?.to_lowercase(),phrase,false)
+                    }
                     Field::Body(p) => {
-                        if !item.local_file || item.size? > MAX_TEXT || item.size == Some(0) {
+                        if !item.local_file || item.size? > content_limit(ext) || item.size == Some(0) {
                             return None;
                         }
                         item.body
@@ -468,6 +499,12 @@ impl Node {
     }
 }
 const MAX_TEXT: u64 = 2 * 1024 * 1024;
+fn content_limit(ext:&str)->u64{
+    match ext {
+        "pdf"|"docx"|"docm"|"dotx"|"pptx"|"pptm"|"ppsx"|"xlsx"|"xlsm"|"odt"|"odp"|"ods"=>32*1024*1024,
+        _=>MAX_TEXT
+    }
+}
 fn read_text(path: &Path) -> Option<String> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows::Win32::Storage::FileSystem::{
@@ -478,9 +515,11 @@ fn read_text(path: &Path) -> Option<String> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)
         .ok()?;
+    let ext=path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let limit=content_limit(&ext);
     let m = file.metadata().ok()?;
     if !m.is_file()
-        || m.len() > MAX_TEXT
+        || m.len() > limit
         || m.file_attributes()
             & (FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_REPARSE_POINT.0 | 0x00440000)
             != 0
@@ -488,10 +527,11 @@ fn read_text(path: &Path) -> Option<String> {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(MAX_TEXT + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX_TEXT {
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit {
         return None;
     }
+    if limit>MAX_TEXT{return file_engine::preview::searchable_document(&bytes,&ext);}
     if bytes.starts_with(&[255, 254]) || bytes.starts_with(&[254, 255]) {
         let le = bytes[0] == 255;
         if bytes.len() % 2 != 0 {
@@ -522,7 +562,7 @@ pub enum Batch {
 
 pub fn explicit_content(query: &str) -> bool {
     let q = query.to_lowercase();
-    ["content:", "contents:", "内容:", "正文:"]
+    ["content:", "contents:", "内容:", "正文:", "system.search.contents:"]
         .iter()
         .any(|key| q.contains(key))
 }
@@ -758,4 +798,14 @@ pub fn scan(
     }
     emit(Batch::Status(finish, false));
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn suggested_conditions_and_property_names_parse(){
+    let h=History::default();
+    for s in h.suggest(""){assert!(Query::parse(&s).is_ok(),"{s}");}
+    for s in ["标题:预算 AND 作者:小明","created:lastmonth","System.Music.Artist:artist","System.Search.Contents:资料"]{
+        assert!(Query::parse(s).is_ok(),"{s}");
+    }
 }

@@ -25,6 +25,8 @@ pub enum Mode {
     ContextTarget(u64),
     // 仅同一文件允许双点和长按。
     File(u64),
+    FileSurface(bool),
+    FileCell(u64, bool),
 }
 
 const TIMER: usize = 0x4c54_6363;
@@ -39,6 +41,7 @@ enum Output {
     Double,
     Context,
     Scroll(f32),
+    Zoom(i16),
     Start,
     StartMove,
     Move,
@@ -63,6 +66,7 @@ struct Contact {
 
 #[derive(Default)]
 struct Gesture {
+    pinch: Option<([(u32,Point);2],f32)>,
     ids: Vec<u32>,
     retired: Vec<u32>,
     finger: Option<Contact>,
@@ -80,6 +84,7 @@ fn distance(a: Point, b: Point, scale: f32) -> (f32, f32) {
 
 impl Gesture {
     fn cancel(&mut self) -> Output {
+        self.pinch=None;
         let drag = self.finger.take().is_some_and(|f| f.phase == Phase::Drag);
         self.velocity = 0.;
         self.coast = None;
@@ -98,6 +103,14 @@ impl Gesture {
     fn begin(&mut self, id: u32, mode: Mode, p: Point, scale: f32, now: Instant, primary: bool) -> Output {
         self.retired.retain(|&i| i != id);
         if !self.ids.contains(&id) { self.ids.push(id); }
+        let pane=|m|match m {Mode::FileCell(_,side)|Mode::FileSurface(side)=>Some(side),_=>None};
+        if self.ids.len()==2 && let Some(f)=self.finger && f.phase!=Phase::Drag
+            && pane(mode).is_some() && pane(mode)==pane(f.mode) {
+            self.cancel();
+            let (x,y)=distance(p,f.last,1.);
+            self.pinch=Some(([(f.id,f.last),(id,p)],x.hypot(y).max(24.*scale)));
+            return Output::None;
+        }
         if self.ids.len() != 1 || !primary || self.finger.is_some() { return self.cancel(); }
         let stopping = self.coast.take().is_some() && self.velocity.abs() > 90.;
         self.velocity = 0.;
@@ -110,12 +123,25 @@ impl Gesture {
 
     fn update(&mut self, id: u32, p: Point, now: Instant, end: bool, mode: Mode, animate: bool) -> Output {
         if end { self.ids.retain(|&i| i != id); }
+        if let Some((points,base))=&mut self.pinch {
+            if end {self.pinch=None;return Output::None;}
+            if let Some(pt)=points.iter_mut().find(|pt|pt.0==id){pt.1=p;}
+            let (x,y)=distance(points[0].1,points[1].1,1.);
+            let span=x.hypot(y);
+            if span>=16. && (span>=*base*1.32 || span<=*base/1.32) {
+                let step=if span>*base {120}else{-120};
+                *base=span;
+                return Output::Zoom(step);
+            }
+            return Output::None;
+        }
         let Some(mut f) = self.finger.filter(|f| f.id == id) else { return Output::None };
         let (x, y) = distance(p, f.origin, f.scale);
         let mut started = false;
         if f.phase == Phase::Pending && x.hypot(y) >= SLOP {
             self.tap = None;
-            f.phase = if f.mode == Mode::Horizontal && x.abs() > y.abs() && !end {
+            f.phase = if !end && ((f.mode == Mode::Horizontal && x.abs() > y.abs()) ||
+                (matches!(f.mode,Mode::FileSurface(_)) && now.saturating_duration_since(f.began)>=Duration::from_millis(330))) {
                 started = true;
                 Phase::Drag
             } else if f.mode != Mode::Tap && y.abs() >= x.abs() {
@@ -128,11 +154,11 @@ impl Gesture {
             Phase::Pending if end => {
                 let previous = self.tap.take();
                 let elapsed = now.saturating_duration_since(f.began);
-                if matches!(f.mode, Mode::Target(_) | Mode::ContextTarget(_) | Mode::File(_)) && f.mode != mode {
+                if matches!(f.mode, Mode::Target(_) | Mode::ContextTarget(_) | Mode::File(_) | Mode::FileCell(..) | Mode::FileSurface(_)) && f.mode != mode {
                     Output::None
-                } else if elapsed >= HOLD && matches!(f.mode, Mode::Context | Mode::ContextTarget(_) | Mode::File(_)) {
+                } else if elapsed >= HOLD && matches!(f.mode, Mode::Context | Mode::ContextTarget(_) | Mode::File(_) | Mode::FileCell(..) | Mode::FileSurface(_)) {
                     Output::Context
-                } else if let Mode::File(key) = f.mode {
+                } else if let Mode::File(key) | Mode::FileCell(key,_) = f.mode {
                     if previous.is_some_and(|(k, at, t)| {
                         let (dx, dy) = distance(at, p, f.scale);
                         k == key && dx.hypot(dy) <= 14. && now.saturating_duration_since(t) <= Duration::from_millis(450)
@@ -268,6 +294,7 @@ fn emit(hwnd: HWND, out: Output, anchor: Point, point: Point) {
     };
     match out {
         Output::None => {}
+        Output::Zoom(delta) => send(WM_MOUSEWHEEL, ((delta as u16 as usize)<<16)|8,anchor,Some(0.)),
         Output::Scroll(dy) => {
             let delta = (dy / 0.55).round().clamp(-32767., 32767.) as i16;
             send(WM_MOUSEWHEEL, (delta as u16 as usize) << 16, anchor, Some(dy));
@@ -415,6 +442,26 @@ mod tests {
         assert!(promoted_touch(0xff51_5789));
         assert!(!promoted_touch(0xff51_5709));
         assert!(!promoted_touch(0));
+    }
+
+    #[test]
+    fn files_zoom_and_hold_drag_are_exclusive() {
+        let mut g=Gesture::default();
+        let now=Instant::now();
+        let mode=Mode::FileSurface(false);
+        g.begin(1,mode,(0,0),1.,now,true);
+        g.begin(2,Mode::FileCell(3,false),(100,0),1.,now,false);
+        for (x,output) in [(122,Output::None),(140,Output::Zoom(120)),(100,Output::Zoom(-120))] {
+            assert_eq!(g.update(2,(x,0),now,false,Mode::Scroll,true),output);
+        }
+        for id in [1,2]{assert_eq!(g.update(id,(0,0),now,true,mode,true),Output::None);}
+        g.begin(1,mode,(0,0),1.,now,true);
+        let later=now+Duration::from_millis(400);
+        assert_eq!(g.update(1,(15,30),later,false,mode,true),Output::StartMove);
+        assert_eq!(g.update(1,(15,30),later,true,mode,true),Output::End);
+        g.begin(1,mode,(0,0),1.,later,true);
+        g.begin(2,Mode::FileSurface(true),(100,0),1.,later,false);
+        assert_eq!(g.update(2,(170,0),later,false,mode,true),Output::None);
     }
 
     #[test]

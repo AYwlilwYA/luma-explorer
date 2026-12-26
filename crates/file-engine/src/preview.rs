@@ -522,7 +522,7 @@ fn svg_preview(data: &[u8], edge: u32) -> Result<Preview, Error> {
     })
 }
 
-fn pdf_preview(data: &[u8], options: PreviewOptions) -> Result<Preview, Error> {
+fn pdf_runtime() -> Result<&'static Pdfium, Error> {
     static PDFIUM: OnceLock<Option<Pdfium>> = OnceLock::new();
     let pdfium = PDFIUM
         .get_or_init(|| {
@@ -535,6 +535,65 @@ fn pdf_preview(data: &[u8], options: PreviewOptions) -> Result<Preview, Error> {
         })
         .as_ref()
         .ok_or(Error::PreviewUnavailable)?;
+    Ok(pdfium)
+}
+
+/// 用现有解码器提取可搜索正文。截断或损坏按未知处理，避免 NOT 误匹配。
+pub fn searchable_document(data:&[u8],ext:&str)->Option<String>{
+    if data.len()>MAX_INPUT{return None}
+    let mut text=String::new();
+    if ext=="pdf" {
+        let document=pdf_runtime().ok()?.load_pdf_from_byte_slice(data,None).ok()?;
+        if document.pages().len()>512{return None;}
+        for page in document.pages().iter(){
+            let content=page.text().ok()?.all();
+            if content.len()+text.len()>MAX_SVG{return None}
+            text.push_str(&content);
+            text.push(' ');
+        }
+    } else {
+        let mut zip=open_zip(data).ok()?;
+        let mut budget=MAX_INPUT;
+        if zip.len()>10000{return None}
+        for i in 0..zip.len(){
+            let entry=zip.by_index(i).ok()?;
+            let n=entry.name();
+            let include=match ext{
+                "docx"|"docm"|"dotx"=>n=="word/document.xml"||n.starts_with("word/header")||n.starts_with("word/footer")||n=="word/footnotes.xml",
+                "pptx"|"pptm"|"ppsx"=>n.starts_with("ppt/slides/slide")||n.starts_with("ppt/notesSlides/notesSlide"),
+                "xlsx"|"xlsm"=>n=="xl/sharedStrings.xml"||n.starts_with("xl/worksheets/sheet"),
+                "odt"|"odp"|"ods"=>n=="content.xml",
+                _=>return None,
+            };
+            if !include||!n.ends_with(".xml"){continue}
+            if entry.size()>budget as u64{return None}
+            let mut xml=Vec::new();
+            entry.take(budget as u64+1).read_to_end(&mut xml).ok()?;
+            budget=budget.checked_sub(xml.len())?;
+            if append_document_text(&xml,&mut text).ok()?{return None}
+            text.push(' ');
+        }
+    }
+    (!text.trim().is_empty()).then(||text.to_lowercase())
+}
+
+#[cfg(test)]
+#[test]
+fn document_text_matches_late_office_pages(){
+    use std::io::Write;
+    let mut z=zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 1..=20 {
+        z.start_file(format!("ppt/slides/slide{i}.xml"),zip::write::SimpleFileOptions::default()).unwrap();
+        write!(z,"<p><t>Test &amp; 第{i}页</t></p>").unwrap();
+    }
+    let data=z.finish().unwrap().into_inner();
+    assert!(searchable_document(&data,"pptx").unwrap().contains("test & 第20页"));
+    assert!(searchable_document(&data,"docx").is_none());
+    assert!(searchable_document(b"broken","xlsx").is_none());
+}
+
+fn pdf_preview(data:&[u8],options:PreviewOptions)->Result<Preview,Error>{
+    let pdfium=pdf_runtime()?;
     let document = pdfium
         .load_pdf_from_byte_slice(data, None)
         .map_err(|_| Error::InvalidRecord)?;

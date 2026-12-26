@@ -90,7 +90,7 @@ impl FolderTemplate {
 
 /// Detects the Windows FolderType template from known folder path or file-type sniffing.
 pub fn detect_folder_template(path: &str, entries: &[FileRow]) -> FolderTemplate {
-    if path.eq_ignore_ascii_case("shell:Gallery") { return FolderTemplate::Pictures; }
+    if gallery_page(path).is_some() { return FolderTemplate::Pictures; }
     let low = path.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase();
     if low == "shell:thispc"
         || low == "此电脑"
@@ -1057,9 +1057,36 @@ fn normalize_lexical_path(path: &std::path::Path) -> std::path::PathBuf {
     out
 }
 
-pub const GALLERY_LIMIT: usize = 8192;
+pub const GALLERY_LIMIT: usize = 512;
+pub fn gallery_page(path: &str) -> Option<usize> {
+    if path.eq_ignore_ascii_case("shell:Gallery") {return Some(0);}
+    let (name,index)=path.split_once('?')?;
+    if !name.eq_ignore_ascii_case("shell:Gallery") {return None;}
+    let index=if let Some((page,month))=index.split_once("&month=") {
+        if month.len()!=6 || !month.bytes().all(|b|b.is_ascii_digit()) || !(1..=12).contains(&(month.parse::<u32>().ok()?%100)){return None;}
+        page
+    }else{index};
+    let digits=index.strip_prefix("page=")?;
+    if !digits.bytes().all(|v|v.is_ascii_digit()){return None;}
+    digits.parse::<usize>().ok()?.checked_sub(1)
+}
+pub fn gallery_month(path:&str)->Option<u32>{
+    gallery_page(path)?;
+    path.split_once("&month=")?.1.parse().ok()
+}
+#[test]
+fn gallery_navigation_is_strict() {
+    assert_eq!(gallery_month("shell:Gallery?page=3&month=202612"),Some(202612));
+    assert_eq!(gallery_page("shell:Gallery?page=2&month=202613"),None);
+    assert_eq!(gallery_page("shell:Gallery"),Some(0));
+    assert_eq!(gallery_page("shell:Gallery?page=3"),Some(2));
+    for bad in ["shell:Gallery?page=0","shell:Gallery?page=../","D:/photos?page=1"] {assert_eq!(gallery_page(bad),None);}
+}
 
+pub fn portable_path(path:&str)->bool{path=="shell:Devices"||path.starts_with("shell:Devices/")}
 pub fn workspace_label(path: &str) -> Option<&'static str> {
+    if portable_path(path){return Some("便携设备");}
+    if gallery_page(path).is_some() {return Some("图库");}
     [("shell:Home","主页"),("shell:Gallery","图库"),("shell:Libraries","库")]
         .into_iter().find(|(id,_)| path.eq_ignore_ascii_case(id)).map(|(_,name)| name)
 }
@@ -1320,6 +1347,7 @@ pub fn path_depth(path: &str) -> u32 {
 pub struct PaneState {
     pub current_path: String,
     pub prev_path: String,
+    pub(crate) handoff:Option<(u64,crate::handoff::Snapshot)>,
     pub history_back: Vec<String>,
     pub history_forward: Vec<String>,
     pub entries: Vec<FileRow>,
@@ -1342,12 +1370,15 @@ pub struct PaneState {
     pub active_request_id: u64,
     layouts: std::cell::RefCell<Vec<std::rc::Rc<RowLayout>>>,
     pub pending_select: Option<String>,
+    pub gallery_months:Vec<u32>,
+    pub gallery_more: bool,
     pub pending_navigation: bool,
     pub rename_created_folder: Option<String>,
     pub size_requests: HashMap<PathBuf, usize>,
     /// Horizontal scroll offset (DIP) for Details view when extra Windows property columns overflow pane width.
     pub details_scroll_x: f32,
     /// Resolved Windows Property System values per file path (`canonical_name -> display_value`).
+    pub property_sort:Option<(String,bool)>,
     pub extra_props: HashMap<PathBuf, HashMap<String, String>>,
 }
 
@@ -1358,6 +1389,7 @@ impl PaneState {
         Self {
             prev_path: initial_path.clone(),
             current_path: initial_path,
+            handoff:None,
             history_back: Vec::new(),
             history_forward: Vec::new(),
             entries: Vec::new(),
@@ -1380,10 +1412,13 @@ impl PaneState {
             active_request_id: 0,
             layouts: Default::default(),
             pending_select: None,
+            gallery_months:Vec::new(),
+            gallery_more: false,
             pending_navigation: true,
             rename_created_folder: None,
             size_requests: HashMap::new(),
             details_scroll_x: 0.0,
+            property_sort:None,
             extra_props: HashMap::new(),
         }
     }
@@ -1504,6 +1539,7 @@ impl PaneState {
     pub fn reset_content(&mut self) {
         self.invalidate_layout();
         self.size_requests.clear();
+        self.property_sort=None;
         self.extra_props.clear();
         self.details_scroll_x = 0.0;
         self.pending_select = None;
@@ -2066,6 +2102,8 @@ pub struct LumaFilesState {
     pub compact_rows: bool,
     pub show_nav_pane: bool,
     pub show_checkboxes: bool,
+    pub single_click:bool,
+    pub hover_select:bool,
     pub hide_recent: bool,
     pub icons_only: bool,
     pub show_extensions: bool,
@@ -2112,6 +2150,7 @@ pub struct LumaFilesState {
     pub hovered_tooltip: Option<(String, f32, f32)>,
     pub preview: PreviewContentUi,
     pub registered_preview: Option<PreviewContentUi>,
+    pub playing:bool,
     pub preview_gen: u64,
     pub next_req_gen: u64,
     pub address_submit_seq: u64,
@@ -2268,6 +2307,8 @@ impl LumaFilesState {
             compact_rows: true,
             show_nav_pane: true,
             show_checkboxes: false,
+            single_click:false,
+            hover_select:false,
             hide_recent: false,
             icons_only: false,
             show_extensions: true,
@@ -2313,6 +2354,7 @@ impl LumaFilesState {
             hovered_tooltip: None,
             preview: PreviewContentUi::Empty,
             registered_preview: None,
+            playing:false,
             preview_gen: 0,
             next_req_gen: 1,
             address_submit_seq: 0,
@@ -3607,7 +3649,8 @@ impl LumaFilesState {
     }
 
     pub fn toggle_sort(&mut self, field: SortField) {
-        if self.sort_field == field {
+        let was_extra=self.current_tab_mut().active_mut().property_sort.take().is_some();
+        if !was_extra && self.sort_field == field {
             self.sort_asc = !self.sort_asc;
         } else {
             self.sort_field = field;
@@ -3908,6 +3951,27 @@ mod tests {
         let summary=Inspection::from_rows(&rows,&selection,String::new());
         assert_eq!(summary.stats[1].1,format_bytes_adaptive(91));
         assert!(summary.fields[1].1.starts_with("1 项"));
+    }
+
+    #[test]
+    fn property_header_keeps_missing_last_and_anchor_by_identity(){
+        let mut p=PaneState::new(r"C:\");
+        p.entries=["a.txt","b.zip","c.csv"].map(|n|mk_row(n,false,0,0,None)).to_vec();
+        p.selection_anchor=Some(0);
+        for (n,value) in [(0,"10"),(1,"2")] {
+            p.extra_props.insert(p.entries[n].full_path.clone(),HashMap::from([("System.Rating".into(),value.into())]));
+        }
+        p.property_sort=Some(("System.Rating".into(),true));
+        p.apply_property_sort();
+        assert_eq!(p.entries[0].name,"b.zip");
+        assert_eq!(p.selection_anchor,Some(1));
+        p.property_sort=Some(("System.Rating".into(),false));
+        p.apply_property_sort();
+        assert_eq!(p.entries[2].name,"c.csv");
+        p.property_sort=Some(("System.FileExtension".into(),true));
+        p.apply_property_sort();
+        assert_eq!(p.entries[0].name,"c.csv");
+        assert_eq!(p.selection_anchor,Some(1));
     }
 
     fn mk_row(name: &str, is_dir: bool, size: u64, modified: i64, tag: Option<FileTag>) -> FileRow {

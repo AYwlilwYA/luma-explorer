@@ -37,7 +37,7 @@ pub enum ShellRoot {
     OneDrive,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ShellRef(pub(crate) Vec<u8>);
 
 #[derive(Clone, Debug)]
@@ -427,6 +427,7 @@ impl Bitmap {
 
 #[derive(Clone, Copy)]
 pub enum NativeVerb {
+    Eject,
     Open,
     Properties,
 }
@@ -443,6 +444,7 @@ pub fn invoke_native(
         return Err(Error::NotFound);
     }
     let verb = match verb {
+        NativeVerb::Eject => windows::core::w!("eject"),
         NativeVerb::Open => windows::core::w!("open"),
         NativeVerb::Properties => windows::core::w!("properties"),
     };
@@ -491,4 +493,43 @@ fn find_recycled(expected: &IShellItem) -> Result<Option<IShellItem>, Error> {
 
 pub(crate) fn recycle_reference(item: &IShellItem) -> Result<ShellRef, Error> {
     reference(&find_recycled(item)?.ok_or(Error::OutcomeUnknown)?)
+}
+
+/// 只识别“此电脑”中由便携设备提供程序发布的非文件系统项目。
+pub fn portable_root(entry: &ShellEntry) -> bool {
+    if !entry.is_directory || entry.file_system_path.is_some(){return false;}
+    let Ok(_sta)=Sta::enter() else{return false;};
+    let Ok(item)=item_at(&ShellLocation::Item(entry.item.clone())) else{return false;};
+    let Ok(ptr)=(unsafe{item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)}) else{return false;};
+    owned_name(ptr).is_ok_and(|name|{
+        let id=name.to_string_lossy().to_ascii_lowercase();
+        id.contains(r"\\?\usb#") || id.contains("wpdbusenum") || id.contains(r"\\?\swd#wpd")
+    })
+}
+
+/// 只接收已枚举的设备项。设备删除不走磁盘回收站，调用者必须先确认。
+pub fn portable_operation(items:&[ShellLocation],dest:Option<&ShellLocation>,owner:HWND)->Result<(),Error>{
+    use windows::Win32::System::Com::{CoCreateInstance,CLSCTX_INPROC_SERVER};
+    if items.is_empty()||items.iter().any(|src| !matches!(src,ShellLocation::Item(_)) && !matches!(dest,Some(ShellLocation::Item(_)))) {
+        return Err(Error::InvalidInput);
+    }
+    let _sta=Sta::enter()?;
+    let folder=dest.map(item_at).transpose()?;
+    let op:IFileOperation=unsafe{CoCreateInstance(&FileOperation,None,CLSCTX_INPROC_SERVER)}.map_err(browse_error)?;
+    unsafe {
+        op.SetOwnerWindow(owner).map_err(browse_error)?;
+        op.SetOperationFlags(FOFX_EARLYFAILURE).map_err(browse_error)?;
+        for src in items{
+            let item=item_at(src)?;
+            if matches!(src,ShellLocation::Item(_))&&describe(&item)?.file_system_path.is_some(){return Err(Error::InvalidInput);}
+            if let Some(to)=&folder{
+                op.CopyItem(&item,to,PCWSTR::null(),None::<&IFileOperationProgressSink>).map_err(browse_error)?;
+            }else{
+                op.DeleteItem(&item,None::<&IFileOperationProgressSink>).map_err(browse_error)?;
+            }
+        }
+        op.PerformOperations().map_err(browse_error)?;
+        if op.GetAnyOperationsAborted().map_err(browse_error)?.as_bool(){return Err(Error::Cancelled);}
+    }
+    Ok(())
 }

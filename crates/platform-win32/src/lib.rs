@@ -105,6 +105,7 @@ pub enum UiaWindowRole {
     Desktop,
     ContextMenu,
     TrayOverflow,
+    Files,
     Settings,
 }
 
@@ -115,7 +116,7 @@ impl UiaWindowRole {
             Self::TopBar | Self::Dock => 50021,               // UIA_ToolBarControlTypeId
             Self::StartMenu | Self::Desktop | Self::TrayOverflow => 50033, // UIA_PaneControlTypeId
             Self::ContextMenu => 50009,                       // UIA_MenuControlTypeId
-            Self::Settings => 50032,                          // UIA_WindowControlTypeId
+            Self::Files | Self::Settings => 50032,                          // UIA_WindowControlTypeId
         }
     }
 
@@ -127,6 +128,7 @@ impl UiaWindowRole {
             Self::Desktop => "LumaShell Desktop",
             Self::ContextMenu => "LumaShell Context Menu",
             Self::TrayOverflow => "LumaShell Tray Overflow",
+            Self::Files => "Luma 文件管理器",
             Self::Settings => "LumaShell Settings",
         }
     }
@@ -139,6 +141,7 @@ impl UiaWindowRole {
             Self::Desktop => "LumaShell.Desktop",
             Self::ContextMenu => "LumaShell.ContextMenu",
             Self::TrayOverflow => "LumaShell.TrayOverflow",
+            Self::Files => "LumaShell.Files",
             Self::Settings => "LumaShell.Settings",
         }
     }
@@ -151,6 +154,7 @@ impl UiaWindowRole {
             Self::Desktop => "桌面",
             Self::ContextMenu => "上下文菜单",
             Self::TrayOverflow => "系统托盘溢出",
+            Self::Files => "文件管理器窗口",
             Self::Settings => "设置窗口",
         }
     }
@@ -158,7 +162,7 @@ impl UiaWindowRole {
     pub const fn is_keyboard_focusable(self) -> bool {
         matches!(
             self,
-            Self::StartMenu | Self::Desktop | Self::ContextMenu | Self::TrayOverflow | Self::Settings
+            Self::StartMenu | Self::Desktop | Self::ContextMenu | Self::TrayOverflow | Self::Files | Self::Settings
         )
     }
 }
@@ -178,6 +182,7 @@ mod uia_role_tests {
             UiaWindowRole::ContextMenu,
             UiaWindowRole::TrayOverflow,
             UiaWindowRole::Settings,
+            UiaWindowRole::Files,
         ];
         let mut ids = HashSet::new();
         for role in all {

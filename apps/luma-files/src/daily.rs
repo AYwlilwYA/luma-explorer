@@ -9,6 +9,8 @@ pub struct Layout {
     pub column_order: Vec<String>,
     pub extra_columns: Vec<String>,
     pub extra_col_widths: HashMap<String, f32>,
+    #[serde(default)]
+    pub property_sort:Option<(String,bool)>,
     pub sort: SortField,
     pub asc: bool,
     pub group_by: GroupByField,
@@ -21,6 +23,7 @@ impl Layout {
             column_order: s.column_order.clone(),
             extra_columns: s.extra_columns.clone(),
             extra_col_widths: s.extra_col_widths.clone(),
+            property_sort:s.current_tab().active().property_sort.clone(),
             sort: s.sort_field,
             asc: s.sort_asc,
             group_by: s.group_by,
@@ -39,12 +42,17 @@ impl Layout {
         s.invalidate_layouts();
         let id = s.current_tab().active_pane;
         let mut rows = std::mem::take(&mut s.current_tab_mut().pane_mut(id).entries);
-        s.sort_rows(&mut rows);
+        let path=&s.current_tab().active().current_path;
+        if crate::state::gallery_page(path).is_none() && !path.eq_ignore_ascii_case("shell:Home") {s.sort_rows(&mut rows);}
+        let property_sort=self.property_sort.filter(|(key,_)|matches!(key.as_str(),"System.FileExtension"|"System.DateCreated")||s.extra_columns.contains(key));
         let pane = s.current_tab_mut().pane_mut(id);
         pane.entries = rows;
+        pane.property_sort=property_sort;
+        pane.apply_property_sort();
         pane.size_requests.clear();
     }
     fn for_template(mut self, t: Option<FolderTemplate>) -> Self {
+        self.property_sort=None;
         use FolderTemplate::*;
         if self.extra_columns.is_empty() && self.column_order.is_empty() {
             self.extra_columns = match t {
@@ -153,6 +161,10 @@ impl Pin {
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct QuickConfig {
+    #[serde(default)]
+    pub gallery_roots: Vec<String>,
+    #[serde(default)]
+    pub hidden_recent: Vec<String>,
     pub pins: Vec<Pin>,
     pub hidden: Vec<String>,
     pub order: Vec<String>,
@@ -305,6 +317,7 @@ impl RenameSet {
 
 #[derive(Default)]
 pub struct Suggestions {
+    pub search_draft:Option<String>,
     pub history: bool,
     pub sibling: bool,
     pub scroll: RefCell<luma_ui::ScrollBar>,
@@ -445,5 +458,28 @@ mod tests {
         assert_eq!((s.first, s.highlight), (0, Some(0)));
         s.replace(vec![]);
         assert_eq!(s.highlight, None);
+    }
+}
+
+impl PaneState {
+    pub fn apply_property_sort(&mut self) {
+        let Some((name,ascending))=&self.property_sort else{return};
+        let values=&self.extra_props;
+        let anchor=self.selection_anchor.and_then(|i|self.entries.get(i)).map(|r|r.id.clone());
+        self.entries.sort_by_cached_key(|row|{
+            let value=match name.as_str(){
+                "System.DateCreated"=>row.created_display.as_str(),
+                "System.FileExtension"=>row.full_path.extension().and_then(|x|x.to_str()).filter(|_|!row.is_dir).unwrap_or(""),
+                _=>values.get(&row.full_path).and_then(|props|props.get(name)).map(String::as_str).unwrap_or("")
+            }.trim().to_lowercase();
+            let missing=value.is_empty()||value=="—";
+            let numeric=value.parse::<u64>().ok();
+            let key=(numeric,value);
+            let order=if *ascending{Ok(key)}else{Err(std::cmp::Reverse(key))};
+            (!row.is_dir,missing,order,row.name.to_lowercase())
+        });
+        self.selection_anchor=anchor.and_then(|id|self.entries.iter().position(|r|r.id==id));
+        self.invalidate_layout();
+        self.size_requests.clear();
     }
 }

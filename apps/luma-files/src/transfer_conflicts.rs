@@ -168,6 +168,16 @@ impl CopyTree<'_> {
         collision: Collision,
         depth: usize,
     ) -> Result<bool, String> {
+        self.copy_recorded(src,dst,collision,depth,&mut None)
+    }
+    pub(super) fn copy_recorded(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        collision: Collision,
+        depth: usize,
+        output:&mut Option<PathBuf>,
+    ) -> Result<bool, String> {
         if depth > 128 {
             return Err("目录层级过深，已停止复制".into());
         }
@@ -248,6 +258,7 @@ impl CopyTree<'_> {
             }
             wait_transfer(cancel, pause)?;
         }
+        let independent=merge.is_none()&&replacement.is_none();
         if let Some(source) = source_dir {
             let is_new = merge.is_none();
             let target = if let Some(guard) = merge {
@@ -352,6 +363,7 @@ impl CopyTree<'_> {
         } else {
             return Err("不支持的源项目类型".into());
         }
+        if independent{*output=Some(dest);}
         Ok(true)
     }
 }
@@ -378,7 +390,7 @@ pub(super) fn local_disk(path: &Path) -> bool {
     path.is_absolute() && matches!(unsafe { GetDriveTypeW(&root) }, 2 | 3)
 }
 
-fn backup_path(dst: &Path) -> Result<PathBuf, String> {
+pub(super) fn backup_path(dst: &Path) -> Result<PathBuf, String> {
     let seq = PART_FILE_SEQ.fetch_add(1, Relaxed);
     let mut name = dst.file_stem().ok_or("目标名称无效")?.to_os_string();
     name.push(format!(" (旧版 {}-{seq})", std::process::id()));

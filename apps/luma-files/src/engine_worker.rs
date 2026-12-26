@@ -118,6 +118,10 @@ pub mod win {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+    mod zip_edit {include!("zip_edit.rs");}
+    pub(crate) mod portable {include!("portable.rs");}
+    mod devices {include!("device_actions.rs");}
+    mod session {include!("session_ops.rs");}
     mod conflicts {
         include!("transfer_conflicts.rs");
     }
@@ -213,6 +217,8 @@ pub mod win {
             sources: Vec<PathBuf>,
             dest_zip: PathBuf,
         },
+        UpdateZip {file:PathBuf,stamp:DeleteIdentity,prefix:PathBuf,add:Vec<PathBuf>,remove:Vec<PathBuf>},
+        ZipMerge { archive:PathBuf, dest_dir:PathBuf },
         ZipExtract {
             archive: PathBuf,
             dest_dir: PathBuf,
@@ -232,6 +238,8 @@ pub mod win {
             new_name: String,
             pane: PaneId,
         },
+        Portable { paths:Vec<PathBuf>,dest:Option<PathBuf>,owner:isize },
+        DeviceAction { action: &'static str, path: PathBuf, owner: isize },
         ShowProperties {
             path: PathBuf,
             owner_hwnd: isize,
@@ -299,6 +307,8 @@ pub mod win {
 
     #[derive(Debug, Clone)]
     pub enum WorkerEvent {
+        GalleryMonths{tab_id:u64,pane:PaneId,req_gen:u64,months:Vec<u32>},
+        PlaybackEnd{id:u64,failed:bool},
         AddressChoices { query: crate::navigation::AddressQuery, paths: Vec<String> },
         FolderCreated { tab_id: u64, pane: PaneId, parent_dir: PathBuf, result: Result<PathBuf,String> },
         SidebarBranch { tab_id: u64, pane: PaneId, path: String, tree: crate::navigation::Tree },
@@ -443,7 +453,9 @@ pub mod win {
     #[derive(Default)]
     struct UndoStack {
         entries: Vec<(i64, String)>,
-        redo: Vec<(FileAction, String)>,
+        redo: Vec<(session::Redo, String)>,
+        local:HashMap<i64,session::Change>,
+        serial:i64,
         blocked: bool,
     }
 
@@ -2273,7 +2285,7 @@ pub mod win {
             assert!(replay_move(&browser, stale.clone()).is_err());
             assert!(!a.exists());
             let mut stack = UndoStack::default();
-            stack.redo.push((stale, "test".into()));
+            stack.redo.push((session::Redo::Move(stale), "test".into()));
             stack.record(Some((1, "new".into())));
             assert!(stack.redo.is_empty());
         }
@@ -2463,7 +2475,7 @@ pub mod win {
     }
 
     // 读取删除目标的卷序列号与文件索引，作为执行前身份复核的依据。
-    fn capture_delete_identity(path: &Path) -> Result<DeleteIdentity, (String, i32)> {
+    pub(crate) fn capture_delete_identity(path: &Path) -> Result<DeleteIdentity, (String, i32)> {
         use windows::core::HSTRING;
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::Storage::FileSystem::{
@@ -2549,35 +2561,6 @@ pub mod win {
         Ok(())
     }
 
-    fn recycle_path_win32(path: &std::path::Path) -> Result<(), String> {
-        use windows::core::PCWSTR;
-        use windows::Win32::UI::Shell::{
-            SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-            FO_DELETE, SHFILEOPSTRUCTW,
-        };
-        let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
-        wide.push(0);
-        wide.push(0);
-        let mut op = SHFILEOPSTRUCTW {
-            hwnd: windows::Win32::Foundation::HWND::default(),
-            wFunc: FO_DELETE,
-            pFrom: PCWSTR(wide.as_ptr()),
-            pTo: PCWSTR::null(),
-            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
-            fAnyOperationsAborted: windows::core::BOOL(0),
-            hNameMappings: std::ptr::null_mut(),
-            lpszProgressTitle: PCWSTR::null(),
-        };
-        let code = unsafe { SHFileOperationW(&mut op) };
-        if code == 0 && !op.fAnyOperationsAborted.as_bool() {
-            Ok(())
-        } else if op.fAnyOperationsAborted.as_bool() {
-            Err("已取消移至回收站".to_string())
-        } else {
-            Err(format!("系统回收站接口返回错误码 0x{code:X}"))
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     static RECYCLE_OP_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2643,6 +2626,9 @@ pub mod win {
 
     // 持有原始元数据句柄，移动完成后只清理该记录。
     fn restore_recycle_item(source: &Path) -> Result<(u32, bool), &'static str> {
+        restore_checked(source,None)
+    }
+    fn restore_checked(source:&Path,expected:Option<&Path>)->Result<(u32,bool),&'static str>{
         use std::io::Read;
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows::Win32::Foundation::HANDLE;
@@ -2676,6 +2662,7 @@ pub mod win {
             return Err("元数据中的路径不完整");
         }
         let dest = Path::new(&original);
+        if expected.is_some_and(|p|p!=dest){return Err("回收站原路径不一致")}
         if !dest.is_absolute() || dest.file_name().is_none()
             || dest.components().next() != source.components().next()
             || dest.components().any(|c| matches!(c, std::path::Component::ParentDir))
@@ -2921,10 +2908,12 @@ pub mod win {
                 let cf_w = Arc::clone(&cancel_flag);
                 let pf_w = Arc::clone(&pause_flag);
                 let targets_w = targets.clone();
+                let history=undo_log.clone();let queue=events.clone();
 
                 let io_handle = std::thread::Builder::new()
                     .name("luma-delete-io".to_string())
                     .spawn(move || {
+                        let recycle=(!permanent).then(Browser::start);
                         for (t, expected) in targets_w {
                             if cf_w.load(std::sync::atomic::Ordering::Acquire) {
                                 break;
@@ -2961,7 +2950,12 @@ pub mod win {
                                 } else {
                                     let (ci, cb) = count_tree_items_and_bytes(&t, &cf_w, &pf_w);
                                     let r = wait_transfer(&cf_w, &pf_w)
-                                        .and_then(|_| recycle_path_win32(&t))
+                                        .and_then(|_|{
+                                            let b=recycle.as_ref().and_then(|r|r.as_ref().ok()).ok_or("无法连接回收站")?;
+                                            let change=session::Change::recycle(b,&t,None)?;
+                                            session::record(&history,change,format!("删除 {}",t.file_name().unwrap_or_default().to_string_lossy()),&queue,hwnd_raw);
+                                            Ok(())
+                                        })
                                         .map_err(|e| (e, -3));
                                     if r.is_ok() {
                                         di_w.fetch_add(ci.max(1), std::sync::atomic::Ordering::Relaxed);
@@ -3119,13 +3113,13 @@ pub mod win {
 
                 emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Left));
                 emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Right));
-                if final_done > 0 {
+                if permanent && final_done > 0 {
                     record_undo(&undo_log, None, &events, hwnd_raw);
                 }
                 if was_cancelled {
                     emit(&events, hwnd_raw, WorkerEvent::Toast(format!("已取消{verb}")));
                 } else if fails == 0 {
-                    let note = if permanent { "" } else { "，请在回收站还原" };
+                    let note = if permanent { "" } else { "，可在回收站还原" };
                     emit(&events, hwnd_raw, WorkerEvent::Toast(format!("已{verb} {total_targets} 个项目{note}")));
                 } else {
                     let detail = err_msg.unwrap_or_else(|| "文件可能正被占用或权限不足".to_string());
@@ -3150,6 +3144,7 @@ pub mod win {
     }
 
     fn spawn_decoupled_transfer(
+        cache:Option<super::PreviewCache>,
         sources: TransferSources,
         dest_dir: PathBuf,
         is_move: bool,
@@ -3172,6 +3167,7 @@ pub mod win {
         if let Err(e) = std::thread::Builder::new()
             .name("luma-transfer-coord".to_string())
             .spawn(move || {
+                let _cache=cache;
                 struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>, TransferAggMap, u64);
                 impl Drop for ActiveGuard {
                     fn drop(&mut self) {
@@ -3298,7 +3294,13 @@ pub mod win {
                                             base: &mut base_bytes, bytes: &bd_w, flags: &control, skipped: &sc_w, saved: &saved,
                                             prompt: &mut prompt, stopped: &stopped, journal: &journal,
                                         };
-                                        return copy.copy(src, &dest_w.join(fname), collision, 0);
+                                        let mut output=None;
+                                        let result=copy.copy_recorded(src,&dest_w.join(fname),collision,0,&mut output);
+                                        if matches!(result,Ok(true)){
+                                            let change=output.and_then(|p|session::Change::created(&p));
+                                            session::record(&undo_log,change,format!("复制 {}",fname.to_string_lossy()),&ev_w,hwnd_raw);
+                                        }
+                                        return result;
                                     }
                                     Ok(true)
                                 })();
@@ -4479,15 +4481,7 @@ pub mod win {
 
         let backup_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let undo_log = Arc::new(Mutex::new(UndoStack::default()));
-        match browser.available_undo_ids(undo_journal_path()).and_then(wait_result) {
-            Ok(ids) => {
-                let mut stack = undo_log.lock().unwrap_or_else(|e| e.into_inner());
-                stack.entries = ids.into_iter().map(|id| (id, format!("历史操作 #{id}"))).collect();
-                stack.publish(&events, hwnd_raw);
-            }
-            Err(e) => tracing::warn!(error = %e, "读取撤销记录失败"),
-        }
-
+        // 撤销栈仅属于当前会话，恢复与备份仍由独立日志管理。
         // Silent background per-volume MFT+USN engines (zero UI jargon!)
         let mut mft_engines: HashMap<char, Engine> = HashMap::new();
         let mut pending_index_drives: std::collections::VecDeque<char> = std::collections::VecDeque::new();
@@ -4607,6 +4601,18 @@ pub mod win {
                 old_w.cancel();
             }
 
+            if crate::state::portable_path(path_str){
+                let (reader,path,queue,gens)=(browser.clone(),path_str.to_owned(),events.clone(),latest_gens.clone());
+                let job=move||{
+                    let result=portable::rows(&reader,&path);
+                    if req_gen!=0&&gens.lock().is_ok_and(|g|g.get(&(tab_id,pane)).is_some_and(|v|*v!=req_gen)){return;}
+                    let (entries,error)=match result{Ok(rows)=>(rows,None),Err(e)=>(vec![],Some(e))};
+                    tracing::debug!(target:"luma_files::portable",count=entries.len(),failed=error.is_some(),"设备枚举");
+                    emit(&queue,hwnd_raw,WorkerEvent::PaneLoaded{done:true,tab_id,req_gen,pane,path,entries,select_file,error});
+                };
+                if workspace_tx.try_send(Box::new(job)).is_err(){emit(events,hwnd_raw,WorkerEvent::PaneLoaded{done:true,tab_id,req_gen,pane,path:path_str.into(),entries:vec![],select_file:None,error:Some("设备正忙，请稍后刷新".into())});}
+                return;
+            }
             if crate::state::workspace_label(path_str).is_some() {
                 pane_locs.remove(&(tab_id, pane));
                 let path = path_str.to_string();
@@ -4621,7 +4627,7 @@ pub mod win {
                             done:false,tab_id,req_gen,pane,path:path.clone(),entries:rows.to_vec(),
                             select_file:select_file.clone(),error:None,
                         });
-                    });
+                    },|months|emit(&queue,hwnd_raw,WorkerEvent::GalleryMonths{tab_id,pane,req_gen,months}));
                     if stale() { return; }
                     tracing::debug!(target:"luma_files::workspace",count=entries.len(),page=?crate::state::workspace_label(&path),"工作区已加载");
                     emit(&queue, hwnd_raw, WorkerEvent::PaneLoaded {
@@ -4764,8 +4770,8 @@ pub mod win {
                         .map(|ch| {
                             let (dname, mut dtype, free_hint, used_ratio) = resolve_drive_info(ch);
                             let root = windows::core::HSTRING::from(format!("{ch}:\\"));
-                            if unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&root) } == 4 {
-                                dtype = "网络驱动器".to_string();
+                            match unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&root) } {
+                                2=>dtype="可移动磁盘".into(),4=>dtype="网络驱动器".into(),5=>dtype="光驱".into(),_=>{}
                             }
                             FileRow {
                                 id: format!("{ch}:\\"),
@@ -4904,7 +4910,8 @@ pub mod win {
                         let full_path = loc.path().join(&e.name);
                         let created_disp = format_sys_time(e.created).1;
                         let (mod_ep, mod_disp) = format_sys_time(e.modified);
-                        let ftype = file_type_label(&e.display_name, e.is_directory);
+                        let mut ftype = file_type_label(&e.display_name, e.is_directory);
+                        if let Some(status)=devices::availability(e.attributes) {ftype.push_str(status);}
                         FileRow {
                             id: full_path.to_string_lossy().into_owned(),
                             name: e.display_name,
@@ -5424,6 +5431,10 @@ pub mod win {
                         );
                     }
                 }
+                Ok(WorkerCmd::OpenDefault { path }) if crate::state::portable_path(&path.to_string_lossy())=>{
+                    let queue=events.clone();
+                    std::thread::spawn(move||{if portable::open(&path.to_string_lossy()).is_err(){emit(&queue,hwnd_raw,WorkerEvent::Toast("无法打开设备文件，请复制到本地后打开".into()));}});
+                }
                 Ok(WorkerCmd::OpenDefault { path }) => {
                     let path = match super::openable_path(path) {
                         Ok(path) => path,
@@ -5701,6 +5712,9 @@ pub mod win {
                         }
                     };
                     let result = create();
+                    if let Ok(p)=&result{
+                        session::record(&undo_log,session::Change::created(p),"新建文件夹".into(),&events,hwnd_raw);
+                    }
                     tracing::info!(target:"luma_files::navigation", tab_id, success=result.is_ok(), "new_folder");
                     emit(&events, hwnd_raw, WorkerEvent::FolderCreated { tab_id, pane, parent_dir, result });
                 }
@@ -5718,7 +5732,11 @@ pub mod win {
                         candidate = parent_dir.join(format!("{base_name} ({idx}){dot_ext}"));
                         idx += 1;
                     }
-                    if std::fs::write(&candidate, &initial_content).is_ok() {
+                    use std::io::Write;
+                    if let Err(e)=std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate).and_then(|mut f|f.write_all(&initial_content)){
+                        emit(&events,hwnd_raw,WorkerEvent::Toast(format!("新建失败：{e}")));
+                    }else{
+                        session::record(&undo_log,session::Change::created(&candidate),"新建文件".into(),&events,hwnd_raw);
                         let p = parent_dir.to_string_lossy().into_owned();
                         let sel = Some(candidate.to_string_lossy().into_owned());
                         let tid = pane_tab_ids.get(&pane).copied().unwrap_or(0);
@@ -5754,7 +5772,7 @@ pub mod win {
 
                     let flags = next_transfer();
                     spawn_decoupled_transfer(
-                        sources, dest_dir, is_move, !all_same_vol, collision, Arc::clone(&events),
+                        None,sources, dest_dir, is_move, !all_same_vol, collision, Arc::clone(&events),
                         hwnd_raw, Arc::clone(&active_transfers), flags.cancel, flags.pause,
                         Arc::clone(&transfer_agg), Arc::clone(&undo_log),
                     );
@@ -5847,6 +5865,38 @@ pub mod win {
                 Ok(WorkerCmd::ZipCreate { sources, dest_zip }) => {
                     let task = browser.zip_create(dest_zip, sources);
                     finish_archive(task, "压缩", events.clone(), hwnd_raw, active_transfers.clone(), next_transfer());
+                }
+                Ok(WorkerCmd::UpdateZip{file,stamp,prefix,add,remove})=>{
+                    let queue=events.clone();
+                    let _=std::thread::Builder::new().name("files-zip-update".into()).spawn(move||{
+                        let result=zip_edit::update(&file,&stamp,&prefix,&add,&remove);
+                        tracing::debug!(target:"luma_files::zip",ok=result.is_ok(),added=add.len(),removed=remove.len(),"rewrite");
+                        let message=match result{
+                            Ok(n)=>format!("已更新 ZIP · {n} 项，原件可在替换备份中查看"),
+                            Err(e)=>format!("未完成 ZIP 更新 · {e}"),
+                        };
+                        emit(&queue,hwnd_raw,WorkerEvent::Toast(message));
+                        for side in [PaneId::Left,PaneId::Right]{emit(&queue,hwnd_raw,WorkerEvent::RefreshPane(side));}
+                    });
+                }
+                Ok(WorkerCmd::ZipMerge { archive, dest_dir })=>{
+                    let flags=next_transfer();
+                    let (queue,reader,active,agg,history)=(events.clone(),browser.clone(),active_transfers.clone(),transfer_agg.clone(),undo_log.clone());
+                    active_transfers.fetch_add(1,std::sync::atomic::Ordering::AcqRel);
+                    if std::thread::Builder::new().name("luma-unpack".into()).spawn(move||{
+                        match zip_edit::stage(&reader,&archive,&dest_dir,&flags) {
+                            Ok((cache,sources))=>{
+                                tracing::debug!(target:"luma_files::zip",count=sources.as_slice().len(),"解包后交给冲突处理");
+                                spawn_decoupled_transfer(Some(cache),sources,dest_dir,false,false,Collision::KeepBoth,
+                                    queue,hwnd_raw,active.clone(),flags.cancel,flags.pause,agg,history);
+                            }
+                            Err(err)=>emit(&queue,hwnd_raw,WorkerEvent::Toast(err)),
+                        }
+                        active.fetch_sub(1,std::sync::atomic::Ordering::AcqRel);
+                    }).is_err(){
+                        active_transfers.fetch_sub(1,std::sync::atomic::Ordering::AcqRel);
+                        emit(&events,hwnd_raw,WorkerEvent::Toast("无法启动解压任务".into()));
+                    }
                 }
                 Ok(WorkerCmd::ZipExtract { archive, dest_dir }) => {
                     let task = browser.zip_extract(archive, dest_dir, 512 * 1024 * 1024);
@@ -6084,6 +6134,27 @@ pub mod win {
                         }
                     }
                 }
+                Ok(WorkerCmd::Portable{paths,dest,owner})=>{
+                    let (reader,queue)=(browser.clone(),events.clone());
+                    let _=std::thread::Builder::new().name("luma-portable".into()).spawn(move||{
+                        let deleting=dest.is_none();
+                        let result=portable::run(&reader,paths,dest,owner);
+                        tracing::debug!(target:"luma_files::portable",deleting,ok=result.is_ok(),"设备操作");
+                        if let Err(e)=result{emit(&queue,hwnd_raw,WorkerEvent::Toast(format!("设备操作未完成：{e}")));}
+                        for pane in [PaneId::Left,PaneId::Right]{emit(&queue,hwnd_raw,WorkerEvent::RefreshPane(pane));}
+                    }).map_err(|_|emit(&events,hwnd_raw,WorkerEvent::Toast("无法启动设备操作".into())));
+                }
+                Ok(WorkerCmd::DeviceAction{action,path,owner})=>{
+                    let queue=events.clone();
+                    if std::thread::Builder::new().name("luma-device".into()).spawn(move||{
+                        let result=devices::perform(action,&path,owner);
+                        tracing::debug!(target:"luma_files::device",action,ok=result.is_ok(),"设备操作");
+                        if !matches!(result,Ok("")) {
+                            emit(&queue,hwnd_raw,WorkerEvent::Toast(result.unwrap_or_else(|e|e).into()));
+                        }
+                        for side in [PaneId::Left,PaneId::Right] {emit(&queue,hwnd_raw,WorkerEvent::RefreshPane(side));}
+                    }).is_err(){emit(&events,hwnd_raw,WorkerEvent::Toast("设备操作线程不可用".into()));}
+                }
                 Ok(WorkerCmd::ShowProperties { path, owner_hwnd, page }) => {
                     if let Some(tab_name) = page {
                         use windows::core::{HSTRING, PCWSTR};
@@ -6254,6 +6325,20 @@ pub mod win {
                             emit(&ev_c, hw, WorkerEvent::PropertiesAclLoaded { path, acl_lines: out_lines, owner_name });
                         });
                 }
+                Ok(cmd @ (WorkerCmd::UndoLast | WorkerCmd::RedoLast)) if active_transfers.load(std::sync::atomic::Ordering::Acquire)==0 && {
+                    let stack=undo_log.lock().unwrap_or_else(|e|e.into_inner());
+                    if matches!(cmd,WorkerCmd::RedoLast){matches!(stack.redo.last(),Some((session::Redo::Local(_),_)))}
+                    else{stack.latest().is_some_and(|e|stack.local.contains_key(&e.0))}
+                }=>{
+                    let mut stack=undo_log.lock().unwrap_or_else(|e|e.into_inner());
+                    let redo=matches!(cmd,WorkerCmd::RedoLast);
+                    if let Some(message)=stack.local_action(&browser,redo){
+                        tracing::debug!(target:"luma_files::history",redo,"session");
+                        stack.publish(&events,hwnd_raw);
+                        emit(&events,hwnd_raw,WorkerEvent::Toast(message));
+                        for side in [PaneId::Left,PaneId::Right]{emit(&events,hwnd_raw,WorkerEvent::RefreshPane(side));}
+                    }
+                }
                 Ok(WorkerCmd::RedoLast) => {
                     let notify = |s: String| emit(&events, hwnd_raw, WorkerEvent::Toast(s));
                     if active_transfers.load(std::sync::atomic::Ordering::Acquire) != 0 {
@@ -6261,7 +6346,7 @@ pub mod win {
                         continue;
                     }
                     let mut stack = undo_log.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some((action, label)) = stack.redo.last().cloned() else {
+                    let Some((session::Redo::Move(action), label)) = stack.redo.last().cloned() else {
                         notify("当前没有可重做的移动或重命名".into());
                         continue;
                     };
@@ -6310,7 +6395,7 @@ pub mod win {
                             if let Some(reverse) = undo {
                                 let label = stack.entries.iter().find(|e| e.0 == id)
                                     .map(|e| e.1.clone()).unwrap_or_else(|| "移动".into());
-                                stack.redo.push((reverse.into_action(), label));
+                                stack.redo.push((session::Redo::Move(reverse.into_action()), label));
                             } else {
                                 stack.redo.clear();
                             }
@@ -6788,6 +6873,32 @@ fn dos_datetime_to_unix(dos_date: u16, dos_time: u16) -> Option<i64> {
 }
 
 /// Pure-Rust ZIP Central Directory parser (instant, zero subprocess overhead).
+fn zip_uncompressed_size(size:u64, mut extra:&[u8])->Result<u64,String>{
+    if size!=u32::MAX as u64{return Ok(size);}
+    // 仅未压缩长度为哨兵时才读取 ZIP64 附加字段的首个 64 位值。
+    while extra.len()>=4 {
+        let tag=u16::from_le_bytes([extra[0],extra[1]]);
+        let len=u16::from_le_bytes([extra[2],extra[3]]) as usize;
+        let field=extra.get(4..4+len).ok_or("ZIP 附加字段不完整")?;
+        if tag==1 {
+            let raw=field.get(..8).ok_or("ZIP64 文件长度不完整")?;
+            return Ok(u64::from_le_bytes(raw.try_into().unwrap()));
+        }
+        extra=&extra[4+len..];
+    }
+    Err("ZIP64 文件长度缺失".into())
+}
+#[test]
+fn zip64_size_requires_complete_extra(){
+    let sentinel=u32::MAX as u64;
+    let mut extra=vec![0x75,0x70,1,0,5,1,0,8,0];
+    assert!(zip_uncompressed_size(sentinel,&extra).is_err());
+    extra.extend_from_slice(&3u64.to_le_bytes());
+    assert_eq!(zip_uncompressed_size(sentinel,&extra),Ok(3));
+    assert_eq!(zip_uncompressed_size(11,&extra),Ok(11));
+    assert!(zip_uncompressed_size(sentinel,&[]).is_err());
+}
+
 pub(crate) fn parse_zip_central_directory(bytes: &[u8]) -> Result<Vec<ArchiveRawEntry>, String> {
     if bytes.len() < 22 {
         return Err("ZIP 文件过小".to_string());
@@ -6839,7 +6950,9 @@ pub(crate) fn parse_zip_central_directory(bytes: &[u8]) -> Result<Vec<ArchiveRaw
         if bytes[cur+9] & 8 != 0 && std::str::from_utf8(raw).is_err() {
             return Err("ZIP 文件名 UTF-8 标记无效".into());
         }
-        let raw_name = file_engine::archive::zip_member_name(raw, &bytes[name_end..name_end+extra_len]);
+        let extra=&bytes[name_end..name_end+extra_len];
+        let uncomp_size=zip_uncompressed_size(uncomp_size,extra)?;
+        let raw_name = file_engine::archive::zip_member_name(raw, extra);
         let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\') || (ext_attr & 0x10) != 0;
         let norm = crate::state::normalize_archive_inner_path(&raw_name);
         if !norm.is_empty() {
