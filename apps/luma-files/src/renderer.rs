@@ -180,7 +180,8 @@ pub mod win {
         EditSelection,
         ToggleRecent,
         ToggleIconsOnly,
-        TemplateDefault(bool),
+        ShowCategory,
+        TemplateDefault(crate::state::FolderTemplate, bool),
         ToggleExtensions,
         ToggleHidden,
         ToggleSystem,
@@ -2965,7 +2966,18 @@ pub mod win {
                 }
             }).flatten();
             let status_copy_w = if hint.is_some() { 0. } else { 84.0 };
-            let path_avail_w = (width - status_copy_w - 32.0).max(80.0);
+            let category = state.local_template(active_pane).filter(|_| width >= 365.);
+            let category_w = if category.is_some() { 138. } else { 0. };
+            if let Some(t) = category && let Some(canvas) = &self.menu_canvas {
+                let x = width - status_copy_w - category_w - 10.;
+                let rect = luma_ui::RectF::new(x, foot_t + 2., category_w - 6., 21.);
+                let (hover, pressed) = self.modal_btn_state(state, x, rect.y, x+rect.w, rect.y+rect.h);
+                let amount = state.hover_t(Self::rect_hover_key(x,rect.y,x+rect.w,rect.y+rect.h), hover);
+                canvas.draw_button(rect, &format!("当前目录 · {}", t.category()), luma_ui::ButtonTone::Tinted,
+                    &crate::appearance::palette(), amount, pressed as u8 as f32, 1.);
+                self.push_hit(x, rect.y, x+rect.w, rect.y+rect.h, HitTarget::ShowCategory);
+            }
+            let path_avail_w = (width - status_copy_w - category_w - 32.0).max(80.0);
             let max_chars = ((path_avail_w / 6.6) as usize).max(20);
             let path_display = middle_ellipsis_path(hint.unwrap_or(raw_path_display), max_chars);
             self.draw_text(
@@ -2973,7 +2985,7 @@ pub mod win {
                 &self.font_small,
                 12.0,
                 foot_t + 3.0,
-                (width - status_copy_w - 20.0).max(80.0),
+                (width - status_copy_w - category_w - 20.0).max(80.0),
                 foot_t + 22.0,
                 text_dim,
             );
@@ -5284,13 +5296,26 @@ pub mod win {
                             Choices("界面动效",MotionLevel::ALL.into_iter().map(|m|(m.label(),state.motion_level==m,HitTarget::SettingsMotionLevel(m))).collect()),
                         ]);
                     } else if state.settings_tab==SettingsTab::View {
-                        options.push(Section(Icon::Folder,"文件夹视图".into(),"单独记住的目录优先，其次是同类模板，最后使用默认视图".into()));
                         if let Some(t)=template {
-                            options.push(Section(Icon::Settings,format!("{} · {}",t.label(),state.active_view().label()),"应用当前列宽、顺序、分组和视图，保留其他目录单独设置".into()));
-                            options.push(Choices("当前目录与同类模板",vec![
-                                ("应用到同类",false,HitTarget::TemplateDefault(false)),
-                                ("重置同类",false,HitTarget::TemplateDefault(true)),
-                                ("重置此目录",false,HitTarget::SettingsResetFolder)]));
+                            let pane=state.current_tab().active();
+                            let key=normalize_path_key(&pane.current_path);
+                            let manual=state.folder_templates.get(&key).copied();
+                            let default=state.template_views.get(&t).copied().unwrap_or_else(||
+                                if t==crate::state::FolderTemplate::Generic {state.default_view} else {t.default_view_style()});
+                            let (others,custom)=state.category_scope(t);
+                            options.push(Section(Icon::Folder,format!("{}  ·  {}  ·  当前视图为{}",t.category(),state.category_source(pane),state.active_view().label()),
+                                middle_ellipsis_path(&pane.current_path,42)));
+                            options.push(Section(Icon::Settings,format!("{}类默认视图 · {}    本窗口另有 {} 个同类目录，{} 个有单独设置",t.category(),default.label(),others,custom),
+                                "同类目录今后沿用此视图、列宽、列顺序、排序和分组。其他目录的单独设置优先。".into()));
+                            options.push(Choices("适用于所有窗口中的同类目录，不按子目录层级应用",vec![
+                                (t.apply_label(),false,HitTarget::TemplateDefault(t,false)),
+                                ("重置类别默认",false,HitTarget::TemplateDefault(t,true)),
+                                ("重置此目录视图",false,HitTarget::SettingsResetFolder)]));
+                            options.push(Choices("更改当前目录的类别后，将使用新类别的默认布局",
+                                crate::state::FolderTemplate::CHOICES.into_iter().enumerate().map(|(i,value)|
+                                    (value.map_or("自动识别",|v|v.category()),manual==value,HitTarget::FolderTemplatePick(i))).collect()));
+                        } else {
+                            options.push(Section(Icon::Folder,"文件夹视图".into(),"当前位置不使用目录模板。打开普通文件夹后可设置同类目录的默认布局。".into()));
                         }
                         options.push(Views("常规项目的默认视图", [ViewStyle::Details,ViewStyle::List,ViewStyle::Columns,ViewStyle::SmallIcons,ViewStyle::MediumIcons,ViewStyle::LargeIcons,ViewStyle::ExtraLargeIcons,ViewStyle::Tiles,ViewStyle::Content]
                             .into_iter().map(|v|(v.label(),state.default_view==v,HitTarget::SettingsDefaultView(v))).collect()));

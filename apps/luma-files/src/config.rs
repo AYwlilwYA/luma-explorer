@@ -443,8 +443,10 @@ pub(crate) fn update_views(mutate: impl FnOnce(&mut FolderViewsStore)) -> bool {
 
 pub fn set_template_view(key: &str, template: crate::state::FolderTemplate, view: Option<ViewStyle>, layout: crate::daily::Layout) -> bool {
     update_views(|store| {
-        store.views.remove(key);
-        store.layouts.remove(key);
+        if view.is_some() {
+            store.views.remove(key);
+            store.layouts.remove(key);
+        }
         if view.is_some(){ store.layouts_by_type.insert(template,layout); } else { store.layouts_by_type.remove(&template); }
         if let Some(v) = view { store.template_views.insert(template, v); }
         else { store.template_views.remove(&template); }

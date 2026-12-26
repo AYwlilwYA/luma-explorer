@@ -661,6 +661,7 @@ fn run_windows_host() {
     const WM_SHELL_ALTTAB_BACKDROP_READY: u32 = WM_APP + 32;
     const WM_SHELL_RECONCILE_READY: u32 = WM_APP + 33;
     const WM_SHELL_CTX_OUTSIDE_CLICK: u32 = WM_APP + 34;
+    static TRAY_DRAWER_OPEN: AtomicBool = AtomicBool::new(false);
     static CTX_MENU_OPEN_FLAG: AtomicBool = AtomicBool::new(false);
     static CTX_HOOK_MSG_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
@@ -671,7 +672,9 @@ fn run_windows_host() {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if code >= 0 && CTX_MENU_OPEN_FLAG.load(Ordering::Relaxed) {
+        if code >= 0 && (CTX_MENU_OPEN_FLAG.load(Ordering::Relaxed)
+            || (TRAY_DRAWER_OPEN.load(Ordering::Relaxed)
+                && matches!(wparam.0 as u32, WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCRBUTTONDOWN))) {
             let m = wparam.0 as u32;
             if matches!(
                 m,
@@ -4068,6 +4071,7 @@ fn run_windows_host() {
         system_poll: tray_system::SystemPoll,
         tray_drag: Option<TraySession>,
         tray_ignore_up: Option<HWND>,
+        dispatching_drawer: bool,
         snap_hook: Option<zones::win::SnapHook>,
         corner_dwell: zones::Dwell,
         secondary_dwell: dock_dwell::Dwell,
@@ -7275,7 +7279,7 @@ fn run_windows_host() {
             if keep != Some("clock") {
                 self.begin_close_clock_popup();
             }
-            if keep != Some("tray") {
+            if keep != Some("tray") && !self.dispatching_drawer {
                 self.begin_close_tray_overflow();
             }
             if keep != Some("ctx") {
@@ -7620,12 +7624,13 @@ fn run_windows_host() {
                 let current = self.mixed_tray(&self.config.exposed_tray_apps);
                 if let Some(idx) = current.source(d.from_drawer, &d.item) {
                     let item = if d.from_drawer { &current.drawer[idx] } else { &current.bar[idx] };
+                    self.dispatching_drawer = d.from_drawer;
                     if let Some(id) = tray_model::module_id(item) {
-                        if d.from_drawer { self.begin_close_tray_overflow(); }
                         self.dispatch_bar_module(id, d.bar, TrayClickKind::LeftClick, pt.0, pt.1);
                     } else {
                         self.dispatch_tray_activate(item, TrayClickKind::LeftClick, pt.0, pt.1);
                     }
+                    self.dispatching_drawer = false;
                 }
                 self.redraw_tray();
             }
@@ -10588,6 +10593,7 @@ fn run_windows_host() {
                         .gpu
                         .resize_surface(&mut ov.surface, drawer_w as u32, drawer_h as u32, dpi);
                 }
+                TRAY_DRAWER_OPEN.store(true, Ordering::Relaxed);
                 ov.visible = true;
                 ov.closing = false;
                 ov.hovered_idx = None;
@@ -10682,6 +10688,7 @@ fn run_windows_host() {
                 && ov.visible
                 && !ov.closing
             {
+                TRAY_DRAWER_OPEN.store(false, Ordering::Relaxed);
                 ov.closing = true;
                 ov.right_press = None;
                 log_input_event("tray", "drawer closing");
@@ -18966,6 +18973,7 @@ fn run_windows_host() {
             system_poll: Default::default(),
             tray_drag: None,
             tray_ignore_up: None,
+            dispatching_drawer: false,
             clock_popup,
             notif_center,
             toast_banner,
@@ -20770,7 +20778,15 @@ fn run_windows_host() {
                             && let Some(app) = guard.as_mut()
                             && !app.is_point_inside_context_menus(cx, cy)
                         {
-                            app.begin_close_context_menu();
+                            if let Some(ov) = &app.tray_overflow
+                                && ov.visible && !ov.closing && app.tray_drag.is_none()
+                            {
+                                let r = read_window_raw_rect(ov.hwnd);
+                                if cx < r.left || cx >= r.right || cy < r.top || cy >= r.bottom {
+                                    app.begin_close_tray_overflow();
+                                }
+                            }
+                            if CTX_MENU_OPEN_FLAG.load(Ordering::Relaxed) { app.begin_close_context_menu(); }
                         }
                     });
                     LRESULT(0)
@@ -29599,16 +29615,7 @@ fn run_windows_host() {
                     });
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
-                WM_ACTIVATE if (wparam.0 & 0xffff) == 0 => {
-                    UI_APP.with(|cell| {
-                        if let Ok(mut guard) = cell.try_borrow_mut()
-                            && let Some(app) = guard.as_mut() && app.tray_drag.is_none()
-                        {
-                            app.begin_close_tray_overflow();
-                        }
-                    });
-                    LRESULT(0)
-                }
+                // 托盘应用显示自己的窗口或菜单会转移焦点，面板只按外部点击或 Esc 收起。
                 WM_CAPTURECHANGED | windows::Win32::UI::WindowsAndMessaging::WM_CANCELMODE => {
                     UI_APP.with(|cell|{
                         if let Ok(mut guard)=cell.try_borrow_mut() && let Some(app)=guard.as_mut()
@@ -29810,13 +29817,14 @@ fn run_windows_host() {
                                 {
                                     return;
                                 }
+                                app.dispatching_drawer = true;
                                 if let Some(id) = tray_model::module_id(&item) {
                                     let bi = app.tray_overflow.as_ref().map_or(0, |ov| ov.anchor_bar_idx);
-                                    app.begin_close_tray_overflow();
                                     app.dispatch_bar_module(id, bi, kind, sx, sy);
-                                    return;
+                                } else {
+                                    app.dispatch_tray_activate(&item, kind, sx, sy);
                                 }
-                                app.dispatch_tray_activate(&item, kind, sx, sy);
+                                app.dispatching_drawer = false;
                             }
                         }
                     });

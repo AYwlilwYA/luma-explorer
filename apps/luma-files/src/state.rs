@@ -64,6 +64,22 @@ impl FolderTemplate {
     pub const CHOICES: [Option<Self>; 7] = [None, Some(Self::Generic), Some(Self::Documents),
         Some(Self::Pictures), Some(Self::Music), Some(Self::Videos), Some(Self::Downloads)];
 
+    pub fn category(self) -> &'static str {
+        if self == Self::Downloads { "下载" } else { self.label() }
+    }
+
+    pub fn apply_label(self) -> &'static str {
+        match self {
+            Self::Generic => "应用到常规项目",
+            Self::Pictures => "应用到图片类",
+            Self::Music => "应用到音乐类",
+            Self::Videos => "应用到视频类",
+            Self::Documents => "应用到文档类",
+            Self::Downloads => "应用到下载类",
+            _ => "应用到同类",
+        }
+    }
+
     pub fn default_view_style(self) -> ViewStyle {
         match self {
             Self::Devices => ViewStyle::Columns,
@@ -3439,6 +3455,31 @@ impl LumaFilesState {
         FolderTemplate::CHOICES.contains(&Some(template)).then_some(template)
     }
 
+    pub fn category_source(&self, pane: &PaneState) -> &'static str {
+        if self.folder_templates.contains_key(&normalize_path_key(&pane.current_path)) { "手动指定" }
+        else if detect_folder_template(&pane.current_path, &[]) != FolderTemplate::Generic { "按目录名识别" }
+        else if pane.active_template == FolderTemplate::Generic { "未匹配专用类别" }
+        else { "按文件类型识别" }
+    }
+
+    pub fn category_scope(&self, template: FolderTemplate) -> (usize, usize) {
+        let current = normalize_path_key(&self.current_tab().active().current_path);
+        let mut seen = std::collections::HashSet::new();
+        let mut custom = 0;
+        for tab in &self.tabs {
+            for pane in std::iter::once(&tab.left).chain(tab.dual_pane.then_some(&tab.right)) {
+                if self.local_template(pane) != Some(template) { continue; }
+                let key = normalize_path_key(&pane.current_path);
+                if key == current || seen.contains(&key) { continue; }
+                if self.folder_view_overrides.contains_key(&key) || self.layouts.dirs.contains_key(&key) {
+                    custom += 1;
+                }
+                seen.insert(key);
+            }
+        }
+        (seen.len(), custom)
+    }
+
     pub fn pane_view(&self, pane: &PaneState) -> ViewStyle {
         let key = normalize_path_key(&pane.current_path);
         if let Some(&view) = self.folder_view_overrides.get(&key) { return view; }
@@ -4947,6 +4988,24 @@ mod tests {
         st.open_animated_popup(ActivePopup::ViewMenu, 840.0, 114.0);
         assert_eq!(st.active_popup, ActivePopup::ViewMenu);
         assert!(st.ctx_menu_anim.progress.target > 0.99);
+    }
+
+    #[test]
+    fn category_scope_counts_visible_directories_and_respects_manual_choices() {
+        let mut st = LumaFilesState::new(r"C:\Pictures".into());
+        assert_eq!(st.category_source(st.current_tab().active()), "按目录名识别");
+        let tab = st.current_tab_mut();
+        tab.right.navigate_to(r"D:\Album".into());
+        tab.dual_pane = true;
+        let key = normalize_path_key(r"D:\Album");
+        assert_eq!(st.category_scope(FolderTemplate::Pictures), (0,0));
+        st.folder_templates.insert(key.clone(), FolderTemplate::Pictures);
+        assert_eq!(st.category_source(&st.current_tab().right), "手动指定");
+        assert_eq!(st.category_scope(FolderTemplate::Pictures), (1,0));
+        st.folder_view_overrides.insert(key, ViewStyle::Tiles);
+        assert_eq!(st.category_scope(FolderTemplate::Pictures), (1,1));
+        st.current_tab_mut().right.search_active = true;
+        assert_eq!(st.category_scope(FolderTemplate::Pictures), (0,0));
     }
 
     #[test]

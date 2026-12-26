@@ -3136,6 +3136,7 @@ mod win_app {
         ctx.space_hold_triggered = false;
         ctx.state.ctx_menu_locked_win_pos = None;
         ctx.state.ctx_menu_screen_pos = None;
+        if ctx.floating_origin.is_some() { watch_menu_press(None); }
         ctx.floating_origin = None;
         ctx.menu_focus = None;
         ctx.menu_navigation.clear();
@@ -3147,6 +3148,31 @@ mod win_app {
         reset_menu_pointer(ctx);
         ctx.floating_menu_bars = Default::default();
         ctx.state.reset_submenu();
+    }
+
+    // 桌面和不激活窗口不会发来失焦消息。仅在浮层存续期间接收鼠标按下，不抢捕获。
+    fn watch_menu_press(target: Option<HWND>) {
+        use windows::Win32::UI::Input::*;
+        let mouse = RAWINPUTDEVICE {
+            usUsagePage: 1, usUsage: 2,
+            dwFlags: if target.is_some() { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+            hwndTarget: target.unwrap_or_default(),
+        };
+        if let Err(err) = unsafe { RegisterRawInputDevices(&[mouse], size_of::<RAWINPUTDEVICE>() as u32) } {
+            tracing::debug!(target:"luma_files::menu", ?err, "外部按下监听切换失败");
+        }
+    }
+
+    fn menu_pointer_down(lparam: LPARAM) -> bool {
+        use windows::Win32::UI::Input::*;
+        let mut raw = RAWINPUT::default();
+        let mut len = size_of::<RAWINPUT>() as u32;
+        unsafe {
+            let n = GetRawInputData(HRAWINPUT(lparam.0 as _), RID_INPUT,
+                Some(std::ptr::from_mut(&mut raw).cast()), &mut len, size_of::<RAWINPUTHEADER>() as u32);
+            n == size_of::<RAWINPUT>() as u32 && raw.header.dwType == RIM_TYPEMOUSE.0
+                && raw.data.mouse.Anonymous.Anonymous.usButtonFlags & 0x155 != 0
+        }
     }
 
     fn sync_floating_ctx_menu(ctx: &mut AppContext) {
@@ -3201,6 +3227,7 @@ mod win_app {
                 ctx.floating_ctx_pressed = ctx.floating_ctx_pressed.map(local);
             }
         }
+        if ctx.floating_origin.is_none() { watch_menu_press(Some(ctx.ctx_menu_hwnd)); }
         ctx.floating_origin = Some(origin);
         ctx.menu_navigation.clear();
         ctx.menu_navigation.extend(layout.keyboard_rows());
@@ -3471,6 +3498,23 @@ mod win_app {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == windows::Win32::UI::WindowsAndMessaging::WM_INPUT {
+            if menu_pointer_down(lparam) {
+                let pos = unsafe { windows::Win32::UI::WindowsAndMessaging::GetMessagePos() };
+                let pt = POINT { x: pos as i16 as i32, y: (pos >> 16) as i16 as i32 };
+                APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(ctx) = guard.as_mut()
+                        && let Some((x,y)) = menu_client_point(ctx, pt)
+                        && !ctx.floating_main_bounds.contains(x,y) && !ctx.floating_child_bounds.contains(x,y)
+                    {
+                        dismiss_menu_on_outside_press(ctx);
+                        repaint(ctx.hwnd);
+                    }
+                });
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         use luma_ui::touch::{self, Mode};
         let mode = touch::target_point(hwnd, msg, wparam).and_then(|((x, y), scale)| {
             APP.with(|cell| {
@@ -10113,6 +10157,8 @@ mod win_app {
                             ctx.state.ctx_menu_cfg = cfg.context_menu;
                             if wparam.0!=0 {
                                 let store=crate::config::load_folder_views();
+                                ctx.state.folder_templates=store.templates;
+                                ctx.state.layouts.current=None;
                                 ctx.state.folder_view_overrides=store.views;
                                 ctx.state.template_views=store.template_views;
                                 ctx.state.layouts.templates=store.layouts_by_type;
@@ -10835,7 +10881,7 @@ mod win_app {
                 | HitTarget::PreviewOpen(_)
                 | HitTarget::PreviewOpenWith
                 | HitTarget::QuickLookClose
-                | HitTarget::CopyStatusPath
+                | HitTarget::CopyStatusPath | HitTarget::ShowCategory | HitTarget::TemplateDefault(..)
                 | HitTarget::PaneMoveToOther(_)
                 | HitTarget::PaneCopyToOther(_)
                 | HitTarget::PaneSwap
@@ -11768,16 +11814,23 @@ mod win_app {
                 }
                 check_saved(ctx, crate::config::update_config_field_atomic(|c| c.compact_rows = v));
             }
-            HitTarget::TemplateDefault(reset) => {
+            HitTarget::ShowCategory => {
+                ctx.state.settings_tab=crate::state::SettingsTab::View;
+                ctx.state.settings_scroll_y=0.;
+                ctx.state.settings_indicator.snap(ctx.state.settings_tab as usize as f32,1.);
+                ctx.state.open_popup(ActivePopup::SettingsModal);
+                kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
+            }
+            HitTarget::TemplateDefault(expected,reset) => {
                 let pane = ctx.state.current_tab().active();
                 let Some(template) = ctx.state.local_template(pane) else { return };
+                if template != expected { return; }
                 let key = normalize_path_key(&pane.current_path);
                 let old = ctx.state.active_view();
                 let next = (!reset).then_some(old);
                 if check_saved(ctx, crate::config::set_template_view(&key, template, next, crate::daily::Layout::capture(&ctx.state))) {
-                    ctx.state.folder_view_overrides.remove(&key);
+                    if !reset { ctx.state.folder_view_overrides.remove(&key); ctx.state.layouts.dirs.remove(&key); }
                     ctx.state.layouts.current=None;
-                    ctx.state.layouts.dirs.remove(&key);
                     let layout=crate::daily::Layout::capture(&ctx.state);
                     if reset {ctx.state.layouts.templates.remove(&template);} else {ctx.state.layouts.templates.insert(template,layout);}
                     if reset { ctx.state.template_views.remove(&template); }
@@ -11785,7 +11838,8 @@ mod win_app {
                     ctx.state.invalidate_layouts();
                     if ctx.state.active_view() != old { ctx.state.trigger_view_anim(old); }
                     tracing::debug!(target:"luma_files::template", ?template, ?next, "同类文件夹默认视图");
-                    set_toast(ctx, if reset { "已重置此类文件夹默认视图" } else { "已应用到同类文件夹，保留其他目录的单独设置" });
+                    set_toast(ctx, if reset { format!("已重置「{}」类默认视图",template.category()) }
+                        else { format!("已将「{}」设为「{}」类默认视图",old.label(),template.category()) });
                     kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
                 }
             }
@@ -12304,10 +12358,21 @@ URL=https://
                 }
             }
             HitTarget::FolderTemplatePick(index) => {
-                let Some(pm) = ctx.state.properties_modal.as_ref() else { return };
                 let Some(&template) = FolderTemplate::CHOICES.get(index) else { return };
-                let key = normalize_path_key(&pm.path.to_string_lossy());
+                let key = if ctx.state.active_popup == ActivePopup::SettingsModal {
+                    let pane = ctx.state.current_tab().active();
+                    if ctx.state.local_template(pane).is_none() { return; }
+                    normalize_path_key(&pane.current_path)
+                } else if let Some(pm) = ctx.state.properties_modal.as_ref() {
+                    normalize_path_key(&pm.path.to_string_lossy())
+                } else { return };
+                if ctx.state.folder_templates.get(&key).copied() == template { return; }
                 if !check_saved(ctx, crate::config::update_folder_template(&key, template)) { return; }
+                if ctx.state.active_popup == ActivePopup::PropertiesModal {
+                    let msg=wm_reload_files_config_id();
+                    if msg!=0 { unsafe { let _=PostMessageW(Some(HWND_BROADCAST),msg,WPARAM(ctx.hwnd.0 as usize),LPARAM(0)); } }
+                }
+                tracing::debug!(target:"luma_files::template", ?template, "更新目录类别");
                 let old = ctx.state.active_view();
                 ctx.state.folder_view_overrides.remove(&key);
                 ctx.state.layouts.dirs.remove(&key);ctx.state.layouts.current=None;
