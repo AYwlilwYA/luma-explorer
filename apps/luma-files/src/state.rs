@@ -1862,6 +1862,7 @@ pub enum CtxScopeTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    Index,
     ContextMenu,
 }
 
@@ -2007,6 +2008,10 @@ pub enum ActivePopup {
 }
 
 impl ActivePopup {
+    pub fn uses_panel_motion(&self)->bool {
+        matches!(self, Self::SettingsModal|Self::PropertiesModal|Self::ColumnChooserModal|Self::CrossVolumeBackupsModal)
+    }
+
     pub fn floating_anchor(&self) -> Option<(i32, i32)> {
         match *self {
             Self::ContextMenu { x, y, .. } | Self::BlankContextMenu { x, y, .. }
@@ -2171,7 +2176,10 @@ pub struct LumaFilesState {
     pub workspace_rows: [std::cell::RefCell<luma_ui::SideNavRow>; 3],
     pub printer_nav_row: std::cell::RefCell<luma_ui::SideNavRow>,
     pub pending_auto_rename: bool,
+    pub index_busy: bool,
+    pub index_info: Option<(Vec<crate::index_daemon::VolumeIndexInfo>, Vec<char>)>,
     pub settings_tab: SettingsTab,
+    pub settings_indicator:luma_ui::SlideIndicator,
     pub ctx_menu_cfg: ContextMenuConfig,
     pub shell_ext_catalog: ShellExtCatalog,
     pub active_ext_verbs: Vec<ShellExtEntry>,
@@ -2375,7 +2383,10 @@ impl LumaFilesState {
             workspace_rows: std::array::from_fn(|_| std::cell::RefCell::new(luma_ui::SideNavRow::new())),
             printer_nav_row: std::cell::RefCell::new(luma_ui::SideNavRow::new()),
             pending_auto_rename: false,
+            index_busy:false,
+            index_info:None,
             settings_tab: SettingsTab::General,
+            settings_indicator:luma_ui::SlideIndicator::new(0.,1.),
             ctx_menu_cfg: ContextMenuConfig::default(),
             shell_ext_catalog: ShellExtCatalog::default(),
             active_ext_verbs: Vec::new(),
@@ -2840,6 +2851,10 @@ impl LumaFilesState {
     }
 
     pub fn open_popup(&mut self, popup: ActivePopup) {
+        if popup.uses_panel_motion() {
+            self.ctx_menu_anim.open_from(0.,0.);
+            tracing::debug!(target:"luma_files::popup",opening=true,"panel");
+        }
         self.reset_submenu();
         self.closing_ctx_menu = false;
         self.closing_quicklook = false;
@@ -2852,8 +2867,14 @@ impl LumaFilesState {
         self.reset_submenu();
         self.closing_ctx_menu = false;
         self.closing_quicklook = false;
+        let reverse=self.active_popup==popup && self.ctx_menu_anim.active && !self.ctx_menu_anim.opening;
+        let from=self.ctx_menu_anim.progress.value.clamp(0.,1.);
         self.active_popup = popup;
         self.ctx_menu_anim.open_from(origin_x, origin_y);
+        if reverse && self.ctx_menu_anim.active {
+            self.ctx_menu_anim.progress.value=from;
+            self.ctx_menu_anim.start_val=from;
+        }
     }
 
     /// Smoothly closes `QuickLookModal` by animating `modal_anim` from `1.0 -> 0.0` back toward origin.
@@ -2904,7 +2925,12 @@ impl LumaFilesState {
     pub fn complete_ctx_menu_close(&mut self) {
         self.reset_submenu();
         self.closing_ctx_menu = false;
-        if self.active_popup.is_animated_context_menu() {
+        if self.active_popup.is_animated_context_menu()
+            || (self.active_popup.uses_panel_motion() && !self.ctx_menu_anim.opening) {
+            if self.active_popup==ActivePopup::PropertiesModal {
+                self.property_summary=None;
+                self.properties_modal=None;
+            }
             self.active_popup = ActivePopup::None;
             self.ctx_menu_target = None;
         }
@@ -2931,6 +2957,7 @@ impl LumaFilesState {
         self.overscroll_sidebar = shell_core::anim::OverscrollRubberBand::rest();
         self.overscroll_preview = shell_core::anim::OverscrollRubberBand::rest();
         self.overscroll_quick_look = shell_core::anim::OverscrollRubberBand::rest();
+        self.settings_indicator.snap(self.settings_tab as usize as f32,1.);
         self.overscroll_settings = shell_core::anim::OverscrollRubberBand::rest();
         self.overscroll_col_chooser = shell_core::anim::OverscrollRubberBand::rest();
         self.view_switch_anim.progress = 1.0;
@@ -2939,7 +2966,7 @@ impl LumaFilesState {
         if self.closing_ctx_menu {
             self.complete_ctx_menu_close();
             self.ctx_menu_anim = shell_core::anim::PopupOriginAnim::closed();
-        } else if self.active_popup.is_animated_context_menu() {
+        } else if self.active_popup.is_animated_context_menu() || self.active_popup.uses_panel_motion() {
             self.ctx_menu_anim.progress.snap(1.);
             self.ctx_menu_anim.active = false;
             if !self.submenu_anim.opening { self.present_submenu(self.pending_submenu); }
@@ -3006,6 +3033,8 @@ impl LumaFilesState {
             active |= pm.template_indicator.tick(dt_secs);
         }
         active |= self.sidebar_width_anim.step(dt_secs);
+        active |= self.settings_indicator.tick(dt_secs);
+        active |= self.suggestions.flyout.get_mut().tick(dt_secs);
         active |= self.suggestions.scroll.get_mut().tick(dt_secs);
         for row in self.quick.rows.iter_mut().chain(&mut self.suggestions.rows) { active |= row.get_mut().tick(dt_secs); }
         for row in &mut self.workspace_rows { active |= row.get_mut().tick(dt_secs); }
@@ -3260,6 +3289,8 @@ impl LumaFilesState {
 
     pub fn has_active_ui_anims(&self) -> bool {
         self.header.animating() || self.sidebar_width_anim.active
+            || self.settings_indicator.is_animating()
+            || self.suggestions.flyout.borrow().is_animating()
             || self.suggestions.scroll.borrow().is_animating()
             || self.quick.rows.iter().chain(&self.suggestions.rows).any(|r| r.borrow().is_animating())
             || self.workspace_rows.iter().any(|r| r.borrow().is_animating())
@@ -4778,6 +4809,22 @@ mod tests {
         assert!(!st.menu_has_command("next"));
         st.ctx_menu_cfg.load_shell_extensions = false;
         assert_eq!(st.append_menu_extensions("file", vec![item("disabled")]), 0);
+    }
+
+    #[test]
+    fn panel_close_only_completes_for_its_own_exit() {
+        let mut st = LumaFilesState::new("C:\\".into());
+        for panel in [ActivePopup::SettingsModal,ActivePopup::ColumnChooserModal,
+            ActivePopup::CrossVolumeBackupsModal,ActivePopup::PropertiesModal] {
+            st.open_popup(panel.clone());
+            st.closing_ctx_menu=true;
+            st.complete_ctx_menu_close();
+            assert_eq!(st.active_popup,panel);
+            st.closing_ctx_menu=true;
+            st.ctx_menu_anim.close_to_origin();
+            st.complete_ctx_menu_close();
+            assert_eq!(st.active_popup,ActivePopup::None);
+        }
     }
 
     #[test]

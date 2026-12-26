@@ -317,6 +317,7 @@ impl RenameSet {
 
 #[derive(Default)]
 pub struct Suggestions {
+    pub flyout:RefCell<luma_ui::suggestion_flyout::SuggestionFlyout>,
     pub search_draft:Option<String>,
     pub history: bool,
     pub sibling: bool,

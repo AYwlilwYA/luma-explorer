@@ -834,6 +834,8 @@ mod win_app {
         demo_h_scroll_metrics: ScrollMetrics,
         demo_side_nav_rows: [luma_ui::SideNavRow; 5],
         demo_side_nav_selected: usize,
+        demo_suggest:luma_ui::suggestion_flyout::SuggestionFlyout,
+        demo_suggest_rows:[std::cell::RefCell<luma_ui::SideNavRow>;2],
         demo_side_nav_scroll: f32,
         demo_side_nav_rect: RectF,
         demo_dialog: LumaDialog,
@@ -1096,6 +1098,8 @@ mod win_app {
                 demo_h_scroll_metrics: ScrollMetrics::default(),
                 demo_side_nav_rows: std::array::from_fn(|_| luma_ui::SideNavRow::new()),
                 demo_side_nav_selected: 3,
+                demo_suggest:Default::default(),
+                demo_suggest_rows:Default::default(),
                 demo_side_nav_scroll: 16.0,
                 demo_side_nav_rect: RectF::default(),
                 demo_dialog: LumaDialog::default(),
@@ -1218,6 +1222,7 @@ mod win_app {
                 || self.demo_split_pane.dragging
                 || self.demo_v_scrollbar.is_animating()
                 || self.demo_h_scrollbar.is_animating()
+                || self.demo_suggest.is_animating() || self.demo_suggest_rows.iter().any(|r| r.borrow().is_animating())
                 || self.demo_side_nav_rows.iter().any(|r| r.is_animating())
                 || !self.dock_group_presence.is_settled()
                 || self.slider_springs.iter().any(|s| !s.is_settled())
@@ -1316,6 +1321,8 @@ mod win_app {
             self.demo_split_pane.step(dt, split_hov);
             self.demo_v_scrollbar.tick(dt);
             self.demo_h_scrollbar.tick(dt);
+            self.demo_suggest.tick(dt);
+            for row in &mut self.demo_suggest_rows {row.get_mut().tick(dt);}
             for row in &mut self.demo_side_nav_rows {
                 row.tick(dt);
             }
@@ -3761,7 +3768,7 @@ mod win_app {
                     }
                 }
                 canvas.draw_text(
-                    "在列表内滚动。只有可见的行可以点击。",
+                    "悬停此处预览下拉建议，移开收起",
                     RectF::new(
                         sn_vp.right() + 16.0,
                         sn_vp.y + 4.0,
@@ -3771,6 +3778,14 @@ mod win_app {
                     TextStyle::Caption,
                     palette.text_muted.mul_alpha(a),
                 );
+                if sn_card.right()-sn_vp.right()>202. {
+                    let ptr=self.cursor_pos.unwrap_or((-1.,-1.));
+                    let area=RectF::new(sn_vp.right()+16.,sn_vp.y,(sn_card.right()-sn_vp.right()-30.).min(310.),sn_vp.h);
+                    let labels=["搜索此文件夹".to_owned(),"最近修改".to_owned()];
+                    self.demo_suggest.draw(&canvas,&palette,RectF::new(area.x,area.y+26.,area.w,0.),
+                        if area.contains(ptr.0,ptr.1){&labels}else{&[]},0,None,false,true,ptr,false,false,
+                        &self.demo_suggest_rows,&Default::default(),&Default::default(),|_,_|{});
+                }
                 y += sn_card_h + 16.0;
                 let inspector = luma_ui::file_inspector::Inspector {
                     name: "旅行计划.pdf", kind: "PDF 文档", icon: luma_ui::LumaIcon::File,

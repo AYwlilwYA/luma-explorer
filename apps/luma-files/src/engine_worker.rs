@@ -307,6 +307,7 @@ pub mod win {
 
     #[derive(Debug, Clone)]
     pub enum WorkerEvent {
+        IndexOverview(Option<(Vec<crate::index_daemon::VolumeIndexInfo>,Vec<char>)>),
         GalleryMonths{tab_id:u64,pane:PaneId,req_gen:u64,months:Vec<u32>},
         PlaybackEnd{id:u64,failed:bool},
         AddressChoices { query: crate::navigation::AddressQuery, paths: Vec<String> },
@@ -6059,14 +6060,13 @@ pub mod win {
                                     emit(&events, hwnd_raw, WorkerEvent::Toast("无法启动回收站属性任务".into()));
                                 }
                             }
-                            "folder_options" | "disk_management" | "bitlocker" | "index_options" | "optimize" | "sync_center" => {
+                            "disk_management" | "bitlocker" | "optimize" | "sync_center" => {
                                 let (program, args) = match tool {
                                     "disk_management" => ("mmc.exe", "diskmgmt.msc"),
                                     "bitlocker" => ("control.exe", "/name Microsoft.BitLockerDriveEncryption"),
-                                    "index_options" => ("control.exe", "/name Microsoft.IndexingOptions"),
                                     "sync_center" => ("control.exe", "/name Microsoft.SyncCenter"),
                                     "optimize" => ("dfrgui.exe", ""),
-                                    _ => ("control.exe", "folders"),
+                                    _ => unreachable!(),
                                 };
                                 let system = std::env::var_os("SystemRoot").map(PathBuf::from)
                                     .unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("System32");

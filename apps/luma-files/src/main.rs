@@ -2,6 +2,8 @@
 
 mod config;
 #[cfg(windows)]
+mod appearance;
+#[cfg(windows)]
 mod navigation;
 mod property_columns;
 mod property_summary;
@@ -347,7 +349,7 @@ mod win_app {
         SetCurrentProcessExplicitAppUserModelID, HDROP,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, FindWindowW, GetAncestor, GetClassNameW, GetClientRect, GA_ROOT, HWND_BROADCAST, RegisterWindowMessageW,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, GetAncestor, GetClassNameW, GetClientRect, GA_ROOT, HWND_BROADCAST, RegisterWindowMessageW,
         GetMessageW, GetSystemMetrics, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
         DestroyWindow, GetCursorPos, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
         SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS,
@@ -399,9 +401,9 @@ mod win_app {
         }
     }
 
-    fn wm_open_shell_settings_id() -> u32 {
+    fn wm_reload_theme_id() -> u32 {
         static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("LumaShell.OpenSettings")) })
+        *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("LumaShell.ReloadShellConfig")) })
     }
 
     fn wm_reload_files_config_id() -> u32 {
@@ -2608,6 +2610,7 @@ mod win_app {
                 }
             }
             let engine = EngineController::start(hwnd);
+            crate::appearance::reload();
             let cfg = load_config();
             let has_open_cli = std::env::args().skip(1).any(|a| a == "--open" || a == "--select" || !a.starts_with("--"));
             let initial_path = match (has_open_cli, cfg.startup) {
@@ -4863,8 +4866,10 @@ mod win_app {
                 let h = (rc.bottom - rc.top).max(1);
 
                 let bp_opt = TRANSFER_WIN_DATA.with(|c| c.borrow().clone());
+                let theme=crate::appearance::palette();
+                let rgb=|color|windows::Win32::Foundation::COLORREF(transfer_accent_rgb(color));
                 unsafe {
-                    let bg = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x001F_1916));
+                    let bg = CreateSolidBrush(rgb(theme.window_bg));
                     let _ = FillRect(hdc, &rc, bg);
                     let _ = DeleteObject(bg.into());
 
@@ -4887,16 +4892,16 @@ mod win_app {
                     );
 
                     if let Some(bp) = bp_opt {
-                        let accent = transfer_accent_rgb(luma_ui::LumaPalette::dark().accent);
+                        let accent = transfer_accent_rgb(crate::appearance::palette().accent);
                         let old_f = SelectObject(hdc, hfont_bold.into());
                         let title_col = if bp.failed_reason.is_some() {
-                            windows::Win32::Foundation::COLORREF(0x0071_71F8)
+                            rgb(theme.danger)
                         } else if bp.paused {
-                            windows::Win32::Foundation::COLORREF(0x0024_BFFB)
+                            rgb(theme.warning)
                         } else if bp.finished && !bp.cancelled {
-                            windows::Win32::Foundation::COLORREF(0x007A_D638)
+                            rgb(theme.success)
                         } else {
-                            windows::Win32::Foundation::COLORREF(0x00FC_F6F0)
+                            rgb(theme.text_primary)
                         };
                         let _ = SetTextColor(hdc, title_col);
                         let mut r_title = windows::Win32::Foundation::RECT { left: 16, top: 10, right: w - 16, bottom: 32 };
@@ -4904,7 +4909,7 @@ mod win_app {
                         let _ = DrawTextW(hdc, &mut w_title, &mut r_title, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
                         SelectObject(hdc, hfont_ui.into());
-                        let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00C2_B2A3));
+                        let _ = SetTextColor(hdc, rgb(theme.text_secondary));
                         let mut r_sub = windows::Win32::Foundation::RECT { left: 16, top: 34, right: w - 16, bottom: 52 };
                         let mut w_sub: Vec<u16> = bp.source_dest_label.encode_utf16().collect();
                         let _ = DrawTextW(hdc, &mut w_sub, &mut r_sub, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -4914,8 +4919,8 @@ mod win_app {
                         let bar_t = 58;
                         let bar_r = w - 16;
                         let bar_b = 68;
-                        let track_br = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x003A_3028));
-                        let track_pen = CreatePen(PS_SOLID, 1, windows::Win32::Foundation::COLORREF(0x004A_3F36));
+                        let track_br = CreateSolidBrush(rgb(theme.toggle_off_track));
+                        let track_pen = CreatePen(PS_SOLID, 1, rgb(theme.toggle_off_track));
                         let old_b = SelectObject(hdc, track_br.into());
                         let old_p = SelectObject(hdc, track_pen.into());
                         let _ = RoundRect(hdc, bar_l, bar_t, bar_r, bar_b, 6, 6);
@@ -4931,11 +4936,11 @@ mod win_app {
                         let fill_w = ((bar_r - bar_l) as f64 * ratio).round() as i32;
                         if fill_w > 2 {
                             let fill_col = if bp.failed_reason.is_some() {
-                                windows::Win32::Foundation::COLORREF(0x0055_55E0)
+                                rgb(theme.danger)
                             } else if bp.paused {
-                                windows::Win32::Foundation::COLORREF(0x0024_BFFB)
+                                rgb(theme.warning)
                             } else if bp.finished && !bp.cancelled {
-                                windows::Win32::Foundation::COLORREF(0x007A_D638)
+                                rgb(theme.success)
                             } else {
                                 windows::Win32::Foundation::COLORREF(accent)
                             };
@@ -4954,10 +4959,10 @@ mod win_app {
 
                         // Metrics, non-fatal busy hint, or failure reason
                         let metrics = if let Some(ref err) = bp.failed_reason {
-                            let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x0071_71F8));
+                            let _ = SetTextColor(hdc, rgb(theme.danger));
                             err.clone()
                         } else if let Some(ref hint) = bp.stall_hint {
-                            let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x0024_BFFB));
+                            let _ = SetTextColor(hdc, rgb(theme.warning));
                             hint.clone()
                         } else {
                             let pct = (ratio * 100.0).round() as u32;
@@ -4988,14 +4993,14 @@ mod win_app {
                         let gr = w - 16;
                         let gb = h - 54;
                         if gb - gt >= 48 {
-                            let g_bg = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x0017_1310));
-                            let g_pen = CreatePen(PS_SOLID, 1, windows::Win32::Foundation::COLORREF(0x003D_342D));
+                            let g_bg = CreateSolidBrush(rgb(theme.sidebar_bg));
+                            let g_pen = CreatePen(PS_SOLID, 1, rgb(theme.toggle_off_track));
                             let ob = SelectObject(hdc, g_bg.into());
                             let op = SelectObject(hdc, g_pen.into());
                             let _ = RoundRect(hdc, gl, gt, gr, gb, 8, 8);
 
                             // Subtle mid horizontal grid line
-                            let grid_pen = CreatePen(PS_SOLID, 1, windows::Win32::Foundation::COLORREF(0x002B_241F));
+                            let grid_pen = CreatePen(PS_SOLID, 1, rgb(theme.sidebar_bg.lerp(theme.text_secondary,0.14)));
                             SelectObject(hdc, grid_pen.into());
                             let mid_y = (gt + gb) / 2;
                             let _ = MoveToEx(hdc, gl + 4, mid_y, None);
@@ -5034,15 +5039,15 @@ mod win_app {
                                 }
                                 poly.push(POINT { x: plot_r, y: plot_b });
 
-                                let area_br = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x003B_2B1D));
-                                let area_pen = CreatePen(PS_SOLID, 1, windows::Win32::Foundation::COLORREF(0x003B_2B1D));
+                                let area_br = CreateSolidBrush(rgb(theme.sidebar_bg.lerp(theme.accent,0.18)));
+                                let area_pen = CreatePen(PS_SOLID, 1, rgb(theme.sidebar_bg.lerp(theme.accent,0.18)));
                                 SelectObject(hdc, area_br.into());
                                 SelectObject(hdc, area_pen.into());
                                 let _ = Polygon(hdc, &poly);
                                 let _ = DeleteObject(area_br.into());
                                 let _ = DeleteObject(area_pen.into());
 
-                                let line_pen = CreatePen(PS_SOLID, 2, windows::Win32::Foundation::COLORREF(0x00FF_A84F));
+                                let line_pen = CreatePen(PS_SOLID, 2, rgb(theme.accent));
                                 SelectObject(hdc, line_pen.into());
                                 let _ = MoveToEx(hdc, poly[1].x, poly[1].y, None);
                                 for pt in &poly[2..=n] {
@@ -5057,7 +5062,7 @@ mod win_app {
                             let _ = DeleteObject(g_pen.into());
 
                             SelectObject(hdc, hfont_sm.into());
-                            let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00E6_D8CB));
+                            let _ = SetTextColor(hdc, rgb(theme.text_primary));
                             let spd_lbl = format!(
                                 "瞬时 {}/s · 平均 {}/s",
                                 format_bytes_adaptive(bp.speed_bps),
@@ -5067,7 +5072,7 @@ mod win_app {
                             let mut w_sl: Vec<u16> = spd_lbl.encode_utf16().collect();
                             let _ = DrawTextW(hdc, &mut w_sl, &mut r_sl, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
-                            let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x009B_8C7E));
+                            let _ = SetTextColor(hdc, rgb(theme.text_secondary));
                             let peak_lbl = format!("30s 峰值 {}/s", format_bytes_adaptive(peak_bps));
                             let mut r_pk = windows::Win32::Foundation::RECT { left: gr - 140, top: gt + 4, right: gr - 8, bottom: gt + 20 };
                             let mut w_pk: Vec<u16> = peak_lbl.encode_utf16().collect();
@@ -5105,7 +5110,7 @@ mod win_app {
                             SelectObject(hdc, op2);
                             let _ = DeleteObject(b_br.into());
                             let _ = DeleteObject(b_pen.into());
-                            let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00FC_F6F0));
+                            let _ = SetTextColor(hdc, rgb(theme.text_primary));
                             let mut r_b = windows::Win32::Foundation::RECT { left: l, top: t + dy, right: r, bottom: b + dy };
                             let mut w_b: Vec<u16> = txt.encode_utf16().collect();
                             let _ = DrawTextW(hdc, &mut w_b, &mut r_b, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -6355,7 +6360,12 @@ mod win_app {
             })
         }).unwrap_or(Mode::Scroll);
         if let Some(result) = touch::handle(hwnd, msg, wparam, lparam, mode) { return result; }
-        if luma_ui::theme::colors_changed(msg) {
+        if msg==windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE {
+            crate::appearance::reload();
+            repaint(hwnd);
+        }
+        if luma_ui::theme::colors_changed(msg) || (msg>=0xc000 && msg==wm_reload_theme_id()) {
+            crate::appearance::reload();
             let transfer = TRANSFER_WIN_HWND.with(|slot| slot.get());
             if transfer != 0 {
                 unsafe { let _ = InvalidateRect(Some(HWND(transfer as *mut std::ffi::c_void)), None, false); }
@@ -6553,7 +6563,7 @@ mod win_app {
                         if ctx.renderer.has_deferred_icons && motion_timer_ms(ctx.state.motion_level).is_none() {
                             unsafe { let _ = SetTimer(Some(hwnd), TIMER_DEFERRED_ICONS, 24, None); }
                         }
-                        if ctx.renderer.has_active_thumb_fade || ctx.renderer.has_deferred_icons {
+                        if ctx.state.suggestions.flyout.borrow().is_animating() || ctx.state.ctx_menu_anim.active || ctx.renderer.has_active_thumb_fade || ctx.renderer.has_deferred_icons {
                             kick_motion_timer(hwnd, ctx.state.motion_level);
                         }
                         if ctx.state.input_focus != InputFocus::None {
@@ -7098,6 +7108,10 @@ mod win_app {
                                             p.apply_property_sort();
                                         }
                                     }
+                                }
+                                WorkerEvent::IndexOverview(info)=>{
+                                    ctx.state.index_busy=false;
+                                    ctx.state.index_info=info;
                                 }
                                 WorkerEvent::AddressChoices { query, paths } => {
                                     if !query.current(&ctx.state) || ctx.ime_composing || ctx.state.active_popup != ActivePopup::None {
@@ -9096,6 +9110,7 @@ mod win_app {
                                 if !ctx.state.search_focused() {
                                     let cur_q = ctx.state.current_tab().active().search_query.clone();
                                     ctx.state.search_input.set_all(cur_q, true);
+                                    ctx.state.suggestions.search_draft=None;
                                     ctx.state.input_focus = InputFocus::SearchBox;
                                 }
                                 open_edit_ctx_menu(ctx, x, y);
@@ -9401,6 +9416,7 @@ mod win_app {
                             && ((vk == 0x72 && !ctrl) || (ctrl && !shift && !is_alt_down() && matches!(vk, 0x45 | 0x46))) {
                             let q = ctx.state.current_tab().active().search_query.clone();
                             ctx.state.search_input.set_all(q, true);
+                            ctx.state.suggestions.search_draft=None;
                             ctx.state.input_focus = InputFocus::SearchBox;
                         } else if ctx.state.active_popup == ActivePopup::None && !ctx.ime_composing
                             && (ctx.state.input_focus == InputFocus::None || ctx.state.search_focused())
@@ -9580,6 +9596,7 @@ mod win_app {
                                 0x46 => {
                                     let cur_q = ctx.state.current_tab().active().search_query.clone();
                                     ctx.state.search_input.set_all(cur_q, true);
+                                    ctx.state.suggestions.search_draft=None;
                                     ctx.state.input_focus = InputFocus::SearchBox;
                                 }
                                 0x54 | 0x57 if !is_repeat && !is_alt_down() && !ctx.ime_composing
@@ -10544,7 +10561,6 @@ mod win_app {
             }
         }
         if ctx.state.active_popup == ActivePopup::PropertiesModal {
-            ctx.state.property_summary = None;
             if let Some(pm) = &mut ctx.state.properties_modal { pm.scan_token = None; }
         }
         cancel_menu_request(ctx);
@@ -10577,7 +10593,7 @@ mod win_app {
             }
             return;
         }
-        let is_anim_menu = ctx.state.active_popup.is_animated_context_menu();
+        let is_anim_menu = ctx.state.active_popup.is_animated_context_menu() || ctx.state.active_popup.uses_panel_motion();
         if !is_anim_menu {
             ctx.state.closing_ctx_menu = false;
             ctx.state.active_popup = ActivePopup::None;
@@ -10594,6 +10610,10 @@ mod win_app {
                 sync_floating_ctx_menu(ctx);
             }
         } else {
+            if ctx.state.active_popup==ActivePopup::PropertiesModal {
+                ctx.state.property_summary=None;
+                ctx.state.properties_modal=None;
+            }
             ctx.state.closing_ctx_menu = false;
             ctx.state.active_popup = ActivePopup::None;
             sync_floating_ctx_menu(ctx);
@@ -11000,6 +11020,10 @@ mod win_app {
                 let (x,y)=(lp.0 as i16 as f32,(lp.0>>16) as i16 as f32);
                 match ctx.renderer.hit_test(x,y) {
                     Some(HitTarget::AddressChoice(i)) if open=>chosen=Some(i),
+                    Some(HitTarget::SearchBox) if !open=>{
+                        s.suggestions.search_draft=None;
+                        return false;
+                    }
                     Some(HitTarget::AddressHistory)=>{
                         s.invalidate_address_submit();
                         s.suggestions.replace(vec![]);
@@ -11114,6 +11138,27 @@ mod win_app {
             ctx.engine.send(WorkerCmd::CloseTab { tab_id });
             ctx.state.close_tab(i);
         }
+    }
+
+    fn refresh_index(ctx:&mut AppContext,start:bool) {
+        if ctx.state.index_busy {return}
+        ctx.state.index_busy=true;
+        let sink=ctx.engine.event_handle();
+        if std::thread::Builder::new().name("files-index-overview".into()).spawn(move ||{
+            use crate::index_daemon::*;
+            if start {ensure_daemon_running();}
+            let mut status=send_request(&DaemonRequest::Status,1500);
+            if start && status.is_err() {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                status=send_request(&DaemonRequest::Status,1500);
+            }
+            let info=match status {
+                Ok(DaemonResponse::Status{volumes,pending_drives,..})=>Some((volumes,pending_drives)),
+                _=>None,
+            };
+            tracing::debug!(target:"luma_files::index",start,online=info.is_some(),count=info.as_ref().map_or(0,|v|v.0.len()),"overview");
+            sink.send(WorkerEvent::IndexOverview(info));
+        }).is_err(){ctx.state.index_busy=false;set_toast(ctx,"无法读取索引状态");}
     }
 
     fn navigation_action(ctx: &mut AppContext, action: crate::navigation::Action) {
@@ -11810,7 +11855,7 @@ mod win_app {
             HitTarget::OpenColumnChooser => {
                 use crate::property_columns::catalog;
                 ctx.state.closing_ctx_menu = false;
-                ctx.state.active_popup = ActivePopup::ColumnChooserModal;
+                ctx.state.open_popup(ActivePopup::ColumnChooserModal);
                 ctx.state.col_chooser_search = Default::default();
                 ctx.state.col_chooser_scroll_y = 0.;
                 ctx.state.overscroll_col_chooser = shell_core::anim::OverscrollRubberBand::rest();
@@ -11867,8 +11912,6 @@ mod win_app {
             HitTarget::PreviewTextArea | HitTarget::ModalBody => {}
             HitTarget::ModalBackdrop => {
                 close_popup_animated(ctx);
-                ctx.state.properties_modal = None;
-                ctx.state.open_with = None;
             }
             HitTarget::SidebarCtxAction(act) => {
                 let target_path = if let ActivePopup::SidebarContextMenu { ref path, .. } = ctx.state.active_popup {
@@ -12106,23 +12149,18 @@ URL=https://
                         ctx.state.open_popup(ActivePopup::CrossVolumeBackupsModal);
                         ctx.engine.send(WorkerCmd::ListCrossVolumeBackups);
                     }
-                    "luma_settings" => {
-                        let shell_running = unsafe { FindWindowW(w!("LumaShellDesktop"), None) }.is_ok();
-                        let open_id = wm_open_shell_settings_id();
-                        if shell_running && open_id != 0 {
-                            unsafe {
-                                let _ = PostMessageW(Some(HWND_BROADCAST), open_id, WPARAM(4), LPARAM(0));
-                            }
-                            close_popup_animated(ctx);
-                        } else {
-                            ctx.state.settings_scroll_y = 0.0;
-                            ctx.state.open_popup(ActivePopup::SettingsModal);
-                        }
+                    "luma_settings" | "index_options" => {
+                        let index=act=="index_options";
+                        ctx.state.settings_tab=if index {crate::state::SettingsTab::Index} else {crate::state::SettingsTab::General};
+                        ctx.state.settings_scroll_y=0.;
+                        ctx.state.settings_indicator.snap(ctx.state.settings_tab as usize as f32,1.);
+                        ctx.state.open_popup(ActivePopup::SettingsModal);
+                        if index {refresh_index(ctx,false);}
                     }
                     "properties" => {
                         open_selection_properties(ctx);
                     }
-                    "folder_options" | "index_options" | "media_server" | "add_network" | "map_drive" | "disconnect_drive" => {
+                    "media_server" | "add_network" | "map_drive" | "disconnect_drive" => {
                         ctx.engine.send(WorkerCmd::OpenSystemTool { tool: act });
                     }
                     _ => {}
@@ -12413,8 +12451,12 @@ URL=https://
                 }
             }
             HitTarget::ScrollbarTrack { .. } | HitTarget::SidebarScrollbarTrack { .. } => {}
+            HitTarget::IndexRefresh(start) => refresh_index(ctx,start),
             HitTarget::SettingsPickTab(t) => {
+                if t==crate::state::SettingsTab::Index {refresh_index(ctx,false);}
                 ctx.state.settings_tab = t;
+                ctx.state.settings_indicator.set_target(t as usize as f32,1.);
+                kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
                 ctx.state.settings_scroll_y = 0.0;
             }
             HitTarget::SettingsPickCtxScope(sc) => {

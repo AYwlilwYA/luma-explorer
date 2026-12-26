@@ -379,3 +379,22 @@ mod tests {
         assert!((r2.h - 260.0).abs() < 3.0);
     }
 }
+
+/// 居中面板只改变透明度，输入坐标始终匹配布局。
+#[cfg(windows)]
+pub fn draw_modal_transition(target:&windows::Win32::Graphics::Direct2D::ID2D1RenderTarget, progress:f32, paint:impl FnOnce()) {
+    use windows::Win32::Graphics::Direct2D::*;
+    let opacity=progress.clamp(0.,1.);
+    if opacity>=0.999 { paint(); return; }
+    unsafe {
+        let Ok(layer)=target.CreateLayer(None) else {paint();return;};
+        let mut params=D2D1_LAYER_PARAMETERS::default();
+        params.contentBounds=RectF::new(0.,0.,target.GetSize().width,target.GetSize().height).to_d2d();
+        params.opacity=opacity;
+        params.maskTransform.M11=1.;
+        params.maskTransform.M22=1.;
+        target.PushLayer(&params,&layer);
+        paint();
+        target.PopLayer();
+    }
+}

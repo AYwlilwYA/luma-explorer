@@ -197,3 +197,13 @@
 - 主机仅编译，固定 Win10 17763 客机后台运行。vm-out/zipfix/check34 下 file-engine 44、files 235、ui 247、studio 12，共 538 通过，0 失败。6 项忽略涉及独立测试卷、写满及 7-Zip 与 tar。测试目录须隔离 APPDATA、LOCALAPPDATA，并将 LUMA_OPS_LAB 指向客机临时目录。
 - gui27 验证复制、撤销、重做和 ext:txt。gui34 与 gui35 使用同一 Release 构建。g34menu、g34jan、g34feb 显示 518 张样本中一月 4 张、二月 514 张，二月第二页 2 张。g34still、g34stop 验 WAV 启停，UIA 读到 LumaShell.Files。g34result 和 g34removed 验 ZIP 添加 3 字节、移除及源文件仍在。g35sort、g35sort2、g35sort3、g35filter 验扩展名升降序、F5 保序、Ctrl 单击生成筛选前缀。
 - gui29 混用上一轮残留助手时曾见 Windows 错误弹窗，关闭弹窗后上一版本助手退出。干净快照 gui30 没有复现，脚本未取到退出码，该断言未通过。helper31 直接启动并保留句柄，75 秒空闲退出码为 0。原弹窗根因未定，保留为待查问题。
+
+### 2026-12-26 文件管理器选项、主题和浮层
+
+- 基线为 fc270d5。原来的“系统文件夹选项”和“系统索引选项”分别调用 Windows 的 folders 与 Microsoft.IndexingOptions。现在更多菜单前两项直达文件夹选项和 Luma 搜索索引，独立运行和外壳接管时走同一入口。文件夹选项管理 Luma 的打开、选择、隐藏项、扩展名、缩略图和目录模板等偏好，不改 Explorer 配置。
+- 搜索索引页由 main.rs 在后台查询本机 Luma 索引守护进程的 Status，显示已登记和排队的卷。切入和手动刷新时读取，服务未响应时可请求启动并重试，体验模式沿用禁止启动守护进程的规则。递归文件夹大小开关与常规页面共享配置。索引仅涉及文件名和路径，未添加正文索引、强制重建或更改索引范围。日志目标为 luma_files::index 和 luma_files::popup。
+- appearance.rs 读取与设置相同的 LumaShell/config.json 和 ThemeMode，处理 ReloadShellConfig、ReloadColors 和 WM_SETTINGCHANGE。renderer.rs 按 LumaPalette 绘制文件列表、导航、预览、底栏及弹窗，传输窗从同一调色板取色。
+- 库内 suggestion_flyout.rs 组合 FlyoutContainer、SideNavRow 和 ScrollBar。daily.rs 跨帧保存状态，state.rs 推进时间，renderer.rs 绑定地址建议、路径段、历史、搜索建议和裁剪后的命中区。关闭保留可见行画面，撤销交互。UI Studio 侧栏示例可悬停预览。flyout.rs 的 draw_modal_transition 用于选项、属性、详细信息列选择器和跨卷备份管理。退出方向校验保护新开的面板。设置页标签复用 widgets.rs 的 draw_segmented_control 和 motion.rs 的 SlideIndicator。
+- 后台 Win10 17763 验收。主机仅构建。guestlab/zipfix/anim39.ps1 将测试移入客机运行，vm-out/zipfix/anim39 中 file-engine 44、files 237、ui 249、studio 12，共 542 通过、0 失败，独立卷、写满及归档工具条件相关 6 项忽略。首次 anim36 发现旧菜单关闭误清模态窗，修复后原用例与新增的四类面板退出测试通过。
+- guestlab/zipfix/gui39.ps1 仅在客机进程环境隔离 APPDATA 和 LOCALAPPDATA，设置 LUMA_VM_MOTION=full。Release SHA256 为 110D8C0210AEA0F5B2D2515D2F8A88A1940A5D3D083B7548DEFD0C9DE4ADC545。证据在 vm-out/zipfix/gui39.log 与 g39*.png。切换 Light、Dark、Light 后文件区同点红通道为 239、46、239，底栏为 231、51、231。g39open、close、panel、exit、propclose 和 address 为连续帧。g39index 读到 C 盘同步变更中。g38reverse 曾复现 Esc 后立即 Ctrl+F 只聚焦，修改建议缓存后 g39reverse 与 g39click 均显示建议，g39narrowsearch 和 g39addressfull 覆盖 762×538 窗口。
+- 此轮未实测多屏混合 DPI、服务离线重启、传输窗、列选择及跨卷管理窗口的逐帧视觉和 UI Studio 交互演示。真实设置应用写盘链路未操作，使用客机隔离配置和相同的重载消息验证文件管理器端。

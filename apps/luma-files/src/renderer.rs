@@ -220,6 +220,7 @@ pub mod win {
         PropertiesChangeOpenWith,
         PropertiesSecUser(usize),
         PropertiesNativeTab(&'static str),
+        IndexRefresh(bool),
         SettingsPickTab(SettingsTab),
         SettingsPickCtxScope(CtxScopeTab),
         ModalBackdrop,
@@ -430,12 +431,12 @@ pub mod win {
     }
 
     fn file_accent(alpha: f32) -> D2D1_COLOR_F {
-        luma_ui::LumaPalette::dark().accent.with_alpha(alpha).to_d2d()
+        crate::appearance::palette().accent.with_alpha(alpha).to_d2d()
     }
 
     #[test]
     fn file_accent_preserves_interaction_opacity() {
-        let accent = luma_ui::LumaPalette::dark().accent;
+        let accent = crate::appearance::palette().accent;
         for a in [0., 0.18, 0.95, 1.] {
             let color = file_accent(a);
             assert_eq!((color.r, color.g, color.b, color.a), (accent.r, accent.g, accent.b, a));
@@ -706,7 +707,7 @@ pub mod win {
         fn draw_card_ink(&self, state: &LumaFilesState, rect: luma_ui::RectF, radius: f32) {
             self.ink.borrow_mut().add_card(rect, radius);
             if let Some(canvas) = &self.menu_canvas {
-                canvas.draw_ripples_for_card(&state.ripples, rect, &luma_ui::LumaPalette::dark(), 1.);
+                canvas.draw_ripples_for_card(&state.ripples, rect, &crate::appearance::palette(), 1.);
             }
         }
 
@@ -870,14 +871,14 @@ pub mod win {
         fn bind_row(&self, rect: luma_ui::RectF, radius: f32, selected: bool, hover: f32, down: bool, alpha: f32) {
             self.ink.borrow_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(rect, radius));
             if let Some(c) = &self.menu_canvas {
-                c.draw_file_row(rect, radius, &luma_ui::LumaPalette::dark(), selected, hover, down, alpha);
+                c.draw_file_row(rect, radius, &crate::appearance::palette(), selected, hover, down, alpha);
             }
         }
 
         fn bind_reveal(&self, rect: luma_ui::RectF, radius: f32, hover: f32, alpha: f32) {
             self.ink.borrow_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(rect, radius));
             if let Some(c) = &self.menu_canvas {
-                c.draw_file_reveal(rect, radius, &luma_ui::LumaPalette::dark(), hover, alpha);
+                c.draw_file_reveal(rect, radius, &crate::appearance::palette(), hover, alpha);
             }
         }
 
@@ -955,7 +956,7 @@ pub mod win {
                 let box_rect = luma_ui::RectF::new(x.round(), y.round(), size, size);
                 self.ink.borrow_mut().checks.push(luma_ui::click_feedback::ClickSurface::new(box_rect, (size - 1.3) * 0.24 + 0.65));
                 canvas.draw_checkbox_mark(box_rect,
-                    if checked { 1. } else { 0. }, false, &luma_ui::LumaPalette::dark(), 0., 1.);
+                    if checked { 1. } else { 0. }, false, &crate::appearance::palette(), 0., 1.);
             }
         }
 
@@ -1157,12 +1158,12 @@ pub mod win {
         }
 
         fn draw_luma_pc_icon(&self, x: f32, y: f32, sz: f32) {
-            let pal = luma_ui::theme::LumaPalette::dark();
+            let pal = crate::appearance::palette();
             self.draw_ui_icon(luma_ui::icons::LumaIcon::ThisPc, x + sz * 0.5, y + sz * 0.5, sz, pal.accent.to_d2d());
         }
 
         fn draw_luma_printer_icon(&self, x: f32, y: f32, sz: f32) {
-            let pal = luma_ui::theme::LumaPalette::dark();
+            let pal = crate::appearance::palette();
             self.draw_ui_icon(luma_ui::icons::LumaIcon::Printer, x + sz * 0.5, y + sz * 0.5, sz, pal.accent.to_d2d());
         }
 
@@ -1188,29 +1189,29 @@ pub mod win {
             self.icon_fade_started.clear();
         }
         fn draw_luma_drive_icon(&self, x: f32, y: f32, sz: f32) {
-            let pal = luma_ui::theme::LumaPalette::dark();
+            let pal = crate::appearance::palette();
             self.draw_ui_icon(luma_ui::icons::LumaIcon::Drive, x + sz * 0.5, y + sz * 0.5, sz, pal.text_secondary.to_d2d());
         }
 
         fn draw_luma_recycle_icon(&self, x: f32, y: f32, sz: f32) {
-            let pal = luma_ui::theme::LumaPalette::dark();
+            let pal = crate::appearance::palette();
             self.draw_ui_icon(luma_ui::icons::LumaIcon::RecycleBin, x + sz * 0.5, y + sz * 0.5, sz, pal.text_secondary.to_d2d());
         }
 
         fn draw_luma_network_icon(&self, x: f32, y: f32, sz: f32) {
-            let pal = luma_ui::theme::LumaPalette::dark();
+            let pal = crate::appearance::palette();
             self.draw_ui_icon(luma_ui::icons::LumaIcon::Network, x + sz * 0.5, y + sz * 0.5, sz, pal.accent.to_d2d());
         }
 
         /// Unified `luma-ui` Fluent Folder Vector Icon
         fn draw_luma_folder_icon(&self, x: f32, y: f32, sz: f32) {
-            let pal = luma_ui::theme::LumaPalette::dark();
+            let pal = crate::appearance::palette();
             self.draw_ui_icon(luma_ui::icons::LumaIcon::Folder, x + sz * 0.5, y + sz * 0.5, sz, pal.accent.to_d2d());
         }
 
         /// Unified `luma-ui` fallback vector file icon
         fn draw_luma_file_icon(&self, x: f32, y: f32, sz: f32) {
-            let pal = luma_ui::theme::LumaPalette::dark();
+            let pal = crate::appearance::palette();
             self.draw_ui_icon(luma_ui::icons::LumaIcon::File, x + sz * 0.5, y + sz * 0.5, sz, pal.text_secondary.to_d2d());
         }
 
@@ -1664,7 +1665,7 @@ pub mod win {
             self.has_active_thumb_fade = false;
             self.has_deferred_icons = false;
             self.primary_icon_center = None;
-            let pal = luma_ui::theme::LumaPalette::dark();
+            let pal = crate::appearance::palette();
             let bg = pal.window_bg.to_d2d();
             let surface = pal.sidebar_bg.to_d2d();
             let surface2 = pal.card_bg.to_d2d();
@@ -1686,7 +1687,7 @@ pub mod win {
             self.fill_rr(0.0, 0.0, width, 38.0, 0.0, bg);
             self.draw_card_ink(state, luma_ui::RectF::new(0., 0., width, 38.), 0.);
             // Continuous 1px rail seam at bottom of titlebar (bridged seamlessly by active tab)
-            let rail_seam = rgba(1.0, 1.0, 1.0, 0.12);
+            let rail_seam = crate::appearance::palette().text_primary.with_alpha(0.12).to_d2d();
             self.draw_line_w(0.0, 37.5, width, 37.5, 1.0, rail_seam);
             let win_ctrl_w = 138.0;
             let add_btn_w = 28.0;
@@ -1729,12 +1730,12 @@ pub mod win {
                 let hit_r = (tx + tw - close_w).min(strip_right);
                 let (tab_ht, tab_prs) = self.btn_hover_t(state, hit_l, 5.0, hit_r.max(hit_l), 38.0);
                 let fill = if dragging_this {
-                    rgba(0.16, 0.21, 0.29, 0.98)
+                    pal.card_hover.to_d2d()
                 } else if active {
                     // Match toolbar `surface` seamlessly so the active tab fuses into the panel below
                     surface
                 } else if tab_prs {
-                    rgba(0.095, 0.110, 0.140, 0.96)
+                    crate::appearance::palette().card_bg.with_alpha(0.96).to_d2d()
                 } else {
                     rgba(
                         0.085 + 0.042 * tab_ht,
@@ -1763,7 +1764,7 @@ pub mod win {
                     let active_edge = if dragging_this {
                         accent
                     } else {
-                        rgba(1.0, 1.0, 1.0, 0.16 + 0.08 * tab_ht)
+                        crate::appearance::palette().text_primary.with_alpha(0.16 + 0.08 * tab_ht).to_d2d()
                     };
                     self.stroke_rr(tx + 0.5, top_y + 0.5, tx + tw - 0.5, 46.0, 8.0, active_edge);
                     // Crisp top accent bar on active tab
@@ -1832,7 +1833,7 @@ pub mod win {
                     let c_bg = if cprs {
                         rgba(0.77, 0.17, 0.11, 0.85)
                     } else {
-                        rgba(1.0, 1.0, 1.0, 0.06 + 0.12 * cht)
+                        crate::appearance::palette().text_primary.with_alpha(0.06 + 0.12 * cht).to_d2d()
                     };
                     let cy_off = if cprs { 1.0 } else { 0.0 };
                     self.fill_rr(tx + tw - 28.0, 11.0 + cy_off, tx + tw - 6.0, 33.0 + cy_off, 5.0, c_bg);
@@ -1850,7 +1851,7 @@ pub mod win {
             let (aht, aprs) = self.btn_hover_t(state, add_x, 9.0, add_x + add_btn_w, 34.0);
             let ay_off = if aprs { 1.0 } else { 0.0 };
             let add_bg = if aprs {
-                rgba(1.0, 1.0, 1.0, 0.06)
+                crate::appearance::palette().text_primary.with_alpha(0.06).to_d2d()
             } else {
                 rgba(
                     surface2.r + (0.24 - surface2.r) * aht,
@@ -1862,7 +1863,7 @@ pub mod win {
             self.fill_rr(add_x, 9.0 + ay_off, add_x + add_btn_w, 34.0 + ay_off, 6.0, add_bg);
             self.bind_reveal(luma_ui::RectF::new(add_x, 9. + ay_off, add_btn_w, 25.), 6., aht, 1.);
             if aht > 0.01 || aprs {
-                self.stroke_rr(add_x, 9.0 + ay_off, add_x + add_btn_w, 34.0 + ay_off, 6.0, rgba(1.0, 1.0, 1.0, 0.18 * if aprs { 1.0 } else { aht }));
+                self.stroke_rr(add_x, 9.0 + ay_off, add_x + add_btn_w, 34.0 + ay_off, 6.0, crate::appearance::palette().text_primary.with_alpha(0.18 * if aprs { 1.0 } else { aht }).to_d2d());
             }
             self.draw_text("+", &self.font_center, add_x, 8.0 + ay_off, add_x + add_btn_w, 34.0 + ay_off, text_main);
             self.push_hit(add_x, 9.0, add_x + add_btn_w, 34.0, HitTarget::AddTab);
@@ -1874,9 +1875,9 @@ pub mod win {
             // 1) Minimize (46x32)
             let (min_h, min_p) = self.btn_state(state, bx, 0.0, bx + 46.0, cap_h);
             if min_p {
-                self.fill_rr(bx, 0.0, bx + 46.0, cap_h, 0.0, rgba(1.0, 1.0, 1.0, 0.050));
+                self.fill_rr(bx, 0.0, bx + 46.0, cap_h, 0.0, crate::appearance::palette().text_primary.with_alpha(0.050).to_d2d());
             } else if min_h {
-                self.fill_rr(bx, 0.0, bx + 46.0, cap_h, 0.0, rgba(1.0, 1.0, 1.0, 0.085));
+                self.fill_rr(bx, 0.0, bx + 46.0, cap_h, 0.0, crate::appearance::palette().text_primary.with_alpha(0.085).to_d2d());
             }
             let min_ic = if min_h || min_p { text_main } else { text_dim };
             let min_cx = bx + 23.0;
@@ -1888,9 +1889,9 @@ pub mod win {
             let max_l = bx + 46.0;
             let (max_h, max_p) = self.btn_state(state, max_l, 0.0, max_l + 46.0, cap_h);
             if max_p {
-                self.fill_rr(max_l, 0.0, max_l + 46.0, cap_h, 0.0, rgba(1.0, 1.0, 1.0, 0.050));
+                self.fill_rr(max_l, 0.0, max_l + 46.0, cap_h, 0.0, crate::appearance::palette().text_primary.with_alpha(0.050).to_d2d());
             } else if max_h {
-                self.fill_rr(max_l, 0.0, max_l + 46.0, cap_h, 0.0, rgba(1.0, 1.0, 1.0, 0.085));
+                self.fill_rr(max_l, 0.0, max_l + 46.0, cap_h, 0.0, crate::appearance::palette().text_primary.with_alpha(0.085).to_d2d());
             }
             let max_ic = if max_h || max_p { text_main } else { text_dim };
             let max_cx = max_l + 23.0;
@@ -1913,7 +1914,7 @@ pub mod win {
             } else if cls_h {
                 self.fill_rr(cls_l, 0.0, width, cap_h, 0.0, rgba(0.769, 0.169, 0.110, 1.0)); // #C42B1C
             }
-            let cls_ic = if cls_h || cls_p { rgba(1.0, 1.0, 1.0, 1.0) } else { text_main };
+            let cls_ic = if cls_h || cls_p { crate::appearance::palette().text_primary.with_alpha(1.0).to_d2d() } else { text_main };
             let cls_cx = cls_l + 23.0;
             let cls_cy = cap_h * 0.5;
             self.draw_line_w(cls_cx - 5.0, cls_cy - 5.0, cls_cx + 5.0, cls_cy + 5.0, 1.1, cls_ic);
@@ -1942,16 +1943,16 @@ pub mod win {
                 };
                 let dy = if prs { 1.0 } else { 0.0 };
                 let bg_c = if !enabled {
-                    rgba(1.0, 1.0, 1.0, 0.015)
+                    crate::appearance::palette().text_primary.with_alpha(0.015).to_d2d()
                 } else if prs {
-                    rgba(1.0, 1.0, 1.0, 0.03)
+                    crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d()
                 } else {
-                    rgba(1.0, 1.0, 1.0, 0.045 + 0.085 * ht)
+                    crate::appearance::palette().text_primary.with_alpha(0.045 + 0.085 * ht).to_d2d()
                 };
                 self.fill_rr(nx, 45.0 + dy, nx + 28.0, 73.0 + dy, 6.0, bg_c);
                 if enabled { self.bind_reveal(luma_ui::RectF::new(nx, 45. + dy, 28., 28.), 6., ht, 1.); }
                 if enabled && (ht > 0.02 || prs) {
-                    self.stroke_rr(nx, 45.0 + dy, nx + 28.0, 73.0 + dy, 6.0, rgba(1.0, 1.0, 1.0, 0.18 * ht.max(if prs { 1.0 } else { 0.0 })));
+                    self.stroke_rr(nx, 45.0 + dy, nx + 28.0, 73.0 + dy, 6.0, crate::appearance::palette().text_primary.with_alpha(0.18 * ht.max(if prs { 1.0 } else { 0.0 })).to_d2d());
                 }
                 if enabled {
                     let slot = self.focusable_hits.len();
@@ -1989,7 +1990,7 @@ pub mod win {
                 addr_r,
                 73.0,
                 6.0,
-                if addr_shaking { rgba(0.95, 0.35, 0.40, 0.92) } else if addr_focused { accent } else { rgba(1.0, 1.0, 1.0, border.a + (0.22 - border.a) * addr_ht) },
+                if addr_shaking { rgba(0.95, 0.35, 0.40, 0.92) } else if addr_focused { accent } else { crate::appearance::palette().text_primary.with_alpha(border.a + (0.22 - border.a) * addr_ht).to_d2d() },
             );
             if addr_focused {
                 self.draw_focus_ring(addr_l, 45.0, addr_r, 73.0, 6.0);
@@ -2058,12 +2059,12 @@ pub mod win {
                         } else if is_last {
                             pal.accent.lerp(pal.accent_hover, bht).with_alpha(0.18 + 0.08 * bht).to_d2d()
                         } else {
-                            rgba(1.0, 1.0, 1.0, 0.05 + 0.08 * bht)
+                            crate::appearance::palette().text_primary.with_alpha(0.05 + 0.08 * bht).to_d2d()
                         };
                         self.fill_rr(bx, 48.0 + bdy, bx + est_w, 70.0 + bdy, 5.0, bbg);
                         self.bind_reveal(luma_ui::RectF::new(bx, 48. + bdy, est_w, 22.), 5., bht, 1.);
                         if bht > 0.01 || bp {
-                            self.stroke_rr(bx, 48.0 + bdy, bx + est_w, 70.0 + bdy, 5.0, rgba(1.0, 1.0, 1.0, 0.22 * if bp { 1.0 } else { bht }));
+                            self.stroke_rr(bx, 48.0 + bdy, bx + est_w, 70.0 + bdy, 5.0, crate::appearance::palette().text_primary.with_alpha(0.22 * if bp { 1.0 } else { bht }).to_d2d());
                         }
                         self.draw_text(
                             seg_lbl,
@@ -2072,7 +2073,7 @@ pub mod win {
                             45.0 + bdy,
                             bx + est_w - 6.0,
                             73.0 + bdy,
-                            if is_last { text_main } else { rgba(0.84, 0.88, 0.95, 1.0) },
+                            if is_last { text_main } else { crate::appearance::palette().text_secondary.to_d2d() },
                         );
                         if vis_r > vis_l + 4.0 {
                             self.push_hit(vis_l, 47.0, vis_r, 71.0, HitTarget::Breadcrumb(seg_path.clone()));
@@ -2098,11 +2099,11 @@ pub mod win {
             // Address Bar Copy Path icon button (4-state feedback)
             let (cht, cp) = self.btn_hover_t(state, addr_r - copy_btn_w, 46.0, addr_r - 2.0, 72.0);
             let cdy = if cp { 1.0 } else { 0.0 };
-            let cbg = if cp { rgba(1.0, 1.0, 1.0, 0.03) } else { rgba(1.0, 1.0, 1.0, 0.06 + 0.08 * cht) };
+            let cbg = if cp { crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d() } else { crate::appearance::palette().text_primary.with_alpha(0.06 + 0.08 * cht).to_d2d() };
             self.fill_rr(addr_r - copy_btn_w, 48.0 + cdy, addr_r - 3.0, 70.0 + cdy, 5.0, cbg);
             self.bind_reveal(luma_ui::RectF::new(addr_r - copy_btn_w, 48. + cdy, copy_btn_w - 3., 22.), 5., cht, 1.);
             if cht > 0.01 || cp {
-                self.stroke_rr(addr_r - copy_btn_w, 48.0 + cdy, addr_r - 3.0, 70.0 + cdy, 5.0, rgba(1.0, 1.0, 1.0, 0.22 * if cp { 1.0 } else { cht }));
+                self.stroke_rr(addr_r - copy_btn_w, 48.0 + cdy, addr_r - 3.0, 70.0 + cdy, 5.0, crate::appearance::palette().text_primary.with_alpha(0.22 * if cp { 1.0 } else { cht }).to_d2d());
             }
             self.draw_ui_icon(luma_ui::icons::LumaIcon::Copy, addr_r - copy_btn_w * 0.5 - 1.5, 59.0 + cdy, 14.0, accent);
             self.push_hit(addr_r - copy_btn_w, 46.0, addr_r - 2.0, 72.0, HitTarget::CopyAddressPath);
@@ -2127,7 +2128,7 @@ pub mod win {
                 sb_r,
                 73.0,
                 6.0,
-                if search_focused { accent } else { rgba(1.0, 1.0, 1.0, border.a + (0.22 - border.a) * sbht) },
+                if search_focused { accent } else { crate::appearance::palette().text_primary.with_alpha(border.a + (0.22 - border.a) * sbht).to_d2d() },
             );
             if search_focused {
                 self.draw_focus_ring(sb_l, 45.0, sb_r, 73.0, 6.0);
@@ -2157,10 +2158,10 @@ pub mod win {
                 let clr_r = sb_r - 3.0;
                 let (xht, xp) = self.btn_hover_t(state, clr_l, 48.0, clr_r, 70.0);
                 let xdy = if xp { 1.0 } else { 0.0 };
-                let xbg = if xp { rgba(1.0, 1.0, 1.0, 0.04) } else { rgba(1.0, 1.0, 1.0, 0.05 + 0.11 * xht) };
+                let xbg = if xp { crate::appearance::palette().text_primary.with_alpha(0.04).to_d2d() } else { crate::appearance::palette().text_primary.with_alpha(0.05 + 0.11 * xht).to_d2d() };
                 self.fill_rr(clr_l, 49.0 + xdy, clr_r, 69.0 + xdy, 5.0, xbg);
                 if xht > 0.01 || xp {
-                    self.stroke_rr(clr_l, 49.0 + xdy, clr_r, 69.0 + xdy, 5.0, rgba(1.0, 1.0, 1.0, 0.24 * if xp { 1.0 } else { xht }));
+                    self.stroke_rr(clr_l, 49.0 + xdy, clr_r, 69.0 + xdy, 5.0, crate::appearance::palette().text_primary.with_alpha(0.24 * if xp { 1.0 } else { xht }).to_d2d());
                 }
                 let xcol = rgba(
                     text_dim.r + (text_main.r - text_dim.r) * xht,
@@ -2202,7 +2203,7 @@ pub mod win {
                 };
                 let dy = if prs { 1.0 } else { 0.0 };
                 let bg_c = if !enabled {
-                    rgba(1.0, 1.0, 1.0, 0.015)
+                    crate::appearance::palette().text_primary.with_alpha(0.015).to_d2d()
                 } else if primary {
                     if prs {
                         file_accent(0.42)
@@ -2210,9 +2211,9 @@ pub mod win {
                         file_accent(accent_bg.a + (0.30 - accent_bg.a) * ht)
                     }
                 } else if prs {
-                    rgba(1.0, 1.0, 1.0, 0.03)
+                    crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d()
                 } else {
-                    rgba(1.0, 1.0, 1.0, 0.045 + 0.085 * ht)
+                    crate::appearance::palette().text_primary.with_alpha(0.045 + 0.085 * ht).to_d2d()
                 };
                 self.fill_rr(cx, 86.0 + dy, cx + bw, 111.0 + dy, 6.0, bg_c);
                 if enabled { self.bind_reveal(luma_ui::RectF::new(cx, 86. + dy, bw, 25.), 6., ht, 1.); }
@@ -2224,7 +2225,7 @@ pub mod win {
                         cx + bw,
                         111.0 + dy,
                         6.0,
-                        if primary { file_accent(sa) } else { rgba(1.0, 1.0, 1.0, 0.20 * sa) },
+                        if primary { file_accent(sa) } else { crate::appearance::palette().text_primary.with_alpha(0.20 * sa).to_d2d() },
                     );
                 }
                 if enabled {
@@ -2260,10 +2261,10 @@ pub mod win {
             if cx + 78.0 < width - 260.0 {
                 let (sht, sp) = self.btn_hover_t(state, cx, 86.0, cx + 78.0, 111.0);
                 let dy = if sp { 1.0 } else { 0.0 };
-                let sbg = if sp { rgba(1.0, 1.0, 1.0, 0.03) } else { rgba(1.0, 1.0, 1.0, 0.045 + 0.085 * sht) };
+                let sbg = if sp { crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d() } else { crate::appearance::palette().text_primary.with_alpha(0.045 + 0.085 * sht).to_d2d() };
                 self.fill_rr(cx, 86.0 + dy, cx + 78.0, 111.0 + dy, 6.0, sbg);
                 if sht > 0.01 || sp {
-                    self.stroke_rr(cx, 86.0 + dy, cx + 78.0, 111.0 + dy, 6.0, rgba(1.0, 1.0, 1.0, if sp { 0.20 } else { 0.20 * sht }));
+                    self.stroke_rr(cx, 86.0 + dy, cx + 78.0, 111.0 + dy, 6.0, crate::appearance::palette().text_primary.with_alpha(if sp { 0.20 } else { 0.20 * sht }).to_d2d());
                 }
                 self.bind_reveal(luma_ui::RectF::new(cx, 86. + dy, 78., 25.), 6., sht, 1.);
                 self.draw_ui_icon(luma_ui::icons::LumaIcon::Sort, cx + 14.0, 98.5 + dy, 13.5, text_main);
@@ -2284,14 +2285,14 @@ pub mod win {
             let mbg = if matches!(state.active_popup, ActivePopup::MoreMenu) {
                 accent_bg
             } else if mp {
-                rgba(1.0, 1.0, 1.0, 0.03)
+                crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d()
             } else {
-                rgba(1.0, 1.0, 1.0, 0.045 + 0.085 * mht)
+                crate::appearance::palette().text_primary.with_alpha(0.045 + 0.085 * mht).to_d2d()
             };
             self.fill_rr(rx - more_w, 86.0 + mdy, rx, 111.0 + mdy, 6.0, mbg);
             self.bind_reveal(luma_ui::RectF::new(rx - more_w, 86. + mdy, more_w, 25.), 6., mht, 1.);
             if mht > 0.01 || mp {
-                self.stroke_rr(rx - more_w, 86.0 + mdy, rx, 111.0 + mdy, 6.0, rgba(1.0, 1.0, 1.0, if mp { 0.20 } else { 0.20 * mht }));
+                self.stroke_rr(rx - more_w, 86.0 + mdy, rx, 111.0 + mdy, 6.0, crate::appearance::palette().text_primary.with_alpha(if mp { 0.20 } else { 0.20 * mht }).to_d2d());
             }
             self.draw_ui_icon(luma_ui::icons::LumaIcon::MoreDots, rx - more_w * 0.5, 98.5 + mdy, 15.0, text_main);
             let m_slot = self.focusable_hits.len();
@@ -2308,15 +2309,15 @@ pub mod win {
             let pbg = if state.preview_open {
                 if pp { file_accent(0.40) } else { file_accent(0.18 + 0.12 * pht) }
             } else if pp {
-                rgba(1.0, 1.0, 1.0, 0.03)
+                crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d()
             } else {
-                rgba(1.0, 1.0, 1.0, 0.045 + 0.085 * pht)
+                crate::appearance::palette().text_primary.with_alpha(0.045 + 0.085 * pht).to_d2d()
             };
             self.fill_rr(rx - prev_w, 86.0 + pdy, rx, 111.0 + pdy, 6.0, pbg);
             self.bind_reveal(luma_ui::RectF::new(rx - prev_w, 86. + pdy, prev_w, 25.), 6., pht, 1.);
             if pht > 0.01 || pp {
                 let pa = if pp { 1.0 } else { pht };
-                self.stroke_rr(rx - prev_w, 86.0 + pdy, rx, 111.0 + pdy, 6.0, if state.preview_open { rgba(accent.r, accent.g, accent.b, pa) } else { rgba(1.0, 1.0, 1.0, 0.20 * pa) });
+                self.stroke_rr(rx - prev_w, 86.0 + pdy, rx, 111.0 + pdy, 6.0, if state.preview_open { rgba(accent.r, accent.g, accent.b, pa) } else { crate::appearance::palette().text_primary.with_alpha(0.20 * pa).to_d2d() });
             }
             let prev_c = if state.preview_open { accent } else { text_main };
             self.draw_ui_icon(luma_ui::icons::LumaIcon::PreviewPane, rx - prev_w + 14.0, 98.5 + pdy, 13.5, prev_c);
@@ -2345,15 +2346,15 @@ pub mod win {
             let dbg = if dual_on {
                 if dp { file_accent(0.40) } else { file_accent(0.18 + 0.12 * dht) }
             } else if dp {
-                rgba(1.0, 1.0, 1.0, 0.03)
+                crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d()
             } else {
-                rgba(1.0, 1.0, 1.0, 0.045 + 0.085 * dht)
+                crate::appearance::palette().text_primary.with_alpha(0.045 + 0.085 * dht).to_d2d()
             };
             self.fill_rr(rx - dual_w, 86.0 + ddy, rx, 111.0 + ddy, 6.0, dbg);
             self.bind_reveal(luma_ui::RectF::new(rx - dual_w, 86. + ddy, dual_w, 25.), 6., dht, 1.);
             if dht > 0.01 || dp {
                 let da = if dp { 1.0 } else { dht };
-                self.stroke_rr(rx - dual_w, 86.0 + ddy, rx, 111.0 + ddy, 6.0, if dual_on { rgba(accent.r, accent.g, accent.b, da) } else { rgba(1.0, 1.0, 1.0, 0.20 * da) });
+                self.stroke_rr(rx - dual_w, 86.0 + ddy, rx, 111.0 + ddy, 6.0, if dual_on { rgba(accent.r, accent.g, accent.b, da) } else { crate::appearance::palette().text_primary.with_alpha(0.20 * da).to_d2d() });
             }
             let dual_c = if dual_on { accent } else { text_main };
             self.draw_ui_icon(luma_ui::icons::LumaIcon::DualPane, rx - dual_w + 14.0, 98.5 + ddy, 13.5, dual_c);
@@ -2381,14 +2382,14 @@ pub mod win {
             let vbg = if matches!(state.active_popup, ActivePopup::ViewMenu) {
                 accent_bg
             } else if vp {
-                rgba(1.0, 1.0, 1.0, 0.03)
+                crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d()
             } else {
-                rgba(1.0, 1.0, 1.0, 0.045 + 0.085 * vht)
+                crate::appearance::palette().text_primary.with_alpha(0.045 + 0.085 * vht).to_d2d()
             };
             self.fill_rr(rx - view_w, 86.0 + vdy, rx, 111.0 + vdy, 6.0, vbg);
             self.bind_reveal(luma_ui::RectF::new(rx - view_w, 86. + vdy, view_w, 25.), 6., vht, 1.);
             if vht > 0.01 || vp {
-                self.stroke_rr(rx - view_w, 86.0 + vdy, rx, 111.0 + vdy, 6.0, rgba(1.0, 1.0, 1.0, if vp { 0.20 } else { 0.20 * vht }));
+                self.stroke_rr(rx - view_w, 86.0 + vdy, rx, 111.0 + vdy, 6.0, crate::appearance::palette().text_primary.with_alpha(if vp { 0.20 } else { 0.20 * vht }).to_d2d());
             }
             let v_slot = self.focusable_hits.len();
             if state.kb_focus_idx == Some(v_slot) {
@@ -2860,10 +2861,10 @@ pub mod win {
                 let thumb_l = thumb_r - thumb_w;
                 let thumb_a = 0.34 + 0.30 * sb_t;
                 if sb_t > 0.05 {
-                    self.fill_rr(sidebar_w - 12.0, track_t, sidebar_w - 2.0, track_b, 5.0, rgba(1.0, 1.0, 1.0, 0.055 * sb_t));
+                    self.fill_rr(sidebar_w - 12.0, track_t, sidebar_w - 2.0, track_b, 5.0, crate::appearance::palette().text_primary.with_alpha(0.055 * sb_t).to_d2d());
                 }
-                self.fill_rr(thumb_l, thumb_y, thumb_r, thumb_y + thumb_h, thumb_w * 0.5, rgba(0.72, 0.80, 0.92, thumb_a));
-                self.stroke_rr(thumb_l, thumb_y, thumb_r, thumb_y + thumb_h, thumb_w * 0.5, rgba(1.0, 1.0, 1.0, 0.12 + 0.14 * sb_t));
+                self.fill_rr(thumb_l, thumb_y, thumb_r, thumb_y + thumb_h, thumb_w * 0.5, crate::appearance::palette().text_secondary.with_alpha(thumb_a).to_d2d());
+                self.stroke_rr(thumb_l, thumb_y, thumb_r, thumb_y + thumb_h, thumb_w * 0.5, crate::appearance::palette().text_primary.with_alpha(0.12 + 0.14 * sb_t).to_d2d());
                 self.push_hit(
                     sidebar_w - 16.0,
                     track_t,
@@ -2899,7 +2900,7 @@ pub mod win {
                     mid - 1.0,
                     body_bottom,
                 );
-                self.draw_line(mid, body_top, mid, body_bottom, rgba(1.0, 1.0, 1.0, 0.14 * dual_t.max(0.2)));
+                self.draw_line(mid, body_top, mid, body_bottom, crate::appearance::palette().text_primary.with_alpha(0.14 * dual_t.max(0.2)).to_d2d());
                 if center_r - (mid + 1.0) > 8.0 {
                     self.max_scroll_right = self.render_pane(
                         state,
@@ -2942,7 +2943,7 @@ pub mod win {
             // 5. Bottom Path Bar + Copy Path Button + Status Bar (height - 46 .. height)
             let foot_t = body_bottom;
             self.status_bar_rect = (0.0, foot_t, width, height);
-            self.fill_rr(0.0, foot_t, width, height, 0.0, rgba(0.072, 0.082, 0.105, 1.0));
+            self.fill_rr(0.0, foot_t, width, height, 0.0, crate::appearance::palette().sidebar_bg.with_alpha(1.0).to_d2d());
             self.draw_card_ink(state, luma_ui::RectF::new(0., foot_t, width, height - foot_t), 0.);
             self.draw_line(0.0, foot_t, width, foot_t, border);
 
@@ -2979,7 +2980,7 @@ pub mod win {
                     width - 10.0,
                     foot_t + 22.0,
                     4.0,
-                    rgba(1.0, 1.0, 1.0, 0.06),
+                    crate::appearance::palette().text_primary.with_alpha(0.06).to_d2d(),
                 );
                 self.draw_text(
                     "⧉ 复制路径",
@@ -3042,7 +3043,7 @@ pub mod win {
             if !state.hint_text.is_empty() {
                 let ml = state.motion_level as u8;
                 let rev = shell_core::anim::DiagonalReveal::evaluate(state.hint_anim.value, 0, 1, ml);
-                let hint_col = rgba(0.76, 0.87, 0.98, 0.92 * rev.opacity);
+                let hint_col = pal.text_secondary.with_alpha(0.92 * rev.opacity).to_d2d();
                 self.draw_text(
                     &state.hint_text,
                     &self.font_small,
@@ -3090,7 +3091,7 @@ pub mod win {
                 let ch = 68.0;
                 let cl = (width - cw - 14.0).max(12.0);
                 let ct = (body_bottom - ch - 10.0).max(body_top + 8.0);
-                self.fill_rr(cl, ct, cl + cw, ct + ch, 10.0, rgba(0.11, 0.13, 0.17, 0.96));
+                self.fill_rr(cl, ct, cl + cw, ct + ch, 10.0, crate::appearance::palette().card_bg.with_alpha(0.96).to_d2d());
                 self.stroke_rr(cl, ct, cl + cw, ct + ch, 10.0, file_accent(0.45));
                 let size_txt = if bp.total_bytes > 0 {
                     format!("{} / {}", format_bytes_adaptive(bp.bytes), format_bytes_adaptive(bp.total_bytes))
@@ -3120,7 +3121,7 @@ pub mod win {
                 };
                 let bar_l = cl + 12.0;
                 let bar_r = cl + cw - 12.0;
-                self.fill_rr(bar_l, ct + 50.0, bar_r, ct + 56.0, 3.0, rgba(1.0, 1.0, 1.0, 0.10));
+                self.fill_rr(bar_l, ct + 50.0, bar_r, ct + 56.0, 3.0, crate::appearance::palette().text_primary.with_alpha(0.10).to_d2d());
                 self.fill_rr(bar_l, ct + 50.0, bar_l + (bar_r - bar_l) * ratio, ct + 56.0, 3.0, accent);
             }
 
@@ -3134,8 +3135,15 @@ pub mod win {
             if let Some(canvas) = self.menu_canvas.as_mut() {
                 canvas.set_file_reveal(state.hover_pos, !state.closing_ctx_menu && !state.conflict_dialog.is_visible());
             }
-            self.render_popups(state, width, height);
-            if state.closing_ctx_menu && state.active_popup.is_animated_context_menu() {
+            let panel_motion=state.active_popup.uses_panel_motion();
+            if panel_motion && state.ctx_menu_anim.active && state.motion_level as u8>0
+                && let Some(target)=self.menu_canvas.as_ref().map(|c|c.target.clone()) {
+                luma_ui::flyout::draw_modal_transition(&target,state.ctx_menu_anim.progress.value,
+                    ||self.render_popups(state,width,height));
+            } else {
+                self.render_popups(state,width,height);
+            }
+            if state.closing_ctx_menu && (state.active_popup.is_animated_context_menu() || panel_motion) {
                 self.discard_popup_hits();
             }
 
@@ -3175,36 +3183,14 @@ pub mod win {
             }
 
             let list=&state.suggestions;
-            if (addr_focused||state.search_focused()) && state.active_popup==ActivePopup::None && !list.paths.is_empty() {
-                let n=list.paths.len().min(list.rows.len());
-                let (l,r)=if state.search_focused(){(sb_l.min(sb_r-286.).max(6.),sb_r)}else{(addr_l,addr_r)};
-                let panel=luma_ui::RectF::new(l,76.,r-l,12.+n as f32*32.);
-                if let Some(canvas)=&self.menu_canvas {canvas.draw_flyout_glass_shell(panel,10.,&pal,1.);}
-                self.push_hit(panel.x,panel.y,panel.right(),panel.bottom(),HitTarget::AddressChoice(usize::MAX));
-                for (j,path) in list.paths.iter().skip(list.first).take(n).enumerate() {
-                    let i=j+list.first;
-                    let r=luma_ui::RectF::new(panel.x+6.,panel.y+6.+j as f32*32.,panel.w-if list.paths.len()>n{23.}else{12.},32.);
-                    let mut row=list.rows[j].borrow_mut();
-                    let hot=r.contains(state.hover_pos.0,state.hover_pos.1);
-                    row.set_hover(hot);
-                    row.set_pressed(hot && state.pressed_pos.is_some());
-                    let mut label=std::borrow::Cow::Borrowed(path.as_str());
-                    let max=((r.w-50.)/9.).max(8.) as usize;
-                    if let Some((cut,_))=path.char_indices().rev().nth(max-1) {
-                        label=std::borrow::Cow::Owned(format!("…{}",&path[cut..]));
-                    }
-                    let spec=luma_ui::SideNavRowSpec{label:&label,icon:if state.search_focused(){luma_ui::LumaIcon::Search}else if list.history || path.ends_with(['/', '\\'])||path.starts_with("shell:"){luma_ui::LumaIcon::Folder}else{luma_ui::LumaIcon::File},selected:list.highlight==Some(i)};
-                    if let Some(canvas)=&self.menu_canvas && let Some(b)=canvas.draw_side_nav_row(r,panel,&spec,&row,&pal,1.) {
-                        self.push_hit(b.x,b.y,b.right(),b.bottom(),HitTarget::AddressChoice(i));
-                    }
-                }
-                if let Some(canvas)=&self.menu_canvas && list.paths.len()>n {
-                    let m=luma_ui::ScrollMetrics::vertical(panel.inset(3.,6.),(list.paths.len()-n) as f32*32.,list.first as f32*32.);
-                    list.metrics.set(Some(m));
-                    let mut scroll=list.scroll.borrow_mut();
-                    scroll.set_hover_from_cursor(m,Some(state.hover_pos));
-                    scroll.draw(canvas,m,pal.text_secondary);
-                }
+            if let Some(canvas)=&self.menu_canvas {
+                let search=state.search_focused();
+                let (l,r)=if search{(sb_l.min(sb_r-286.).max(6.),sb_r)}else{(addr_l,addr_r)};
+                let visible=(addr_focused||search) && state.active_popup==ActivePopup::None;
+                list.flyout.borrow_mut().draw(canvas,&pal,luma_ui::RectF::new(l,76.,r-l,0.),
+                    if visible {&list.paths}else{&[]},list.first,list.highlight,list.history,search,
+                    state.hover_pos,state.pressed_pos.is_some(),state.motion_level as u8==0 || state.active_popup!=ActivePopup::None,
+                    &list.rows,&list.scroll,&list.metrics,|i,b|self.hits.push(HitRegion{rect:b.to_d2d(),target:HitTarget::AddressChoice(i)}));
             }
             if state.conflict_dialog.is_visible() {
                 use windows_core::Interface;
@@ -3265,10 +3251,10 @@ pub mod win {
             r: f32,
             b: f32,
         ) -> f32 {
-            let text_main = rgba(0.93, 0.95, 0.99, 1.0);
-            let text_dim = rgba(0.60, 0.65, 0.74, 1.0);
+            let text_main = crate::appearance::palette().text_primary.to_d2d();
+            let text_dim = crate::appearance::palette().text_secondary.to_d2d();
             let accent = file_accent(1.0);
-            let border = rgba(1.0, 1.0, 1.0, 0.08);
+            let border = crate::appearance::palette().text_primary.with_alpha(0.08).to_d2d();
             let pane_w = (r - l).max(120.0);
 
             // Strict pane viewport clip so nothing EVER overflows into command bar, other pane, or preview!
@@ -3279,7 +3265,7 @@ pub mod win {
                 let bar_bg = if is_active {
                     file_accent(0.14)
                 } else {
-                    rgba(1.0, 1.0, 1.0, 0.03)
+                    crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d()
                 };
                 self.fill_rr(l, cur_y, r, cur_y + 30.0, 0.0, bar_bg);
                 let label = format!(
@@ -3374,7 +3360,7 @@ pub mod win {
                     cur_y + 28.0,
                     r - 28.0,
                     cur_y + 80.0,
-                    rgba(0.99, 0.70, 0.72, 1.0),
+                    crate::appearance::palette().danger.to_d2d(),
                 );
                 self.pop_clip();
                 return 0.0;
@@ -3439,7 +3425,7 @@ pub mod win {
 
             if pane_view == ViewStyle::Details {
                 let hdr_h = 28.0;
-                self.fill_rr(l, cur_y, r, cur_y + hdr_h, 0.0, rgba(1.0, 1.0, 1.0, 0.03));
+                self.fill_rr(l, cur_y, r, cur_y + hdr_h, 0.0, crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d());
                 self.draw_line(l, cur_y + hdr_h - 0.5, r, cur_y + hdr_h - 0.5, border);
                 let arrow = |f: SortField| -> &'static str {
                     if pane.property_sort.is_none() && state.sort_field == f {
@@ -3496,7 +3482,7 @@ pub mod win {
                 if let Some(canvas) = &self.menu_canvas {
                     let idle = luma_ui::details_header::Header::default();
                     let header = if state.header_pane == pane_id { &state.header } else { &idle };
-                    header.draw(canvas, &columns, (hx,hy), state.pressed_pos.is_some(), &luma_ui::LumaPalette::dark());
+                    header.draw(canvas, &columns, (hx,hy), state.pressed_pos.is_some(), &crate::appearance::palette());
                 }
                 self.headers.push((pane_id,columns));
                 for (edge_x, col_kind, start_w) in dividers {
@@ -3677,7 +3663,7 @@ pub mod win {
                     } else {
                         0.075 + 0.050 * (0.5 + 0.5 * (state.skeleton_phase + (si as f32) * 0.5).sin())
                     };
-                    let sk_c = rgba(0.75, 0.82, 0.94, pulse);
+                    let sk_c = crate::appearance::palette().text_secondary.with_alpha(pulse).to_d2d();
                     self.fill_rr(l + 12.0, sy + 4.0, l + 28.0, sy + 20.0, 4.0, sk_c);
                     let w_name = (160.0 + ((si * 47) % 110) as f32).min((r - l - 120.0).max(60.0));
                     self.fill_rr(l + 36.0, sy + 6.0, l + 36.0 + w_name, sy + 18.0, 4.0, sk_c);
@@ -3712,7 +3698,7 @@ pub mod win {
                 self.draw_text(empty_msg, &self.font_center, l, list_top + 32.0, r, list_top + 64.0, text_dim);
             } else if let Some(devices) = devices {
                 use luma_ui::device_grid::Item;
-                let palette = luma_ui::LumaPalette::dark();
+                let palette = crate::appearance::palette();
                 let entrance = if eff_ml_pane > 0 { state.this_pc_cards_anim.value } else { 1. };
                 for cell in devices.cells {
                     let cell = cell.place(l, list_top - scroll + overscroll_y, entrance);
@@ -3911,7 +3897,7 @@ pub mod win {
                             if is_renaming {
                                 let rx1 = (text_x - 3.0).max(l + 2.0);
                                 let rx2 = (name_r - 4.0).max(rx1 + 80.0);
-                                self.fill_rr(rx1, y + 2.0, rx2, y + row_h - 2.0, 5.0, rgba(0.08, 0.10, 0.14, 0.98));
+                                self.fill_rr(rx1, y + 2.0, rx2, y + row_h - 2.0, 5.0, crate::appearance::palette().card_bg.with_alpha(0.98).to_d2d());
                                 self.stroke_rr(rx1, y + 2.0, rx2, y + row_h - 2.0, 5.0, accent);
                                 self.rename_text_left = rx1 + 5.0;
                                 self.draw_text_input(&state.rename_input, rx1 + 5.0, y, rx2 - 5.0, y + row_h, text_main, accent);
@@ -3992,7 +3978,7 @@ pub mod win {
                         use windows::core::Interface;
                         let grid = render_vs.grid(pane_w).expect("grid view");
                         let (cols, cell_w, cell_h) = (grid.columns, grid.cell_w, grid.cell_h);
-                        let palette = luma_ui::LumaPalette::dark();
+                        let palette = crate::appearance::palette();
                         if self.menu_canvas.is_none() {
                             self.menu_canvas = self.target.cast().ok().and_then(|target|
                                 luma_ui::LumaCanvas::from_render_target(self._d2d_factory.clone(), self._dw_factory.clone(), target).ok());
@@ -4117,10 +4103,10 @@ pub mod win {
                 let thumb_l = thumb_r - thumb_w;
                 let thumb_a = 0.34 + 0.30 * sb_t;
                 if sb_t > 0.05 {
-                    self.fill_rr(r - 12.0, track_t, r - 2.0, track_b, 5.0, rgba(1.0, 1.0, 1.0, 0.055 * sb_t));
+                    self.fill_rr(r - 12.0, track_t, r - 2.0, track_b, 5.0, crate::appearance::palette().text_primary.with_alpha(0.055 * sb_t).to_d2d());
                 }
-                self.fill_rr(thumb_l, thumb_y, thumb_r, thumb_y + thumb_h, thumb_w * 0.5, rgba(0.72, 0.80, 0.92, thumb_a));
-                self.stroke_rr(thumb_l, thumb_y, thumb_r, thumb_y + thumb_h, thumb_w * 0.5, rgba(1.0, 1.0, 1.0, 0.12 + 0.14 * sb_t));
+                self.fill_rr(thumb_l, thumb_y, thumb_r, thumb_y + thumb_h, thumb_w * 0.5, crate::appearance::palette().text_secondary.with_alpha(thumb_a).to_d2d());
+                self.stroke_rr(thumb_l, thumb_y, thumb_r, thumb_y + thumb_h, thumb_w * 0.5, crate::appearance::palette().text_primary.with_alpha(0.12 + 0.14 * sb_t).to_d2d());
                 self.push_hit(
                     r - 16.0,
                     track_t,
@@ -4152,7 +4138,7 @@ pub mod win {
             if pane.loading && !pane.entries.is_empty() {
                 let (pl, pt, pr, pb) =
                     super::compute_loading_pill_rect(l, list_top, r - sb_gutter, b);
-                self.fill_rr(pl, pt, pr, pb, 12.0, rgba(0.10, 0.13, 0.19, 0.92));
+                self.fill_rr(pl, pt, pr, pb, 12.0, crate::appearance::palette().card_bg.with_alpha(0.92).to_d2d());
                 self.stroke_rr(pl, pt, pr, pb, 12.0, file_accent(0.45));
                 self.draw_text("正在加载目录…", &self.font_center, pl, pt, pr, pb, accent);
             }
@@ -4172,17 +4158,17 @@ pub mod win {
                         icon: summary.icon, name: &summary.name, kind: &summary.kind,
                         stats: [(summary.stats[0].0,&summary.stats[0].1),(summary.stats[1].0,&summary.stats[1].1)],
                         fields: &fields,
-                    }, &luma_ui::theme::LumaPalette::dark(), 1.);
+                    }, &crate::appearance::palette(), 1.);
                 }
                 return;
             }
-            let border = rgba(1.0, 1.0, 1.0, 0.08);
-            let text_main = rgba(0.94, 0.96, 0.99, 1.0);
-            let text_dim = rgba(0.62, 0.67, 0.76, 1.0);
+            let border = crate::appearance::palette().text_primary.with_alpha(0.08).to_d2d();
+            let text_main = crate::appearance::palette().text_primary.with_alpha(1.0).to_d2d();
+            let text_dim = crate::appearance::palette().text_secondary.to_d2d();
             let accent = file_accent(1.0);
 
             self.push_clip(l, t, r, b);
-            self.fill_rr(l, t, r, b, 0.0, rgba(0.088, 0.100, 0.128, 1.0));
+            self.fill_rr(l, t, r, b, 0.0, crate::appearance::palette().sidebar_bg.with_alpha(1.0).to_d2d());
             self.draw_card_ink(state, luma_ui::RectF::new(l, t, r - l, b - t), 0.);
             self.draw_line(l, t, l, b, border);
 
@@ -4198,7 +4184,7 @@ pub mod win {
                 text_main,
             );
             if has_copyable {
-                self.fill_rr(r - 124.0, t + 10.0, r - 68.0, t + 31.0, 5.0, rgba(1.0, 1.0, 1.0, 0.07));
+                self.fill_rr(r - 124.0, t + 10.0, r - 68.0, t + 31.0, 5.0, crate::appearance::palette().text_primary.with_alpha(0.07).to_d2d());
                 self.draw_text("⧉ 复制", &self.font_center, r - 124.0, t + 9.0, r - 68.0, t + 31.0, accent);
                 self.push_hit(r - 124.0, t + 8.0, r - 68.0, t + 33.0, HitTarget::PreviewCopyText);
             }
@@ -4218,7 +4204,7 @@ pub mod win {
             let box_b = (meta_top - 12.0).max(box_t + 80.0);
 
             // Stretched Preview Canvas
-            self.fill_rr(l + 12.0, box_t, r - 12.0, box_b, 10.0, rgba(0.055, 0.064, 0.082, 1.0));
+            self.fill_rr(l + 12.0, box_t, r - 12.0, box_b, 10.0, crate::appearance::palette().window_bg.with_alpha(1.0).to_d2d());
             self.draw_card_ink(state, luma_ui::RectF::new(l + 12., box_t, r - l - 24., box_b - box_t), 10.);
             self.stroke_rr(l + 12.0, box_t, r - 12.0, box_b, 10.0, border);
             let body = match state.displayed_preview() {
@@ -4275,7 +4261,7 @@ pub mod win {
                 && txt_b-txt_t>=76. && selected_row.is_some_and(|row|row.full_path.is_absolute()) {
                 let area=luma_ui::RectF::new(txt_l,txt_b-30.,txt_r-txt_l,30.);
                 let (hover,pressed)=self.btn_hover_t(state,area.x,area.y,area.right(),area.bottom());
-                canvas.draw_button(area,if state.playing{"停止播放"}else{"播放预览"},luma_ui::ButtonTone::Tinted,&luma_ui::LumaPalette::dark(),hover,pressed as u8 as f32,1.);
+                canvas.draw_button(area,if state.playing{"停止播放"}else{"播放预览"},luma_ui::ButtonTone::Tinted,&crate::appearance::palette(),hover,pressed as u8 as f32,1.);
                 self.push_hit(area.x,area.y,area.right(),area.bottom(),HitTarget::PreviewPlay);
             }
             self.cached_preview_body = body.clone();
@@ -4334,7 +4320,7 @@ pub mod win {
                             let thumb_h = ((vis_h / (vis_h + self.preview_max_scroll)) * track_h).clamp(24.0, track_h);
                             let frac = sy / self.preview_max_scroll;
                             let ty = txt_t + frac * (track_h - thumb_h);
-                            self.fill_rr(r - 19.0, ty, r - 15.0, ty + thumb_h, 2.0, rgba(0.75, 0.82, 0.94, 0.45));
+                            self.fill_rr(r - 19.0, ty, r - 15.0, ty + thumb_h, 2.0, crate::appearance::palette().text_secondary.with_alpha(0.45).to_d2d());
                         }
                     } else {
                         self.draw_text(&body, &self.font_small_wrap, txt_l, txt_t, txt_r, txt_b, text_main);
@@ -4368,7 +4354,7 @@ pub mod win {
                     let (tr, tg_c, tb) = tag.color_rgb();
                     let active = cur_tag == Some(tag);
                     if active {
-                        self.stroke_rr(tx - 2.0, my + 1.0, tx + 16.0, my + 19.0, 9.0, rgba(1.0, 1.0, 1.0, 0.85));
+                        self.stroke_rr(tx - 2.0, my + 1.0, tx + 16.0, my + 19.0, 9.0, crate::appearance::palette().text_primary.with_alpha(0.85).to_d2d());
                     }
                     self.fill_rr(tx + 1.0, my + 4.0, tx + 13.0, my + 16.0, 6.0, rgba(tr, tg_c, tb, 1.0));
                     self.push_hit(tx - 2.0, my, tx + 16.0, my + 20.0, HitTarget::PreviewSetTag(Some(tag)));
@@ -4383,7 +4369,7 @@ pub mod win {
                 if !row.is_dir && let Some(canvas) = &self.menu_canvas {
                     let [open, pick] = canvas.draw_document_actions(
                         luma_ui::RectF::new(l + 12., my, r - l - 24., 28.),
-                        &luma_ui::LumaPalette::dark(),
+                        &crate::appearance::palette(),
                         |a| self.btn_hover_t(state, a.x, a.y, a.right(), a.bottom()),
                     );
                     self.push_hit(open.x, open.y, open.right(), open.bottom(), HitTarget::PreviewOpen(row.full_path.clone()));
@@ -4554,7 +4540,7 @@ pub mod win {
                 self.menu_canvas = self.target.cast().ok().and_then(|target|
                     luma_ui::LumaCanvas::from_render_target(self._d2d_factory.clone(), self._dw_factory.clone(), target).ok());
             }
-            let palette = luma_ui::LumaPalette::dark();
+            let palette = crate::appearance::palette();
             let Some(canvas) = self.menu_canvas.as_ref().and_then(|base|
                 base.file_overlay(dc_rt.cast().ok()?, &palette, hover, !state.closing_ctx_menu)) else {
                 return Vec::new();
@@ -4809,7 +4795,7 @@ pub mod win {
             if let Some(canvas) = self.menu_canvas.as_mut() {
                 let interactive = !state.closing_ctx_menu && (parent.is_none() || state.submenu_anim.opening);
                 canvas.set_file_reveal(state.hover_pos, interactive);
-                canvas.draw_embedded_menu(menu, &luma_ui::LumaPalette::dark(), interactive);
+                canvas.draw_embedded_menu(menu, &crate::appearance::palette(), interactive);
                 if interactive {
                     if parent.is_some() { self.submenu_hit_start = Some(self.hits.len()); }
                     for (idx, rect) in hits {
@@ -4823,10 +4809,10 @@ pub mod win {
         }
 
         fn render_popups(&mut self, state: &LumaFilesState, width: f32, height: f32) {
-            let panel = rgba(0.115, 0.130, 0.165, 0.98);
-            let border = rgba(1.0, 1.0, 1.0, 0.15);
-            let text_main = rgba(0.95, 0.97, 1.0, 1.0);
-            let text_dim = rgba(0.65, 0.70, 0.79, 1.0);
+            let panel = crate::appearance::palette().card_bg.with_alpha(0.98).to_d2d();
+            let border = crate::appearance::palette().text_primary.with_alpha(0.15).to_d2d();
+            let text_main = crate::appearance::palette().text_primary.with_alpha(1.0).to_d2d();
+            let text_dim = crate::appearance::palette().text_secondary.with_alpha(1.0).to_d2d();
             let accent = file_accent(1.0);
 
             match &state.active_popup {
@@ -4966,7 +4952,9 @@ pub mod win {
                     let undo = state.last_undo_label.as_ref().map(|label| format!("撤销：{label}"))
                         .unwrap_or_else(|| "撤销（暂无可撤销操作）".into());
                     let mut items = vec![
-                        ("预览窗格".into(), "preview_pane", false, true),
+                        ("文件夹选项…".into(), "luma_settings", false, true),
+                        ("Luma 搜索索引…".into(), "index_options", false, true),
+                        ("预览窗格".into(), "preview_pane", true, true),
                         ("详细信息窗格".into(), "details_pane", false, true),
                         (format!("启动时打开 · {}", ["默认","此电脑","主页"][state.startup as usize]), "startup", false, true),
                         (undo, "undo", false, state.last_undo_label.is_some()),
@@ -4980,9 +4968,6 @@ pub mod win {
                         ("映射网络驱动器".into(), "map_drive", false, true),
                         ("断开网络驱动器的连接".into(), "disconnect_drive", false, true),
                         ("属性".into(), "properties", true, true),
-                        ("系统文件夹选项…".into(), "folder_options", true, true),
-                        ("系统索引选项…".into(), "index_options", false, true),
-                        ("选项（Luma Files 设置）".into(), "luma_settings", false, true),
                     ];
                     let pane=state.current_tab().active();
                     if let Some(index)=crate::state::gallery_page(&pane.current_path) {
@@ -5019,7 +5004,7 @@ pub mod win {
                     if let Some(canvas) = &self.menu_canvas {
                         let (hits, max) = canvas.draw_column_chooser(bounds, &state.col_chooser, &search,
                             state.col_chooser_scroll_y, state.overscroll_col_chooser.offset_dip,
-                            &luma_ui::LumaPalette::dark(), |r|
+                            &crate::appearance::palette(), |r|
                                 state.hover_t(Self::rect_hover_key(r.x,r.y,r.right(),r.bottom()),
                                     r.contains(state.hover_pos.0,state.hover_pos.1)));
                         self.col_chooser_max_scroll = max;
@@ -5040,7 +5025,7 @@ pub mod win {
                         } else { 1. };
                         let hits = canvas.draw_open_with(
                             luma_ui::RectF::new(0., 0., width, height), &m.chooser, &m.file_name, &m.extension,
-                            &rows, m.stale_token, progress, &luma_ui::LumaPalette::dark(),
+                            &rows, m.stale_token, progress, &crate::appearance::palette(),
                             |r| {
                                 let (hover, down) = self.modal_btn_state(state, r.x, r.y, r.right(), r.bottom());
                                 (state.hover_t(Self::rect_hover_key(r.x, r.y, r.right(), r.bottom()), hover), down)
@@ -5145,7 +5130,7 @@ pub mod win {
                     }
                     let qcx = mx + mw - 23.0;
                     let qcy = my + 16.0;
-                    let qcol = if ql_ch || ql_cp { rgba(1.0, 1.0, 1.0, 1.0) } else { text_dim };
+                    let qcol = if ql_ch || ql_cp { crate::appearance::palette().text_primary.with_alpha(1.0).to_d2d() } else { text_dim };
                     self.draw_line_w(qcx - 5.0, qcy - 5.0, qcx + 5.0, qcy + 5.0, 1.1, qcol);
                     self.draw_line_w(qcx + 5.0, qcy - 5.0, qcx - 5.0, qcy + 5.0, 1.1, qcol);
                     if !state.closing_quicklook {
@@ -5220,7 +5205,7 @@ pub mod win {
                                     let thumb_h = ((ql_h / (ql_h + self.quick_look_max_scroll)) * ql_h).clamp(28.0, ql_h);
                                     let frac = sy / self.quick_look_max_scroll;
                                     let ty = ql_t + frac * (ql_h - thumb_h);
-                                    self.fill_rr(mx + mw - 18.0, ty, mx + mw - 14.0, ty + thumb_h, 2.0, rgba(0.75, 0.82, 0.94, 0.45));
+                                    self.fill_rr(mx + mw - 18.0, ty, mx + mw - 14.0, ty + thumb_h, 2.0, crate::appearance::palette().text_secondary.with_alpha(0.45).to_d2d());
                                 }
                             } else {
                                 self.draw_text(&ql_body, &self.font_small_wrap, ql_l, ql_t, ql_r, ql_b, text_main);
@@ -5251,20 +5236,19 @@ pub mod win {
                     self.draw_text("✕", &self.font_center, mx + mw - 38.0, my + 10.0, mx + mw - 10.0, my + 38.0, text_dim);
                     self.push_hit(mx + mw - 38.0, my + 10.0, mx + mw - 10.0, my + 38.0, HitTarget::SettingsClose);
 
-                    // 2 Tabs: 常规设置 | 右键菜单管理
+                    // 文件管理器内部设置
                     let stabs = [
-                        (SettingsTab::General, "常规设置"),
+                        (SettingsTab::General, "文件夹选项"),
+                        (SettingsTab::Index, "搜索索引"),
                         (SettingsTab::ContextMenu, "右键菜单管理"),
                     ];
-                    let mut tbx = mx + 16.0;
                     let tby = my + 42.0;
-                    for (tid, tlbl) in stabs {
-                        let tw = 128.0;
-                        let active = state.settings_tab == tid;
-                        self.fill_rr(tbx, tby, tbx + tw, tby + 28.0, 6.0, if active { file_accent(0.22) } else { rgba(1.0, 1.0, 1.0, 0.04) });
-                        self.draw_text(tlbl, &self.font_center, tbx, tby, tbx + tw, tby + 28.0, if active { accent } else { text_dim });
-                        self.push_hit(tbx, tby, tbx + tw, tby + 28.0, HitTarget::SettingsPickTab(tid));
-                        tbx += tw + 8.0;
+                    if let Some(canvas)=&self.menu_canvas {
+                        let tabs=canvas.draw_segmented_control(luma_ui::RectF::new(mx+16.,tby,mw-32.,30.),6.,
+                            &stabs.map(|(_,label)|label),state.settings_tab as usize,&state.settings_indicator,&crate::appearance::palette(),1.);
+                        for ((tab,_),rect) in stabs.into_iter().zip(tabs) {
+                            self.push_hit(rect.x,rect.y,rect.right(),rect.bottom(),HitTarget::SettingsPickTab(tab));
+                        }
                     }
                     self.draw_line(mx + 14.0, tby + 34.0, mx + mw - 14.0, tby + 34.0, border);
 
@@ -5281,6 +5265,7 @@ pub mod win {
                     let template = state.local_template(state.current_tab().active());
                     let template_height = if template.is_some() { 48. } else { 0. };
                     let content_h = match state.settings_tab {
+                        SettingsTab::Index => 158.+state.index_info.as_ref().map_or(0,|v|v.0.len()+v.1.len()) as f32*36.,
                         SettingsTab::General => template_height + 12.0 * 38.0 + 8.0 + 38.0 + 36.0 + 12.0,
                         SettingsTab::ContextMenu => {
                             let ext_rows = all_exts.len().max(1) as f32;
@@ -5301,11 +5286,53 @@ pub mod win {
                     };
 
                     match state.settings_tab {
+                        SettingsTab::Index => if let Some(canvas)=self.menu_canvas.as_ref() {
+                            use luma_ui::{RectF,ButtonTone,widgets::TextStyle};
+                            let pal=crate::appearance::palette();
+                            let x=mx+18.;
+                            let w=content_r-x;
+                            let busy=state.index_busy;
+                            let info=state.index_info.as_ref();
+                            let offline=info.is_none() && !busy;
+                            let label=if busy {"正在读取…"}else if offline {"服务未响应"}else{"服务在线"};
+                            canvas.draw_text_vcenter(&format!("Luma 文件名索引 · {label}"),RectF::new(x,cy,w-95.,34.),TextStyle::BodyBold,pal.text_primary);
+                            let rect=RectF::new(content_r-88.,cy,88.,32.);
+                            let hot=rect.contains(state.hover_pos.0,state.hover_pos.1);
+                            canvas.draw_button(rect,"刷新",ButtonTone::Tinted,&pal,hot as u8 as f32,0.,if busy{0.5}else{1.});
+                            if !busy {push_clipped_hit(&mut self.hits,x+w-88.,cy,content_r,cy+32.,HitTarget::IndexRefresh(false));}
+                            cy+=40.;
+                            canvas.draw_text_vcenter("按卷更新文件名和路径，不包含文档正文",RectF::new(x,cy,w,24.),TextStyle::Body,pal.text_secondary);
+                            cy+=32.;
+                            if offline {
+                                let rect=RectF::new(x,cy,150.,32.);
+                                let hot=rect.contains(state.hover_pos.0,state.hover_pos.1);
+                                canvas.draw_button(rect,"启动服务并重试",ButtonTone::Secondary,&pal,hot as u8 as f32,0.,1.);
+                                push_clipped_hit(&mut self.hits,x,cy,x+150.,cy+32.,HitTarget::IndexRefresh(true));
+                            } else if let Some((volumes,pending))=info {
+                                if volumes.is_empty() && pending.is_empty(){
+                                    canvas.draw_text_vcenter("当前没有已登记的卷",RectF::new(x,cy,w,32.),TextStyle::Body,pal.text_muted);
+                                }
+                                for (drive,status) in volumes.iter().map(|v|(v.drive,v.state.as_str())).chain(pending.iter().filter(|d|!volumes.iter().any(|v|v.drive==**d)).map(|d|(*d,"Pending"))){
+                                    let name=match status{
+                                        "Ready"=>"就绪","Building"=>"建立中","CatchingUp"=>"同步变更中","ReadOnly"=>"只读",
+                                        "Rebuilding"=>"重建中","Unsupported"=>"不支持该文件系统","AccessDenied"=>"权限不足",
+                                        "Offline"=>"离线","JournalUnavailable"=>"变更日志不可用","Error"=>"索引异常","Pending"=>"等待扫描",_=>"状态未知"
+                                    };
+                                    canvas.draw_text_vcenter(&format!("{drive}:"),RectF::new(x,cy,54.,32.),TextStyle::BodyBold,pal.text_primary);
+                                    canvas.draw_text_vcenter(name,RectF::new(x+60.,cy,w-60.,32.),TextStyle::Body,if status=="Ready"{pal.success}else{pal.text_secondary});
+                                    cy+=36.;
+                                }
+                            }
+                            cy+=42.;
+                            let row=RectF::new(x,cy,w,32.);
+                            canvas.draw_checkbox(row,"索引缺失时递归计算文件夹大小",state.recursive_folder_sizes as u8 as f32,false,&pal,row.contains(state.hover_pos.0,state.hover_pos.1) as u8 as f32,1.);
+                            push_clipped_hit(&mut self.hits,x,cy,content_r,cy+32.,HitTarget::ToggleRecursiveFolderSizes);
+                        },
                         SettingsTab::General => {
                             if let Some(template) = template {
                                 if let Some(canvas) = self.menu_canvas.as_ref() {
                                     use luma_ui::widgets::{ButtonTone, TextStyle};
-                                    let palette = luma_ui::theme::LumaPalette::dark();
+                                    let palette = crate::appearance::palette();
                                     let (x, w) = (mx + 16., content_r - mx - 16.);
                                     let bw = (w * 0.42).min(178.);
                                     let reset = (w * 0.2).min(82.);
@@ -5343,7 +5370,7 @@ pub mod win {
                                     if let Some(canvas) = &self.menu_canvas {
                                         let row = luma_ui::RectF::new(mx + 16., cy, content_r - mx - 16., 32.);
                                         let hovered = row.contains(state.hover_pos.0, state.hover_pos.1);
-                                        let palette = luma_ui::theme::LumaPalette::dark();
+                                        let palette = crate::appearance::palette();
                                         canvas.draw_checkbox(row, lbl, if on {1.} else {0.}, false,
                                             &palette, if hovered {1.} else {0.}, 1.);
                                     }
@@ -5364,7 +5391,7 @@ pub mod win {
                                         vx + vw,
                                         cy + 28.0,
                                         6.0,
-                                        if active { file_accent(0.24) } else { rgba(1.0, 1.0, 1.0, 0.05) },
+                                        if active { file_accent(0.24) } else { crate::appearance::palette().text_primary.with_alpha(0.05).to_d2d() },
                                     );
                                     self.draw_text(v.label(), &self.font_center, vx, cy, vx + vw, cy + 28.0, if active { accent } else { text_main });
                                     push_clipped_hit(&mut self.hits, vx, cy, vx + vw, cy + 28.0, HitTarget::SettingsDefaultView(v));
@@ -5384,7 +5411,7 @@ pub mod win {
                                         mx_btn + bw,
                                         cy + 28.0,
                                         6.0,
-                                        if active { file_accent(0.24) } else { rgba(1.0, 1.0, 1.0, 0.05) },
+                                        if active { file_accent(0.24) } else { crate::appearance::palette().text_primary.with_alpha(0.05).to_d2d() },
                                     );
                                     self.draw_text(m.label(), &self.font_center, mx_btn, cy, mx_btn + bw, cy + 28.0, if active { accent } else { text_main });
                                     push_clipped_hit(&mut self.hits, mx_btn, cy, mx_btn + bw, cy + 28.0, HitTarget::SettingsMotionLevel(m));
@@ -5408,7 +5435,7 @@ pub mod win {
                                 );
                                 push_clipped_hit(&mut self.hits, mx + 16.0, cy, content_r - 108.0, cy + 30.0, HitTarget::CtxCfgToggle("load_shell_extensions"));
 
-                                self.fill_rr(content_r - 100.0, cy, content_r, cy + 30.0, 7.0, rgba(1.0, 1.0, 1.0, 0.07));
+                                self.fill_rr(content_r - 100.0, cy, content_r, cy + 30.0, 7.0, crate::appearance::palette().text_primary.with_alpha(0.07).to_d2d());
                                 self.draw_text("↻ 重新扫描", &self.font_center, content_r - 100.0, cy, content_r, cy + 30.0, accent);
                                 push_clipped_hit(&mut self.hits, content_r - 100.0, cy, content_r, cy + 30.0, HitTarget::CtxCfgRescanExt);
                             }
@@ -5428,15 +5455,15 @@ pub mod win {
                             ];
                             for (key, lbl, on) in builtin_rows {
                                 if cy + 26.0 >= body_t && cy <= body_b {
-                                    self.fill_rr(mx + 16.0, cy, content_r, cy + 26.0, 6.0, rgba(1.0, 1.0, 1.0, 0.035));
+                                    self.fill_rr(mx + 16.0, cy, content_r, cy + 26.0, 6.0, crate::appearance::palette().text_primary.with_alpha(0.035).to_d2d());
                                     self.draw_vector_checkbox(mx + 24., cy + 6., 14., on, accent, text_dim);
                                     self.draw_text(&lbl, &self.font_small, mx + 46.0, cy, content_r - 72.0, cy + 26.0, if on { text_main } else { text_dim });
                                     push_clipped_hit(&mut self.hits, mx + 16.0, cy, content_r - 70.0, cy + 26.0, HitTarget::CtxCfgToggle(key));
                                     if key != "tags_row" {
-                                        self.fill_rr(content_r - 64.0, cy + 2.0, content_r - 36.0, cy + 24.0, 4.0, rgba(1.0, 1.0, 1.0, 0.06));
+                                        self.fill_rr(content_r - 64.0, cy + 2.0, content_r - 36.0, cy + 24.0, 4.0, crate::appearance::palette().text_primary.with_alpha(0.06).to_d2d());
                                         self.draw_text("↑", &self.font_center, content_r - 64.0, cy + 2.0, content_r - 36.0, cy + 24.0, text_main);
                                         push_clipped_hit(&mut self.hits, content_r - 64.0, cy + 2.0, content_r - 36.0, cy + 24.0, HitTarget::CtxCfgMove(key, -1));
-                                        self.fill_rr(content_r - 32.0, cy + 2.0, content_r - 4.0, cy + 24.0, 4.0, rgba(1.0, 1.0, 1.0, 0.06));
+                                        self.fill_rr(content_r - 32.0, cy + 2.0, content_r - 4.0, cy + 24.0, 4.0, crate::appearance::palette().text_primary.with_alpha(0.06).to_d2d());
                                         self.draw_text("↓", &self.font_center, content_r - 32.0, cy + 2.0, content_r - 4.0, cy + 24.0, text_main);
                                         push_clipped_hit(&mut self.hits, content_r - 32.0, cy + 2.0, content_r - 4.0, cy + 24.0, HitTarget::CtxCfgMove(key, 1));
                                     }
@@ -5456,7 +5483,7 @@ pub mod win {
                                 for (sc, slbl) in scopes {
                                     let sw = if sc == CtxScopeTab::Desktop { 118.0 } else { 86.0 };
                                     let sact = state.ctx_scope_tab == sc;
-                                    self.fill_rr(sx, cy, sx + sw, cy + 24.0, 5.0, if sact { file_accent(0.24) } else { rgba(1.0, 1.0, 1.0, 0.05) });
+                                    self.fill_rr(sx, cy, sx + sw, cy + 24.0, 5.0, if sact { file_accent(0.24) } else { crate::appearance::palette().text_primary.with_alpha(0.05).to_d2d() });
                                     self.draw_text(slbl, &self.font_center, sx, cy, sx + sw, cy + 24.0, if sact { accent } else { text_dim });
                                     push_clipped_hit(&mut self.hits, sx, cy, sx + sw, cy + 24.0, HitTarget::SettingsPickCtxScope(sc));
                                     sx += sw + 6.0;
@@ -5489,7 +5516,7 @@ pub mod win {
                                         };
                                         let opt = shell_protocol::menu_policy::MenuOption::new(scope, &ext.label, &ext.id);
                                         let on = !cfg.disabled_shell_ext_ids.iter().any(|id| opt.matches(id));
-                                        self.fill_rr(mx + 16.0, cy, content_r, cy + 25.0, 5.0, rgba(1.0, 1.0, 1.0, 0.035));
+                                        self.fill_rr(mx + 16.0, cy, content_r, cy + 25.0, 5.0, crate::appearance::palette().text_primary.with_alpha(0.035).to_d2d());
                                         self.draw_vector_checkbox(mx + 24., cy + 6., 14., on, accent, text_dim);
                                         self.draw_text(&ext.label, &self.font_small, mx + 46.0, cy, content_r - 8.0, cy + 25.0, if on { text_main } else { text_dim });
                                         push_clipped_hit(&mut self.hits, mx + 16.0, cy, content_r, cy + 25.0, HitTarget::CtxCfgToggleExt(opt));
@@ -5504,7 +5531,7 @@ pub mod win {
                         let thumb_h = ((body_h / (body_h + self.settings_max_scroll)) * body_h).clamp(28.0, body_h);
                         let frac = sy / self.settings_max_scroll;
                         let ty = body_t + frac * (body_h - thumb_h);
-                        self.fill_rr(mx + mw - 12.0, ty, mx + mw - 8.0, ty + thumb_h, 2.0, rgba(0.75, 0.82, 0.94, 0.50));
+                        self.fill_rr(mx + mw - 12.0, ty, mx + mw - 8.0, ty + thumb_h, 2.0, crate::appearance::palette().text_secondary.with_alpha(0.50).to_d2d());
                     }
                 }
                 ActivePopup::CrossVolumeBackupsModal => {
@@ -5525,7 +5552,7 @@ pub mod win {
                             let rect = luma_ui::RectF::new(x, y, w, h);
                             let (hover, pressed) = this.modal_btn_state(state, x, y, x+w, y+h);
                             let t = state.hover_t(Self::rect_hover_key(x, y, x+w, y+h), hover);
-                            canvas.draw_button(rect, label, tone, &luma_ui::LumaPalette::dark(), t, pressed as u8 as f32, 1.);
+                            canvas.draw_button(rect, label, tone, &crate::appearance::palette(), t, pressed as u8 as f32, 1.);
                             this.ink.borrow_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(rect, 7.));
                             this.push_hit(x, y, x+w, y+h, action);
                         }
@@ -5556,7 +5583,7 @@ pub mod win {
                         }
                         for rec in state.cross_vol_backups.iter().skip(page * capacity).take(capacity) {
                             let rh = 66.0f32;
-                            self.fill_rr(mx + 14.0, cy, mx + mw - 14.0, cy + rh - 6.0, 8.0, rgba(1.0, 1.0, 1.0, 0.04));
+                            self.fill_rr(mx + 14.0, cy, mx + mw - 14.0, cy + rh - 6.0, 8.0, crate::appearance::palette().text_primary.with_alpha(0.04).to_d2d());
                             let space_txt = match (rec.files, rec.logical_bytes) {
                                 (Some(f), Some(b)) => format!(" · {f} 个文件 ({})", format_bytes_adaptive(b)),
                                 _ => String::new(),
@@ -5603,7 +5630,7 @@ pub mod win {
                             };
                             let (panel, copy, close) = canvas.draw_property_summary(
                                 luma_ui::RectF::new(0., 0., width, height), &summary.title, &summary.detail,
-                                &summary.rows, summary.progress, copy_label, state.hover_pos, &luma_ui::LumaPalette::dark(),
+                                &summary.rows, summary.progress, copy_label, state.hover_pos, &crate::appearance::palette(),
                             );
                             self.push_hit(panel.x, panel.y, panel.right(), panel.bottom(), HitTarget::ModalBody);
                             if let Some(r) = copy {
@@ -5612,7 +5639,7 @@ pub mod win {
                             if summary.paths.len()>1 && summary.paths.iter().all(|p|p.is_absolute()&&p.file_name().is_some()) && panel.w>380.{
                                 let r=luma_ui::RectF::new(panel.x+156.,close.y,108.,close.h);
                                 if let Some(c)=self.menu_canvas.as_ref(){
-                                    c.draw_button(r,"批量编辑…",luma_ui::ButtonTone::Secondary,&luma_ui::LumaPalette::dark(),if r.contains(state.hover_pos.0,state.hover_pos.1){1.}else{0.},0.,1.);
+                                    c.draw_button(r,"批量编辑…",luma_ui::ButtonTone::Secondary,&crate::appearance::palette(),if r.contains(state.hover_pos.0,state.hover_pos.1){1.}else{0.},0.,1.);
                                     self.push_hit(r.x,r.y,r.right(),r.bottom(),HitTarget::EditSelection);
                                 }
                             }
@@ -5693,7 +5720,7 @@ pub mod win {
                                 tbx + tw,
                                 tby + 28.0,
                                 6.0,
-                                if active { file_accent(0.22) } else { rgba(1.0, 1.0, 1.0, 0.04) },
+                                if active { file_accent(0.22) } else { crate::appearance::palette().text_primary.with_alpha(0.04).to_d2d() },
                             );
                             self.draw_text(t_lbl, &self.font_center, tbx, tby, tbx + tw, tby + 28.0, if active { accent } else { text_dim });
                             self.push_hit(tbx, tby, tbx + tw, tby + 28.0, HitTarget::PropertiesTab(t_id));
@@ -5716,7 +5743,7 @@ pub mod win {
                                 } else {
                                     self.draw_luma_file_icon(mx + 22.0, cy + 2.0, 28.0);
                                 }
-                                self.fill_rr(mx + 64.0, cy + 2.0, mx + mw - 20.0, cy + 30.0, 6.0, rgba(1.0, 1.0, 1.0, 0.05));
+                                self.fill_rr(mx + 64.0, cy + 2.0, mx + mw - 20.0, cy + 30.0, 6.0, crate::appearance::palette().text_primary.with_alpha(0.05).to_d2d());
                                 self.stroke_rr(mx + 64.0, cy + 2.0, mx + mw - 20.0, cy + 30.0, 6.0, border);
                                 self.draw_text(&pm.name, &self.font_ui, mx + 72.0, cy + 4.0, mx + mw - 26.0, cy + 28.0, text_main);
                                 cy += 38.0;
@@ -5730,7 +5757,7 @@ pub mod win {
                                 self.draw_text("打开方式：", &self.font_small, mx + 20.0, cy, mx + 104.0, cy + 24.0, text_dim);
                                 self.draw_text(&pm.opens_with, &self.font_ui, mx + 106.0, cy, mx + mw - 118.0, cy + 24.0, text_main);
                                 if !pm.is_dir {
-                                    self.fill_rr(mx + mw - 110.0, cy, mx + mw - 20.0, cy + 24.0, 5.0, rgba(1.0, 1.0, 1.0, 0.07));
+                                    self.fill_rr(mx + mw - 110.0, cy, mx + mw - 20.0, cy + 24.0, 5.0, crate::appearance::palette().text_primary.with_alpha(0.07).to_d2d());
                                     self.stroke_rr(mx + mw - 110.0, cy, mx + mw - 20.0, cy + 24.0, 5.0, border);
                                     self.draw_text("更改(C)...", &self.font_center, mx + mw - 110.0, cy, mx + mw - 20.0, cy + 24.0, text_main);
                                     self.push_hit(mx + mw - 110.0, cy, mx + mw - 20.0, cy + 24.0, HitTarget::PropertiesChangeOpenWith);
@@ -5771,12 +5798,12 @@ pub mod win {
                                 cy += 10.0;
 
                                 self.draw_text("属性：", &self.font_small, mx + 20.0, cy, mx + 104.0, cy + 26.0, text_dim);
-                                self.fill_rr(mx + 106.0, cy, mx + 196.0, cy + 26.0, 5.0, rgba(1.0, 1.0, 1.0, 0.05));
+                                self.fill_rr(mx + 106.0, cy, mx + 196.0, cy + 26.0, 5.0, crate::appearance::palette().text_primary.with_alpha(0.05).to_d2d());
                                 self.draw_vector_checkbox(mx + 113., cy + 6., 14., pm.readonly, accent, text_dim);
                                 self.draw_text("只读(R)", &self.font_center, mx + 128.0, cy, mx + 196.0, cy + 26.0, text_main);
                                 self.push_hit(mx + 106.0, cy, mx + 196.0, cy + 26.0, HitTarget::PropertiesToggleReadonly);
 
-                                self.fill_rr(mx + 204.0, cy, mx + 294.0, cy + 26.0, 5.0, rgba(1.0, 1.0, 1.0, 0.05));
+                                self.fill_rr(mx + 204.0, cy, mx + 294.0, cy + 26.0, 5.0, crate::appearance::palette().text_primary.with_alpha(0.05).to_d2d());
                                 self.draw_vector_checkbox(mx + 211., cy + 6., 14., pm.hidden, accent, text_dim);
                                 self.draw_text("隐藏(H)", &self.font_center, mx + 226.0, cy, mx + 294.0, cy + 26.0, text_main);
                                 self.push_hit(mx + 204.0, cy, mx + 294.0, cy + 26.0, HitTarget::PropertiesToggleHidden);
@@ -5788,20 +5815,20 @@ pub mod win {
                             }
                             PropsTab::Sharing => {
                                 // Card 1: 网络文件和文件夹共享
-                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 122.0, 8.0, rgba(1.0, 1.0, 1.0, 0.03));
+                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 122.0, 8.0, crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d());
                                 self.stroke_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 122.0, 8.0, border);
                                 self.draw_text("网络文件和文件夹共享", &self.font_ui_bold, mx + 30.0, cy + 8.0, mx + mw - 30.0, cy + 28.0, text_main);
                                 self.draw_luma_folder_icon(mx + 34.0, cy + 36.0, 26.0);
                                 self.draw_text(&pm.name, &self.font_ui_bold, mx + 72.0, cy + 34.0, mx + mw - 30.0, cy + 52.0, text_main);
                                 self.draw_text("不共享", &self.font_small, mx + 72.0, cy + 52.0, mx + mw - 30.0, cy + 68.0, text_dim);
                                 self.draw_text("网络路径(N)：不共享", &self.font_small, mx + 32.0, cy + 72.0, mx + mw - 140.0, cy + 92.0, text_dim);
-                                self.fill_rr(mx + 32.0, cy + 92.0, mx + 124.0, cy + 114.0, 6.0, rgba(1.0, 1.0, 1.0, 0.08));
+                                self.fill_rr(mx + 32.0, cy + 92.0, mx + 124.0, cy + 114.0, 6.0, crate::appearance::palette().text_primary.with_alpha(0.08).to_d2d());
                                 self.draw_text("共享(S)...", &self.font_center, mx + 32.0, cy + 92.0, mx + 124.0, cy + 114.0, text_main);
                                 self.push_hit(mx + 32.0, cy + 92.0, mx + 124.0, cy + 114.0, HitTarget::PropertiesNativeTab("共享"));
                                 cy += 132.0;
 
                                 // Card 2: 高级共享
-                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 96.0, 8.0, rgba(1.0, 1.0, 1.0, 0.03));
+                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 96.0, 8.0, crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d());
                                 self.stroke_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 96.0, 8.0, border);
                                 self.draw_text("高级共享", &self.font_ui_bold, mx + 30.0, cy + 8.0, mx + mw - 30.0, cy + 28.0, text_main);
                                 self.draw_text("设置自定义权限，创建多个共享，并设置其他高级共享选项。", &self.font_small, mx + 30.0, cy + 30.0, mx + mw - 30.0, cy + 52.0, text_dim);
@@ -5812,7 +5839,7 @@ pub mod win {
                                 cy += 106.0;
 
                                 // Card 3: 密码保护
-                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 92.0, 8.0, rgba(1.0, 1.0, 1.0, 0.03));
+                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 92.0, 8.0, crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d());
                                 self.stroke_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 92.0, 8.0, border);
                                 self.draw_text("密码保护", &self.font_ui_bold, mx + 30.0, cy + 8.0, mx + mw - 30.0, cy + 28.0, text_main);
                                 self.draw_text("用户必须具有此计算机的用户帐户和密码，才能访问共享文件夹。", &self.font_small, mx + 30.0, cy + 30.0, mx + mw - 30.0, cy + 52.0, text_dim);
@@ -5827,7 +5854,7 @@ pub mod win {
                                     .find(|p| normalize_path_key(&p.current_path) == key).map(|p| p.active_template)
                                     .unwrap_or_else(|| crate::state::detect_folder_template(&path_s, &[]));
                                 if let Some(canvas) = &self.menu_canvas {
-                                    let palette = luma_ui::LumaPalette::dark();
+                                    let palette = crate::appearance::palette();
                                     let caption = format!("文件夹模板  ·  {}", state.template_for(&path_s, detected).label());
                                     canvas.draw_text(&caption, luma_ui::RectF::new(mx + 24., cy + 5., mw - 48., 24.),
                                         luma_ui::TextStyle::BodyBold, palette.text_primary);
@@ -5848,24 +5875,24 @@ pub mod win {
                                 cy += 116.0;
 
                                 // Card 2: 文件夹图片
-                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 104.0, 8.0, rgba(1.0, 1.0, 1.0, 0.03));
+                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 104.0, 8.0, crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d());
                                 self.stroke_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 104.0, 8.0, border);
                                 self.draw_text("文件夹图片", &self.font_ui_bold, mx + 30.0, cy + 8.0, mx + mw - 30.0, cy + 28.0, text_main);
                                 self.draw_text("选择要在此文件夹图标上显示的文件。", &self.font_small, mx + 30.0, cy + 30.0, mx + mw - 30.0, cy + 50.0, text_dim);
-                                self.fill_rr(mx + 30.0, cy + 56.0, mx + 152.0, cy + 84.0, 6.0, rgba(1.0, 1.0, 1.0, 0.08));
+                                self.fill_rr(mx + 30.0, cy + 56.0, mx + 152.0, cy + 84.0, 6.0, crate::appearance::palette().text_primary.with_alpha(0.08).to_d2d());
                                 self.draw_text("选择文件(F)...", &self.font_center, mx + 30.0, cy + 56.0, mx + 152.0, cy + 84.0, text_main);
                                 self.push_hit(mx + 30.0, cy + 56.0, mx + 152.0, cy + 84.0, HitTarget::PropertiesNativeTab("自定义"));
-                                self.fill_rr(mx + 162.0, cy + 56.0, mx + 296.0, cy + 84.0, 6.0, rgba(1.0, 1.0, 1.0, 0.08));
+                                self.fill_rr(mx + 162.0, cy + 56.0, mx + 296.0, cy + 84.0, 6.0, crate::appearance::palette().text_primary.with_alpha(0.08).to_d2d());
                                 self.draw_text("还原默认图标(R)", &self.font_center, mx + 162.0, cy + 56.0, mx + 296.0, cy + 84.0, text_main);
                                 self.push_hit(mx + 162.0, cy + 56.0, mx + 296.0, cy + 84.0, HitTarget::PropertiesNativeTab("自定义"));
                                 cy += 114.0;
 
                                 // Card 3: 文件夹图标
-                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 104.0, 8.0, rgba(1.0, 1.0, 1.0, 0.03));
+                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 104.0, 8.0, crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d());
                                 self.stroke_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 104.0, 8.0, border);
                                 self.draw_text("文件夹图标", &self.font_ui_bold, mx + 30.0, cy + 8.0, mx + mw - 30.0, cy + 28.0, text_main);
                                 self.draw_text("可以更改文件夹图标。如果更改了图标，它将不再显示文件夹内容的预览。", &self.font_small, mx + 30.0, cy + 30.0, mx + mw - 30.0, cy + 52.0, text_dim);
-                                self.fill_rr(mx + 30.0, cy + 60.0, mx + 152.0, cy + 88.0, 6.0, rgba(1.0, 1.0, 1.0, 0.08));
+                                self.fill_rr(mx + 30.0, cy + 60.0, mx + 152.0, cy + 88.0, 6.0, crate::appearance::palette().text_primary.with_alpha(0.08).to_d2d());
                                 self.draw_text("更改图标(I)...", &self.font_center, mx + 30.0, cy + 60.0, mx + 152.0, cy + 88.0, text_main);
                                 self.push_hit(mx + 30.0, cy + 60.0, mx + 152.0, cy + 88.0, HitTarget::PropertiesNativeTab("自定义"));
                                 self.draw_luma_folder_icon(mx + mw - 92.0, cy + 56.0, 32.0);
@@ -5874,7 +5901,7 @@ pub mod win {
                                 // Section 1: 嵌入式签名
                                 self.draw_text("嵌入式签名", &self.font_small, mx + 20.0, cy, mx + 200.0, cy + 20.0, text_main);
                                 cy += 22.0;
-                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 122.0, 8.0, rgba(0.06, 0.07, 0.09, 0.95));
+                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 122.0, 8.0, crate::appearance::palette().window_bg.with_alpha(0.95).to_d2d());
                                 self.stroke_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 122.0, 8.0, border);
                                 self.draw_text("签名者姓名", &self.font_small, mx + 26.0, cy + 6.0, mx + 200.0, cy + 24.0, text_dim);
                                 self.draw_text("摘要算法", &self.font_small, mx + 210.0, cy + 6.0, mx + 330.0, cy + 24.0, text_dim);
@@ -5900,7 +5927,7 @@ pub mod win {
                                 // Section 2: 目录签名
                                 self.draw_text("目录签名", &self.font_small, mx + 20.0, cy, mx + 200.0, cy + 20.0, text_main);
                                 cy += 22.0;
-                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 122.0, 8.0, rgba(0.06, 0.07, 0.09, 0.95));
+                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 122.0, 8.0, crate::appearance::palette().window_bg.with_alpha(0.95).to_d2d());
                                 self.stroke_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 122.0, 8.0, border);
                                 self.draw_text("签名者姓名", &self.font_small, mx + 26.0, cy + 6.0, mx + 150.0, cy + 24.0, text_dim);
                                 self.draw_text("目录名称", &self.font_small, mx + 156.0, cy + 6.0, mx + 276.0, cy + 24.0, text_dim);
@@ -5930,7 +5957,7 @@ pub mod win {
                                 let sel_i = pm.security_selected_idx.min(parsed.len().saturating_sub(1));
 
                                 // User/Group list box
-                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 116.0, 8.0, rgba(0.06, 0.07, 0.09, 0.95));
+                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 116.0, 8.0, crate::appearance::palette().window_bg.with_alpha(0.95).to_d2d());
                                 self.stroke_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 116.0, 8.0, border);
                                 if parsed.is_empty() {
                                     self.draw_text("当前虚拟位置无独立 NTFS ACL 记录。", &self.font_small, mx + 28.0, cy + 10.0, mx + mw - 28.0, cy + 32.0, text_dim);
@@ -5960,7 +5987,7 @@ pub mod win {
                                 self.draw_text("拒绝", &self.font_center, mx + 422.0, cy, mx + 492.0, cy + 18.0, text_dim);
                                 cy += 20.0;
 
-                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 132.0, 8.0, rgba(0.06, 0.07, 0.09, 0.95));
+                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 132.0, 8.0, crate::appearance::palette().window_bg.with_alpha(0.95).to_d2d());
                                 self.stroke_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 132.0, 8.0, border);
                                 let perm_names = ["完全控制", "修改", "读取和执行", "读取", "写入", "特殊权限"];
                                 let (allow_arr, deny_arr) = parsed.get(sel_i).map(|(_, a, d)| (*a, *d)).unwrap_or(([false; 6], [false; 6]));
@@ -5983,7 +6010,7 @@ pub mod win {
                                 self.push_hit(mx + mw - 124.0, cy, mx + mw - 18.0, cy + 26.0, HitTarget::PropertiesNativeTab("安全"));
                             }
                             PropsTab::Details => {
-                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 324.0, 8.0, rgba(0.06, 0.07, 0.09, 0.95));
+                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 324.0, 8.0, crate::appearance::palette().window_bg.with_alpha(0.95).to_d2d());
                                 self.stroke_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 324.0, 8.0, border);
                                 self.draw_text("属性", &self.font_small, mx + 28.0, cy + 6.0, mx + 132.0, cy + 24.0, text_dim);
                                 self.draw_text("值", &self.font_small, mx + 140.0, cy + 6.0, mx + mw - 24.0, cy + 24.0, text_dim);
@@ -6023,7 +6050,7 @@ pub mod win {
                                 cy += 36.0;
                                 self.draw_text("文件版本(F)：", &self.font_small, mx + 20.0, cy, mx + 200.0, cy + 20.0, text_dim);
                                 cy += 22.0;
-                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 260.0, 8.0, rgba(0.06, 0.07, 0.09, 0.95));
+                                self.fill_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 260.0, 8.0, crate::appearance::palette().window_bg.with_alpha(0.95).to_d2d());
                                 self.stroke_rr(mx + 18.0, cy, mx + mw - 18.0, cy + 260.0, 8.0, border);
                                 self.draw_text("名称", &self.font_small, mx + 28.0, cy + 6.0, mx + 250.0, cy + 24.0, text_dim);
                                 self.draw_text("修改日期", &self.font_small, mx + 260.0, cy + 6.0, mx + mw - 24.0, cy + 24.0, text_dim);
@@ -6039,7 +6066,7 @@ pub mod win {
                                     }
                                 }
                                 cy += 270.0;
-                                self.fill_rr(mx + mw - 210.0, cy, mx + mw - 120.0, cy + 26.0, 5.0, rgba(1.0, 1.0, 1.0, 0.06));
+                                self.fill_rr(mx + mw - 210.0, cy, mx + mw - 120.0, cy + 26.0, 5.0, crate::appearance::palette().text_primary.with_alpha(0.06).to_d2d());
                                 self.draw_text("打开(O)", &self.font_center, mx + mw - 210.0, cy, mx + mw - 120.0, cy + 26.0, text_main);
                                 self.push_hit(mx + mw - 210.0, cy, mx + mw - 120.0, cy + 26.0, HitTarget::PropertiesNativeTab("以前的版本"));
 
@@ -6052,7 +6079,7 @@ pub mod win {
                         // Unified footer
                         let btn_y = my + mh - 44.0;
                         self.draw_line(mx + 14.0, btn_y - 10.0, mx + mw - 14.0, btn_y - 10.0, border);
-                        self.fill_rr(mx + 18.0, btn_y, mx + 140.0, btn_y + 30.0, 6.0, rgba(1.0, 1.0, 1.0, 0.06));
+                        self.fill_rr(mx + 18.0, btn_y, mx + 140.0, btn_y + 30.0, 6.0, crate::appearance::palette().text_primary.with_alpha(0.06).to_d2d());
                         self.draw_text("复制完整路径", &self.font_center, mx + 18.0, btn_y, mx + 140.0, btn_y + 30.0, text_main);
                         self.push_hit(mx + 18.0, btn_y, mx + 140.0, btn_y + 30.0, HitTarget::PropertiesCopyPath);
 
@@ -6060,7 +6087,7 @@ pub mod win {
                         self.draw_text("确定", &self.font_center, mx + mw - 196.0, btn_y, mx + mw - 112.0, btn_y + 30.0, accent);
                         self.push_hit(mx + mw - 196.0, btn_y, mx + mw - 112.0, btn_y + 30.0, HitTarget::PropertiesClose);
 
-                        self.fill_rr(mx + mw - 104.0, btn_y, mx + mw - 18.0, btn_y + 30.0, 6.0, rgba(1.0, 1.0, 1.0, 0.06));
+                        self.fill_rr(mx + mw - 104.0, btn_y, mx + mw - 18.0, btn_y + 30.0, 6.0, crate::appearance::palette().text_primary.with_alpha(0.06).to_d2d());
                         self.draw_text("取消", &self.font_center, mx + mw - 104.0, btn_y, mx + mw - 18.0, btn_y + 30.0, text_main);
                         self.push_hit(mx + mw - 104.0, btn_y, mx + mw - 18.0, btn_y + 30.0, HitTarget::PropertiesClose);
                     }
@@ -6085,8 +6112,8 @@ pub mod win {
                 } else {
                     *ty + 20.0
                 };
-                self.fill_rr(tl, tt, tl + tw, tt + th, 6.0, rgba(0.10, 0.12, 0.16, 0.97));
-                self.stroke_rr(tl, tt, tl + tw, tt + th, 6.0, rgba(1.0, 1.0, 1.0, 0.18));
+                self.fill_rr(tl, tt, tl + tw, tt + th, 6.0, crate::appearance::palette().card_bg.with_alpha(0.97).to_d2d());
+                self.stroke_rr(tl, tt, tl + tw, tt + th, 6.0, crate::appearance::palette().text_primary.with_alpha(0.18).to_d2d());
                 self.draw_text(tip, &self.font_small, tl + 9.0, tt, tl + tw - 9.0, tt + th, text_main);
             }
         }
