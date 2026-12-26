@@ -596,7 +596,12 @@ fn move_across_volumes(
             let _ = fs::remove_dir(extended_path(&recovery_dir));
             interrupted(None)
         })?;
-    let copied = copy_entry(src, &staged, cancel, paused, bytes)
+    let copied = copy_entry_tracked(src, &staged, cancel, paused, bytes, || {
+        if let Some(log) = log.as_mut() {
+            log.started_directory()?;
+        }
+        Ok(())
+    })
         .and_then(|_| wait_for_resume(cancel, paused))
         .and_then(|_| source.check())
         .and_then(|_| reopen(folder, FILE_FLAGS_AND_ATTRIBUTES(0)));
@@ -762,6 +767,18 @@ fn wait_for_resume(cancel: &AtomicBool, paused: &AtomicBool) -> Result<(), Error
 }
 
 fn copy_entry(src: &Path, dst: &Path, cancel: &AtomicBool, paused: &AtomicBool, bytes: &AtomicU64) -> Result<(), Error> {
+    copy_entry_tracked(src, dst, cancel, paused, bytes, || Ok(()))
+}
+
+fn copy_entry_tracked(
+    src: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+    paused: &AtomicBool,
+    bytes: &AtomicU64,
+    on_directory: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut register = Some(on_directory);
     let mut stack = vec![(src.to_owned(), dst.to_owned())];
     let mut changed = false;
     while let Some((from, to)) = stack.pop() {
@@ -774,6 +791,9 @@ fn copy_entry(src: &Path, dst: &Path, cancel: &AtomicBool, paused: &AtomicBool, 
             if metadata.is_dir() {
                 fs::create_dir(extended_path(&to)).map_err(io_error)?;
                 changed = true;
+                if let Some(register) = register.take() {
+                    register()?;
+                }
                 for child in fs::read_dir(extended_path(&from)).map_err(io_error)? {
                     wait_for_resume(cancel, paused)?;
                     let child = child.map_err(io_error)?;

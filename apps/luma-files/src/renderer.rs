@@ -5452,7 +5452,12 @@ pub mod win {
                                 (Some(f), Some(b)) => format!(" · {f} 个文件 ({})", format_bytes_adaptive(b)),
                                 _ => String::new(),
                             };
-                            let hdr = format!("#{} [{}]{space_txt}", rec.id, rec.state.label());
+                            let label = match (rec.incomplete, rec.state) {
+                                (true, Backup::Restored) => "原件在原位 · 暂存副本不完整",
+                                (true, Backup::NeedsInspection) => "复制中断 · 待核对原件",
+                                _ => rec.state.label(),
+                            };
+                            let hdr = format!("#{} [{label}]{space_txt}", rec.id);
                             self.draw_text(&hdr, &self.font_ui_bold, mx + 22.0, cy + 4.0, mx + mw - 190.0, cy + 22.0, text_main);
                             let p1 = format!("原路径：{}  →  目标：{}", rec.original, rec.destination);
                             self.draw_text(&p1, &self.font_small, mx + 22.0, cy + 22.0, mx + mw - 190.0, cy + 38.0, text_dim);
@@ -5460,7 +5465,7 @@ pub mod win {
                             self.draw_text(&p2, &self.font_small, mx + 22.0, cy + 38.0, mx + mw - 190.0, cy + 54.0, text_dim);
 
                             if rec.state == Backup::NeedsInspection {
-                                button(self, mx+mw-152., cy+14., 132., 32., "核对并恢复原件",
+                                button(self, mx+mw-152., cy+14., 132., 32., if rec.incomplete { "核对原件" } else { "核对并恢复原件" },
                                     ButtonTone::Tinted, HitTarget::CrossVolRepair(rec.id));
                             }
                             if rec.state == Backup::Available {
@@ -5471,7 +5476,7 @@ pub mod win {
                                 let armed = state.cross_vol_confirm_discard_id == Some(rec.id);
                                 let retry = rec.state == Backup::CleanupPending;
                                 button(self, mx+mw-102., cy+14., 82., 32.,
-                                    if armed { "确认清理!" } else if retry { "重试清理" } else { "清理备份" },
+                                    if armed { "确认清理!" } else if retry { "重试清理" } else if rec.incomplete { "清理暂存" } else { "清理备份" },
                                     if armed { ButtonTone::Danger } else { ButtonTone::Secondary },
                                     if armed { HitTarget::CrossVolDiscardConfirm(rec.id, rec.state) }
                                     else { HitTarget::CrossVolDiscardArm(rec.id) });

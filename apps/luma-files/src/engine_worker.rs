@@ -6176,7 +6176,7 @@ pub mod win {
                             }
                             match status {
                                 CrossVolumeState::Available => "目标已就位，已恢复撤销记录",
-                                CrossVolumeState::Restored => "原件已在原位置，保留目标副本",
+                                CrossVolumeState::Restored => "原件已在原位置，暂存内容已保留",
                                 _ => "原件完好，空暂存记录已关闭",
                             }.to_string()
                         }
@@ -6212,6 +6212,7 @@ pub mod win {
                             &rec.destination_backup,
                         );
                         out.push(CrossVolumeBackupUi {
+                            incomplete: rec.incomplete,
                             id: rec.id,
                             state,
                             original: rec.original.to_string_lossy().into_owned(),

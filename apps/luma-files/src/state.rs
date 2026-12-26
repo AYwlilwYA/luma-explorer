@@ -2014,6 +2014,7 @@ impl CrossVolumeBackupStateUi {
 
 #[derive(Debug, Clone)]
 pub struct CrossVolumeBackupUi {
+    pub incomplete: bool,
     pub id: i64,
     pub state: CrossVolumeBackupStateUi,
     pub original: String,

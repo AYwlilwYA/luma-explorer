@@ -29,6 +29,7 @@ pub struct CrossVolumeRecovery {
     pub destination: PathBuf,
     pub source_backup: PathBuf,
     pub destination_backup: PathBuf,
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -45,6 +46,9 @@ pub(super) struct Record {
     recovery_folder: LocationRef,
     staging_folder: LocationRef,
     staged_item: Option<ItemRef>,
+    // 只证明暂存根的身份，不证明复制完成。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial_directory: Option<ItemRef>,
     #[serde(default)]
     cleanup_from: Option<i64>,
 }
@@ -52,6 +56,10 @@ pub(super) struct Record {
 impl Record {
     fn staged(&self) -> Result<&ItemRef, Error> {
         self.staged_item.as_ref().ok_or(Error::InvalidRecord)
+    }
+
+    fn retained_copy(&self) -> Result<&ItemRef, Error> {
+        self.staged_item.as_ref().or(self.partial_directory.as_ref()).ok_or(Error::InvalidRecord)
     }
 
     fn source_backup(&self) -> PathBuf {
@@ -72,7 +80,7 @@ impl Record {
             CrossVolumeState::Restored => check_item(
                 &self.staging_folder,
                 OsStr::new(STAGED_NAME),
-                self.staged()?,
+                self.retained_copy()?,
             ),
             _ => Err(Error::Conflict),
         }
@@ -91,6 +99,7 @@ impl Record {
             destination: self.destination_folder.path().join(&self.destination_name),
             source_backup: self.source_backup(),
             destination_backup: self.destination_backup(),
+            incomplete: self.partial_directory.is_some(),
         }
     }
 }
@@ -178,6 +187,7 @@ pub(super) fn prepare(
         recovery_folder,
         staging_folder,
         staged_item: None,
+        partial_directory: None,
         cleanup_from: None,
     };
     let payload = serde_json::to_vec(&record).map_err(|_| Error::InvalidRecord)?;
@@ -201,10 +211,31 @@ pub(super) fn prepare(
 }
 
 impl MoveLog {
+    pub(super) fn started_directory(&mut self) -> Result<(), Error> {
+        if self.record.staged_item.is_some() || self.record.partial_directory.is_some() {
+            return Err(Error::Conflict);
+        }
+        let (_, item) = capture_child(&self.record.staging_folder, OsStr::new(STAGED_NAME))?;
+        self.record.partial_directory = Some(item);
+        self.save_copy_state()?;
+        tracing::info!(id = self.id, phase = "directory_registered", "cross-volume move");
+        Ok(())
+    }
+
     // 复制完成后才允许把暂存对象用于发布或恢复。
     pub(super) fn copied(&mut self) -> Result<(), Error> {
         let (_, item) = capture_child(&self.record.staging_folder, OsStr::new(STAGED_NAME))?;
+        if self.record.partial_directory.as_ref().is_some_and(|root| !root.same_file(&item)) {
+            return Err(Error::StaleReference);
+        }
         self.record.staged_item = Some(item);
+        self.record.partial_directory = None;
+        self.save_copy_state()?;
+        tracing::info!(id = self.id, phase = "copied", "cross-volume move");
+        Ok(())
+    }
+
+    fn save_copy_state(&self) -> Result<(), Error> {
         let payload = serde_json::to_vec(&self.record).map_err(|_| Error::InvalidRecord)?;
         if self.db.execute(
             "UPDATE cross_volume_moves SET payload=?1 WHERE id=?2 AND state=?3",
@@ -213,7 +244,6 @@ impl MoveLog {
         {
             return Err(Error::Conflict);
         }
-        tracing::info!(id = self.id, phase = "copied", "cross-volume move");
         Ok(())
     }
 
@@ -372,7 +402,16 @@ fn reconcile(journal: &Path, id: i64, cancel: &AtomicBool) -> Result<CrossVolume
     if cancel.load(Relaxed) {
         return Err(Error::Cancelled);
     }
-    let (next, undo) = if let Some(item) = rec.staged_item.as_ref() {
+    let (next, undo) = if let Some(partial) = rec.partial_directory.as_ref() {
+        if state != PREPARING || !at_source || rec.staged_item.is_some() {
+            return Err(Error::Conflict);
+        }
+        reopen(&rec.recovery_folder, FILE_FLAGS_AND_ATTRIBUTES(0))?;
+        check_vacant(&rec.source_backup())?;
+        check_item(&rec.staging_folder, OsStr::new(STAGED_NAME), partial)?;
+        // 保留半成品，只允许明确确认后的清理，不进入撤销栈。
+        (RESTORED, 2)
+    } else if let Some(item) = rec.staged_item.as_ref() {
         let parked = present(&rec.staging_folder, OsStr::new(STAGED_NAME), item)?;
         if parked {
             // 覆盖事务中旧目标可能仍在。此分支只还原源位置，绝不写入目标。
@@ -562,7 +601,7 @@ impl Browser {
                 present(
                     &record.staging_folder,
                     OsStr::new(STAGED_NAME),
-                    record.staged()?,
+                    record.retained_copy()?,
                 )?
             };
             if !exists {
@@ -764,6 +803,70 @@ mod tests {
         assert!(reconcile(&journal, id, &AtomicBool::new(false)).is_err());
         assert_eq!(fs::read(partial).unwrap(), b"partial");
         assert_eq!(fs::read(root.0.join("original/file")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn partial_directory_survives_restart_until_confirmed() {
+        let (root, journal, mut log) = interrupted_move();
+        let id = log.id;
+        let stage = log.record.destination_backup();
+        let cancel = AtomicBool::new(false);
+        let paused = AtomicBool::new(false);
+        let bytes = AtomicU64::new(0);
+        let result = copy_entry_tracked(
+            &root.0.join("original"), &stage, &cancel, &paused, &bytes,
+            || {
+                log.started_directory()?;
+                fs::write(stage.join("partial"), b"partial")?;
+                cancel.store(true, Relaxed);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        drop(log);
+        cancel.store(false, Relaxed);
+        assert_eq!(reconcile(&journal, id, &cancel).unwrap(), CrossVolumeState::Restored);
+        assert_eq!(fs::read(stage.join("partial")).unwrap(), b"partial");
+        assert!(!root.0.join("published").exists());
+        let browser = Browser::start().unwrap();
+        let stats = ready(browser.cross_volume_backup_space(journal.clone(), id).unwrap());
+        assert_eq!(stats.logical_bytes, 7);
+        let discard = |state| browser.discard_cross_volume_backup(journal.clone(), id, state).unwrap();
+        assert!(discard(CrossVolumeState::Available).wait(Duration::from_secs(30)).is_err());
+        assert!(stage.exists());
+        ready(discard(CrossVolumeState::Restored));
+        assert!(!stage.exists());
+        assert_eq!(fs::read(root.0.join("original/file")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn swapped_partial_directory_cannot_be_completed_or_reconciled() {
+        let (root, journal, mut log) = interrupted_move();
+        let id = log.id;
+        let stage = log.record.destination_backup();
+        fs::create_dir(&stage).unwrap();
+        log.started_directory().unwrap();
+        fs::rename(&stage, root.0.join("moved")).unwrap();
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("other"), b"foreign").unwrap();
+        assert!(matches!(log.copied(), Err(Error::StaleReference)));
+        drop(log);
+        assert!(reconcile(&journal, id, &AtomicBool::new(false)).is_err());
+        assert_eq!(fs::read(stage.join("other")).unwrap(), b"foreign");
+    }
+
+    #[test]
+    fn interrupted_copy_never_claims_a_missing_original() {
+        let (root, journal, mut log) = interrupted_move();
+        let id = log.id;
+        let stage = log.record.destination_backup();
+        fs::create_dir(&stage).unwrap();
+        log.started_directory().unwrap();
+        drop(log);
+        fs::rename(root.0.join("original"),root.0.join("away")).unwrap();
+        assert!(reconcile(&journal, id, &AtomicBool::new(false)).is_err());
+        assert!(stage.exists());
+        assert!(!root.0.join("original").exists());
     }
 
     #[test]
