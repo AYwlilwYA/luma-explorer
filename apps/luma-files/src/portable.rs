@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 struct DeviceItem {
     entry: ShellEntry,
     level: u32,
+    parents: Arc<Vec<(String,String)>>,
 }
 static INDEX: LazyLock<Mutex<HashMap<String, DeviceItem>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -20,12 +21,24 @@ fn key(item: &ShellRef) -> String {
     item.hash(&mut h);
     format!("shell:Devices/{:016x}", h.finish())
 }
+fn trail(path:&str,item:Option<&DeviceItem>)->Vec<(String,String)>{
+    if let Some(item)=item {
+        let mut parts=(*item.parents).clone();
+        parts.push((item.entry.display_name.clone(),path.to_owned()));
+        return parts
+    }
+    vec![("便携设备".into(),ROOT.into())]
+}
+pub(crate) fn breadcrumbs(path:&str)->Vec<(String,String)>{
+    trail(path,lookup(path).as_ref())
+}
 pub(super) fn rows(browser: &Browser, path: &str) -> Result<Vec<FileRow>, String> {
-    let (parent, level) = if path == ROOT {
-        (ShellLocation::Root(ShellRoot::ThisPc), 0)
+    let (parent, level, ancestors) = if path == ROOT {
+        (ShellLocation::Root(ShellRoot::ThisPc), 0,trail(ROOT,None))
     } else {
         let item = lookup(path).ok_or("设备会话已过期，请从便携设备重新打开")?;
-        (ShellLocation::Item(item.entry.item), item.level + 1)
+        let chain=trail(path,Some(&item));
+        (ShellLocation::Item(item.entry.item), item.level + 1,chain)
     };
     let task = browser
         .shell_children(parent)
@@ -37,6 +50,7 @@ pub(super) fn rows(browser: &Browser, path: &str) -> Result<Vec<FileRow>, String
         task.cancel();
         return Err("连接超时，请解锁设备并允许文件传输".into());
     };
+    let parents=Arc::new(ancestors);
     let mut out = Vec::new();
     let mut batch = Vec::new();
     for entry in entries {
@@ -60,11 +74,16 @@ pub(super) fn rows(browser: &Browser, path: &str) -> Result<Vec<FileRow>, String
         if level == 0 {
             row.file_type = "便携设备".into();
         }
-        batch.push((id, DeviceItem { entry, level }));
+        batch.push((id, DeviceItem { entry, level, parents:parents.clone() }));
         out.push(row);
     }
+    tracing::debug!(target:"luma_files::portable",level,items=batch.len(),"enumerated");
     let mut index = INDEX.lock().map_err(|_| "设备索引不可用")?;
-    for (id, item) in batch {
+    for (n,(id, item)) in batch.into_iter().enumerate() {
+        if n>0 && n%128==0 {
+            drop(index);
+            index=INDEX.lock().map_err(|_|"设备索引不可用")?;
+        }
         if let Some(old) = index.get(&id) {
             if old.entry.item != item.entry.item || old.level != item.level {
                 return Err("设备标识冲突，请重新打开窗口".into());

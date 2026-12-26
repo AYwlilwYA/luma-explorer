@@ -1107,7 +1107,24 @@ pub fn workspace_label(path: &str) -> Option<&'static str> {
         .into_iter().find(|(id,_)| path.eq_ignore_ascii_case(id)).map(|(_,name)| name)
 }
 
+pub fn navigation_parent(path:&str)->String{
+    if let Some(parent)=archive_virtual_parent(path){return parent}
+    if portable_path(path) && path!="shell:Devices" {
+        let mut chain=path_breadcrumbs(path);
+        chain.pop();
+        return chain.pop().map(|(_,path)|path).unwrap_or_else(||"shell:Devices".into())
+    }
+    if let Some(parent)=std::path::Path::new(path).parent().filter(|p|!p.as_os_str().is_empty()){
+        return parent.to_string_lossy().into_owned()
+    }
+    if path.starts_with(r"\\") && !path.starts_with(r"\\?\") {return "shell:NetworkPlacesFolder".into()}
+    "shell:ThisPc".into()
+}
+
 pub fn path_breadcrumbs(raw: &str) -> Vec<(String, String)> {
+    #[cfg(windows)]
+    if portable_path(raw){return crate::engine_worker::win::portable::breadcrumbs(raw)}
+    if raw.eq_ignore_ascii_case("shell:NetworkPlacesFolder"){return vec![("网络".into(),raw.to_owned())]}
     if let Some(label) = workspace_label(raw) { return vec![(label.into(),raw.into())]; }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "shell:ThisPc" {
@@ -1132,6 +1149,27 @@ pub fn path_breadcrumbs(raw: &str) -> Vec<(String, String)> {
         return out;
     }
     let normalized = trimmed.replace('/', "\\");
+    if normalized.starts_with(r"\\") {
+        if normalized.starts_with(r"\\?\") || normalized.starts_with(r"\\.\"){
+            return vec![(trimmed.to_owned(),trimmed.to_owned())]
+        }
+        let mut parts=normalized.split('\\').filter(|x|!x.is_empty());
+        let mut out=vec![("网络".into(),"shell:NetworkPlacesFolder".into())];
+        if let Some(host)=parts.next(){
+            let mut unc=format!(r"\\{host}");
+            let mut label=host.to_string();
+            if let Some(share)=parts.next(){
+                unc.push('\\');unc.push_str(share);
+                label=format!("{share} ({host})");
+            }
+            out.push((label,unc.clone()));
+            for child in parts {
+                unc.push('\\');unc.push_str(child);
+                out.push((child.to_owned(),unc.clone()));
+            }
+        }
+        return out
+    }
     let mut out = Vec::new();
     let mut acc = String::new();
     for (idx, part) in normalized.split('\\').filter(|s| !s.is_empty()).enumerate() {
@@ -1638,6 +1676,7 @@ impl PaneState {
     }
 
     pub fn display_title(&self) -> String {
+        if portable_path(&self.current_path) && let Some((label,_))=path_breadcrumbs(&self.current_path).pop(){return label}
         if let Some(label) = workspace_label(&self.current_path) { return label.into(); }
         if self.current_path.eq_ignore_ascii_case("shell:RecycleBinFolder") {
             return "回收站".to_string();
@@ -4521,6 +4560,19 @@ mod tests {
         st.close_tab(0);
         assert_eq!(st.active_tab_idx, 1);
         assert_eq!(st.tabs[st.active_tab_idx].id, id2);
+    }
+
+    #[test]
+    fn network_and_device_ancestors(){
+        let path=r"\\主机\共享\相册\旅行";
+        let chain=path_breadcrumbs(path);
+        assert_eq!(chain[1].1,r"\\主机\共享");
+        assert_eq!(chain[2].1,navigation_parent(path));
+        assert_eq!(chain[3].1,path);
+        assert_eq!(navigation_parent(&chain[1].1),"shell:NetworkPlacesFolder");
+        assert_eq!(navigation_parent("shell:Devices/invalid"),"shell:Devices");
+        assert_eq!(navigation_parent("shell:Devices"),"shell:ThisPc");
+        assert_eq!(navigation_parent(r"C:\"),"shell:ThisPc");
     }
 
     #[test]

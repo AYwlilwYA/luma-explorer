@@ -1193,6 +1193,20 @@ pub mod d2d {
             self.draw_button_rounded(rect, 7.0, label, tone, palette, hover, press, alpha);
         }
 
+        /// 面包屑按按钮实际字体量字，过长时保留前缀并显式省略。
+        pub fn breadcrumb_label(&self, label: &str, limit: f32) -> (String, f32) {
+            let room = (limit - 16.).max(24.);
+            let measure = |s: &str| self.measure_text_width(s, TextStyle::BodyBold).ceil();
+            let width = measure(label);
+            if width <= room {
+                return (label.to_owned(), width.max(24.) + 16.);
+            }
+            let cuts: Vec<_> = label.char_indices().map(|(i, _)| i).collect();
+            let n = cuts.partition_point(|&i| measure(&format!("{}…", &label[..i])) <= room);
+            let end = cuts[n.saturating_sub(1)];
+            (format!("{}…", &label[..end]), room + 16.)
+        }
+
         pub fn draw_button_rounded(
             &self,
             rect: RectF,

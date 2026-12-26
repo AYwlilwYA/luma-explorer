@@ -379,6 +379,7 @@ pub mod win {
         pub max_scroll_left: f32,
         pub max_scroll_right: f32,
         pub breadcrumb_max_scroll: f32,
+        crumb_metrics:std::collections::HashMap<String,(String,f32)>,
         pub addr_text_left: f32,
         pub search_text_left: f32,
         pub rename_text_left: f32,
@@ -606,6 +607,7 @@ pub mod win {
                     max_scroll_left: 0.0,
                     max_scroll_right: 0.0,
                     breadcrumb_max_scroll: 0.0,
+                    crumb_metrics:Default::default(),
                     addr_text_left: 150.0,
                     search_text_left: 900.0,
                     rename_text_left: 0.0,
@@ -2020,17 +2022,19 @@ pub mod win {
             } else {
                 // Tail-priority scrollable breadcrumbs: ALWAYS shows current folder, wheel scrolls ancestors!
                 self.push_clip(addr_l + 4.0, 45.0, addr_inner_r, 73.0);
-                let crumbs = path_breadcrumbs(&active_pane.current_path);
-                let seg_widths: Vec<f32> = crumbs
-                    .iter()
-                    .map(|(lbl, _)| {
-                        lbl.chars()
-                            .map(|c| if c.is_ascii() { 7.6 } else { 13.0 })
-                            .sum::<f32>()
-                            .clamp(24.0, 168.0)
-                            + 12.0
-                    })
-                    .collect();
+                let mut crumbs = path_breadcrumbs(&active_pane.current_path);
+                if self.crumb_metrics.len()>256 {self.crumb_metrics.clear();}
+                let mut seg_widths=Vec::with_capacity(crumbs.len());
+                for (label,_) in &mut crumbs {
+                    if let Some(canvas)=&self.menu_canvas{
+                        let (display,width)=self.crumb_metrics.entry(label.clone())
+                            .or_insert_with(||canvas.breadcrumb_label(label,244.));
+                        label.clone_from(display);
+                        seg_widths.push(*width);
+                    }else{
+                        seg_widths.push(40.);
+                    }
+                }
                 let total_bc_w: f32 = seg_widths.iter().sum::<f32>()
                     + (crumbs.len().saturating_sub(1) as f32) * 14.0
                     + 16.0;
@@ -2062,28 +2066,13 @@ pub mod win {
                         let vis_l = bx.max(bc_clip_l);
                         let vis_r = (bx + est_w).min(bc_clip_r);
                         let (bht, bp) = self.btn_hover_t(state, vis_l, 47.0, vis_r, 71.0);
-                        let bdy = if bp { 1.0 } else { 0.0 };
-                        let bbg = if bp {
-                            file_accent(0.32)
-                        } else if is_last {
-                            pal.accent.lerp(pal.accent_hover, bht).with_alpha(0.18 + 0.08 * bht).to_d2d()
-                        } else {
-                            crate::appearance::palette().text_primary.with_alpha(0.05 + 0.08 * bht).to_d2d()
-                        };
-                        self.fill_rr(bx, 48.0 + bdy, bx + est_w, 70.0 + bdy, 5.0, bbg);
-                        self.bind_reveal(luma_ui::RectF::new(bx, 48. + bdy, est_w, 22.), 5., bht, 1.);
-                        if bht > 0.01 || bp {
-                            self.stroke_rr(bx, 48.0 + bdy, bx + est_w, 70.0 + bdy, 5.0, crate::appearance::palette().text_primary.with_alpha(0.22 * if bp { 1.0 } else { bht }).to_d2d());
+                        if let Some(canvas)=&self.menu_canvas{
+                            let rect=luma_ui::RectF::new(bx,47.,est_w,24.);
+                            let tone=if is_last{luma_ui::ButtonTone::Tinted}else{luma_ui::ButtonTone::Ghost};
+                            canvas.draw_button_rounded(rect,5.,seg_lbl,tone,&pal,bht,if bp{1.}else{0.},1.);
+                            self.ink.borrow_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(
+                                luma_ui::RectF::new(vis_l,47.,(vis_r-vis_l).max(0.),24.),5.));
                         }
-                        self.draw_text(
-                            seg_lbl,
-                            if is_last { &self.font_ui_bold } else { &self.font_ui },
-                            bx + 6.0,
-                            45.0 + bdy,
-                            bx + est_w - 6.0,
-                            73.0 + bdy,
-                            if is_last { text_main } else { crate::appearance::palette().text_secondary.to_d2d() },
-                        );
                         if vis_r > vis_l + 4.0 {
                             self.push_hit(vis_l, 47.0, vis_r, 71.0, HitTarget::Breadcrumb(seg_path.clone()));
                         }

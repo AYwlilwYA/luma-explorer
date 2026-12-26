@@ -9390,7 +9390,7 @@ mod win_app {
                     let mut handled = false;
                     APP.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
-                            let pane = ctx.state.current_tab().active_pane;
+                            if ctx.state.active_popup!=ActivePopup::None || ctx.ime_composing{return}
                             if vk == VK_RETURN.0 && ctx.state.active_popup == ActivePopup::None
                                 && ctx.state.input_focus == InputFocus::None
                             {
@@ -9398,25 +9398,10 @@ mod win_app {
                                     open_selection_properties(ctx);
                                 }
                                 handled = true;
-                            } else if vk == VK_LEFT.0 {
-                                if let Some(prev) = ctx.state.current_tab_mut().pane_mut(pane).go_back() {
-                                    send_navigate(ctx, pane, prev, None );
-                                }
-                                handled = true;
-                            } else if vk == VK_RIGHT.0 {
-                                if let Some(next) = ctx.state.current_tab_mut().pane_mut(pane).go_forward() {
-                                    send_navigate(ctx, pane, next, None );
-                                }
-                                handled = true;
-                            } else if vk == VK_UP.0 {
-                                let cur = ctx.state.current_tab().pane(pane).current_path.clone();
-                                let parent = PathBuf::from(&cur)
-                                    .parent()
-                                    .map(|p| p.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| "shell:ThisPc".to_string());
-                                ctx.state.current_tab_mut().pane_mut(pane).navigate_to(parent.clone());
-                                send_navigate(ctx, pane, parent, None );
-                                handled = true;
+                            } else if [VK_LEFT.0,VK_RIGHT.0,VK_UP.0].contains(&vk) {
+                                let action=if vk==VK_LEFT.0{HitTarget::NavBack}else if vk==VK_RIGHT.0{HitTarget::NavForward}else{HitTarget::NavUp};
+                                dispatch_hit_target(ctx,action,0.,0.);
+                                handled=true;
                             } else if vk == 0x44 {
                                 let cur = ctx.state.current_tab().active().current_path.clone();
                                 ctx.state.address_input.set_all(cur, true);
@@ -9762,16 +9747,7 @@ mod win_app {
                                 }
                             }
                         } else if vk == VK_BACK.0 {
-                            let pane = ctx.state.current_tab().active_pane;
-                            let cur = ctx.state.current_tab().pane(pane).current_path.clone();
-                            let parent = crate::state::archive_virtual_parent(&cur).unwrap_or_else(|| {
-                                PathBuf::from(&cur)
-                                    .parent()
-                                    .map(|p| p.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| "shell:ThisPc".to_string())
-                            });
-                            ctx.state.current_tab_mut().pane_mut(pane).navigate_to(parent.clone());
-                            send_navigate(ctx, pane, parent, None);
+                            dispatch_hit_target(ctx,HitTarget::NavBack,0.,0.);
                         } else if vk == VK_SPACE.0 {
                             if let Some(fidx) = ctx.state.kb_focus_idx
                                 && let Some(tgt) = ctx.renderer.focusable_hits.get(fidx).cloned()
@@ -11603,15 +11579,14 @@ mod win_app {
             HitTarget::NavUp => {
                 let pane = ctx.state.current_tab().active_pane;
                 let cur = ctx.state.current_tab().pane(pane).current_path.clone();
-                let parent = crate::state::archive_virtual_parent(&cur).unwrap_or_else(|| {
-                    PathBuf::from(&cur)
-                        .parent()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "shell:ThisPc".to_string())
-                });
+                let parent = crate::state::navigation_parent(&cur);
                 ctx.state.current_tab_mut().pane_mut(pane).navigate_to(parent.clone());
                 on_navigated(ctx);
-                send_navigate(ctx, pane, parent, None );
+                let select=match crate::state::parse_archive_virtual_path(&cur){
+                    Some((archive,member)) if member.is_empty()=>archive,
+                    _=>cur,
+                };
+                send_navigate(ctx,pane,parent,Some(select));
             }
             HitTarget::NavRefresh => {
                 submit_tags(ctx, None);

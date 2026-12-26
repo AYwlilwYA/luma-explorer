@@ -246,3 +246,7 @@
 ### 第四批 · 列排序与撤销回归
 - 系统详情列保留本地化标签并用 GetDetailsEx 读取有符号、无符号、日期与浮点原值，按原值排序，缺失项后置。无原值的第三方文本仍回落到字符串。回收站还原在工作线程对共享或锁冲突最多重试五次，累计等待上限 465 ms，维持原身份、路径与覆盖保护。
 - 2026-12-26 客机 guestlab/four.cmd，证据 vm-out/four。常规 246 通过，8 忽略，其中单跑 zip_external_roundtrip、shell_property_keys 通过。真实 Shell 显示 2.08 KB 的样本返回 2137，修改日期返回独立排序键。临时独占 70 ms 及实际回收撤销均通过。ui/report.log 最后一次 20:24，4 项通过。
+
+### 第五批 · 路径与导航
+- 便携设备枚举保存共享的父级目录链，页签和路径段显示真实名称。上一级、Alt+↑ 共用导航动作并尝试选中刚离开的项目，退格回到历史位置。网络共享从“网络”进入，保留 UNC 前缀；共享根上一级回到网络。文件管理器 renderer.rs 调用 luma-ui/widgets.rs 的 breadcrumb_label 和 draw_button_rounded，按实际字体宽度缓存并限制点击反馈区域。
+- Win10 客机 guestlab/five-nav.cmd，2026-12-26 20:34 vm-out/five-nav/report.log 6 项通过。VMware UNC 共享从两级目录打开、Alt+↑、退格、工具栏上一级、再次上一级、点击路径段，均核对地址栏完整值。初次上一级按钮坐标偏向刷新，已修正。vm-out/four 常规 247 项通过，8 忽略中单独跑 ZIP 与 Shell 属性通过。未覆盖真实 SMB 授权及断线、实体手机和相机。
