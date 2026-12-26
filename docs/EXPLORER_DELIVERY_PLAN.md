@@ -277,3 +277,9 @@
 - 本机按 NetShareEnum 502 读取普通磁盘共享，排除系统管理共享，区分直接共享与通过上级共享。显示共享 DACL 的允许、拒绝与自定义掩码并可复制；不代表 NTFS 有效访问权限。权限不足及服务未运行显示独立状态。UNC 与映射路径只显示远程地址，不读取远程主机的共享列表。更改共享由 Windows 的共享属性页处理，应用不直接改共享或权限。
 - 验收脚本 guestlab/share5.cmd，专用 Win10 17763 客机临时目录，当前客机用户直接共享只读、上级共享可更改。vm-out/share5 下 regular.log、sharing_guest.log、report.log、app.log 及 share、parent、native 截图。未验证双机网络登录、断网、映射盘重连、域用户、受限账户以及 Win11。该页未实现独立编辑共享 ACL。
 - 2026-12-26 21:36，51A542B5。常规 254 通过、10 忽略，其中 sharing_guest 单独通过。GUI 六项通过，回读数量 2 → 2 → 1 → 0，确认直接路径、上级路径、从原生共享页返回保留选择、撤销一个共享后刷新、复制权限与撤销全部后清空。第一次刷新断言未去除日志 ANSI 控制符误报，修正验收脚本后原二进制复测通过。
+
+### 第四批 · 工作簿预览
+
+- XLSX/XLSB 工作簿优先展示可见工作表，隐藏表与图表页跳过。侧栏和空格预览共用 crates/luma-ui/src/sheet_grid.rs 的 Grid，apps/luma-files/src/renderer.rs 的 draw_sheet 绑定操作，luma-ui-studio 的 DemoSheet 可切表、翻列、选格。支持单元格复制和保持空格位的 TSV，不把表名插进数据。页切换失败保留上一表。截取上限 100 行、40 列、单元格 1024 字节。系统处理器的静态画面可选，工作表不做公式重算或样式还原。
+- Win10 17763 客机运行 guestlab/book5.cmd。样本含缩略图、109 行、隐藏表和 8 行尾表。vm-out/book5 内 engine、files、ui、studio 各通过 47、255、265、12，合计 579，忽略 13。未实测 XLSB、Office 插件原版式或加密工作簿。
+- 9D59354E 初跑遇客机存储通知，interrupted 保留截图。复位后 guestlab/bookgui.cmd 同一程序重跑 7/7 通过。report.log 与 app.log 记录可见页序号 0→1→0、滚动复制 Q1-010、切页 Ctrl+C 及第二张可见表 8 行 TSV。

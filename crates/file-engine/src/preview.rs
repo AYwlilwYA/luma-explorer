@@ -67,6 +67,8 @@ pub enum Preview {
     },
     Table {
         sheet: String,
+        sheet_index: u16,
+        sheet_count: u32,
         rows: Vec<Vec<String>>,
         truncated: bool,
     },
@@ -135,7 +137,7 @@ impl Browser {
                 "pdf" => pdf_preview(&data, options),
                 "zip" | "cbz" | "jar" => archive_preview(&data),
                 ext if images::supports(ext) => images::preview(&data, ext, options.max_edge, cancel),
-                ext if office::supports(ext) => office::preview(&data, ext, options.max_edge),
+                ext if office::supports(ext) => office::preview_page(&data, ext, options.max_edge, options.pdf_page),
                 _ => raster_preview(&data, &extension, options.max_edge),
             }
         })
@@ -307,7 +309,14 @@ fn append_document_text(xml: &[u8], text: &mut String) -> Result<bool, Error> {
     }
 }
 
-fn spreadsheet_preview(data: &[u8], extension: &str) -> Result<Preview, Error> {
+fn visible_sheet(sheets:&[calamine::Sheet],index:u16)->Result<(String,u32),Error>{
+    let available=sheets.iter().filter(|s|s.typ==calamine::SheetType::WorkSheet && s.visible==calamine::SheetVisible::Visible);
+    let count=available.clone().count();
+    let sheet=available.into_iter().nth(index as usize).ok_or(Error::InvalidInput)?;
+    Ok((sheet.name.clone(),count as u32))
+}
+
+fn spreadsheet_preview(data: &[u8], extension: &str, sheet_index:u16) -> Result<Preview, Error> {
     let mut zip = open_zip(data)?;
     let mut decoded_size = 0_u64;
     for index in 0..zip.len() {
@@ -324,29 +333,21 @@ fn spreadsheet_preview(data: &[u8], extension: &str) -> Result<Preview, Error> {
     if extension == "xlsb" {
         let mut workbook: calamine::Xlsb<_> =
             calamine::open_workbook_from_rs(Cursor::new(data)).map_err(|_| Error::InvalidRecord)?;
-        let sheet = workbook
-            .sheet_names()
-            .into_iter()
-            .next()
-            .ok_or(Error::InvalidRecord)?;
+        let (sheet,sheet_count)=visible_sheet(workbook.sheets_metadata(),sheet_index)?;
         let mut reader = workbook
             .worksheet_cells_reader(&sheet)
             .map_err(|_| Error::InvalidRecord)?;
-        collect_sheet(sheet, || {
+        collect_sheet(sheet, sheet_index,sheet_count, || {
             reader.next_cell().map_err(|_| Error::InvalidRecord)
         })
     } else {
         let mut workbook: calamine::Xlsx<_> =
             calamine::open_workbook_from_rs(Cursor::new(data)).map_err(|_| Error::InvalidRecord)?;
-        let sheet = workbook
-            .sheet_names()
-            .into_iter()
-            .next()
-            .ok_or(Error::InvalidRecord)?;
+        let (sheet,sheet_count)=visible_sheet(workbook.sheets_metadata(),sheet_index)?;
         let mut reader = workbook
             .worksheet_cells_reader(&sheet)
             .map_err(|_| Error::InvalidRecord)?;
-        collect_sheet(sheet, || {
+        collect_sheet(sheet, sheet_index,sheet_count, || {
             reader.next_cell().map_err(|_| Error::InvalidRecord)
         })
     }
@@ -354,6 +355,8 @@ fn spreadsheet_preview(data: &[u8], extension: &str) -> Result<Preview, Error> {
 
 fn collect_sheet<'a>(
     sheet: String,
+    sheet_index:u16,
+    sheet_count:u32,
     mut next: impl FnMut() -> Result<Option<calamine::Cell<calamine::DataRef<'a>>>, Error>,
 ) -> Result<Preview, Error> {
     let mut rows = vec![vec![String::new(); 40]; 100];
@@ -393,6 +396,8 @@ fn collect_sheet<'a>(
     }
     Ok(Preview::Table {
         sheet,
+        sheet_index,
+        sheet_count,
         rows,
         truncated,
     })

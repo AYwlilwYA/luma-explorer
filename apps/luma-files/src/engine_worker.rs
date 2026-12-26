@@ -5677,7 +5677,7 @@ pub mod win {
                             );
                         }
                         Ok(Some(Preview::Table {
-                            sheet,
+                            sheet, sheet_index, sheet_count,
                             rows,
                             truncated,
                         })) => {
@@ -5685,7 +5685,7 @@ pub mod win {
                                 &events,
                                 hwnd_raw,
                                 WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Table {
-                                    sheet,
+                                    sheet, sheet_index, sheet_count,
                                     rows,
                                     truncated,
                                 } },

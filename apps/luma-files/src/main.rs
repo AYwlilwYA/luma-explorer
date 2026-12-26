@@ -4629,6 +4629,7 @@ mod win_app {
         ctx.state.registered_preview = None;
         ctx.state.preview_gen = ctx.state.preview_gen.wrapping_add(1);
         ctx.state.preview = PreviewContentUi::Empty;
+        ctx.state.reset_preview_view();
         close_popup_animated(ctx);
     }
 
@@ -7551,6 +7552,16 @@ mod win_app {
                                 WorkerEvent::PreviewReady { req_gen, preview } => {
                                     if req_gen == ctx.state.preview_gen {
                                         ctx.renderer.invalidate_preview_bitmap();
+                                        let switching=ctx.state.sheet_cursor.pending.is_some();
+                                        if switching && !matches!(preview,PreviewContentUi::Table{..}){
+                                            ctx.state.sheet_cursor.pending=None;
+                                            set_toast(ctx,"无法切换工作表，已保留当前内容");
+                                            continue;
+                                        }
+                                        if let PreviewContentUi::Table{sheet_index,sheet_count,rows,truncated,..}=&preview{
+                                            tracing::debug!(target:"luma_files::workbook",page=*sheet_index,count=*sheet_count,rows=rows.len(),cols=rows.first().map_or(0,Vec::len),truncated,"工作表就绪");
+                                            ctx.state.reset_preview_view();
+                                        }
                                         ctx.state.preview = preview;
                                         refresh_registered_preview(ctx);
                                     }
@@ -7561,7 +7572,7 @@ mod win_app {
                                     {
                                         ctx.renderer.invalidate_preview_bitmap();
                                         ctx.state.registered_preview = Some(preview);
-                                        ctx.state.reset_preview_view();
+                                        if !matches!(ctx.state.preview,PreviewContentUi::Table{..}){ctx.state.reset_preview_view();}
                                     }
                                 }
                                 WorkerEvent::BatchProgress(bp) => {
@@ -10910,6 +10921,7 @@ mod win_app {
                 | HitTarget::OpenWith(_)
                 | HitTarget::PreviewOpen(_)
                 | HitTarget::PreviewOpenWith
+                | HitTarget::SheetAction(_)
                 | HitTarget::QuickLookClose
                 | HitTarget::CopyStatusPath | HitTarget::ShowCategory | HitTarget::TemplateDefault(..)
                 | HitTarget::PaneMoveToOther(_)
@@ -12755,6 +12767,31 @@ URL=https://
             HitTarget::CrossVolRefresh => {
                 ctx.state.cross_vol_confirm_discard_id = None;
                 ctx.engine.send(WorkerCmd::ListCrossVolumeBackups);
+            }
+            HitTarget::SheetAction(action)=>{
+                use luma_ui::sheet_grid::Action;
+                let PreviewContentUi::Table{rows,sheet_count,..}=&ctx.state.preview else{return};
+                match action{
+                    Action::Sheet(index)=>{
+                        if u32::from(index)>=*sheet_count{return;}
+                        let Some(path)=ctx.state.current_tab().active().primary_selected.clone() else{return};
+                        ctx.engine.registered.cancel();
+                        ctx.state.preview_gen=ctx.state.preview_gen.wrapping_add(1);
+                        ctx.state.sheet_cursor.apply(action);
+                        ctx.engine.send(WorkerCmd::PreviewFile{archive_folder:false,req_gen:ctx.state.preview_gen,path:path.into(),max_edge:1440,pdf_page:index});
+                    }
+                    Action::Copy=>{
+                        let value=ctx.state.sheet_cursor.value(rows).map(str::to_owned).or_else(||ctx.state.copyable_preview_text());
+                        let ok=value.as_deref().is_some_and(|text|copy_text_to_clipboard(ctx.hwnd,text));
+                        set_toast(ctx,if ok{"已复制工作表内容"}else{"无法复制，请重试"});
+                    }
+                    _=>{
+                        ctx.state.sheet_cursor.apply(action);
+                        ctx.state.preview_focused=true;
+                    }
+                }
+                kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
+                repaint(ctx.hwnd);
             }
             HitTarget::PdfStep(delta) => {
                 if let Some(sel) = ctx.state.current_tab().active().primary_selected.clone() {

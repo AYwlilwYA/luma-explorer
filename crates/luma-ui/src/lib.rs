@@ -67,6 +67,8 @@ pub mod theme;
 pub mod setup;
 #[cfg(windows)]
 pub mod document;
+#[cfg(windows)]
+pub mod sheet_grid;
 pub mod tile_grid;
 pub mod title_bar;
 pub mod toast;

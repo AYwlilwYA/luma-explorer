@@ -216,6 +216,7 @@ pub mod win {
     CrossVolPage(usize),
         QuickLookClose,
         PdfStep(i32),
+        SheetAction(luma_ui::sheet_grid::Action),
         RenameInput,
         PreviewTextArea,
         SidebarCtxAction(&'static str),
@@ -1530,6 +1531,28 @@ pub mod win {
         pub fn invalidate_preview_bitmap(&mut self) {
             self.cached_preview_sig = (0,0,0,0);
             self.cached_preview_bmp = None;
+        }
+
+        fn draw_sheet(&mut self,state:&LumaFilesState,b:luma_ui::RectF,large:bool)->Option<f32>{
+            let PreviewContentUi::Table{sheet,rows,sheet_index,sheet_count,truncated}=state.displayed_preview() else{return None;};
+            let canvas=self.menu_canvas.as_ref()?;
+            let data=luma_ui::sheet_grid::Sheet{name:sheet,rows,page:*sheet_index,count:*sheet_count,truncated:*truncated,has_original:state.registered_preview.is_some()};
+            let scroll=if large{state.quick_look_scroll_y}else{state.preview_scroll_y};
+            let interactive=if large{!state.closing_quicklook && !state.modal_anim.active}else{state.active_popup==ActivePopup::None};
+            if interactive {self.hits.push(HitRegion{rect:b.to_d2d(),target:HitTarget::ModalBody});}
+            let cursor=if interactive{state.hover_pos}else{(-1.,-1.)};
+            Some(state.sheet_grids[large as usize].borrow_mut().draw(canvas,&crate::appearance::palette(),b,data,state.sheet_cursor,scroll,
+                cursor,state.pressed_pos,|rect,a|if interactive{self.hits.push(HitRegion{rect:rect.to_d2d(),target:HitTarget::SheetAction(a)});}))
+        }
+
+        fn sheet_return(&mut self,state:&LumaFilesState,b:luma_ui::RectF){
+            if !state.sheet_cursor.original || !matches!(state.preview,PreviewContentUi::Table{..}){return;}
+            if let Some(canvas)=self.menu_canvas.as_ref(){
+                let hot=b.contains(state.hover_pos.0,state.hover_pos.1);
+                let down=hot && state.pressed_pos.is_some_and(|(x,y)|b.contains(x,y));
+                canvas.draw_button(b,"返回表格",luma_ui::ButtonTone::Tinted,&crate::appearance::palette(),hot as u8 as f32,down as u8 as f32,1.);
+                self.hits.push(HitRegion{rect:b.to_d2d(),target:HitTarget::SheetAction(luma_ui::sheet_grid::Action::Original)});
+            }
         }
 
         fn pdf_controls(&mut self, state:&LumaFilesState, l:f32, r:f32, y:f32) {
@@ -4186,7 +4209,8 @@ pub mod win {
             self.draw_line(l, t, l, b, border);
 
             // Header
-            let has_copyable = state.copyable_preview_text().is_some();
+            let has_copyable = matches!(&state.preview, PreviewContentUi::Text { .. }
+                | PreviewContentUi::Archive { .. } | PreviewContentUi::Folder { .. });
             self.draw_text(
                 state.document_source().unwrap_or("预览"),
                 &self.font_ui_bold,
@@ -4196,13 +4220,19 @@ pub mod win {
                 t + 32.0,
                 text_main,
             );
-            if has_copyable {
-                self.fill_rr(r - 124.0, t + 10.0, r - 68.0, t + 31.0, 5.0, crate::appearance::palette().text_primary.with_alpha(0.07).to_d2d());
-                self.draw_text("⧉ 复制", &self.font_center, r - 124.0, t + 9.0, r - 68.0, t + 31.0, accent);
-                self.push_hit(r - 124.0, t + 8.0, r - 68.0, t + 33.0, HitTarget::PreviewCopyText);
+            if let Some(canvas) = self.menu_canvas.as_ref() {
+                for (x, label, target) in [
+                    (r - 64., "放大 ↗", HitTarget::PreviewQuickLook),
+                    (r - 124., "复制", HitTarget::PreviewCopyText),
+                ].into_iter().take(1 + usize::from(has_copyable)) {
+                    let rect = luma_ui::RectF::new(x, t + 7., 56., 26.);
+                    let hot = rect.contains(state.hover_pos.0, state.hover_pos.1);
+                    let down = hot && state.pressed_pos.is_some_and(|(x,y)| rect.contains(x,y));
+                    canvas.draw_button(rect, label, luma_ui::ButtonTone::Ghost,
+                        &crate::appearance::palette(), hot as u8 as f32, down as u8 as f32, 1.);
+                    self.hits.push(HitRegion { rect: rect.to_d2d(), target });
+                }
             }
-            self.draw_text("放大 ↗", &self.font_small, r - 60.0, t + 10.0, r - 10.0, t + 32.0, accent);
-            self.push_hit(r - 64.0, t + 8.0, r - 8.0, t + 34.0, HitTarget::PreviewQuickLook);
 
             let active = state.current_tab().active();
             let selected_row = active
@@ -4284,7 +4314,10 @@ pub mod win {
             self.cached_preview_body = body.clone();
             self.preview_max_scroll = 0.0;
 
-            if let PreviewContentUi::Image { width: iw, height: ih, png_bytes, .. } = state.displayed_preview() {
+            if let Some(max)=self.draw_sheet(state,luma_ui::RectF::new(l+13.,box_t+6.,r-l-26.,box_b-box_t-12.),false){
+                self.preview_max_scroll=max;
+                self.cached_preview_body.clear();
+            } else if let PreviewContentUi::Image { width: iw, height: ih, png_bytes, .. } = state.displayed_preview() {
                 if let Some(bmp) = self.ensure_preview_bitmap(png_bytes, *iw, *ih) {
                     if self.transport_layout.is_some() {
                         if txt_b>txt_t {self.draw_bitmap_fitted(&bmp,txt_l,txt_t,txt_r,txt_b);}
@@ -4350,6 +4383,7 @@ pub mod win {
                 self.push_hit(l + 12.0, box_t, r - 12.0, text_bottom, HitTarget::PreviewTextArea);
             }
 
+            self.sheet_return(state,luma_ui::RectF::new(l+16.,box_t+10.,84.,28.));
             // Bottom-Anchored Metadata & Tag Card
             self.inspector_rect = (l, meta_top - 4.0, r, b);
             self.draw_card_ink(state, luma_ui::RectF::new(l, meta_top - 4., r - l, b - meta_top + 4.), 0.);
@@ -5174,10 +5208,7 @@ pub mod win {
                             let text: String = text.chars().take(2400).collect();
                             if let Some(source) = state.document_source() { format!("{source}\n{text}") } else { text }
                         }
-                        PreviewContentUi::Table { sheet, rows, .. } => {
-                            let excerpt = rows.iter().take(60).map(|r| r.join("\t")).collect::<Vec<_>>().join("\n");
-                            format!("工作表摘录 · {sheet}\n{excerpt}")
-                        }
+                        PreviewContentUi::Table { sheet, .. } => sheet.clone(),
                         PreviewContentUi::Archive { entries, total_entries } => {
                             format!("压缩包 ({total_entries} 项)\n{}", entries.iter().take(24).cloned().collect::<Vec<_>>().join("\n"))
                         }
@@ -5193,7 +5224,9 @@ pub mod win {
                         PreviewContentUi::Unavailable(msg) => msg.clone(),
                         _ => "当前项目暂无扩展预览。".to_string(),
                     };
-                    if let PreviewContentUi::Image { width: iw, height: ih, png_bytes, .. } = state.displayed_preview() {
+                    if let Some(max)=self.draw_sheet(state,luma_ui::RectF::new(mx+20.,my+44.,mw-40.,mh-60.),true){
+                        self.quick_look_max_scroll=max;
+                    } else if let PreviewContentUi::Image { width: iw, height: ih, png_bytes, .. } = state.displayed_preview() {
                         if let Some(bmp) = self.ensure_preview_bitmap(png_bytes, *iw, *ih) {
                             self.draw_bitmap_fitted(&bmp, mx + 20.0, my + 48.0, mx + mw - 20.0, my + mh - 48.0);
                             if !matches!(state.preview, PreviewContentUi::Image {pdf_page_count:Some(_),..}) {
@@ -5234,6 +5267,7 @@ pub mod win {
                         self.pop_clip();
                     }
 
+                    self.sheet_return(state,luma_ui::RectF::new(mx+20.,my+46.,84.,28.));
                     self.pdf_controls(state, mx + 20., mx + mw - 20., my + mh - 40.);
                     if _ql_layer_guard.is_some() {
                         unsafe { self.target.PopLayer(); }

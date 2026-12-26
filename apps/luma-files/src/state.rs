@@ -1839,7 +1839,7 @@ pub enum PreviewContentUi {
     Loading,
     Folder { folder_count: usize, file_count: usize, preview_entries: Vec<(String, bool)> },
     Text { text: String, truncated: bool },
-    Table { sheet: String, rows: Vec<Vec<String>>, truncated: bool },
+    Table { sheet: String, sheet_index:u16, sheet_count:u32, rows: Vec<Vec<String>>, truncated: bool },
     Archive { entries: Vec<String>, total_entries: usize },
     Media { mime_type: String, size_bytes: u64 },
     Image { width: u32, height: u32, png_bytes: Vec<u8>, pdf_page: u16, pdf_page_count: Option<u32> },
@@ -2236,6 +2236,8 @@ pub struct LumaFilesState {
     pub delete_prepare: Option<DeletePrepare>,
     pub delete_pending: Option<DeletePending>,
     pub delete_report: Option<DeleteReport>,
+    pub sheet_cursor: luma_ui::sheet_grid::Cursor,
+    pub sheet_grids: [std::cell::RefCell<luma_ui::sheet_grid::Grid>;2],
     pub preview_pdf_page: u16,
     pub preview_scroll_y: f32,
     pub preview_scroll_target_y: f32,
@@ -2452,6 +2454,8 @@ impl LumaFilesState {
             delete_prepare: None,
             delete_pending: None,
             delete_report: None,
+            sheet_cursor: Default::default(),
+            sheet_grids: Default::default(),
             preview_pdf_page: 0,
             preview_scroll_y: 0.0,
             preview_scroll_target_y: 0.0,
@@ -3118,6 +3122,7 @@ impl LumaFilesState {
         active |= self.media.tick(dt_secs);
         active |= self.preferences.get_mut().tick(dt_secs);
         active |= self.share_controls.get_mut().tick(dt_secs);
+        for grid in &mut self.sheet_grids{active |= grid.get_mut().tick(dt_secs); }
         active |= self.settings_indicator.tick(dt_secs);
         active |= self.suggestions.flyout.get_mut().tick(dt_secs);
         active |= self.suggestions.scroll.get_mut().tick(dt_secs);
@@ -3377,6 +3382,7 @@ impl LumaFilesState {
             || self.settings_scrollbar.borrow().is_animating()
             || self.preferences.borrow().active()
             || self.share_controls.borrow().active()
+            || self.sheet_grids.iter().any(|grid|grid.borrow().active())
             || self.settings_indicator.is_animating()
             || self.suggestions.flyout.borrow().is_animating()
             || self.suggestions.scroll.borrow().is_animating()
@@ -3892,11 +3898,15 @@ impl LumaFilesState {
     }
 
     pub fn displayed_preview(&self) -> &PreviewContentUi {
+        if matches!(self.preview,PreviewContentUi::Table{..}) && !self.sheet_cursor.original{return &self.preview;}
         self.registered_preview.as_ref().unwrap_or(&self.preview)
     }
 
     #[cfg(windows)]
     pub fn document_source(&self) -> Option<&'static str> {
+        if let PreviewContentUi::Table{truncated,..} = self.displayed_preview(){
+            return Some(if *truncated{"工作表 · 已截断"}else{"工作表"});
+        }
         if self.registered_preview.is_some() { return Some("系统预览 · 静态画面"); }
         let path = self.current_tab().active().primary_selected.as_deref()?;
         let ext = std::path::Path::new(path).extension()?.to_str()?;
@@ -3912,11 +3922,21 @@ impl LumaFilesState {
     pub fn copyable_preview_text(&self) -> Option<String> {
         match &self.preview {
             PreviewContentUi::Text { text, .. } => Some(text.clone()),
-            PreviewContentUi::Table { sheet, rows, .. } => {
-                let mut out = format!("[{sheet}]\n");
-                for r in rows {
-                    out.push_str(&r.join("\t"));
-                    out.push('\n');
+            PreviewContentUi::Table { rows, .. } => {
+                // 保持粘贴坐标，单元格内的换行和分隔符不能拆成多行多列。
+                let mut out = String::new();
+                for (i, row) in rows.iter().enumerate() {
+                    if i > 0 { out.push_str("\r\n"); }
+                    for (j, value) in row.iter().enumerate() {
+                        if j > 0 { out.push('\t'); }
+                        if value.contains(['\t', '\r', '\n', '"']) {
+                            out.push('"');
+                            out.push_str(&value.replace('"', "\"\""));
+                            out.push('"');
+                        } else {
+                            out.push_str(value);
+                        }
+                    }
                 }
                 Some(out)
             }
@@ -3929,6 +3949,8 @@ impl LumaFilesState {
     }
 
     pub fn preview_selected_text(&self) -> Option<String> {
+        if self.preview_focused && let PreviewContentUi::Table{rows,..}=self.displayed_preview()
+            && let Some(value)=self.sheet_cursor.value(rows){return Some(value.to_owned());}
         let (a, b) = (self.preview_sel_anchor?, self.preview_sel_caret?);
         if a == b {
             return None;
@@ -3940,6 +3962,9 @@ impl LumaFilesState {
     }
 
     pub fn reset_preview_view(&mut self) {
+        self.sheet_cursor=Default::default();
+        self.sheet_grids=Default::default();
+        self.preview_scroll_target_y=0.;
         self.preview_scroll_y = 0.0;
         self.preview_sel_anchor = None;
         self.preview_sel_caret = None;
@@ -4024,6 +4049,19 @@ mod tests {
         modal.chooser.closing = false;
         modal.stale_token = true;
         assert_eq!(modal.confirmed(false), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worksheet_copy_keeps_empty_cells_and_embedded_separators() {
+        let mut state = LumaFilesState::new(r"C:\local".into());
+        state.preview = PreviewContentUi::Table {
+            sheet: "季度".into(), sheet_index: 0, sheet_count: 2, truncated: false,
+            rows: vec![vec!["编号".into(), "".into(), "备注".into()],
+                       vec!["1".into(), "a\tb".into(), "c\n\"d\"".into()]],
+        };
+        assert_eq!(state.copyable_preview_text().as_deref(),
+            Some("编号\t\t备注\r\n1\t\"a\tb\"\t\"c\n\"\"d\"\"\""));
     }
 
     #[cfg(windows)]

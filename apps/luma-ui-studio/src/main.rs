@@ -415,6 +415,7 @@ mod win_app {
         ShowUnifiedMenu(f32, f32, u8),
         ContextMenuCmd(String),
         SelectSideNav(usize),
+        DemoSheet(luma_ui::sheet_grid::Action),
     }
 
     #[derive(Debug, Clone)]
@@ -856,6 +857,9 @@ mod win_app {
         demo_v_scroll_metrics: ScrollMetrics,
         demo_h_scroll_metrics: ScrollMetrics,
         demo_side_nav_rows: [luma_ui::SideNavRow; 5],
+        demo_grid:luma_ui::sheet_grid::Grid,
+        demo_sheet_cursor:luma_ui::sheet_grid::Cursor,
+        demo_sheet_page:u16,
         demo_side_nav_selected: usize,
         picker:Option<luma_ui::color_picker::Picker>,
         demo_preferences:luma_ui::preference_group::PreferenceGroup,
@@ -1124,6 +1128,9 @@ mod win_app {
                 demo_v_scroll_metrics: ScrollMetrics::default(),
                 demo_h_scroll_metrics: ScrollMetrics::default(),
                 demo_side_nav_rows: std::array::from_fn(|_| luma_ui::SideNavRow::new()),
+                demo_grid:Default::default(),
+                demo_sheet_cursor:Default::default(),
+                demo_sheet_page:0,
                 demo_side_nav_selected: 3,
                 picker:None,
                 demo_preferences:Default::default(),
@@ -1254,7 +1261,7 @@ mod win_app {
                 || self.demo_v_scrollbar.is_animating()
                 || self.demo_h_scrollbar.is_animating()
                 || self.picker.as_ref().is_some_and(|p|p.active())
-                || self.demo_preferences.active() || self.demo_suggest.is_animating() || self.demo_suggest_rows.iter().any(|r| r.borrow().is_animating())
+                || self.demo_grid.active() || self.demo_preferences.active() || self.demo_suggest.is_animating() || self.demo_suggest_rows.iter().any(|r| r.borrow().is_animating())
                 || self.demo_side_nav_rows.iter().any(|r| r.is_animating())
                 || !self.dock_group_presence.is_settled()
                 || self.slider_springs.iter().any(|s| !s.is_settled())
@@ -1360,6 +1367,7 @@ mod win_app {
             self.demo_h_scrollbar.tick(dt);
             if let Some(p)=self.picker.as_mut(){p.tick(dt);if p.done(){self.picker=None;}}
             self.demo_preferences.tick(dt);
+            self.demo_grid.tick(dt);
             self.demo_suggest.tick(dt);
             for row in &mut self.demo_suggest_rows {row.get_mut().tick(dt);}
             for row in &mut self.demo_side_nav_rows {
@@ -1577,6 +1585,13 @@ mod win_app {
                     }
                 }
                 Action::DemoButtonClick(name) => self.toast = format!("按钮触发：{name}"),
+                Action::DemoSheet(action)=>{
+                    match action {
+                        luma_ui::sheet_grid::Action::Sheet(page)=>{self.demo_sheet_page=page;self.demo_sheet_cursor=Default::default();}
+                        luma_ui::sheet_grid::Action::Copy=>self.toast="示例 · 文件管理器会复制单元格或表格".into(),
+                        other=>self.demo_sheet_cursor.apply(other),
+                    }
+                }
                 Action::SelectSideNav(index) => {
                     let index = index.min(SIDE_NAV_DEMO.len() - 1);
                     self.demo_side_nav_selected = index;
@@ -3846,6 +3861,16 @@ mod win_app {
                     let area=RectF::new(gx,y+dy,gw,PreferenceGroup::height(&sample));
                     self.demo_preferences.draw(&canvas,&palette,area,area.y,self.cursor_pos.unwrap_or((-1.,-1.)),None,&sample,|_,_|{});
                     y+=area.h+16.;
+                }
+                {
+                    let data=vec![vec!["地区".into(),"数量".into(),"季度".into()],vec!["上海".into(),(22+self.demo_sheet_page).to_string(),"春季".into()]];
+                    let sheet=luma_ui::sheet_grid::Sheet{name:if self.demo_sheet_page==0{"计划"}else{"完成"},rows:&data,page:self.demo_sheet_page,count:2,truncated:false,has_original:false};
+                    let mut id=28500;
+                    self.demo_grid.draw(&canvas,&palette,RectF::new(gx,y+dy,gw.min(420.),158.),sheet,self.demo_sheet_cursor,0.,
+                        self.cursor_pos.unwrap_or((-1.,-1.)),self.pressed_id.and(self.cursor_pos),|rect,a|{
+                            self.hits.push(HitRegion{id,rect,action:Action::DemoSheet(a),overlay:false});id+=1;
+                        });
+                    y+=174.;
                 }
                 let inspector = luma_ui::file_inspector::Inspector {
                     name: "旅行计划.pdf", kind: "PDF 文档", icon: luma_ui::LumaIcon::File,

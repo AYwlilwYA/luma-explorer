@@ -113,7 +113,12 @@ pub fn registered_preview_png(rgba: &[u8], width: u32, height: u32) -> Option<Ve
     Some(bytes)
 }
 
-pub(super) fn preview(data: &[u8], ext: &str, edge: u32) -> Result<Preview, Error> {
+#[cfg(test)]
+fn preview(data: &[u8], ext: &str, edge: u32) -> Result<Preview, Error> {
+    preview_page(data,ext,edge,0)
+}
+
+pub(super) fn preview_page(data: &[u8], ext: &str, edge: u32, page:u16) -> Result<Preview, Error> {
     let format = family(ext).ok_or(Error::Unsupported)?;
     if format == "legacy" {
         let summary = read_summary(data)?;
@@ -122,6 +127,13 @@ pub(super) fn preview(data: &[u8], ext: &str, edge: u32) -> Result<Preview, Erro
     if data.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
         return Err(Error::PreviewUnavailable);
     }
+    let table_error = if matches!(format,"xlsx"|"xlsb") {
+        match spreadsheet_preview(data,format,page) {
+            Ok(table)=>return Ok(table),
+            Err(e) if page!=0=>return Err(e),
+            Err(e)=>Some(e),
+        }
+    } else { None };
     let mut zip = open_zip(data)?;
     let covers: &[(&str, &str)] = if format == "odf" {
         &[("Thumbnails/thumbnail.png", "png")]
@@ -144,7 +156,7 @@ pub(super) fn preview(data: &[u8], ext: &str, edge: u32) -> Result<Preview, Erro
     drop(zip);
     tracing::debug!(format = ext, source = "office-content", "reading office content");
     match format {
-        "xlsx" | "xlsb" => spreadsheet_preview(data, format),
+        "xlsx" | "xlsb" => Err(table_error.unwrap_or(Error::PreviewUnavailable)),
         _ => match document_preview(data, format)? {
             Preview::Text { text, .. } if text.trim().is_empty() => Err(Error::PreviewUnavailable),
             preview => Ok(preview),
@@ -251,6 +263,21 @@ mod tests {
             writer.write_all(data).unwrap();
         }
         writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn worksheet_navigation_skips_hidden_and_non_grid_tabs() {
+        use calamine::{Sheet, SheetType::*, SheetVisible::*};
+        let sheets=[
+            Sheet{name:"隐藏".into(),typ:WorkSheet,visible:Hidden},
+            Sheet{name:"一季度".into(),typ:WorkSheet,visible:Visible},
+            Sheet{name:"汇总图".into(),typ:ChartSheet,visible:Visible},
+            Sheet{name:"不可见".into(),typ:WorkSheet,visible:VeryHidden},
+            Sheet{name:"二季度".into(),typ:WorkSheet,visible:Visible},
+        ];
+        assert_eq!(super::super::visible_sheet(&sheets,0).unwrap(),("一季度".into(),2));
+        assert_eq!(super::super::visible_sheet(&sheets,1).unwrap(),("二季度".into(),2));
+        assert!(super::super::visible_sheet(&sheets,2).is_err());
     }
 
     #[test]
