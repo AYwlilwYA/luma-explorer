@@ -313,6 +313,7 @@ pub mod win {
     #[derive(Debug, Clone)]
     pub enum WorkerEvent {
         Shares(u64,Result<Vec<crate::sharing::Entry>,u32>),
+        TextSnapshot(u64,Option<crate::fulltext::Overview>,Option<(Vec<crate::index_daemon::VolumeIndexInfo>,Vec<char>)>),
         TextOverview{serial:u64,done:bool,result:Result<crate::fulltext::Overview,String>},
         ZipPending(bool,Result<Vec<zip_external::Offer>,String>),
         ZipSaved(Result<(),String>),

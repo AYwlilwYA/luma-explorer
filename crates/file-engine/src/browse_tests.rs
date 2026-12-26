@@ -94,3 +94,13 @@ fn native_path_normalizes_mixed_separators() {
     assert_eq!(extended_path(Path::new(r"D:/demo\子目录/a")), r"\\?\D:\demo\子目录\a");
     assert_eq!(extended_path(Path::new(r"\\host\share/demo")), r"\\?\UNC\host\share\demo");
 }
+
+#[test]
+fn only_tree_watch_accepts_nested_relative_names() {
+    let valid = notification(1, r"资料\新建.txt");
+    assert!(decode_changes(&valid).is_err());
+    assert!(crate::watch::decode_records(&valid, true).is_ok());
+    for invalid in [r"..\x", r"a\..\x", r"a\\x", r"\x", r"a\C:\x", "a/x", r"a\."] {
+        assert!(crate::watch::decode_records(&notification(1,invalid),true).is_err());
+    }
+}

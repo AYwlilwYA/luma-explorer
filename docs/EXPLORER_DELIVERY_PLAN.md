@@ -311,3 +311,12 @@
 - apps/shell-host/src/main.rs 的 render_all_docks、move_dwell_pair、poll_dwell_dock 共同处理宽度、热区、预览保持和退出。仅位移时复用已有窗口内容；按显示器底边裁剪，避免上下拼屏时穿出。离开 260 ms 收回，返回可打断。
 - 验收路径为 Win10 固定客机 guestlab/dock6.cmd，记录见 vm-out/dock6。布局测试以 4 种最小宽度、6 种可用宽度、4 组内容宽度各采样 101 个进度点，覆盖负坐标、临界交换、同排间隙和无回弹，另测中途反向与关闭动画。只有单屏客机，实际双显示器混合 DPI 下仍需检验图标可点、滚动至尾项、上下拼接和连续反向的画面。
  - 最终客机 shell_tests 917B232D 通过 119、忽略 2，ui_tests 64AB3FFD 通过 268，失败 0。忽略项为应用激活探针和桌面图标设备重建。
+
+### 正文索引增量维护与管理页
+
+- 只订阅已选本地普通目录。文件引擎 watch_tree 逐段验证相对名，普通窗口继续使用单层通知。相邻事件合并 400 ms，持续写入最多攒 3 秒。改名核对两端，仅大小写变化枚举父级，父目录通知覆盖同批后代。目录事件可能重扫整个子树。队列溢出或事件不完整时回到范围核对。最多 32 个同时有效的根订阅，未能订阅的范围保留 15 分钟核对、手动更新及按需读取。服务未启动时不会自动订阅。
+- 后台正文库更改保留范围代次校验，暂停后放下订阅，恢复时重新核对。普通索引页每 3 秒后台读取正文和卷状态，关闭时停止，不覆盖确认中的清空操作。复用原有 luma-ui 选项面板和操作行。日志目标 luma_files::fulltext，增量与全量分开计数。数据库日志回收阈值 128 页，磁盘故障重试间隔逐次增大到 5 分钟。
+- 回退点 rollback/text-watch-1b0b448。Win10 固定客机用 guestlab/text6.cmd 与 text6g.cmd。初轮只改扩展名大小写时旧记录被保留，修后单条。vm-out/text6/lowspace 留存旧版低空间重建失败，客机剩余 905216 字节，原索引仍可检索。
+
+- 正式版本 8CAA3C51 客机独立运行 --daemon，vm-out/text6/ui/report.log 四项通过。管理页 live.png 61 份，暂停期间另存后 pause-check.png 仍 61 份，resume.png 62 份，卷状态由同步变更中变为就绪。重建记录 changed=62，正文查询 found=3 skipped=0 index_checks=62。重建成功时客机已复位，不能据此判断低磁盘下能继续写入。未覆盖 15 分钟长时运行、多根上限、真实海量变更和空间耗尽后的长期退避时序。
+- 最终客机 engine_tests 55 通过 3 忽略，luma_files_tests 255 通过 11 忽略，另选其中两个隔离用例 persistent_body_lifecycle 与 live_tree_changes 均通过。单次小样本各类操作 409–414 ms（测试驱动每 80 ms 检查一次，实际服务每 250 ms 检查，不作性能承诺）。界面由 crates/luma-ui/src/preference_group.rs 的 PreferenceGroup 在 apps/luma-files/src/renderer.rs 索引页复用。

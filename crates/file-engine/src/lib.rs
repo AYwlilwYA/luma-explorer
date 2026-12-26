@@ -39,7 +39,7 @@ pub use index::{Entry, ItemRef, Match, Query, SearchCursor, SearchFilter, Search
 #[cfg(windows)]
 pub use request::Request;
 #[cfg(windows)]
-pub use watch::{DirectoryChange, WatchEvent, WatchSubscription};
+pub use watch::{DirectoryChange, WatchEvent, WatchSubscription, watch_tree};
 #[cfg(windows)]
 pub use worker::{Engine, IndexState, IndexStatus, SearchOutput, SearchTask, search_volumes};
 

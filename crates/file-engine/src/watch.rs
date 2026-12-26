@@ -135,6 +135,30 @@ pub(crate) fn start(
     since_snapshot: Option<u64>,
     slots: Arc<AtomicUsize>,
 ) -> Result<WatchSubscription, Error> {
+    start_mode(location, since_snapshot, slots, false)
+}
+
+/// 树订阅仅返回根内相对路径，普通目录订阅仍限直接子项。
+pub fn watch_tree(root: std::path::PathBuf) -> Result<WatchSubscription, Error> {
+    static SLOTS: std::sync::OnceLock<Arc<AtomicUsize>> = std::sync::OnceLock::new();
+    if !crate::browse::valid_location(&root) {
+        return Err(Error::InvalidInput);
+    }
+    let (_, location) = crate::browse::open_directory(root, Default::default())?;
+    start_mode(
+        location,
+        None,
+        SLOTS.get_or_init(Default::default).clone(),
+        true,
+    )
+}
+
+fn start_mode(
+    location: LocationRef,
+    since_snapshot: Option<u64>,
+    slots: Arc<AtomicUsize>,
+    tree: bool,
+) -> Result<WatchSubscription, Error> {
     slots
         .fetch_update(Relaxed, Relaxed, |used| {
             (used < MAX_WATCHES).then_some(used + 1)
@@ -150,7 +174,8 @@ pub(crate) fn start(
             let stop = stop.clone();
             move || {
                 let _slot = slot;
-                let result = watch_directory(&location, since_snapshot.is_some(), &stop, &queue);
+                let result =
+                    watch_directory(&location, since_snapshot.is_some(), tree, &stop, &queue);
                 let mut state = queue.0.lock().unwrap_or_else(|error| error.into_inner());
                 state.terminal = result.err();
                 state.closed = true;
@@ -178,6 +203,7 @@ struct WatchBuffer([u8; 65_536]);
 fn watch_directory(
     location: &LocationRef,
     since: bool,
+    tree: bool,
     stop: &AtomicBool,
     queue: &Queue,
 ) -> Result<(), Error> {
@@ -204,7 +230,7 @@ fn watch_directory(
                 directory.0,
                 buffer.0.as_mut_ptr().cast(),
                 buffer.0.len() as u32,
-                false,
+                tree,
                 filter,
                 None,
                 Some(&mut overlapped),
@@ -248,7 +274,9 @@ fn watch_directory(
             }
         };
         let records = match received {
-            Ok(size) if size > 0 && size <= buffer.0.len() => decode_changes(&buffer.0[..size]),
+            Ok(size) if size > 0 && size <= buffer.0.len() => {
+                decode_records(&buffer.0[..size], tree)
+            }
             Ok(_) => Err(Error::InvalidRecord),
             Err(error) if error.code() == ERROR_NOTIFY_ENUM_DIR.to_hresult() => {
                 Err(Error::InvalidRecord)
@@ -333,7 +361,12 @@ impl Changes {
     }
 }
 
-pub(crate) fn decode_changes(mut buffer: &[u8]) -> Result<Vec<RawChange>, Error> {
+#[cfg(test)]
+pub(crate) fn decode_changes(buffer: &[u8]) -> Result<Vec<RawChange>, Error> {
+    decode_records(buffer, false)
+}
+
+pub(crate) fn decode_records(mut buffer: &[u8], tree: bool) -> Result<Vec<RawChange>, Error> {
     const HEADER: usize = 12;
     let mut changes = Vec::new();
     loop {
@@ -349,7 +382,11 @@ pub(crate) fn decode_changes(mut buffer: &[u8]) -> Result<Vec<RawChange>, Error>
             return Err(Error::InvalidRecord);
         }
         let units = utf16_units(&buffer[HEADER..end]);
-        if !child_name(&units) {
+        if !(if tree {
+            units.split(|u| *u == 92).all(child_name)
+        } else {
+            child_name(&units)
+        }) {
             return Err(Error::InvalidRecord);
         }
         let name = OsString::from_wide(&units);

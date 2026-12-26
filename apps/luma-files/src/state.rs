@@ -2255,6 +2255,7 @@ pub struct LumaFilesState {
     pub text_info: crate::fulltext::Overview,
     pub text_busy: bool,
     pub text_serial:u64,
+    pub text_poll:Option<u64>,
     pub text_clear:bool,
     pub index_busy: bool,
     pub index_info: Option<(Vec<crate::index_daemon::VolumeIndexInfo>, Vec<char>)>,
@@ -2472,7 +2473,7 @@ impl LumaFilesState {
             pending_auto_rename: false,
             #[cfg(windows)]
             text_info:Default::default(),
-            text_busy:false,text_serial:0,text_clear:false,
+            text_busy:false,text_serial:0,text_poll:None,text_clear:false,
             index_busy:false,
             index_info:None,
             settings_scrollbar:Default::default(),

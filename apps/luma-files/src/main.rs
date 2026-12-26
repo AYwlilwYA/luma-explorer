@@ -5985,6 +5985,7 @@ mod win_app {
         handled
     }
 
+    const TIMER_TEXT_STATUS:usize=0x6D44;
     const TIMER_ZIP_EDITS:usize=0x6D43;
     fn schedule_zip_check(hwnd:HWND){
         unsafe {let _=SetTimer(Some(hwnd),TIMER_ZIP_EDITS,650,None);}
@@ -6715,6 +6716,29 @@ mod win_app {
             }
             WM_TIMER => {
                 let tid = wparam.0;
+                if tid==TIMER_TEXT_STATUS {
+                    APP.with(|cell|{
+                        let Ok(mut guard)=cell.try_borrow_mut() else{return};
+                        let Some(ctx)=guard.as_mut() else{return};
+                        if ctx.state.active_popup!=ActivePopup::SettingsModal || ctx.state.settings_tab!=crate::state::SettingsTab::Index {
+                            unsafe {let _=KillTimer(Some(hwnd),tid);}
+                            return;
+                        }
+                        if ctx.state.index_busy || ctx.state.text_busy || ctx.state.text_clear || ctx.state.text_poll.is_some() {return}
+                        let serial=ctx.state.text_serial;
+                        let sink=ctx.engine.event_handle();
+                        if std::thread::Builder::new().name("files-text-status".into()).spawn(move||{
+                            let info=crate::fulltext::snapshot();
+                            use crate::index_daemon::*;
+                            let volumes=match send_request(&DaemonRequest::Status,600) {
+                                Ok(DaemonResponse::Status{volumes,pending_drives,..})=>Some((volumes,pending_drives)),
+                                _=>None,
+                            };
+                            sink.send(WorkerEvent::TextSnapshot(serial,info,volumes));
+                        }).is_ok(){ctx.state.text_poll=Some(serial);}
+                    });
+                    return LRESULT(0);
+                }
                 if tid==TIMER_ZIP_EDITS{
                     unsafe {let _=KillTimer(Some(hwnd),tid);}
                     APP.with(|cell|{
@@ -7227,6 +7251,19 @@ mod win_app {
                                                 p.extra_props.entry(fp).or_default().extend(prop_map);
                                             }
                                             p.apply_property_sort();
+                                        }
+                                    }
+                                }
+                                WorkerEvent::TextSnapshot(serial,info,volumes)=>{
+                                    ctx.state.text_poll=None;
+                                    if serial==ctx.state.text_serial && !ctx.state.text_busy && !ctx.state.text_clear
+                                        && ctx.state.active_popup==ActivePopup::SettingsModal
+                                        && ctx.state.settings_tab==crate::state::SettingsTab::Index
+                                        && !ctx.state.index_busy {
+                                        ctx.state.index_info=volumes;
+                                        if let Some(mut info)=info {
+                                            info.skipped=ctx.state.text_info.skipped;
+                                            ctx.state.text_info=info;
                                         }
                                     }
                                 }
@@ -11415,6 +11452,7 @@ mod win_app {
     }
 
     fn refresh_index(ctx:&mut AppContext,start:bool) {
+        unsafe {let _=SetTimer(Some(ctx.hwnd),TIMER_TEXT_STATUS,3000,None);}
         ctx.state.text_clear=false;
         text_action(ctx,crate::fulltext::Action::Status);
         if ctx.state.index_busy {return}

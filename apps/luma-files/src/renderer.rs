@@ -5383,7 +5383,7 @@ pub mod win {
                         let active=t.folders.iter().any(|(_,exclude)|!*exclude);
                         let detail=if state.text_busy {format!("正在处理 · 已检查 {} 项 · 跳过 {} 项",t.scanned,t.skipped)}
                             else if !active {"选择本地文件夹开始，正文保存在本机，未加入的目录按需读取".to_owned()}
-                            else{format!("{} · {} 份文档 · {:.1} MiB · 跳过 {} 项",if t.paused{"已暂停"}else if state.index_info.is_none(){"手动更新"}else{"每 15 分钟核对"},t.count,t.bytes as f64/1048576.,t.skipped)};
+                            else{format!("{} · {} 份文档 · {:.1} MiB · 跳过 {} 项",if t.paused{"已暂停"}else if state.index_info.is_none(){"手动更新"}else{"自动更新 · 每 15 分钟核对"},t.count,t.bytes as f64/1048576.,t.skipped)};
                         options.push(Section(Icon::Search,"文档正文".into(),detail));
                         if state.text_busy{
                             options.push(ActionRow("后台更新".into(),"暂停后保留已有索引，可继续搜索".into(),"暂停",Text(Task::Pause(true))));

@@ -62,7 +62,7 @@ fn open(dir: &Path) -> Result<Connection> {
     let db = Connection::open(dir.join("text.db")).map_err(err)?;
     db.busy_timeout(Duration::from_secs(2)).map_err(err)?;
     db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;PRAGMA secure_delete=ON;
-        PRAGMA max_page_count=131072;
+        PRAGMA wal_autocheckpoint=128; PRAGMA journal_size_limit=524288; PRAGMA max_page_count=131072;
         CREATE TABLE IF NOT EXISTS scope(path TEXT PRIMARY KEY,excluded INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY,rev INTEGER NOT NULL,paused INTEGER NOT NULL);
         INSERT OR IGNORE INTO state VALUES(1,0,0);
@@ -78,6 +78,17 @@ fn scopes(db: &Connection) -> Result<Vec<(String, bool)>> {
         .map_err(err)?
         .collect::<rusqlite::Result<_>>()
         .map_err(err)
+}
+pub fn snapshot() -> Option<Overview> {
+    let dir = location()?;
+    let db = Connection::open_with_flags(
+        dir.join("text.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()?;
+    db.busy_timeout(Duration::from_millis(50)).ok()?;
+    let tx = db.unchecked_transaction().ok()?;
+    overview(&tx, &dir).ok()
 }
 fn overview(db: &Connection, _dir: &Path) -> Result<Overview> {
     Ok(Overview {
@@ -301,18 +312,41 @@ fn build(
     dir: &Path,
     rev: i64,
     force: bool,
+    changes: Option<&HashSet<PathBuf>>,
     progress: &mut impl FnMut(Overview),
 ) -> Result<Overview> {
     let mut status = overview(db, dir)?;
     let scope = Scope::new(&status.folders, dir);
     let mut todo = VecDeque::new();
-    for (root, excluded) in &status.folders {
-        if !excluded {
-            let p = PathBuf::from(root);
-            if safe_root(&p) {
-                todo.push_back(p)
-            } else {
-                status.skipped += 1;
+    if let Some(paths) = changes {
+        for path in paths {
+            // 父目录重扫已包含后代，避免旧名通知沿 Windows 大小写别名再次写入。
+            if path
+                .ancestors()
+                .skip(1)
+                .any(|parent| paths.contains(parent))
+            {
+                continue;
+            }
+            if scope.allowed(&key(path))
+                && (if path.is_dir() {
+                    safe_root(path)
+                } else {
+                    path.parent().is_some_and(safe_root)
+                })
+            {
+                todo.push_back(path.clone());
+            }
+        }
+    } else {
+        for (root, excluded) in &status.folders {
+            if !excluded {
+                let p = PathBuf::from(root);
+                if safe_root(&p) {
+                    todo.push_back(p)
+                } else {
+                    status.skipped += 1;
+                }
             }
         }
     }
@@ -324,18 +358,29 @@ fn build(
     progress(status.clone());
     while let Some(folder) = todo.pop_front() {
         let k = key(&folder);
-        if !scope.allowed(&k)
-            || !visited.insert(k)
-            || !folder
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_dir() && m.file_attributes() & MASK == 0)
-        {
+        if !scope.allowed(&k) || !visited.insert(folder.clone()) {
             continue;
         }
-        let Ok(entries) = folder.read_dir() else {
-            status.skipped += 1;
+        let Ok(meta) = folder.symlink_metadata() else {
             continue;
         };
+        if meta.file_attributes() & MASK != 0 {
+            continue;
+        }
+        // 通知可指向单文件，也可能是整个移入的目录。
+        let entries: Box<dyn Iterator<Item = std::io::Result<(PathBuf, std::fs::Metadata)>>> =
+            if meta.is_dir() {
+                let Ok(entries) = folder.read_dir() else {
+                    status.skipped += 1;
+                    continue;
+                };
+                Box::new(entries.map(|entry| {
+                    let entry = entry?;
+                    Ok((entry.path(), entry.metadata()?))
+                }))
+            } else {
+                Box::new(std::iter::once(Ok((folder, meta))))
+            };
         for entry in entries {
             if last.elapsed() >= Duration::from_millis(320) {
                 if revision(db)? != rev {
@@ -345,12 +390,7 @@ fn build(
                 last = Instant::now();
                 std::thread::sleep(Duration::from_millis(12));
             }
-            let Ok(entry) = entry else {
-                status.skipped += 1;
-                continue;
-            };
-            let path = entry.path();
-            let Ok(m) = entry.metadata() else {
+            let Ok((path, m)) = entry else {
                 status.skipped += 1;
                 continue;
             };
@@ -431,12 +471,36 @@ fn build(
     if revision(&tx)? != rev {
         return Err("索引任务已停止".into());
     }
-    prune(&tx, |path| keep.contains(path))?;
+    if let Some(paths) = changes {
+        // 仅走路径唯一索引的相等和前缀区间，避免每次保存都扫描全库。
+        let mut q = tx
+            .prepare("SELECT path FROM files WHERE path=?1 OR (path>=?2 AND path<?3)")
+            .map_err(err)?;
+        for path in paths {
+            let Some(name) = path.to_str() else { continue };
+            let stale = q
+                .query_map(
+                    params![name, format!("{name}\\"), format!("{name}]")],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(err)?;
+            for old in stale {
+                if !keep.contains(&old) {
+                    tx.execute("DELETE FROM files WHERE path=?", [old])
+                        .map_err(err)?;
+                }
+            }
+        }
+    } else {
+        prune(&tx, |path| keep.contains(path))?;
+    }
     tx.commit().map_err(err)?;
     let mut done = overview(db, dir)?;
     done.scanned = status.scanned;
     done.skipped = status.skipped;
-    tracing::debug!(target:"luma_files::fulltext",count=done.count,changed,skipped=done.skipped,ms=start.elapsed().as_millis() as u64,"built");
+    tracing::debug!(target:"luma_files::fulltext",incremental=changes.is_some(),count=done.count,changed,skipped=done.skipped,ms=start.elapsed().as_millis() as u64,"built");
     Ok(done)
 }
 fn execute(
@@ -509,7 +573,14 @@ fn execute(
     if info.paused || !info.folders.iter().any(|(_, skip)| !*skip) || action == Action::Clear {
         return Ok(info);
     }
-    build(&mut db, dir, rev, action == Action::Rebuild, &mut progress)
+    build(
+        &mut db,
+        dir,
+        rev,
+        action == Action::Rebuild,
+        None,
+        &mut progress,
+    )
 }
 pub fn run(action: Action, owner: isize, progress: impl FnMut(Overview)) -> Result<Overview> {
     let dir = location().ok_or("无法定位本地应用数据")?;
@@ -553,22 +624,168 @@ fn pick(owner: isize) -> Result<Option<PathBuf>> {
         }
     }
 }
-pub fn maintain() {
-    let Some(dir) = location() else { return };
-    if !dir.join("text.db").exists() {
-        return;
-    }
-    let Ok(mut db) = open(&dir) else { return };
-    let Ok(rev) = revision(&db) else { return };
-    let Ok(info) = overview(&db, &dir) else {
-        return;
-    };
-    if info.paused || info.folders.is_empty() {
-        return;
-    }
-    let _ = build(&mut db, &dir, rev, false, &mut |_| {});
+#[derive(Default)]
+struct Maintenance {
+    rev: Option<i64>,
+    watches: Vec<(PathBuf, file_engine::WatchSubscription)>,
+    scope: Option<Scope>,
+    pending: HashSet<PathBuf>,
+    dirty: Option<(Instant, Instant)>,
+    last: Option<Instant>,
+    reset: bool,
 }
 
+impl Maintenance {
+    fn tick(&mut self, db: &mut Connection, dir: &Path) -> Result<()> {
+        use file_engine::DirectoryChange::*;
+        let rev = revision(db)?;
+        let now = Instant::now();
+        let periodic = self
+            .last
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(900));
+        if self.rev != Some(rev) || periodic {
+            let info = overview(db, dir)?;
+            *self = Self {
+                rev: Some(rev),
+                last: Some(now),
+                ..Self::default()
+            };
+            if info.paused {
+                return Ok(());
+            }
+            let scope = Scope::new(&info.folders, dir);
+            if scope.roots.is_empty() {
+                return Ok(());
+            }
+            for (name, skip) in info.folders {
+                if skip {
+                    continue;
+                }
+                let root = PathBuf::from(name);
+                let k = key(&root);
+                if !scope.allowed(&k)
+                    || !safe_root(&root)
+                    || self.watches.iter().any(|(p, _)| under(&k, &key(p)))
+                {
+                    continue;
+                }
+                if let Ok(w) = file_engine::watch_tree(root.clone()) {
+                    if matches!(w.wait(Duration::from_millis(250)),Ok(Some(e)) if e.change==Ready) {
+                        self.watches.push((root, w));
+                    }
+                }
+            }
+            tracing::debug!(target:"luma_files::fulltext",watching=self.watches.len(),roots=scope.roots.len(),"watch");
+            self.scope = Some(scope);
+            return build(db, dir, rev, false, None, &mut |_| {}).map(|_| ());
+        }
+        let Some(scope) = &self.scope else {
+            return Ok(());
+        };
+        self.watches.retain(|(root, w)| {
+            for _ in 0..256 {
+                let event = match w.try_next() {
+                    Ok(Some(e)) => e.change,
+                    Ok(None) => break,
+                    Err(_) => {
+                        self.reset = true;
+                        return false;
+                    }
+                };
+                let mut record = |name: std::ffi::OsString| {
+                    let path = if name.is_empty() {
+                        root.clone()
+                    } else {
+                        root.join(name)
+                    };
+                    if scope.allowed(&key(&path)) {
+                        if self.pending.len() < 512 {
+                            self.pending.insert(path);
+                        } else {
+                            self.reset = true;
+                        }
+                        self.dirty.get_or_insert((now, now)).1 = now;
+                    }
+                };
+                match event {
+                    Ready => (),
+                    ResetRequired => self.reset = true,
+                    Renamed { from, to } => {
+                        // 仅大小写变化时旧名仍能打开，枚举父级获得实际拼写。
+                        if key(Path::new(&from)) == key(Path::new(&to)) {
+                            record(
+                                Path::new(&to)
+                                    .parent()
+                                    .unwrap_or(Path::new(""))
+                                    .as_os_str()
+                                    .to_owned(),
+                            );
+                        } else {
+                            record(from);
+                            record(to);
+                        }
+                    }
+                    Upserted(name) | Removed(name) => record(name),
+                }
+            }
+            true
+        });
+        if self.reset {
+            self.dirty.get_or_insert((now, now));
+        }
+        let Some((first, last)) = self.dirty else {
+            return Ok(());
+        };
+        if now.duration_since(last) < Duration::from_millis(400)
+            && now.duration_since(first) < Duration::from_secs(3)
+        {
+            return Ok(());
+        }
+        let paths = std::mem::take(&mut self.pending);
+        self.dirty = None;
+        let full = std::mem::take(&mut self.reset);
+        build(db, dir, rev, false, (!full).then_some(&paths), &mut |_| {}).map(|_| ())
+    }
+}
+
+pub fn maintain(stop: impl Fn() -> bool) {
+    let Some(dir) = location() else { return };
+    let mut retry_secs = 2u64;
+    while !stop() {
+        let exists = dir.join("text.db").exists();
+        if exists && let Ok(mut db) = open(&dir) {
+            let mut service = Maintenance::default();
+            while !stop() {
+                if service.tick(&mut db, &dir).is_err() {
+                    // 范围调整直接换订阅，磁盘或数据库故障逐步退避。
+                    if service
+                        .rev
+                        .is_some_and(|old| revision(&db).is_ok_and(|new| new != old))
+                    {
+                        service = Maintenance::default();
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+                    break;
+                }
+                retry_secs = 2;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        if !exists {
+            retry_secs = 2;
+        }
+        for _ in 0..retry_secs * 4 {
+            if stop() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if exists {
+            retry_secs = (retry_secs * 2).min(300);
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,5 +845,89 @@ mod tests {
         );
         assert_eq!(task(Action::Clear, None).count, 0);
         assert!(first.exists());
+    }
+    #[test]
+    #[ignore = "固定 Windows 客机临时文件"]
+    fn live_tree_changes() {
+        use std::fs;
+        let root = PathBuf::from(std::env::var_os("LUMA_OPS_LAB").unwrap()).join("watch-live");
+        let dir = root.join("db");
+        let docs = root.join("资料");
+        let nested = docs.join("sub");
+        let blocked = docs.join("private");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&blocked).unwrap();
+        let task = |a, p| execute(&dir, a, p, |_| {}).unwrap();
+        task(Action::Add(false), Some(docs.clone()));
+        task(Action::Add(true), Some(blocked.clone()));
+        let mut db = open(&dir).unwrap();
+        let mut service = Maintenance::default();
+        service.tick(&mut db, &dir).unwrap();
+        assert_eq!(service.watches.len(), 1);
+        let mut step = |label: &str, paths: &[(&Path, &str)]| {
+            let start = Instant::now();
+            loop {
+                service.tick(&mut db, &dir).unwrap();
+                let mut lookup = Lookup::at(&dir).unwrap();
+                let count = overview(&db, &dir).unwrap().count;
+                if count == paths.len()
+                    && paths
+                        .iter()
+                        .all(|(p, q)| lookup.contains(p, q) == Some(true))
+                {
+                    println!("{label} count={count} ms={}", start.elapsed().as_millis());
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(8),
+                    "{label} count={count}"
+                );
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        };
+        let a = nested.join("中文.txt");
+        let b = nested.join("第二版.txt");
+        fs::write(&a, "alpha").unwrap();
+        fs::write(blocked.join("ignored.txt"), "private").unwrap();
+        step("created", &[(&a, "alpha")]);
+        for i in 0..30 {
+            fs::write(&a, format!("revision {i}")).unwrap();
+        }
+        step("updated", &[(&a, "revision 29")]);
+        fs::rename(&a, &b).unwrap();
+        step("renamed", &[(&b, "revision 29")]);
+        let upper = nested.join("第二版.TXT");
+        fs::rename(&b, &upper).unwrap();
+        step("case_only", &[(&upper, "revision 29")]);
+        let b = upper;
+        let incoming = root.join("incoming");
+        fs::create_dir_all(&incoming).unwrap();
+        fs::write(incoming.join("child.txt"), "book").unwrap();
+        let moved = docs.join("moved");
+        fs::rename(&incoming, &moved).unwrap();
+        step(
+            "incoming",
+            &[(&b, "revision 29"), (&moved.join("child.txt"), "book")],
+        );
+        fs::rename(&moved, &incoming).unwrap();
+        step("outgoing", &[(&b, "revision 29")]);
+        fs::rename(&b, blocked.join("excluded.txt")).unwrap();
+        step("excluded", &[]);
+        task(Action::Pause(true), None);
+        service.tick(&mut db, &dir).unwrap();
+        assert!(service.watches.is_empty());
+        fs::write(&a, "resume").unwrap();
+        service.tick(&mut db, &dir).unwrap();
+        assert_eq!(overview(&db, &dir).unwrap().count, 0);
+        task(Action::Pause(false), None);
+        service.tick(&mut db, &dir).unwrap();
+        assert_eq!(service.watches.len(), 1);
+        assert_eq!(Lookup::at(&dir).unwrap().contains(&a, "resume"), Some(true));
+        service.reset = true;
+        service.dirty = Some((Instant::now() - Duration::from_secs(4), Instant::now()));
+        fs::rename(&a, root.join("removed.txt")).unwrap();
+        service.tick(&mut db, &dir).unwrap();
+        assert_eq!(overview(&db, &dir).unwrap().count, 0);
+        println!("pause resume overflow recovery ok");
     }
 }
