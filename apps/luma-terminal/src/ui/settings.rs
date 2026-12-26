@@ -78,7 +78,10 @@ fn panel(prefs: &Prefs) -> TerminalSettings {
 }
 impl App {
     pub(super) fn open_settings(&mut self) {
-        if self.settings.is_some() {
+        if let Some(page) = &mut self.settings {
+            if page.reverse_exit((&self.prefs).into()) {
+                tracing::debug!("settings_reverse_exit");
+            }
             return;
         }
         self.dismiss_tabs();

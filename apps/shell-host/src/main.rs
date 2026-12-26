@@ -36,6 +36,8 @@ mod start_icons;
 mod settings_routes;
 #[cfg(any(windows, test))]
 mod quick_power;
+#[cfg(windows)]
+mod quick_pages;
 
 #[cfg(any(windows, test))]
 fn control_center_monitor_anchor(anchor: Option<usize>, bars: usize) -> Option<usize> {
@@ -1575,74 +1577,16 @@ fn run_windows_host() {
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum QuickListMode {
-        Wifi,
-        Ethernet,
-        NetworkDual,
-        Usb,
-        Bluetooth,
-        Ime,
-        Accessibility,
-        Project,
-        Cast,
-    }
-
+    use crate::quick_pages::{Pages, QuickListMode, WifiFormState};
     const TIMER_WIFI_AUTO_REFRESH: usize = 0x51F1;
-
-    #[derive(Clone)]
-    struct WifiFormState {
-        ssid: String,
-        password: String,
-        auth_alg: String,
-        cipher_alg: String,
-        is_hidden: bool,
-        focus_field: u8,
-        show_password: bool,
-        auto_connect: bool,
-        anchor_item_idx: Option<usize>,
-    }
-
-    impl WifiFormState {
-        fn protocol_label(&self) -> &'static str {
-            match self.auth_alg.as_str() {
-                "WPA3SAE" => "WPA3-个人",
-                "open" => "开放网络（无密码）",
-                _ => "WPA2-个人",
-            }
-        }
-        fn needs_password(&self) -> bool {
-            self.auth_alg != "open"
-        }
-        fn cycle_protocol(&mut self) {
-            match self.auth_alg.as_str() {
-                "WPA2PSK" => {
-                    self.auth_alg = "WPA3SAE".to_string();
-                    self.cipher_alg = "AES".to_string();
-                }
-                "WPA3SAE" => {
-                    self.auth_alg = "open".to_string();
-                    self.cipher_alg = "none".to_string();
-                    if self.focus_field == 1 {
-                        self.focus_field = 0;
-                    }
-                }
-                _ => {
-                    self.auth_alg = "WPA2PSK".to_string();
-                    self.cipher_alg = "AES".to_string();
-                }
-            }
-        }
-    }
 
     struct QuickListPopupInstance {
         hwnd: HWND,
         surface: WindowSurface,
         visible: bool,
         closing: bool,
-        mode: QuickListMode,
+        pages: Pages,
         loading: bool,
-        items: Vec<QuickFlyoutEntry>,
         hovered_action: QuickListAction,
         pressed: bool,
         cursor_dip: Option<(f32, f32)>,
@@ -1650,30 +1594,19 @@ fn run_windows_host() {
         anchor_center_x: i32,
         open_spring: SpringValue,
         dismissed_press: Option<u32>,
-        scroll_y: f32,
-        scroll_target_y: f32,
-        scroll_spring: SpringValue,
-        scrollbar_alpha: f32,
-        wifi_form: Option<WifiFormState>,
-        form_spring: SpringValue,
-        closing_wifi_form: bool,
-        wifi_adapters: Vec<String>,
-        selected_wifi_adapter_idx: Option<usize>,
-        adapter_dropdown_open: bool,
-        adapter_dropdown_spring: SpringValue,
         last_wifi_status: WifiConnectStatus,
         wifi_forget_pending: bool,
-        scan_phase: f32,
-        toggle_spring: SpringValue,
         ripples: luma_ui::RipplePool,
-        selected_wifi_id: Option<String>,
-        prev_selected_wifi_id: Option<String>,
-        expand_spring: SpringValue,
-        prev_expand_spring: SpringValue,
-        status_toast: Option<(String, bool, f32)>,
         opened_from_cc: bool,
-        scroll_overscroll: SpringValue,
-        kb_focus_idx: Option<usize>,
+    }
+
+    impl std::ops::Deref for QuickListPopupInstance {
+        type Target = crate::quick_pages::Page;
+        fn deref(&self) -> &Self::Target { &self.pages.active }
+    }
+
+    impl std::ops::DerefMut for QuickListPopupInstance {
+        fn deref_mut(&mut self) -> &mut Self::Target { &mut self.pages.active }
     }
 
     impl Drop for QuickListPopupInstance {
@@ -3534,9 +3467,8 @@ fn run_windows_host() {
             surface,
             visible: false,
             closing: false,
-            mode: QuickListMode::Wifi,
+            pages: Pages::new(),
             loading: false,
-            items: Vec::new(),
             hovered_action: QuickListAction::None,
             pressed: false,
             cursor_dip: None,
@@ -3544,34 +3476,14 @@ fn run_windows_host() {
             anchor_center_x: 0,
             open_spring: SpringValue::entrance(0.0),
             dismissed_press: None,
-            scroll_y: 0.0,
-            scroll_target_y: 0.0,
-            scroll_spring: SpringValue::scroll(0.0),
-            scrollbar_alpha: 0.0,
-            wifi_form: None,
-            form_spring: SpringValue::snappy(0.0),
-            closing_wifi_form: false,
-            wifi_adapters: Vec::new(),
-            selected_wifi_adapter_idx: None,
-            adapter_dropdown_open: false,
-            adapter_dropdown_spring: SpringValue::snappy(0.0),
             last_wifi_status: WifiConnectStatus::Idle,
             wifi_forget_pending: false,
-            scan_phase: 0.0,
-            toggle_spring: SpringValue::snappy(1.0),
             ripples: {
                 let mut r = luma_ui::RipplePool::default();
                 r.style = luma_ui::ClickEffectStyle::WaterRim;
                 r
             },
-            selected_wifi_id: None,
-            prev_selected_wifi_id: None,
-            expand_spring: SpringValue::snappy(0.0),
-            prev_expand_spring: SpringValue::snappy(0.0),
-            status_toast: None,
             opened_from_cc: false,
-            scroll_overscroll: SpringValue::snappy(0.0),
-            kb_focus_idx: None,
         })
     }
 
@@ -4176,7 +4088,7 @@ fn run_windows_host() {
         settings_window: Option<SettingsWindowInstance>,
         file_manager_window: Option<FileManagerWindowInstance>,
         file_manager_ctrl: Option<FileManagerController>,
-        quick_list_shared: Arc<Mutex<Option<(QuickListMode, Vec<QuickFlyoutEntry>)>>>,
+        quick_list_shared: Arc<Mutex<Option<crate::quick_pages::Update>>>,
         wifi_connect_status: Arc<std::sync::Mutex<WifiConnectStatus>>,
         qs_state: Arc<std::sync::Mutex<QuickSettingsState>>,
         ddc_monitors: Arc<std::sync::Mutex<Vec<MonitorBrightnessInfo>>>,
@@ -8505,7 +8417,7 @@ fn run_windows_host() {
             let has_status = self.quick_list_status_banner().is_some();
             let visuals = Self::build_quick_list_visuals(ql);
             let embedded_h = self.control_center.as_ref().and_then(|c| {
-                if c.visible && c.subpage_active {
+                if c.visible && c.subpage_active && ql.pages.embedded {
                     let sc = 96.0 / c.surface.dpi.max(96.0);
                     Some((c.surface.height_px as f32 * sc).max(320.0))
                 } else {
@@ -8594,17 +8506,25 @@ fn run_windows_host() {
                     ql.last_wifi_status = cur.clone();
                     match &cur {
                         WifiConnectStatus::Connected(ssid) => {
-                            ql.wifi_form = None;
-                            ql.selected_wifi_id = None;
-                            ql.status_toast = Some((format!("已连接到 {ssid}"), false, 2.2));
+                            if let Some(page) = ql.pages.wifi() {
+                                if page.wifi_form.as_ref().is_some_and(|f| f.ssid.trim() == ssid) {
+                                    page.wifi_form = None;
+                                    page.form_spring.snap(0.);
+                                    page.closing_wifi_form = false;
+                                }
+                                page.selected_wifi_id = None;
+                                page.status_toast = Some((format!("已连接到 {ssid}"), false, 2.2));
+                            }
                             need_refresh = true;
                         }
                         WifiConnectStatus::Failed(ssid, reason) => {
-                            ql.status_toast = Some((format!("连接 {ssid} 失败：{reason}"), true, 3.2));
+                            if let Some(page) = ql.pages.wifi() {
+                                page.status_toast = Some((format!("连接 {ssid} 失败：{reason}"), true, 3.2));
+                            }
                         }
                         _ => {}
                     }
-                    if ql.visible && !ql.closing && ql.mode == QuickListMode::Wifi {
+                    if (ql.visible || ql.pages.embedded) && !ql.closing && ql.mode == QuickListMode::Wifi {
                         need_redraw = true;
                     }
                 }
@@ -8621,7 +8541,8 @@ fn run_windows_host() {
         }
 
         fn render_quick_list_internal(&self) -> Result<(), GpuError> {
-            if self.control_center.as_ref().is_some_and(|c| c.visible && (c.subpage_active || c.subpage_spring.value > 0.01)) {
+            if self.quick_list.as_ref().is_some_and(|q| q.pages.embedded)
+                && self.control_center.as_ref().is_some_and(|c| c.visible && (c.subpage_active || c.subpage_spring.value > 0.01)) {
                 return self.render_control_center_internal();
             }
             let Some(ql) = &self.quick_list else {
@@ -8680,7 +8601,12 @@ fn run_windows_host() {
         }
 
         fn relayout_quick_list(&mut self) {
-            if self.control_center.as_ref().is_some_and(|c| c.visible && (c.subpage_active || c.subpage_spring.value > 0.01)) {
+            let max_scroll = self.quick_list_max_scroll_dip();
+            if let Some(ql) = &mut self.quick_list {
+                ql.clamp_scroll(max_scroll);
+            }
+            if self.quick_list.as_ref().is_some_and(|q| q.pages.embedded)
+                && self.control_center.as_ref().is_some_and(|c| c.visible && (c.subpage_active || c.subpage_spring.value > 0.01)) {
                 self.relayout_control_center_window(false);
                 return;
             }
@@ -8695,12 +8621,6 @@ fn run_windows_host() {
             }
             let has_status = self.quick_list_status_banner().is_some();
             let form_vis = self.quick_list_wifi_form_visual();
-            let max_scroll = self.quick_list_max_scroll_dip();
-            if let Some(ql) = &mut self.quick_list {
-                ql.scroll_target_y = ql.scroll_target_y.clamp(0.0, max_scroll);
-                ql.scroll_y = ql.scroll_y.clamp(0.0, max_scroll);
-                ql.scroll_spring.set_target(ql.scroll_target_y);
-            }
             let bar = &self.bars[b_idx];
             let mon = &bar.monitor;
             let dpi = bar.surface.dpi.max(96.0);
@@ -8737,27 +8657,20 @@ fn run_windows_host() {
         }
 
         fn refresh_quick_list_async(&mut self, mode: QuickListMode) {
-            let selected_adapter = self.quick_list.as_ref().and_then(|ql| ql.selected_wifi_adapter_idx);
-            if matches!(mode, QuickListMode::Wifi | QuickListMode::NetworkDual) {
-                let adapters = list_wifi_adapters();
-                if let Some(ql) = &mut self.quick_list {
-                    ql.wifi_adapters = adapters;
-                    if let Some(idx) = ql.selected_wifi_adapter_idx
-                        && idx >= ql.wifi_adapters.len()
-                    {
-                        ql.selected_wifi_adapter_idx = None;
-                    }
-                }
-            }
-            if let Some(ql) = &mut self.quick_list {
-                ql.loading = true;
-            }
+            let Some(ql) = &mut self.quick_list else { return };
+            if ql.mode != mode || (!ql.visible && !ql.pages.embedded) { return; }
+            let adapter = ql.selected_wifi_adapter_idx.and_then(|idx| ql.wifi_adapters.get(idx).cloned());
+            ql.loading = true;
             self.ensure_anim_running();
             let shared = desktop_effects::next_slot(&mut self.quick_list_shared);
             let hwnd_raw = self.msg_hwnd.0 as isize;
             let worker = std::thread::Builder::new()
                 .name("luma-quicklist".to_string())
                 .spawn(move || {
+                    let adapters = if matches!(mode, QuickListMode::Wifi | QuickListMode::NetworkDual) {
+                        list_wifi_adapters()
+                    } else { Vec::new() };
+                    let selected_adapter = adapter.and_then(|name| adapters.iter().position(|a| a == &name));
                     let items = match mode {
                         QuickListMode::Wifi => list_wifi_networks_for_adapter(selected_adapter, 0),
                         QuickListMode::Ethernet => list_ethernet_adapters(),
@@ -8817,7 +8730,7 @@ fn run_windows_host() {
                         }
                     };
                     if let Ok(mut g) = shared.lock() {
-                        *g = Some((mode, items));
+                        *g = Some(crate::quick_pages::Update { mode, items, adapters: adapters.clone(), selected_adapter });
                     }
                     unsafe {
                         let _ = PostMessageW(
@@ -8835,7 +8748,7 @@ fn run_windows_host() {
                         };
                         if !fresh.is_empty() {
                             if let Ok(mut g) = shared.lock() {
-                                *g = Some((mode, fresh));
+                                *g = Some(crate::quick_pages::Update { mode, items: fresh, adapters, selected_adapter });
                             }
                             unsafe {
                                 let _ = PostMessageW(
@@ -9344,13 +9257,9 @@ fn run_windows_host() {
             }
             self.close_all_popovers_except(Some("ql"));
             if let Some(ql) = &mut self.quick_list {
-                let resume = ql.closing && ql.mode == mode;
+                let resume = ql.visible && ql.closing && !ql.pages.embedded && ql.mode == mode && ql.anchor_bar_idx == bar_idx;
+                if !resume { ql.pages.finish(); }
                 ql.opened_from_cc = false;
-                ql.kb_focus_idx = None;
-                ql.scroll_overscroll.snap(0.0);
-                if ql.mode != mode {
-                    ql.items.clear();
-                }
                 if matches!(mode, QuickListMode::Bluetooth)
                     && ql.items.is_empty()
                     && let Ok(cached) = self.bt_devices_cache.lock()
@@ -9365,22 +9274,7 @@ fn run_windows_host() {
                 ql.hovered_action = QuickListAction::None;
                 ql.pressed = false;
                 ql.cursor_dip = None;
-                if !resume {
-                    ql.scroll_y = 0.0;
-                    ql.scroll_target_y = 0.0;
-                    ql.scroll_spring.snap(0.0);
-                    ql.scrollbar_alpha = 0.0;
-                    ql.selected_wifi_id = None;
-                    ql.prev_selected_wifi_id = None;
-                    ql.expand_spring.snap(0.0);
-                    ql.prev_expand_spring.snap(0.0);
-                }
                 ql.ripples.ripples.clear();
-                ql.wifi_form = None;
-                ql.closing_wifi_form = false;
-                ql.form_spring.snap(0.0);
-                ql.adapter_dropdown_open = false;
-                ql.adapter_dropdown_spring.snap(0.0);
                 let reversing = ql.visible && ql.closing;
                 ql.visible = true;
                 ql.closing = false;
@@ -9419,11 +9313,7 @@ fn run_windows_host() {
                 ql.closing = true;
                 ql.pressed = false;
                 ql.cursor_dip = None;
-                ql.wifi_form = None;
-                ql.closing_wifi_form = false;
-                ql.form_spring.snap(0.0);
-                ql.adapter_dropdown_open = false;
-                ql.adapter_dropdown_spring.snap(0.0);
+                ql.conceal();
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(ql.hwnd), TIMER_WIFI_AUTO_REFRESH);
                 }
@@ -9493,7 +9383,7 @@ fn run_windows_host() {
             let tiles = self.build_cc_tiles_visual();
             let ddc_sliders = self.cc_brightness_sliders();
             let sub_t = cc.subpage_spring.value.clamp(0.0, 1.0);
-            let sub_data = if (cc.subpage_active || sub_t > 0.01) && self.quick_list.is_some() {
+            let sub_data = if (cc.subpage_active || sub_t > 0.01) && self.quick_list.as_ref().is_some_and(|q| q.pages.embedded) {
                 let ql = self.quick_list.as_ref().unwrap();
                 let (hdr, foot, empty) = match ql.mode {
                     QuickListMode::Wifi => ("Wi-Fi", "管理已保存网络", "未发现可用网络"),
@@ -9589,6 +9479,11 @@ fn run_windows_host() {
             if let Some(audio) = &mut self.audio_monitor { audio.visible(true); }
             if let Some(cc) = &mut self.control_center {
                 if cc.visible && cc.closing && cc.anchor_bar_idx == bar_idx {
+                    if cc.subpage_active && !self.quick_list.as_ref().is_some_and(|q| q.pages.embedded) {
+                        cc.subpage_active = false;
+                        cc.subpage_closing = false;
+                        cc.subpage_spring.snap(0.);
+                    }
                     cc.closing = false;
                     reveal_panel(&mut cc.open_spring, true, 0.01);
                     if cc.subpage_active && !cc.subpage_closing
@@ -9602,6 +9497,9 @@ fn run_windows_host() {
                     self.repaint_all_visible();
                     self.ensure_anim_running();
                     return;
+                }
+                if let Some(ql) = &mut self.quick_list && ql.pages.embedded {
+                    ql.pages.finish();
                 }
                 cc.anchor_bar_idx = bar_idx;
                 cc.edit_active = false;
@@ -9686,14 +9584,15 @@ fn run_windows_host() {
             let layout=ControlLayout::new(w_dip,h_dip,tc,ddc_n,show_m,self.config.topbar_bottom).with_nav(&cc.nav);
             let src_pos=(src_pos.0,src_pos.1-layout.scroll);
             if let Some(ql) = &mut self.quick_list {
+                if ql.visible {
+                    unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(ql.hwnd), TIMER_WIFI_AUTO_REFRESH); }
+                    set_bar_window_visible(ql.hwnd, false);
+                }
                 ql.visible = false;
                 ql.closing = false;
                 ql.opened_from_cc = true;
-                ql.kb_focus_idx = None;
-                ql.scroll_overscroll.snap(0.0);
-                if ql.mode != mode {
-                    ql.items.clear();
-                }
+                let resumed = ql.pages.enter(mode);
+                log_input_event("control_center", if resumed { "subpage_resume" } else { "subpage_open" });
                 if matches!(mode, QuickListMode::Bluetooth)
                     && ql.items.is_empty()
                     && let Ok(cached) = self.bt_devices_cache.lock()
@@ -9702,25 +9601,11 @@ fn run_windows_host() {
                     ql.items = cached.clone();
                     ql.loading = false;
                 }
-                ql.mode = mode;
                 ql.anchor_bar_idx = bar_idx;
                 ql.hovered_action = QuickListAction::None;
                 ql.pressed = false;
                 ql.cursor_dip = None;
-                ql.scroll_y = 0.0;
-                ql.scroll_target_y = 0.0;
-                ql.scroll_spring.snap(0.0);
-                ql.scrollbar_alpha = 0.0;
-                ql.selected_wifi_id = None;
-                ql.prev_selected_wifi_id = None;
-                ql.expand_spring.snap(0.0);
-                ql.prev_expand_spring.snap(0.0);
                 ql.ripples.ripples.clear();
-                ql.wifi_form = None;
-                ql.closing_wifi_form = false;
-                ql.form_spring.snap(0.0);
-                ql.adapter_dropdown_open = false;
-                ql.adapter_dropdown_spring.snap(0.0);
             }
             if let Some(cc) = &mut self.control_center {
                 let reverse = cc.subpage_active && cc.subpage_closing && cc.subpage_source_tile_idx == tile_idx;
@@ -9763,6 +9648,11 @@ fn run_windows_host() {
             if let Some(cc) = &mut self.control_center
                 && cc.subpage_active
             {
+                if let Some(ql) = &mut self.quick_list {
+                    ql.conceal();
+                    ql.pressed = false;
+                    ql.ripples.release_all();
+                }
                 cc.subpage_closing = true;
                 cc.subpage_spring.set_target(0.0);
                 unsafe {
@@ -9777,6 +9667,7 @@ fn run_windows_host() {
             if let Some(cc) = &self.control_center
                 && cc.visible
                 && cc.subpage_active
+                && self.quick_list.as_ref().is_some_and(|q| q.pages.embedded)
             {
                 let scale = 96.0 / cc.surface.dpi.max(96.0);
                 return Some((scale, cc.surface.width_px as f32 * scale, cc.surface.height_px as f32 * scale));
@@ -9789,12 +9680,13 @@ fn run_windows_host() {
 
         fn quick_pointer_target(&self, x_px: f32, y_px: f32) -> Option<(f32, f32, QuickListAction, Option<PopupInk>)> {
             let ql = self.quick_list.as_ref()?;
+            if ql.closing { return None; }
             let (scale, w, h) = self.active_quick_list_dims_dip()?;
             let (cx, cy) = (x_px * scale, y_px * scale);
             let bottom = self.config.topbar_bottom;
-            let (panel, height, back) = if let Some(cc) = self.control_center.as_ref().filter(|cc| cc.visible && cc.subpage_active) {
+            let (panel, height, back) = if let Some(cc) = self.control_center.as_ref().filter(|cc| cc.visible && cc.subpage_active && ql.pages.embedded) {
                 let sub = cc.subpage_spring.value.clamp(0., 1.);
-                if sub <= 0.14 || cc.subpage_closing { return None; }
+                if sub <= 0.14 || cc.subpage_closing || cc.closing { return None; }
                 let main = if sub >= 1. { h } else {
                     let media = self.qs_state.lock().map(|s| !s.media_title.is_empty()).unwrap_or(false);
                     ControlLayout::new(w, h, self.config.cc_tiles.len(), self.cc_brightness_sliders().len(), media, bottom).main_h
@@ -9827,6 +9719,7 @@ fn run_windows_host() {
                 && cc.visible
                 && !cc.closing
             {
+                if let Some(ql) = &mut self.quick_list && ql.pages.embedded { ql.conceal(); }
                 cc.closing = true;
                 if let Some(audio) = &mut self.audio_monitor { audio.visible(false); }
                 cc.dragging_volume = false;
@@ -16253,6 +16146,11 @@ fn run_windows_host() {
                     cc.subpage_closing = false;
                     cc.subpage_spring.snap(0.0);
                     cc.open_spring.snap(0.0);
+                    if let Some(ql) = &mut self.quick_list && ql.pages.embedded {
+                        ql.pages.finish();
+                        ql.loading = false;
+                        log_input_event("control_center", "subpage_clear");
+                    }
                     set_bar_window_visible(cc.hwnd, false);
                 } else if cc_dirty {
                     if finish_edit_close || subpage_relayout {
@@ -16637,6 +16535,8 @@ fn run_windows_host() {
                     ql.visible = false;
                     ql.closing = false;
                     ql.open_spring.snap(0.0);
+                    ql.pages.finish();
+                    ql.loading = false;
                     set_bar_window_visible(ql.hwnd, false);
                 } else {
                     let _ = self.render_quick_list_internal();
@@ -19952,14 +19852,22 @@ fn run_windows_host() {
                             && let Some(app) = guard.as_mut()
                         {
                             let fetched = app.quick_list_shared.lock().ok().and_then(|mut g| g.take());
-                            if let Some((mode, items)) = fetched
+                            if let Some(update) = fetched
                                 && let Some(ql) = &mut app.quick_list
-                                && ql.mode == mode
+                                && ql.mode == update.mode && (ql.visible || ql.pages.embedded)
                             {
-                                ql.items = items;
+                                if ql.pressed && ql.rows_changed(&update) {
+                                    ql.pressed = false;
+                                    ql.hovered_action = QuickListAction::None;
+                                    ql.ripples.release_all();
+                                }
+                                ql.apply_update(update);
                                 ql.loading = false;
-                                if ql.visible && !ql.closing {
+                                if (ql.visible && !ql.closing) || (ql.pages.embedded && app.control_center.as_ref()
+                                    .is_some_and(|cc| cc.visible && cc.subpage_active && !cc.closing))
+                                {
                                     app.relayout_quick_list();
+                                    app.ensure_anim_running();
                                     let _ = app.render_quick_list_internal();
                                 }
                             }
@@ -24453,28 +24361,6 @@ fn run_windows_host() {
                     });
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
-                WM_TIMER if wparam.0 == TIMER_WIFI_AUTO_REFRESH => {
-                    UI_APP.with(|cell| {
-                        if let Ok(mut guard) = cell.try_borrow_mut()
-                            && let Some(app) = guard.as_mut()
-                        {
-                            let should_refresh = app.quick_list.as_ref().is_some_and(|ql| {
-                                ql.visible
-                                    && !ql.closing
-                                    && !ql.loading
-                                    && matches!(ql.mode, QuickListMode::Wifi | QuickListMode::NetworkDual)
-                                    && ql.wifi_form.is_none()
-                                    && !ql.adapter_dropdown_open
-                            });
-                            if should_refresh {
-                                let mode = app.quick_list.as_ref().map(|ql| ql.mode).unwrap_or(QuickListMode::Wifi);
-                                app.refresh_quick_list_async(mode);
-                                let _ = app.render_quick_list_internal();
-                            }
-                        }
-                    });
-                    LRESULT(0)
-                }
                 WM_ACTIVATE => {
                     if (wparam.0 & 0xFFFF) == 0 {
                         let next_active = HWND(lparam.0 as *mut c_void);
@@ -24886,18 +24772,7 @@ fn run_windows_host() {
                 return quick_list_wnd_proc(hwnd, msg, wparam, lparam);
             }
             if msg == WM_TIMER && wparam.0 == TIMER_WIFI_AUTO_REFRESH {
-                UI_APP.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut()
-                        && let Some(app) = guard.as_mut()
-                        && app.control_center.as_ref().is_some_and(|c| c.visible && c.subpage_active && !c.subpage_closing)
-                    {
-                        let mode = app.quick_list.as_ref().map(|q| q.mode);
-                        let busy = app.quick_list.as_ref().is_some_and(|q| q.loading || q.wifi_form.is_some() || q.adapter_dropdown_open);
-                        if !busy && matches!(mode, Some(QuickListMode::Wifi | QuickListMode::NetworkDual)) {
-                            app.refresh_quick_list_async(mode.unwrap());
-                        }
-                    }
-                });
+                refresh_visible_wifi(hwnd);
                 return LRESULT(0);
             }
             let mut activated = None;
@@ -27330,6 +27205,23 @@ fn run_windows_host() {
         })
     }
 
+    fn refresh_visible_wifi(hwnd: HWND) {
+        UI_APP.with(|cell| {
+            let Ok(mut guard) = cell.try_borrow_mut() else { return };
+            let Some(app) = guard.as_mut() else { return };
+            let Some(ql) = &app.quick_list else { return };
+            let visible = if ql.pages.embedded {
+                app.control_center.as_ref().is_some_and(|c| {
+                    c.hwnd == hwnd && c.visible && !c.closing && c.subpage_active && !c.subpage_closing
+                })
+            } else { ql.hwnd == hwnd && ql.visible && !ql.closing };
+            if visible && !ql.loading && !ql.pressed && ql.auto_refreshable() {
+                app.refresh_quick_list_async(ql.mode);
+                let _ = app.render_quick_list_internal();
+            }
+        });
+    }
+
     unsafe extern "system" fn quick_list_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -27350,6 +27242,10 @@ fn run_windows_host() {
                         }
                     });
                     DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_TIMER if wparam.0 == TIMER_WIFI_AUTO_REFRESH => {
+                    refresh_visible_wifi(hwnd);
+                    LRESULT(0)
                 }
                 WM_ACTIVATE => {
                     if (wparam.0 & 0xFFFF) == 0 {
@@ -27787,7 +27683,7 @@ fn run_windows_host() {
                                     QuickListAction::ToggleAdapterDropdown => {
                                         if let Some(ql) = &mut app.quick_list {
                                             ql.adapter_dropdown_open = !ql.adapter_dropdown_open;
-                                            ql.adapter_dropdown_spring.set_target(if ql.adapter_dropdown_open { 1.0 } else { 0.0 });
+                                            ql.pages.active.adapter_dropdown_spring.set_target(if ql.pages.active.adapter_dropdown_open { 1.0 } else { 0.0 });
                                         }
                                         app.ensure_anim_running();
                                         let _ = app.render_quick_list_internal();
@@ -27846,13 +27742,13 @@ fn run_windows_host() {
                                             if let Some(ql) = &mut app.quick_list {
                                                 if ql.selected_wifi_id.as_deref() == Some(it.id.as_str()) {
                                                     ql.prev_selected_wifi_id = ql.selected_wifi_id.take();
-                                                    ql.prev_expand_spring.snap(ql.expand_spring.value);
+                                                    ql.pages.active.prev_expand_spring.snap(ql.pages.active.expand_spring.value);
                                                     ql.prev_expand_spring.set_target(0.0);
                                                     ql.expand_spring.snap(0.0);
                                                 } else {
                                                     if ql.selected_wifi_id.is_some() {
                                                         ql.prev_selected_wifi_id = ql.selected_wifi_id.take();
-                                                        ql.prev_expand_spring.snap(ql.expand_spring.value);
+                                                        ql.pages.active.prev_expand_spring.snap(ql.pages.active.expand_spring.value);
                                                         ql.prev_expand_spring.set_target(0.0);
                                                     }
                                                     ql.selected_wifi_id = Some(it.id.clone());
@@ -28088,7 +27984,7 @@ fn run_windows_host() {
                                         if let Some(ql) = &mut app.quick_list {
                                             if ql.selected_wifi_id.is_some() {
                                                 ql.prev_selected_wifi_id = ql.selected_wifi_id.take();
-                                                ql.prev_expand_spring.snap(ql.expand_spring.value);
+                                                ql.pages.active.prev_expand_spring.snap(ql.pages.active.expand_spring.value);
                                                 ql.prev_expand_spring.set_target(0.0);
                                                 ql.expand_spring.snap(0.0);
                                             }
@@ -28294,13 +28190,11 @@ fn run_windows_host() {
                             let scale = 96.0 / d.surface.dpi.max(96.0);
                             let x_dip = (sx - d.bounds.left) as f32 * scale;
                             let y_dip = (sy - d.bounds.top) as f32 * scale;
-                            if let Some(hit) = app.desktop_grid.hit_test(x_dip, y_dip) {
-                                let step = if delta < 0 { 1 } else { -1 };
-                                if app.desktop_grid.scroll_folder_page(hit, step) {
-                                    log_input_event("desktop_folder", "page");
-                                    app.desktop_dirty = true;
-                                    app.ensure_anim_running();
-                                }
+                            let hit = app.desktop_grid.hit_test(x_dip, y_dip);
+                            if app.desktop_grid.wheel_folder(hit, delta, std::time::Instant::now()) {
+                                log_input_event("desktop_folder", "page");
+                                app.desktop_dirty = true;
+                                app.ensure_anim_running();
                             }
                         }
                     });

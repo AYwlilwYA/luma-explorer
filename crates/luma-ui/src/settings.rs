@@ -544,7 +544,8 @@ impl TerminalSettings {
         self.hot.set_pressed(self.held.filter(|&k| Some(k) == hit));
     }
     pub fn pointer_move(&mut self, x: f32, y: f32) {
-        if self.exit.is_some() { return; }
+        if self.leaving() { return; }
+        if !self.bar.dragging() && !self.within_reveal(y) { self.leave(); return; }
         self.pointer = Some((x, y));
         let l = Layout::new(self);
         if let Some(value) = self.bar.move_to(l.metrics(self), x, y) {
@@ -556,7 +557,7 @@ impl TerminalSettings {
         self.bar_active = true;
     }
     pub fn press(&mut self, x: f32, y: f32) -> bool {
-        if self.exit.is_some() { return false; }
+        if self.leaving() || !self.within_reveal(y) { return false; }
         self.cancel_pointer();
         self.keyboard = false;
         self.pointer = Some((x, y));
@@ -572,7 +573,7 @@ impl TerminalSettings {
         self.held.is_some()
     }
     pub fn release(&mut self, x: f32, y: f32) -> Option<SettingsEvent> {
-        if self.exit.is_some() { return None; }
+        if self.leaving() || !self.within_reveal(y) { self.cancel_pointer(); return None; }
         self.pointer_move(x, y);
         self.bar.release();
         self.hot.set_pressed(None);
@@ -596,7 +597,7 @@ impl TerminalSettings {
         self.leave();
     }
     pub fn wheel(&mut self, delta: i32) {
-        if self.exit.is_some() { return; }
+        if self.leaving() { return; }
         if self.bar.dragging() || self.held.is_some() {
             return;
         }
@@ -604,7 +605,7 @@ impl TerminalSettings {
         self.scroll.scroll_by(-delta as f32 / 120. * l.pitch * 1.5);
     }
     pub fn key(&mut self, vk: u32, ctrl: bool, shift: bool) -> Option<SettingsEvent> {
-        if self.exit.is_some() { return None; }
+        if self.leaving() { return None; }
         if self.bar.dragging() || self.held.is_some() {
             if vk == 27 {
                 self.cancel_pointer();
@@ -693,16 +694,41 @@ impl TerminalSettings {
         !(0.12..0.46).contains(&self.cursor_sample)
     }
     pub fn begin_exit(&mut self) {
-        if self.exit.is_some() { return; }
+        if self.leaving() { return; }
         self.cancel_pointer();
-        let mut exit = shell_core::anim::PopupOriginAnim::closed();
-        exit.progress.snap(1.);
+        let mut exit = self.exit.take().unwrap_or_else(|| {
+            let mut anim = shell_core::anim::PopupOriginAnim::closed();
+            anim.progress.snap(1.);
+            anim
+        });
         exit.close_to_origin();
         self.exit = Some(exit);
     }
-    pub fn leaving(&self) -> bool { self.exit.is_some() }
+    fn reveal_height(&self) -> f32 {
+        self.bounds.h * self.exit.as_ref().map_or(1., |e| e.progress.value.clamp(0., 1.))
+    }
+    fn within_reveal(&self, y: f32) -> bool {
+        self.exit.is_none() || (y >= self.bounds.y && y < self.bounds.y + self.reveal_height())
+    }
+    /// 重开使用已生效的配置，不能让取消的修改重新生效。
+    pub fn reverse_exit(&mut self, mut saved: TerminalOptions) -> bool {
+        let Some(exit) = self.exit.as_mut().filter(|e| !e.opening && e.active) else { return false };
+        exit.open_from(0., 0.);
+        if !exit.active { self.exit = None; }
+        saved.scheme = saved.scheme.min(self.schemes.len() - 1);
+        self.original = saved.clone();
+        self.draft = saved;
+        self.error = None;
+        self.listing = false;
+        self.focus = if self.section == 0 {self.draft.scheme} else {self.focus.min(self.count().saturating_sub(1))};
+        self.segment.set_target(self.draft.default_cmd as u8 as f32, 1.);
+        self.toggles = [self.draft.bright_bold, self.draft.blink, self.draft.confirm_paste].map(ToggleSpring::new);
+        self.reflow(true);
+        true
+    }
+    pub fn leaving(&self) -> bool { self.exit.as_ref().is_some_and(|e| !e.opening) }
     pub fn finished(&self) -> bool {
-        self.exit.as_ref().is_some_and(|e| !e.active)
+        self.exit.as_ref().is_some_and(|e| !e.opening && !e.active)
     }
     pub fn is_animating(&self) -> bool {
         if let Some(exit) = &self.exit { return exit.active; }
@@ -719,6 +745,7 @@ impl TerminalSettings {
         if let Some(exit) = &mut self.exit {
             let active = exit.active;
             exit.step(dt);
+            if exit.opening && !exit.active { self.exit = None; }
             return active;
         }
         let dt = dt.clamp(0., 0.033);
@@ -832,10 +859,8 @@ impl TerminalSettings {
         }
         // 从下边缘收起，露出仍在绘制的终端。
         let mut clip = self.bounds;
-        if let Some(exit) = &self.exit {
-            clip.h *= exit.progress.value.clamp(0., 1.);
-            if clip.h < 1. { return; }
-        }
+        clip.h = self.reveal_height();
+        if clip.h < 1. { return; }
         c.push_clip(clip);
         c.fill_rect(self.bounds, p.window_bg);
         let l = Layout::new(self);
@@ -1166,6 +1191,31 @@ mod tests {
         page.set_bounds(RectF::new(0., 46., w, h - 46.));
         settle(&mut page);
         page
+    }
+    #[test]
+    fn reopen_preserves_clip_and_discards_cancelled_edits() {
+        let mut p = panel(890., 620.);
+        let original = p.draft.clone();
+        p.draft.blink = !original.blink;
+        p.begin_exit();
+        p.tick(0.06);
+        p.tick(0.05);
+        if p.finished() { return; }
+        let clip = p.reveal_height();
+        assert!(p.reverse_exit(original.clone()));
+        assert_eq!(p.draft.blink, original.blink);
+        assert_eq!(clip, p.reveal_height());
+        assert!(!p.leaving() && !p.finished());
+        assert!(!p.within_reveal(p.bounds.y + clip + 1.));
+        p.tick(0.016);
+        let mid = p.reveal_height();
+        assert!(mid > clip);
+        p.begin_exit();
+        assert_eq!(mid, p.reveal_height());
+        assert!(p.reverse_exit(original));
+        settle(&mut p);
+        assert_eq!(p.reveal_height(), p.bounds.h);
+        assert!(!p.finished());
     }
     #[test]
     fn exit_retains_panel_without_accepting_input() {

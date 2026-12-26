@@ -192,6 +192,7 @@ impl SlideIndicator {
 pub struct PageTransition {
     pub progress: SpringValue,
     pub slide_distance: f32,
+    direction: SpringValue,
 }
 
 impl Default for PageTransition {
@@ -205,19 +206,22 @@ impl PageTransition {
         Self {
             progress: SpringValue::entrance(1.0),
             slide_distance,
+            direction: SpringValue::hover_wave(1.0),
         }
     }
 
     pub fn trigger(&mut self, direction: f32) {
-        if self.progress.is_settled() {
-            self.slide_distance = self.slide_distance.abs() * if direction < 0.0 { -1.0 } else { 1.0 };
-        }
+        let sign = if direction < 0.0 { -1.0 } else { 1.0 };
         if effective_motion_level() == 0 {
             self.progress.snap(1.0);
+            self.direction.snap(sign);
         } else {
-            // 连续切页沿用可见度，反向时保持当前位移。
+            // 方向单独过渡，打断时不闪白、不瞬移到另一侧。
             if self.progress.is_settled() {
                 self.progress.snap(0.0);
+                self.direction.snap(sign);
+            } else {
+                self.direction.set_target(sign);
             }
             self.progress.set_target(1.0);
         }
@@ -233,11 +237,17 @@ impl PageTransition {
         if !current_motion_budget().allows_physics_transform {
             return 0.0;
         }
-        (1.0 - self.progress.value.clamp(0.0, 1.0)) * self.slide_distance
+        (1.0 - self.progress.value.clamp(0.0, 1.0)) * self.slide_distance.abs() * self.direction.value
     }
 
     pub fn tick(&mut self, dt: f32) -> bool {
-        self.progress.step(dt)
+        let active = self.progress.step(dt);
+        if self.progress.is_settled() {
+            self.direction.snap(self.direction.target);
+        } else {
+            self.direction.step(dt);
+        }
+        active
     }
 
     pub fn is_animating(&self) -> bool {
@@ -1223,6 +1233,16 @@ fn rapid_navigation_keeps_progress_and_panel_reverses() {
     let before = (page.opacity(), page.offset_y());
     page.trigger(-1.);
     assert_eq!(before, (page.opacity(), page.offset_y()));
+    assert_eq!(page.direction.target, -1.);
+    for _ in 0..6 { page.tick(0.012); }
+    assert!(page.offset_y() <= 0.);
+    let mid = page.offset_y();
+    page.trigger(1.);
+    assert_eq!(page.direction.target, 1.);
+    assert_eq!(mid, page.offset_y());
+    for _ in 0..60 { page.tick(0.016); }
+    assert!(!page.is_animating());
+    assert_eq!(page.offset_y(), 0.);
     let mut panel = SpringValue::entrance(0.53);
     panel.set_target(0.);
     reveal_panel(&mut panel, true, 0.01);

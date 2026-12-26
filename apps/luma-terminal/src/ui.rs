@@ -417,6 +417,10 @@ impl App {
             self.tab_key(vk, ctrl, shift);
             return !translate;
         }
+        if !repeated && ctrl && !alt && vk == 0xbc && self.settings.as_ref().is_some_and(|s| s.leaving()) {
+            self.open_settings();
+            return true;
+        }
         if self.settings.is_some() {
             self.settings_key(vk, ctrl, shift);
             return true;

@@ -249,6 +249,7 @@ pub struct FolderResizeDrag {
 
 #[derive(Debug, Clone)]
 pub struct DesktopGridState {
+    folder_wheel: Option<(String, std::time::Instant, i32)>,
     pub metrics: DesktopGridMetrics,
     pub nodes: Vec<DesktopNode>,
     pub all_items: HashMap<String, DesktopItemInput>,
@@ -273,6 +274,7 @@ impl DesktopGridState {
     pub fn new(width_dip: f32, height_dip: f32) -> Self {
         Self {
             metrics: DesktopGridMetrics::for_surface(width_dip, height_dip),
+            folder_wheel: None,
             nodes: Vec::new(),
             all_items: HashMap::new(),
             hovered_idx: None,
@@ -958,8 +960,25 @@ impl DesktopGridState {
         true
     }
 
-    /// Scrolls a multi-page folder horizontally (left/right) via mouse wheel with 180Hz slide spring!
+    /// 一格为 120 单位。余量只属于本次指向同一文件夹的滚动手势。
+    pub fn wheel_folder(&mut self, hit: Option<usize>, delta: i16, now: std::time::Instant) -> bool {
+        let previous = self.folder_wheel.take();
+        let Some((idx, node)) = hit.and_then(|i| self.nodes.get(i).map(|n| (i, n)))
+            .filter(|(_, n)| n.is_folder) else { return false };
+        let raw = -i32::from(delta);
+        let remainder = previous.filter(|(id, last, rem)| {
+            id == &node.id && now.saturating_duration_since(*last).as_millis() < 260
+                && rem.signum() == raw.signum()
+        }).map_or(0, |(_, _, rem)| rem);
+        let total = raw + remainder;
+        if total % 120 != 0 {
+            self.folder_wheel = Some((node.id.clone(), now, total % 120));
+        }
+        self.scroll_folder_page(idx, total / 120)
+    }
+
     pub fn scroll_folder_page(&mut self, folder_idx: usize, delta: i32) -> bool {
+        if delta == 0 { return false; }
         let Some(f) = self.nodes.get_mut(folder_idx) else {
             return false;
         };
@@ -973,11 +992,7 @@ impl DesktopGridState {
             return false;
         }
         f.folder_page = f.folder_page.min(pages - 1);
-        let next = if delta > 0 {
-            (f.folder_page + 1).min(pages - 1)
-        } else {
-            f.folder_page.saturating_sub(1)
-        };
+        let next = f.folder_page.saturating_add_signed(delta as isize).min(pages - 1);
         if next == f.folder_page {
             return false;
         }
@@ -1837,6 +1852,36 @@ mod tests {
         g.rename_buffer = "剪辑工具".to_string();
         assert!(g.commit_folder_rename());
         assert_eq!(g.nodes[fidx].label, "剪辑工具");
+    }
+
+    #[test]
+    fn precise_wheel_tracks_target_direction_time_and_multiple_detents() {
+        use std::time::{Duration, Instant};
+        let mut g = DesktopGridState::new(1920., 1080.);
+        let items = sample_items(64);
+        let folders: Vec<_> = items.chunks(32).enumerate().map(|(i, group)| DesktopFolderInput {
+            id: format!("folder:{i}"), title: format!("folder {i}"), col: (i * 2) as u16,
+            row: 0, span_cols: 2, span_rows: 2,
+            item_ids: group.iter().map(|item| item.id.clone()).collect(),
+        }).collect();
+        g.sync_items(items, &HashMap::new(), &folders, false);
+        let now = Instant::now();
+        for _ in 0..3 { assert!(!g.wheel_folder(Some(0), -30, now)); }
+        assert!(!g.wheel_folder(Some(1), -30, now));
+        assert!(!g.wheel_folder(Some(0), -90, now));
+        let later = now + Duration::from_millis(300);
+        assert!(!g.wheel_folder(Some(0), -30, later));
+        assert!(g.wheel_folder(Some(0), -105, later));
+        assert_eq!(g.nodes[0].folder_page, 1);
+        assert!(g.wheel_folder(Some(0), -225, later));
+        assert_eq!(g.nodes[0].folder_page, 3);
+        assert!(!g.wheel_folder(Some(0), -90, later));
+        assert!(g.wheel_folder(Some(0), 120, later));
+        assert_eq!(g.nodes[0].folder_page, 2);
+        assert_eq!(g.nodes[0].page_slide_x.target, 2.);
+        assert!(!g.wheel_folder(Some(0), 80, later));
+        assert!(!g.wheel_folder(None, 20, later));
+        assert!(!g.wheel_folder(Some(0), 40, later));
     }
 
     #[test]
