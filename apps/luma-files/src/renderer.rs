@@ -697,6 +697,16 @@ pub mod win {
             })
         }
 
+        pub fn fit_extra_column(&self, state: &LumaFilesState, pane: PaneId, key: &str) -> f32 {
+            let header = crate::property_columns::find_property_column(key).map(|p|p.display_name).unwrap_or(key);
+            let rows = &state.current_tab().pane(pane).extra_props;
+            let width = state.fit_rows(pane)
+                .filter_map(|row| rows.get(&row.full_path)?.get(key))
+                .map(|value| self.measure_text_width(value, &self.font_small) + 18.)
+                .fold(self.measure_text_width(header, &self.font_small) + 28., f32::max);
+            crate::property_columns::clamp_extra_col_width(width)
+        }
+
         pub fn auto_fit_col_width(
             &self,
             state: &LumaFilesState,
@@ -1693,7 +1703,7 @@ pub mod win {
                 }
                 let active = i == state.active_tab_idx;
                 let dragging_this = state.drag_tab_idx == Some(i);
-                let close_w = if state.tabs.len() > 1 { 32.0 } else { 0.0 };
+                let close_w = 32.0;
                 let hit_l = tx.max(strip_left);
                 let hit_r = (tx + tw - close_w).min(strip_right);
                 let (tab_ht, tab_prs) = self.btn_hover_t(state, hit_l, 5.0, hit_r.max(hit_l), 38.0);
@@ -1780,7 +1790,7 @@ pub mod win {
                 } else {
                     self.draw_luma_folder_icon(tx + 9.0, 14.0 + ty_off, 15.0);
                 }
-                let title_r = tx + tw - if state.tabs.len() > 1 { 32.0 } else { 10.0 };
+                let title_r = tx + tw - close_w;
                 let title = tab.active().display_title();
                 self.draw_text(
                     &title,
@@ -1794,7 +1804,7 @@ pub mod win {
                 if hit_r > hit_l {
                     self.push_hit(hit_l, 6.0, hit_r, 38.0, HitTarget::Tab(i));
                 }
-                if state.tabs.len() > 1 {
+                {
                     let ch_l = (tx + tw - close_w).max(strip_left);
                     let ch_r = (tx + tw).min(strip_right);
                     let (cht, cprs) = self.btn_hover_t(state, ch_l, 4.0, ch_r.max(ch_l), 38.0);
@@ -2379,7 +2389,7 @@ pub mod win {
             self.draw_card_ink(state, luma_ui::RectF::new(0., body_top, sidebar_w, body_bottom - body_top), 0.);
             self.draw_line(sidebar_w - 0.5, body_top, sidebar_w - 0.5, body_bottom, border);
 
-            const MAX_SIDEBAR_TREE_DEPTH: usize = 32;
+            const MAX_SIDEBAR_TREE_DEPTH: usize = crate::navigation::MAX_DEPTH;
             let active_norm = normalize_path_key(&active_pane.current_path);
             let sb_vis_h = (body_bottom - body_top).max(40.0);
             let mut est_h = 8.0 + 22.0;
@@ -2717,6 +2727,17 @@ pub mod win {
             }
             sy += 26.0;
 
+            // F6 以首个可见导航项为入口，Tab 可遍历同组。
+            for hit in &self.hits {
+                if matches!(hit.target, HitTarget::SidebarPlace(_)) {
+                    if state.kb_focus_idx == Some(self.focusable_hits.len()) {
+                        let r = hit.rect;
+                        self.draw_focus_ring(r.left, r.top, r.right, r.bottom, 6.);
+                    }
+                    self.focusable_hits.push(hit.target.clone());
+                }
+            }
+
             // Group 3: 标记
             sy += 6.0;
             if let Some(canvas) = self.menu_canvas.as_ref() {
@@ -2903,6 +2924,12 @@ pub mod win {
                 {
                     status_left.push_str(&format!(" · Luma 标记「{}」", state.tag_catalog.label(tag)));
                 }
+            }
+            if !active_pane.search_query.is_empty() && !active_pane.search_status.is_empty() {
+                status_left.push_str(" · ");
+                status_left.push_str(&active_pane.search_status);
+            } else if state.search_focused() {
+                status_left.push_str(" · ↑↓ 历史 · Ctrl+Shift+Del 清除历史 · ext:pdf size:>1MB");
             }
             if state.indexing_warming_hint {
                 status_left.push_str(" · 正在准备快速搜索…");
@@ -4394,7 +4421,7 @@ pub mod win {
                     let tab_items: Vec<(String, &'static str, bool, bool, bool, HitTarget)> = vec![
                         ("复制标签页".into(), "", false, true, false, HitTarget::CtxAction("tab_dup")),
                         ("在新窗口中打开".into(), "", false, true, false, HitTarget::CtxAction("tab_new_win")),
-                        ("关闭标签页".into(), "Ctrl+W", true, state.tabs.len() > 1, false, HitTarget::CtxAction("tab_close")),
+                        ("关闭标签页".into(), "Ctrl+W", true, true, false, HitTarget::CtxAction("tab_close")),
                         ("关闭其他标签页".into(), "", false, state.tabs.len() > 1, false, HitTarget::CtxAction("tab_close_others")),
                         ("关闭右侧标签页".into(), "", false, *tab_idx + 1 < state.tabs.len(), false, HitTarget::CtxAction("tab_close_right")),
                     ];
@@ -4771,6 +4798,7 @@ pub mod win {
                         .unwrap_or_else(|| "撤销（暂无可撤销操作）".into());
                     let items = [
                         (undo, "undo", false, state.last_undo_label.is_some()),
+                        (state.last_redo_label.as_ref().map(|label| format!("重做：{label}")).unwrap_or_else(|| "重做".into()), "redo", false, state.last_redo_label.is_some()),
                         ("替换备份与恢复…".into(), "review_replacements", false, true),
                         ("跨卷移动备份管理…".into(), "cross_vol_backups", false, true),
                         ("连接到媒体服务器".into(), "media_server", true, true),
@@ -4778,8 +4806,10 @@ pub mod win {
                         ("映射网络驱动器".into(), "map_drive", false, true),
                         ("断开网络驱动器的连接".into(), "disconnect_drive", false, true),
                         ("属性".into(), "properties", true, true),
+                        ("系统文件夹选项…".into(), "folder_options", true, true),
+                        ("系统索引选项…".into(), "index_options", false, true),
                         ("选项（Luma Files 设置）".into(), "luma_settings", false, true),
-                    ].map(|(label, action, sep, enabled)| (label, "", sep, enabled, false, HitTarget::MoreAction(action)));
+                    ].map(|(label, action, sep, enabled)| (label, match action { "redo" => "Ctrl+Y", "undo" => "Ctrl+Z", _ => "" }, sep, enabled, false, HitTarget::MoreAction(action)));
                     self.draw_unified_menu(state, ((width - 274.).max(12.), 114.), 264., &items, None);
                 }
                 ActivePopup::TabContextMenu { .. } | ActivePopup::ColumnMenu { .. } => {}

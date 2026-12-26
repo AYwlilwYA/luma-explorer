@@ -134,6 +134,8 @@ pub mod win {
             path: String,
             select_file: Option<String>,
         },
+        SearchCancel { tab_id: u64, pane: PaneId },
+        SearchMore { tab_id: u64, pane: PaneId, req_gen: u64 },
         Search {
             tab_id: u64,
             req_gen: u64,
@@ -169,6 +171,7 @@ pub mod win {
             max_edge: u32,
         },
         NewFolder {
+            tab_id: u64,
             pane: PaneId,
             parent_dir: PathBuf,
             name: String,
@@ -205,6 +208,7 @@ pub mod win {
             targets: Vec<DeleteTarget>,
             in_recycle: bool,
         },
+        Pack { sources: Vec<PathBuf>, format: file_engine::archive::PackFormat },
         ZipCreate {
             sources: Vec<PathBuf>,
             dest_zip: PathBuf,
@@ -245,6 +249,7 @@ pub mod win {
             tool: &'static str,
         },
         UndoLast,
+        RedoLast,
         UndoById {
             id: i64,
         },
@@ -292,6 +297,9 @@ pub mod win {
 
     #[derive(Debug, Clone)]
     pub enum WorkerEvent {
+        AddressChoices { query: crate::navigation::AddressQuery, paths: Vec<String> },
+        FolderCreated { tab_id: u64, pane: PaneId, parent_dir: PathBuf, result: Result<PathBuf,String> },
+        SidebarBranch { tab_id: u64, pane: PaneId, path: String, tree: crate::navigation::Tree },
         Conflict(crate::state::ConflictPromptUi),
         DropConflict(u64),
         PlacesLoaded {
@@ -326,6 +334,7 @@ pub mod win {
             token: std::sync::Weak<()>,
             labels: (String, String, String),
         },
+        SearchStatus { tab_id: u64, pane: PaneId, req_gen: u64, message: String, more: bool },
         SearchResults {
             tab_id: u64,
             req_gen: u64,
@@ -384,7 +393,7 @@ pub mod win {
             report: file_engine::interop::VirtualImportReport,
         },
         RefreshPane(PaneId),
-        UndoSummary(Option<String>),
+        UndoSummary(Option<String>, Option<String>),
         CrossVolumeBackupsLoaded(Vec<CrossVolumeBackupUi>),
         DirSizeResolved {
             tab_id: u64,
@@ -430,6 +439,7 @@ pub mod win {
     #[derive(Default)]
     struct UndoStack {
         entries: Vec<(i64, String)>,
+        redo: Vec<(FileAction, String)>,
         blocked: bool,
     }
 
@@ -439,12 +449,13 @@ pub mod win {
         }
 
         fn record(&mut self, entry: Option<(i64, String)>) {
+            self.redo.clear();
             self.blocked = entry.is_none();
             self.entries.extend(entry);
         }
 
         fn publish(&self, events: &Arc<Mutex<Vec<WorkerEvent>>>, hwnd: isize) {
-            emit(events, hwnd, WorkerEvent::UndoSummary(self.latest().map(|e| e.1.clone())));
+            emit(events, hwnd, WorkerEvent::UndoSummary(self.latest().map(|e| e.1.clone()), self.redo.last().map(|e| e.1.clone())));
         }
     }
 
@@ -461,6 +472,17 @@ pub mod win {
             if let Some(value) = req.wait(Duration::from_secs(1))? {
                 return Ok(value);
             }
+        }
+    }
+
+    // 只重放引擎按文件身份生成的逆操作，目标已存在时绝不覆盖。
+    fn replay_move(browser: &Browser, action: FileAction) -> Result<ItemResult, Error> {
+        if !matches!(action, FileAction::Move { .. }) { return Err(Error::Unsupported); }
+        let batch = browser.file_batch(vec![action], Collision::Fail)?;
+        match wait_result(batch.request)?.pop() {
+            Some(done @ ItemResult::Done { .. }) => Ok(done),
+            Some(ItemResult::Failed(e)) => Err(e),
+            _ => Err(Error::OutcomeUnknown),
         }
     }
 
@@ -2132,6 +2154,39 @@ pub mod win {
         }
 
         #[test]
+        fn redo_validates_identity_conflicts_and_new_history() {
+            let root = std::env::temp_dir().join(format!("luma-redo-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            std::fs::create_dir(&root).unwrap();
+            let a = root.join("a.txt");
+            let b = root.join("b.txt");
+            let db = root.join("history.db");
+            std::fs::write(&a, b"original").unwrap();
+            let browser = Browser::start().unwrap();
+            let source = wait_result(browser.resolve_file_target(a.clone()).unwrap()).unwrap();
+            let op = FileAction::Rename { source, name: "b.txt".into() };
+            let batch = browser.file_batch(vec![op], Collision::Fail).unwrap();
+            let Some(ItemResult::Done { undo: Some(undo), .. }) = wait_result(batch.request).unwrap().pop() else { panic!() };
+            let id = wait_result(browser.save_undo(db.clone(), undo).unwrap()).unwrap();
+            let ItemResult::Done { undo: Some(inverse), .. } = wait_result(browser.apply_saved_undo(db, id).unwrap()).unwrap() else { panic!() };
+            let action = inverse.into_action();
+            std::fs::write(&b, b"occupied").unwrap();
+            assert!(replay_move(&browser, action.clone()).is_err());
+            assert_eq!(std::fs::read(&b).unwrap(), b"occupied");
+            std::fs::rename(&b, root.join("other")).unwrap();
+            let ItemResult::Done { undo: Some(back), .. } = replay_move(&browser, action).unwrap() else { panic!() };
+            assert_eq!(std::fs::read(&b).unwrap(), b"original");
+            std::fs::rename(&b, root.join("old")).unwrap();
+            std::fs::write(&b, b"new").unwrap();
+            let stale = back.into_action();
+            assert!(replay_move(&browser, stale.clone()).is_err());
+            assert!(!a.exists());
+            let mut stack = UndoStack::default();
+            stack.redo.push((stale, "test".into()));
+            stack.record(Some((1, "new".into())));
+            assert!(stack.redo.is_empty());
+        }
+
+        #[test]
         fn failed_receipt_or_recycle_blocks_older_undo_in_that_window() {
             let mut first = UndoStack::default();
             let mut second = UndoStack::default();
@@ -3516,6 +3571,53 @@ pub mod win {
         }
     }
 
+    fn query_row(dir: &Path, name: String, is_dir: bool, placeholder: bool,
+                 size: Option<u64>, modified: Option<SystemTime>, created: Option<SystemTime>) -> FileRow {
+        let mut row = fast_entry_to_file_row(dir, FastFindEntry {
+            name, is_dir, is_reparse: placeholder, size, modified, created
+        });
+        row.cloud_placeholder = placeholder;
+        row
+    }
+
+    #[test]
+    fn query_pages_scope_and_body() {
+        use crate::search_expr::{Batch, scan};
+        let root = std::env::temp_dir().join(format!("luma-query-{}-{}",
+            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let nested = root.join("资料");
+        std::fs::create_dir(&nested).unwrap();
+        for i in 0..251 {
+            std::fs::write(root.join(format!("file{i}.txt")), b"record").unwrap();
+        }
+        std::fs::write(nested.join("a.txt"), "离散数学").unwrap();
+        std::fs::write(nested.join("b.txt"), [255, 254, b'A', 0, b'B', 0]).unwrap();
+        for (q, expected, pages) in [
+            ("scope:here ext:txt", 251, 1), ("ext:txt", 253, 1),
+            ("scope:here content:离散", 0, 0), ("content:离散 OR content:ab", 2, 0),
+            ("name:file1.txt AND NOT content:record", 0, 0),
+        ] {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let mut count = 0;
+            let mut requests = 0;
+            scan(q, Some(root.clone()), rx, |batch| match batch {
+                Batch::Rows(rows) => count += rows.len(),
+                Batch::Status(_, true) => {
+                    assert_eq!(count, 250);
+                    requests += 1;
+                    tx.try_send(()).unwrap();
+                }
+                Batch::Status(_, false) => {}
+            }, query_row, true, true).unwrap();
+            assert_eq!((count, requests), (expected, pages), "{q}");
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        drop(tx);
+        scan("ext:txt", Some(root.clone()), rx, |_| panic!("stale result"), query_row, true, true).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     fn fallback_walk_search(root: &std::path::Path, query: &str, max_results: usize, max_dirs: usize) -> Vec<FileRow> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
@@ -4262,6 +4364,7 @@ pub mod win {
         let mut pending_index_drives: std::collections::VecDeque<char> = std::collections::VecDeque::new();
         let mut building_drives: std::collections::HashSet<char> = std::collections::HashSet::new();
         let mut active_searches: HashMap<(u64, PaneId), (u64, String, Option<PathBuf>)> = HashMap::new();
+        let mut query_pages = HashMap::<(u64, PaneId), (u64, std::sync::mpsc::SyncSender<()>)>::new();
         let mut active_walk_cancels: HashMap<(u64, PaneId), Arc<std::sync::atomic::AtomicBool>> = HashMap::new();
         let mut pane_locs: HashMap<(u64, PaneId), LocationRef> = HashMap::new();
         let mut pane_tab_ids: HashMap<PaneId, u64> = HashMap::new();
@@ -4875,6 +4978,10 @@ pub mod win {
                     select_file,
                 }) => {
                     active_searches.remove(&(tab_id, pane));
+                    query_pages.remove(&(tab_id, pane));
+                    if let Some(prev) = active_walk_cancels.remove(&(tab_id, pane)) {
+                        prev.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let resolved_path = expand_short_path(&path);
                     let select_file = select_file.map(|file| {
                         let resolved = expand_short_path(&file);
@@ -4920,6 +5027,19 @@ pub mod win {
                         );
                     }
                 }
+                Ok(WorkerCmd::SearchCancel { tab_id, pane }) => {
+                    active_searches.remove(&(tab_id, pane));
+                    query_pages.remove(&(tab_id, pane));
+                    if let Some(prev) = active_walk_cancels.remove(&(tab_id, pane)) {
+                        prev.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                Ok(WorkerCmd::SearchMore { tab_id, pane, req_gen }) => {
+                    if let Some((generation, tx)) = query_pages.get(&(tab_id, pane))
+                        && *generation == req_gen {
+                        let _ = tx.try_send(());
+                    }
+                }
                 Ok(WorkerCmd::Search {
                     tab_id,
                     req_gen,
@@ -4931,6 +5051,7 @@ pub mod win {
                         continue;
                     }
                     let q_trimmed = query.trim().to_string();
+                    query_pages.remove(&(tab_id, pane));
                     if let Some(prev_cancel) = active_walk_cancels.remove(&(tab_id, pane)) {
                         prev_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -4986,6 +5107,36 @@ pub mod win {
                                     append: false,
                                 },
                             );
+                        }
+                        continue;
+                    }
+                    if crate::search_expr::advanced(&q_trimmed) {
+                        use crate::search_expr::{Batch, scan};
+                        active_searches.remove(&(tab_id, pane));
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        query_pages.insert((tab_id, pane), (req_gen, tx));
+                        let ev = Arc::clone(&events);
+                        emit(&events, hwnd_raw, WorkerEvent::SearchResults {
+                            tab_id, req_gen, pane, entries: Vec::new(), warming_hint: false, append: false
+                        });
+                        let task = std::thread::Builder::new().name("luma-query".into()).spawn(move || {
+                            let send = |batch| match batch {
+                                Batch::Rows(entries) => emit(&ev, hwnd_raw, WorkerEvent::SearchResults {
+                                    tab_id, req_gen, pane, entries, warming_hint: false, append: true
+                                }),
+                                Batch::Status(message, more) => emit(&ev, hwnd_raw, WorkerEvent::SearchStatus {
+                                    tab_id, req_gen, pane, message, more
+                                }),
+                            };
+                            if let Err(message) = scan(&q_trimmed, within_dir, rx, send, query_row, include_hidden, include_system) {
+                                send(Batch::Status(message.into(), false));
+                            }
+                        });
+                        if task.is_err() {
+                            query_pages.remove(&(tab_id, pane));
+                            emit(&events, hwnd_raw, WorkerEvent::SearchStatus {
+                                tab_id, req_gen, pane, message: "无法启动搜索线程".into(), more: false
+                            });
                         }
                         continue;
                     }
@@ -5374,56 +5525,25 @@ pub mod win {
                         ),
                     }
                 }
-                Ok(WorkerCmd::NewFolder {
-                    pane,
-                    parent_dir,
-                    name,
-                }) => {
-                    let mut candidate = parent_dir.join(&name);
-                    let mut idx = 1u32;
-                    while candidate.exists() {
-                        candidate = parent_dir.join(format!("{name} ({idx})"));
-                        idx += 1;
-                    }
-                    let final_name = candidate
-                        .file_name()
-                        .map(|n| n.to_os_string())
-                        .unwrap_or_else(|| OsString::from(&name));
-                    let created_ok = if let Ok(r) = browser.resolve_location(Locator::Path(parent_dir.clone()))
-                        && let Ok(Some(folder)) = r.wait(Duration::from_secs(3))
-                        && let Ok(batch) = browser.file_batch(
-                            vec![FileAction::NewDirectory {
-                                folder,
-                                name: final_name,
-                            }],
-                            Collision::KeepBoth,
-                        )
-                    {
-                        let _ = batch.request.wait(Duration::from_secs(5));
-                        true
-                    } else {
-                        std::fs::create_dir(&candidate).is_ok()
+                Ok(WorkerCmd::NewFolder { tab_id, pane, parent_dir, name }) => {
+                    let create = || -> Result<PathBuf, String> {
+                        if !parent_dir.is_absolute() { return Err("此位置不支持新建文件夹".into()); }
+                        let err = |e| friendly_error(&e);
+                        let location = browser.resolve_location(Locator::Path(parent_dir.clone())).map_err(err)?;
+                        let folder = location.wait(Duration::from_secs(5)).map_err(err)?
+                            .ok_or("读取目录超时，请重试")?;
+                        let batch = browser.file_batch(vec![FileAction::NewDirectory {
+                            folder, name: OsString::from(name),
+                        }], Collision::KeepBoth).map_err(err)?;
+                        match batch.request.wait(Duration::from_secs(10)).map_err(err)?.and_then(|mut v| v.pop()) {
+                            Some(ItemResult::Done { output: Some(path), .. }) => Ok(path),
+                            Some(ItemResult::Failed(error)) => Err(friendly_error(&error)),
+                            _ => Err("没有收到创建结果，请刷新目录后核对".into()),
+                        }
                     };
-                    if created_ok {
-                        let p = parent_dir.to_string_lossy().into_owned();
-                        let sel = Some(candidate.to_string_lossy().into_owned());
-                        let tid = pane_tab_ids.get(&pane).copied().unwrap_or(0);
-                        load_pane(
-                            tid,
-                            0,
-                            pane,
-                            &p,
-                            sel,
-                            include_hidden,
-                            include_system,
-                            &browser,
-                            &mut pane_locs,
-                            &mut pane_tab_ids,
-                            &mut pane_watches,
-                            &mut next_req_id,
-                            &events,
-                        );
-                    }
+                    let result = create();
+                    tracing::info!(target:"luma_files::navigation", tab_id, success=result.is_ok(), "new_folder");
+                    emit(&events, hwnd_raw, WorkerEvent::FolderCreated { tab_id, pane, parent_dir, result });
                 }
                 Ok(WorkerCmd::NewFile {
                     pane,
@@ -5555,6 +5675,16 @@ pub mod win {
                         );
                     }
                 }
+                Ok(WorkerCmd::Pack { sources, format }) => {
+                    if !matches!(format, file_engine::archive::PackFormat::Tar)
+                        && !["ProgramFiles", "ProgramFiles(x86)"].into_iter().filter_map(std::env::var_os)
+                            .any(|p| PathBuf::from(p).join("7-Zip").join("7z.exe").is_file()) {
+                        emit(&events, hwnd_raw, WorkerEvent::Toast("创建 7z 需要安装 7-Zip，也可以选择 ZIP 或 TAR".into()));
+                        continue;
+                    }
+                    let task = browser.pack_siblings(sources, format);
+                    finish_archive(task, "压缩", events.clone(), hwnd_raw, active_transfers.clone(), next_transfer());
+                }
                 Ok(WorkerCmd::ZipCreate { sources, dest_zip }) => {
                     let task = browser.zip_create(dest_zip, sources);
                     finish_archive(task, "压缩", events.clone(), hwnd_raw, active_transfers.clone(), next_transfer());
@@ -5653,8 +5783,37 @@ pub mod win {
                     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
                     unsafe {
                         match tool {
-                            "folder_options" => {
-                                let _ = ShellExecuteW(None, w!("open"), w!("control.exe"), w!("folders"), None, SW_SHOWNORMAL);
+                            "recycle_properties" => {
+                                let queue = events.clone();
+                                if std::thread::Builder::new().name("luma-recycle-properties".into()).spawn(move || {
+                                    let location = ShellLocation::Root(file_engine::shell::ShellRoot::RecycleBin);
+                                    let result = file_engine::shell::invoke_native(&location, NativeVerb::Properties, None);
+                                    tracing::debug!(target: "luma_files::tools", ok=result.is_ok(), "recycle_properties");
+                                    if result.is_err() {
+                                        emit(&queue, hwnd_raw, WorkerEvent::Toast("无法打开回收站属性".into()));
+                                    }
+                                }).is_err() {
+                                    emit(&events, hwnd_raw, WorkerEvent::Toast("无法启动回收站属性任务".into()));
+                                }
+                            }
+                            "folder_options" | "disk_management" | "bitlocker" | "index_options" | "optimize" | "sync_center" => {
+                                let (program, args) = match tool {
+                                    "disk_management" => ("mmc.exe", "diskmgmt.msc"),
+                                    "bitlocker" => ("control.exe", "/name Microsoft.BitLockerDriveEncryption"),
+                                    "index_options" => ("control.exe", "/name Microsoft.IndexingOptions"),
+                                    "sync_center" => ("control.exe", "/name Microsoft.SyncCenter"),
+                                    "optimize" => ("dfrgui.exe", ""),
+                                    _ => ("control.exe", "folders"),
+                                };
+                                let system = std::env::var_os("SystemRoot").map(PathBuf::from)
+                                    .unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("System32");
+                                let exe = HSTRING::from(system.join(program).as_os_str());
+                                let args = HSTRING::from(args);
+                                let ok = ShellExecuteW(None, w!("open"), &exe, &args, None, SW_SHOWNORMAL).0 as isize > 32;
+                                tracing::debug!(target: "luma_files::tools", tool, ok, "launch");
+                                if !ok {
+                                    emit(&events, hwnd_raw, WorkerEvent::Toast("系统工具未能启动，请检查系统组件与权限".into()));
+                                }
                             }
                             "map_drive" => {
                                 let _ = ShellExecuteW(
@@ -5744,16 +5903,15 @@ pub mod win {
                             );
                         }
                     } else {
-                        let owner = if owner_hwnd != 0 {
-                            Some(HWND(owner_hwnd as *mut std::ffi::c_void))
-                        } else {
-                            None
-                        };
-                        let _ = file_engine::shell::invoke_native(
-                            &ShellLocation::Path(path),
-                            NativeVerb::Properties,
-                            owner,
-                        );
+                        let queue = events.clone();
+                        if std::thread::Builder::new().name("luma-native-properties".into()).spawn(move || {
+                            let owner = (owner_hwnd != 0).then_some(HWND(owner_hwnd as *mut _));
+                            if file_engine::shell::invoke_native(&ShellLocation::Path(path), NativeVerb::Properties, owner).is_err() {
+                                emit(&queue, hwnd_raw, WorkerEvent::Toast("无法打开系统属性页".into()));
+                            }
+                        }).is_err() {
+                            emit(&events, hwnd_raw, WorkerEvent::Toast("无法启动属性任务".into()));
+                        }
                     }
                 }
                 Ok(WorkerCmd::ScanProperties { path, token }) => {
@@ -5883,6 +6041,43 @@ pub mod win {
                             emit(&ev_c, hw, WorkerEvent::PropertiesAclLoaded { path, acl_lines: out_lines, owner_name });
                         });
                 }
+                Ok(WorkerCmd::RedoLast) => {
+                    let notify = |s: String| emit(&events, hwnd_raw, WorkerEvent::Toast(s));
+                    if active_transfers.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                        notify("请等文件操作结束后再重做".into());
+                        continue;
+                    }
+                    let mut stack = undo_log.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some((action, label)) = stack.redo.last().cloned() else {
+                        notify("当前没有可重做的移动或重命名".into());
+                        continue;
+                    };
+                    let result = replay_move(&browser, action);
+                    tracing::debug!(target: "luma_files::history", ok=result.is_ok(), "redo");
+                    match result {
+                        Ok(ItemResult::Done { undo, recovery_id, .. }) => {
+                            stack.redo.pop();
+                            match persist_undo(&browser, undo, recovery_id) {
+                                Ok(id) => {
+                                    stack.entries.push((id, label));
+                                    stack.blocked = false;
+                                    notify("已重做".into());
+                                }
+                                Err(_) => {
+                                    stack.record(None);
+                                    notify("重做成功，但未能保存新的撤销记录".into());
+                                }
+                            }
+                            stack.publish(&events, hwnd_raw);
+                            for pane in [PaneId::Left, PaneId::Right] {
+                                emit(&events, hwnd_raw, WorkerEvent::RefreshPane(pane));
+                            }
+                        }
+                        Err(Error::Conflict) => notify("目标已被占用，重做已停止".into()),
+                        Err(e) => notify(format!("重做失败：{}", friendly_error(&e))),
+                        _ => notify("未执行重做".into()),
+                    }
+                }
                 Ok(cmd @ (WorkerCmd::UndoLast | WorkerCmd::UndoById { .. })) => {
                     if active_transfers.load(std::sync::atomic::Ordering::Acquire) != 0 {
                         emit(&events, hwnd_raw, WorkerEvent::Toast("请等文件操作结束后再撤销".into()));
@@ -5897,8 +6092,15 @@ pub mod win {
                         continue;
                     };
                     match browser.apply_saved_undo(undo_journal_path(), id).and_then(wait_result) {
-                        Ok(ItemResult::Done { retained_source, .. }) => {
+                        Ok(ItemResult::Done { retained_source, undo, .. }) => {
                             let mut stack = undo_log.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(reverse) = undo {
+                                let label = stack.entries.iter().find(|e| e.0 == id)
+                                    .map(|e| e.1.clone()).unwrap_or_else(|| "移动".into());
+                                stack.redo.push((reverse.into_action(), label));
+                            } else {
+                                stack.redo.clear();
+                            }
                             stack.entries.retain(|e| e.0 != id);
                             stack.publish(&events, hwnd_raw);
                             emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Left));
@@ -6037,6 +6239,7 @@ pub mod win {
                     }
                 }
                 Ok(WorkerCmd::CloseTab { tab_id }) => {
+                    query_pages.retain(|(id, _), _| *id != tab_id);
                     for p in [PaneId::Left, PaneId::Right] {
                         if let Some(w) = pane_watches.remove(&(tab_id, p)) {
                             w.cancel();

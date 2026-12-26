@@ -112,6 +112,11 @@ impl Browser {
         })
     }
 
+    /// 外部编码器仅写入独立暂存目录，发布沿用 ZIP 的无覆盖提交。
+    pub fn pack_siblings(&self, sources: Vec<PathBuf>, format: PackFormat) -> Result<Request<usize>, Error> {
+        self.submit_operation("pack_siblings", move |cancel| pack_siblings(&sources, format, cancel))
+    }
+
     pub fn zip_extract(
         &self,
         archive: PathBuf,
@@ -174,6 +179,10 @@ impl Browser {
         })
     }
 }
+
+mod pack;
+pub use pack::PackFormat;
+use pack::pack_siblings;
 
 fn archive_destination(path: &Path) -> Result<(PathBuf, PathBuf), Error> {
     let name = path.file_name().ok_or(Error::InvalidInput)?;

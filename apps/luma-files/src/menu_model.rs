@@ -712,6 +712,11 @@ pub fn build_item_menu(
                 CommandSource::Object,
             );
         }
+        if sel_cnt == 1 {
+            push("drive_properties", "系统驱动器属性…".into(), "", true, CommandSource::Core);
+            push("optimize", "优化驱动器…".into(), "", false, CommandSource::Core);
+            push("bitlocker", "管理 BitLocker…".into(), "", false, CommandSource::Core);
+        }
         push("properties", "属性".into(), "Alt+Enter", false, CommandSource::Core);
     }
 
@@ -843,6 +848,9 @@ pub fn build_item_menu(
 
     if !drives && !in_recycle && sel_cnt == 1 {
         let mut specials: Vec<(&'static str, &'static str, CommandSource)> = Vec::new();
+        if p.search_active && std::path::Path::new(&selected[0]).is_absolute() {
+            specials.push(("search_location", "打开所在文件夹", CommandSource::Object));
+        }
         if primary_is_dir {
             specials.push(("open_in_terminal", "在终端中打开", CommandSource::Object));
             specials.push(("new_window", "在新窗口中打开", CommandSource::Object));
@@ -868,6 +876,22 @@ pub fn build_item_menu(
 
     // 项目菜单的发送到子项始终挂在发送到命令上。
     for command in &mut core {
+        if command.id == "core:zip" && !in_recycle && !is_archive_virtual_path(active_path)
+            && selected.iter().all(|path| std::path::Path::new(path).parent() == Some(std::path::Path::new(active_path))) {
+            command.label = "压缩为".into();
+            command.exec = HitTarget::CtxAction("pack_menu");
+            command.checked = submenu == Some(FileCtxSubmenu::Pack);
+            command.hint = "▸".into();
+            command.children = [
+                ("zip", "ZIP 压缩包", false), ("tar_create", "TAR 归档", false),
+                ("seven_create", "7z · 标准", true), ("seven_fast", "7z · 快速", false),
+                ("seven_ultra", "7z · 极限", false),
+            ].into_iter().map(|(key, label, sep)| {
+                let mut child = core_command(key, label, "", sep, CommandSource::Core, HitTarget::CtxAction(key));
+                if key == "zip" { child.id = "core:zip:default".into(); }
+                child
+            }).collect();
+        }
         if command.id == "core:sendto" {
             command.children = sendto_children.clone();
             command.checked = submenu == Some(FileCtxSubmenu::SendTo);
@@ -962,6 +986,11 @@ pub fn build_item_menu(
         fixed_rows,
     };
     match submenu {
+        Some(FileCtxSubmenu::Pack) => {
+            if let Some(command) = menu.find_by_id("core:zip") {
+                menu.children = command.children.clone();
+            }
+        }
         Some(FileCtxSubmenu::SendTo) => {
             if let Some(command) = menu.find_by_id("core:sendto") {
                 menu.children = command.children.clone();
@@ -1138,9 +1167,11 @@ pub fn build_background_menu(
             push("undo", format!("撤销 {label}"), "Ctrl+Z", false, true);
         }
         push("add_network", "添加一个网络位置".into(), "", true, true);
+        push("disk_management", "磁盘管理…".into(), "", false, true);
+        push("sync_center", "同步中心…".into(), "", false, true);
         push("computer_properties", "属性".into(), "Alt+Enter", true, true);
     } else if recycle {
-        // 回收站空白只保留查看、排序、分组和刷新。
+        push("recycle_properties", "回收站属性…".into(), "", true, true);
     } else if archive || other_shell || !ordinary {
         push("select_all", "全选".into(), "Ctrl+A", true, true);
         push("invert_sel", "反选".into(), "", false, true);
@@ -1608,6 +1639,32 @@ mod tests {
     }
 
     #[test]
+    fn pack_menu_resolves_format_commands() {
+        let st = item_state();
+        let menu = build_item_menu(&st, PaneId::Left, FileCtxSubmenu::hover("pack_menu", None));
+        assert_eq!(menu.children.len(), 5);
+        assert_eq!(menu.children[0].exec, HitTarget::CtxAction("zip"));
+        assert_eq!(menu.children[1].exec, HitTarget::CtxAction("tar_create"));
+    }
+
+    #[test]
+    fn system_drive_tools_require_single_root() {
+        let mut st = item_state();
+        for count in 0..=2 {
+            let p = &mut st.current_tab_mut().left;
+            if count > 0 {
+                p.selected_paths = [r"C:\", r"D:\"].into_iter().take(count).map(String::from).collect();
+                p.primary_selected = Some(r"C:\".into());
+                st.ctx_menu_target_path = Some(r"C:\".into());
+            }
+            let menu = build_item_menu(&st, PaneId::Left, None);
+            for key in ["core:drive_properties", "core:bitlocker", "core:optimize"] {
+                assert_eq!(menu.find_by_id(key).is_some(), count == 1, "{key}");
+            }
+        }
+    }
+
+    #[test]
     fn container_menus_only_offer_applicable_commands() {
         let mut st = item_state();
         st.current_tab_mut().left.current_path = "shell:ThisPc".into();
@@ -1624,7 +1681,7 @@ mod tests {
         let recycle = build_background_menu(&st, PaneId::Left, None);
         assert_eq!(
             ids(&recycle),
-            ["core:view", "core:sort", "core:group_by", "core:refresh"]
+            ["core:view", "core:sort", "core:group_by", "core:refresh", "core:recycle_properties"]
         );
 
         st.current_tab_mut().left.current_path = r"archive://C:\x.zip!/".into();
@@ -1815,6 +1872,22 @@ mod tests {
         assert!(shifted.find_by_id("core:run_as_admin").is_some());
         assert!(shifted.find_by_id("core:run_as_user").is_some());
         assert!(shifted.find_by_id("core:show_more_options").is_none());
+    }
+
+    #[test]
+    fn search_location_needs_one_search_result() {
+        let mut st = item_state();
+        let has = |st: &LumaFilesState| build_item_menu(st, PaneId::Left, None)
+            .find_by_id("core:search_location").is_some();
+        assert!(!has(&st));
+        let p = &mut st.current_tab_mut().left;
+        p.search_active = true;
+        p.selected_paths.clear();
+        p.selected_paths.insert(r"F:\test\doc.pdf".into());
+        p.primary_selected = Some(r"F:\test\doc.pdf".into());
+        assert!(has(&st));
+        st.current_tab_mut().left.selected_paths.insert(r"F:\test\more.pdf".into());
+        assert!(!has(&st));
     }
 
     #[test]

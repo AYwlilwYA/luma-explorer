@@ -1327,11 +1327,15 @@ pub struct PaneState {
     pub active_template: FolderTemplate,
     pub search_active: bool,
     pub search_query: String,
+    pub structured_search: bool,
+    pub search_status: String,
+    pub search_more: bool,
     pub search_current_dir_only: bool,
     pub active_request_id: u64,
     layouts: std::cell::RefCell<Vec<std::rc::Rc<RowLayout>>>,
     pub pending_select: Option<String>,
     pub pending_navigation: bool,
+    pub rename_created_folder: Option<String>,
     pub size_requests: HashMap<PathBuf, usize>,
     /// Horizontal scroll offset (DIP) for Details view when extra Windows property columns overflow pane width.
     pub details_scroll_x: f32,
@@ -1361,11 +1365,15 @@ impl PaneState {
             active_template,
             search_active: false,
             search_query: String::new(),
+            structured_search: false,
+            search_status: String::new(),
+            search_more: false,
             search_current_dir_only: false,
             active_request_id: 0,
             layouts: Default::default(),
             pending_select: None,
             pending_navigation: true,
+            rename_created_folder: None,
             size_requests: HashMap::new(),
             details_scroll_x: 0.0,
             extra_props: HashMap::new(),
@@ -1509,8 +1517,14 @@ impl PaneState {
         Some(full)
     }
 
+    // 高级搜索已在后台匹配，二次用表达式过滤文件名会丢失命中。
+    fn local_name_filter(&self) -> String {
+        if self.search_active && self.structured_search { String::new() }
+        else { self.search_query.trim().to_ascii_lowercase() }
+    }
+
     pub fn selected_visible(&self, tag_filter: Option<FileTag>, tags: &HashMap<String, FileTag>) -> Vec<PathBuf> {
-        let q = self.search_query.trim().to_ascii_lowercase();
+        let q = self.local_name_filter();
         self.entries.iter().filter(|row| {
             let path = row.full_path.to_string_lossy();
             (self.selected_paths.contains(path.as_ref()) ||
@@ -1522,7 +1536,7 @@ impl PaneState {
     pub fn select_all(&mut self, tag_filter: Option<FileTag>, tags: &HashMap<String, FileTag>) {
         self.selected_paths.clear();
         self.primary_selected = None;
-        let q = self.search_query.trim().to_ascii_lowercase();
+        let q = self.local_name_filter();
         for row in &self.entries {
             if !row_matches(row, &q, tag_filter, tags) {
                 continue;
@@ -1538,7 +1552,7 @@ impl PaneState {
     pub fn invert_selection(&mut self, tag_filter: Option<FileTag>, tags: &HashMap<String, FileTag>) {
         let mut next = HashSet::new();
         let mut first = None;
-        let q = self.search_query.trim().to_ascii_lowercase();
+        let q = self.local_name_filter();
         for row in &self.entries {
             if !row_matches(row, &q, tag_filter, tags) {
                 continue;
@@ -1764,6 +1778,7 @@ pub struct ConflictPromptUi {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileCtxSubmenu {
+    Pack,
     SendTo,
     MoreExt,
     ExtSub(usize),
@@ -1772,6 +1787,7 @@ pub enum FileCtxSubmenu {
 impl FileCtxSubmenu {
     pub fn hover(action: &str, current: Option<Self>) -> Option<Self> {
         match action {
+            "pack_menu" => Some(Self::Pack),
             "sendto" => Some(Self::SendTo),
             "more_ext" => Some(Self::MoreExt),
             "more_ext_next_page" => current,
@@ -2173,7 +2189,7 @@ pub struct LumaFilesState {
     pub sidebar_dir_children: HashMap<String, Vec<(String, String)>>,
     pub sidebar_tree_anim: HashMap<String, shell_core::anim::TimedAnim>,
     /// r136: Stack of recently closed tabs `(left_path, right_path, dual_pane)` for Ctrl+Shift+T restore (max 16).
-    pub closed_tabs_history: Vec<(String, String, bool)>,
+    pub closed_tabs_history: Vec<(String, String, bool, PaneId)>,
     /// r136: 220ms damped horizontal shake animation for invalid address bar paths (0.0 at level 0).
     pub addr_shake_anim: shell_core::anim::TimedAnim,
     /// Q16-P3: Pendulum drag capsule tilt physics (`+-14 deg` max).
@@ -2200,6 +2216,7 @@ pub struct LumaFilesState {
     pub clipboard_cut: bool,
     pub system_clipboard_has_files: bool,
     pub last_undo_label: Option<String>,
+    pub last_redo_label: Option<String>,
     pub is_maximized: bool,
     pub breadcrumb_scroll_x: f32,
     pub ripples: luma_ui::RipplePool,
@@ -2361,6 +2378,7 @@ impl LumaFilesState {
             clipboard_cut: false,
             system_clipboard_has_files: false,
             last_undo_label: None,
+            last_redo_label: None,
             is_maximized: false,
             breadcrumb_scroll_x: f32::INFINITY,
             ripples: luma_ui::RipplePool::default(),
@@ -3115,12 +3133,8 @@ impl LumaFilesState {
 
     /// Reopens the most recently closed tab (Ctrl+Shift+T), preserving dual-pane state & both paths.
     pub fn reopen_last_closed_tab(&mut self) -> Option<usize> {
-        let (left_p, right_p, dual) = self.closed_tabs_history.pop()?;
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
-        self.tabs.push(TabState::new(id, left_p, right_p, dual));
-        let new_idx = self.tabs.len() - 1;
-        self.active_tab_idx = new_idx;
+        let (left_p, right_p, dual, active) = self.closed_tabs_history.pop()?;
+        let new_idx = self.insert_tab_at(self.tabs.len(), left_p, right_p, dual, active);
         self.sync_panel_anim_targets();
         Some(new_idx)
     }
@@ -3334,7 +3348,7 @@ impl LumaFilesState {
         {
             return layout.clone();
         }
-        let q = pane.search_query.trim().to_ascii_lowercase();
+        let q = pane.local_name_filter();
         let filtered = (!q.is_empty() || self.tag_filter.is_some()).then(|| pane.entries.iter()
             .enumerate().filter_map(|(i, r)| row_matches(r, &q, self.tag_filter, &self.tags).then_some(i)).collect());
         let mut layout = RowLayout {
@@ -3480,6 +3494,7 @@ impl LumaFilesState {
             removed.left.current_path,
             removed.right.current_path,
             removed.dual_pane,
+            removed.active_pane,
         ));
         if self.closed_tabs_history.len() > 16 {
             self.closed_tabs_history.remove(0);
@@ -4202,6 +4217,18 @@ mod tests {
         assert!(!st.sidebar_tree_anim.contains_key(&key));
         shell_core::anim::set_os_reduce_motion(false);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn duplicate_and_reopen_preserve_active_pane_and_other_tabs() {
+        let mut st = LumaFilesState::new("shell:ThisPc".to_string());
+        st.current_tab_mut().left.scroll_y = 183.;
+        st.insert_tab_at(1, r"C:\left".into(), r"C:\right".into(), true, PaneId::Right);
+        st.close_tab(1);
+        assert_eq!(st.reopen_last_closed_tab(), Some(1));
+        assert_eq!(st.current_tab().active_pane, PaneId::Right);
+        assert_eq!(st.current_tab().active().current_path, r"C:\right");
+        assert_eq!(st.tabs[0].left.scroll_y, 183.);
     }
 
     #[test]
