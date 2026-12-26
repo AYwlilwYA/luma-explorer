@@ -5728,6 +5728,17 @@ mod win_app {
             tracing::info!(job = next.job_id, kind = ?next.kind, "conflict_prompt");
             let dialog = &mut ctx.state.conflict_dialog;
             match next.kind {
+                ConflictKind::WriteBlocked { code } => {
+                    let (title, hint) = match code {
+                        39 | 112 => ("目标磁盘空间不足", "请释放目标磁盘空间，然后重试。"),
+                        32 | 33 => ("目标位置正被占用", "请关闭占用目标的程序，然后重试。"),
+                        19 => ("目标磁盘写保护", "请确认磁盘可写后再重试。"),
+                        _ => ("无法写入目标位置", "请确认有写入权限后再重试。"),
+                    };
+                    let drive = std::path::Path::new(folder).components().next()
+                        .map(|c| c.as_os_str().to_string_lossy()).unwrap_or_default();
+                    dialog.open_retry(title, &format!("{}  →  {}\n{}", compact(name), drive, hint));
+                }
                 ConflictKind::SourceBusy => dialog.open_retry(
                     "源文件正被占用",
                     &format!("{}\n请关闭正在使用它的程序，然后重试。", compact(name))),

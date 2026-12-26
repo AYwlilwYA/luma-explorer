@@ -1769,6 +1769,7 @@ pub struct BatchProgressUi {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictKind {
     SourceBusy,
+    WriteBlocked { code: i32 },
     MoveMerge,
     Move { can_replace: bool },
     Copy { can_replace: bool },

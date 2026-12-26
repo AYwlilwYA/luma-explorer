@@ -1955,7 +1955,7 @@ pub mod win {
         perms.set_readonly(true);
         input.set_permissions(perms).unwrap();
         drop(input);
-        let copy = || copy_single_file_cancellable(open_copy_source(&src).unwrap(), None, &src, &dst, Collision::Fail,
+        let copy = || copy_single_file_cancellable(&open_copy_source(&src).unwrap(), None, &src, &dst, Collision::Fail,
             &mut 0, &Arc::default(), &Arc::default(), &Arc::default());
         copy().unwrap();
         let out = std::fs::metadata(&dst).unwrap();
@@ -2020,8 +2020,36 @@ pub mod win {
             .open(src)
     }
 
+    // 仅限发布前的目标端写入错误。身份校验、提交或清理失败一律停止。
+    #[derive(Debug)]
+    struct CopyFailure {
+        message: String,
+        retry: Option<i32>,
+    }
+
+    impl From<String> for CopyFailure {
+        fn from(message: String) -> Self {
+            Self { message, retry: None }
+        }
+    }
+
+    impl From<&str> for CopyFailure {
+        fn from(message: &str) -> Self { message.to_owned().into() }
+    }
+
+    impl CopyFailure {
+        fn write(stage: &'static str, error: std::io::Error) -> Self {
+            let code = error.raw_os_error();
+            tracing::debug!(target: "luma_files::conflict", stage, ?code, "stage_write_failed");
+            Self {
+                message: format!("{stage}：{error}"),
+                retry: code.filter(|n| matches!(n, 5 | 19 | 32 | 33 | 39 | 112)),
+            }
+        }
+    }
+
     fn copy_single_file_cancellable(
-        source: std::fs::File,
+        source: &std::fs::File,
         replacement: Option<(CopyPair, &Path, &Path)>,
         src: &Path,
         dst: &Path,
@@ -2030,7 +2058,7 @@ pub mod win {
         bytes_done: &Arc<std::sync::atomic::AtomicU64>,
         cancel_flag: &Arc<std::sync::atomic::AtomicBool>,
         pause_flag: &Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<(), String> {
+    ) -> Result<(), CopyFailure> {
         use std::io::{Read, Write};
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows::Win32::{Foundation::{HANDLE, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS}, Storage::FileSystem::*};
@@ -2070,10 +2098,10 @@ pub mod win {
                 | if layout != storage::Layout::Ordinary { FILE_READ_DATA.0 } else { 0 }
                 | if replacement.is_some() { (READ_CONTROL | WRITE_DAC | WRITE_OWNER).0 } else { 0 })
             .attributes(FILE_ATTRIBUTE_HIDDEN.0).share_mode(FILE_SHARE_NONE.0)
-            .open(&staging_path).map_err(|e| format!("无法创建暂存文件：{e}"))?;
+            .open(&staging_path).map_err(|e| CopyFailure::write("无法创建暂存文件", e))?;
         let stage_handle = HANDLE(stage.as_raw_handle());
         let mut buf = vec![0u8; 4 * 1024 * 1024];
-        let mut copy_stream = |mut from: &std::fs::File, mut to: &std::fs::File, length: u64, primary: bool| -> Result<(), String> {
+        let mut copy_stream = |mut from: &std::fs::File, mut to: &std::fs::File, length: u64, primary: bool| -> Result<(), CopyFailure> {
             if primary && source_sparse {
                 return storage::copy_sparse(from, to, length, &mut buf, |n| {
                     wait_transfer(cancel_flag, pause_flag)?;
@@ -2086,23 +2114,23 @@ pub mod win {
                 wait_transfer(cancel_flag, pause_flag)?;
                 let n = from.read(&mut buf).map_err(|e| format!("读取数据流失败：{e}"))?;
                 if n == 0 { break; }
-                to.write_all(&buf[..n]).map_err(|e| format!("写入数据流失败：{e}"))?;
+                to.write_all(&buf[..n]).map_err(|e| CopyFailure::write("写入数据流失败", e))?;
                 written = written.saturating_add(n as u64);
                 if primary {
                     bytes_done.store(base_bytes.saturating_add(written), std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            to.sync_all().map_err(|e| format!("刷新数据流失败：{e}"))?;
+            to.sync_all().map_err(|e| CopyFailure::write("刷新数据流失败", e))?;
             if written != length || to.metadata().map_err(|e| e.to_string())?.len() != length {
                 return Err("数据流长度校验失败".into());
             }
             Ok(())
         };
 
-        let result = (|| {
+        let result = (|| -> Result<(), CopyFailure> {
             storage::apply(&stage, layout)?;
-            copy_stream(&source, &stage, expected_len, true)?;
-            let mut copy_ads = |path: &Path, name: &OsString, len: u64| -> Result<(), String> {
+            copy_stream(source, &stage, expected_len, true)?;
+            let mut copy_ads = |path: &Path, name: &OsString, len: u64| -> Result<(), CopyFailure> {
                 let mut src_path = path.as_os_str().to_owned();
                 src_path.push(name);
                 let mut dst_path = staging_path.as_os_str().to_owned();
@@ -2111,9 +2139,9 @@ pub mod win {
                     .open(src_path).map_err(|e| format!("无法读取备用数据流：{e}"))?;
                 let to = std::fs::OpenOptions::new().read(true).write(true).create_new(true)
                     .share_mode(FILE_SHARE_DELETE.0)
-                    .open(dst_path).map_err(|e| format!("无法保留备用数据流，已停止复制：{e}"))?;
+                    .open(dst_path).map_err(|e| CopyFailure::write("无法保留备用数据流，已停止复制", e))?;
                 copy_stream(&from, &to, len, false)?;
-                verify_named_stream(&from, &to, cancel_flag, pause_flag)
+                verify_named_stream(&from, &to, cancel_flag, pause_flag).map_err(Into::into)
             };
             for (name, len) in &streams {
                 copy_ads(src, name, *len)?;
@@ -2148,11 +2176,11 @@ pub mod win {
             unsafe {
                 SetFileInformationByHandle(stage_handle, FileBasicInfo, (&raw const info).cast(), std::mem::size_of_val(&info) as u32)
             }.map_err(|e| format_io_error_with_disconnect("复制时间和属性失败", dst, &e))?;
-            stage.sync_all().map_err(|e| e.to_string())?;
+            stage.sync_all().map_err(|e| CopyFailure::write("刷新暂存文件失败", e))?;
             storage::verify(&stage, layout)?;
             if let Some((stamp, backup, journal)) = replacement {
                 wait_transfer(cancel_flag, pause_flag)?;
-                return publish_locked_replacement(dst, stamp.target, backup, held_target.take().ok_or("目标未锁定")?, Some((journal, &stage, ReplacementMode::Copy)), || rename_locked(&stage, dst));
+                return publish_locked_replacement(dst, stamp.target, backup, held_target.take().ok_or("目标未锁定")?, Some((journal, &stage, ReplacementMode::Copy)), || rename_locked(&stage, dst)).map_err(Into::into);
             }
             let mut next = dst.to_owned();
             for _ in 0..64 {
@@ -2168,14 +2196,21 @@ pub mod win {
                             collision,
                         )?.ok_or("目标已存在")?;
                     }
-                    Err(e) => return Err(format_io_error_with_disconnect("提交目标文件失败", &next, &e)),
+                    Err(e) => return Err(format_io_error_with_disconnect("提交目标文件失败", &next, &e).into()),
                 }
             }
-            Err("并发写入冲突，请重试，已有目标未被覆盖".to_string())
+            Err("并发写入冲突，请重试，已有目标未被覆盖".into())
         })();
         if let Err(e) = result {
+            bytes_done.store(*base_bytes, std::sync::atomic::Ordering::Relaxed);
             if !discard_stage(stage_handle) {
-                return Err(format!("{e}，暂存文件未清理：{}", staging_path.display()));
+                return Err(format!("{}，暂存文件未清理：{}", e.message, staging_path.display()).into());
+            }
+            drop(stage);
+            if e.retry.is_some() && !matches!(std::fs::symlink_metadata(&staging_path),
+                Err(ref error) if error.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(format!("{}，无法确认暂存文件已清理，已停止复制", e.message).into());
             }
             return Err(e);
         }
@@ -2297,7 +2332,7 @@ pub mod win {
                     let ready = &barrier;
                     pool.spawn(move || {
                         ready.wait();
-                        copy_single_file_cancellable(open_copy_source(&from).unwrap(), None, &from, &dest, Collision::KeepBoth,
+                        copy_single_file_cancellable(&open_copy_source(&from).unwrap(), None, &from, &dest, Collision::KeepBoth,
                             &mut 0, &Arc::default(), &Arc::default(), &Arc::default()).unwrap();
                     });
                 }

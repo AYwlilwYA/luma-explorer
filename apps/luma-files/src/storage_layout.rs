@@ -96,7 +96,7 @@ pub(super) fn copy_sparse(
     len: u64,
     buf: &mut [u8],
     mut progress: impl FnMut(u64) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<(), super::CopyFailure> {
     let mut cursor = 0;
     let mut ranges = [FILE_ALLOCATED_RANGE_BUFFER::default(); 64];
     let err = |e: std::io::Error| format!("复制稀疏文件失败：{e}");
@@ -122,7 +122,7 @@ pub(super) fn copy_sparse(
         let more = match result {
             Ok(()) => false,
             Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => true,
-            Err(e) => return Err(format!("无法读取稀疏文件分配范围：{e}")),
+            Err(e) => return Err(format!("无法读取稀疏文件分配范围：{e}").into()),
         };
         let unit = size_of::<FILE_ALLOCATED_RANGE_BUFFER>();
         if used as usize > size_of_val(&ranges) || used as usize % unit != 0 || (more && used == 0)
@@ -142,7 +142,7 @@ pub(super) fn copy_sparse(
                 progress(cursor)?;
                 let n = (end - cursor).min(buf.len() as u64) as usize;
                 source.read_exact(&mut buf[..n]).map_err(err)?;
-                dest.write_all(&buf[..n]).map_err(err)?;
+                dest.write_all(&buf[..n]).map_err(|e| super::CopyFailure::write("写入稀疏文件失败", e))?;
                 cursor += n as u64;
             }
         }
@@ -150,10 +150,10 @@ pub(super) fn copy_sparse(
             break;
         }
     }
-    dest.set_len(len).map_err(err)?;
-    dest.sync_all().map_err(err)?;
+    dest.set_len(len).map_err(|e| super::CopyFailure::write("写入稀疏文件失败", e))?;
+    dest.sync_all().map_err(|e| super::CopyFailure::write("写入稀疏文件失败", e))?;
     if dest.metadata().map_err(err)?.len() != len {
         return Err("稀疏文件长度校验失败".into());
     }
-    progress(len)
+    progress(len).map_err(Into::into)
 }

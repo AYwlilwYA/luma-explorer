@@ -310,19 +310,39 @@ impl CopyTree<'_> {
                     Err(e) => return Err(format!("无法打开源文件：{e}")),
                 }
             };
-            copy_single_file_cancellable(
-                source,
-                replacement
-                    .as_ref()
-                    .map(|(stamp, backup)| (*stamp, backup.as_path(), self.journal)),
-                src,
-                &dest,
-                collision,
-                self.base,
-                self.bytes,
-                cancel,
-                pause,
-            )?;
+            let local = local_disk(src) && local_disk(&dest);
+            let guard = local.then(|| directory(parent, false).ok()).flatten();
+            loop {
+                let attempt = copy_single_file_cancellable(
+                    &source,
+                    replacement.as_ref().map(|(stamp, backup)| (*stamp, backup.as_path(), self.journal)),
+                    src, &dest, collision, self.base, self.bytes, cancel, pause,
+                );
+                let Err(error) = attempt else { break };
+                let (Some(code), Some(original)) = (error.retry, guard.as_ref()) else {
+                    return Err(error.message);
+                };
+                wait_transfer(cancel, pause)?;
+                match (self.prompt)(src, &dest, ConflictKind::WriteBlocked { code }) {
+                    DialogHit::Confirm => {
+                        use std::io::Seek;
+                        wait_transfer(cancel, pause)?;
+                        let current = directory(parent, false)?;
+                        if source_id(&current)? != source_id(original)? {
+                            return Err("目标目录已被替换，已停止复制".into());
+                        }
+                        (&source).rewind().map_err(|e| format!("无法重新读取源文件：{e}"))?;
+                    }
+                    DialogHit::Skip => {
+                        self.skipped.fetch_add(1, Relaxed);
+                        return Ok(false);
+                    }
+                    _ => {
+                        self.stopped.store(true, Release);
+                        return Err("已取消复制，已完成的项目保留".into());
+                    }
+                }
+            }
             if let Some((_, backup)) = replacement {
                 self.saved
                     .lock()
@@ -914,6 +934,90 @@ mod tests {
         fs::create_dir(&roots.0).unwrap();
         fs::create_dir(&roots.1).unwrap();
         roots
+    }
+
+    #[test]
+    fn write_retry_only_classifies_known_target_errors() {
+        for code in [5, 19, 32, 33, 39, 112, 21, 55, 64, 995] {
+            let failure = CopyFailure::write("测试", std::io::Error::from_raw_os_error(code));
+            assert_eq!(failure.retry.is_some(), matches!(code, 5 | 19 | 32 | 33 | 39 | 112));
+            assert!(!ConflictKind::WriteBlocked { code }.batch_allowed());
+        }
+        assert!(CopyFailure::from("提交失败 112").retry.is_none());
+    }
+
+    #[test]
+    #[ignore = "仅限专用的小容量临时测试卷"]
+    fn write_lab_full_volume_retry_skip_cancel_and_target_change() {
+        use DialogHit::*;
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(std::env::var("KEY_SHELL_TEST_FULL_VOLUME").as_deref(), Ok("LumaMove"));
+        let (src, dst) = move_lab();
+        let data = vec![73u8; 10 * MIB as usize];
+        let input = src.join("item.bin");
+        fs::write(&input, &data).unwrap();
+        let target = dst.join("item.bin");
+        let filler = dst.join("space.bin");
+        let bytes = Arc::new(AtomicU64::new(17));
+        let mut base = 17;
+        let saved = Mutex::default();
+        for (answer, change) in [(Skip, false), (Cancel, false), (Confirm, true), (Confirm, false)] {
+            fs::write(&target, b"original").unwrap();
+            let mut free = 0;
+            let mut total = 0;
+            let path = windows::core::HSTRING::from(dst.as_os_str());
+            for _ in 0..30 {
+                unsafe { GetDiskFreeSpaceExW(&path, Some(&mut free), Some(&mut total), None) }.unwrap();
+                if free > 15 * MIB { break; }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            eprintln!("scenario={answer:?} change={change} free={free} total={total}");
+            assert!(total <= 100 * MIB && free > 15 * MIB);
+            File::create(&filler).unwrap().set_len(free - 6 * MIB).unwrap();
+            let skipped = AtomicU64::default();
+            let stopped = Flag::default();
+            let mut attempts = 0;
+            let mut prompt = |_: &Path, _: &Path, kind| match kind {
+                ConflictKind::Copy { can_replace: true } => Replace,
+                ConflictKind::WriteBlocked { code: 39 | 112 } => {
+                    attempts += 1;
+                    assert_eq!(attempts, 1);
+                    assert_eq!(bytes.load(Relaxed), 17);
+                    assert_eq!(fs::read(&target).unwrap(), b"original");
+                    assert_eq!(fs::read_dir(&dst).unwrap().count(), 2);
+                    File::create(&filler).unwrap().set_len(0).unwrap();
+                    if change { fs::write(&target, b"modified while waiting").unwrap(); }
+                    answer
+                }
+                _ => panic!("unexpected {kind:?}"),
+            };
+            let mut tree = CopyTree {
+                base: &mut base, bytes: &bytes, flags: &TransferFlags::default(),
+                skipped: &skipped, saved: &saved, prompt: &mut prompt,
+                stopped: &stopped, journal: &src.join("journal"),
+            };
+            let result = tree.copy(&input, &target, Collision::KeepBoth, 0);
+            assert_eq!(attempts, 1, "{result:?}");
+            assert_eq!(stopped.load(Acquire), answer == Cancel);
+            assert_eq!(skipped.load(Relaxed), u64::from(answer == Skip));
+            if change {
+                assert!(result.is_err());
+                assert_eq!(fs::read(&target).unwrap(), b"modified while waiting");
+            } else if answer == Confirm {
+                assert_eq!(result, Ok(true));
+                assert_eq!(fs::read(&target).unwrap(), data);
+                let backups = saved.lock().unwrap();
+                assert_eq!(backups.len(), 1);
+                assert_eq!(fs::read(&backups[0]).unwrap(), b"original");
+                assert_eq!(base, 17 + data.len() as u64);
+            } else {
+                if answer == Skip { assert_eq!(result, Ok(false)); } else { assert!(result.is_err()); }
+                assert_eq!(fs::read(&target).unwrap(), b"original");
+                assert_eq!(base, 17);
+            }
+            assert_eq!(bytes.load(Relaxed), base);
+            assert_eq!(fs::read_dir(&dst).unwrap().count(), 2 + saved.lock().unwrap().len());
+        }
     }
 
     #[test]
