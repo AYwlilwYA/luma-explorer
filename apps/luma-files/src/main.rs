@@ -5728,6 +5728,9 @@ mod win_app {
             tracing::info!(job = next.job_id, kind = ?next.kind, "conflict_prompt");
             let dialog = &mut ctx.state.conflict_dialog;
             match next.kind {
+                ConflictKind::SourceBusy => dialog.open_retry(
+                    "源文件正被占用",
+                    &format!("{}\n请关闭正在使用它的程序，然后重试。", compact(name))),
                 ConflictKind::Move { can_replace } => dialog.open_conflict(
                     if can_replace { "移动同名文件 · 替换时保留旧版" } else { "移动冲突 · 无法安全替换" },
                     &message, can_replace),
@@ -5737,6 +5740,9 @@ mod win_app {
                 ConflictKind::Merge => dialog.open_directory_conflict(&message),
                 ConflictKind::Review { can_clean } => dialog.open_backup_review(&message, can_clean),
                 ConflictKind::Cleanup => dialog.open_guarded("永久删除此旧版备份？", &message, "永久删除备份"),
+            }
+            if next.kind.batch_allowed() {
+                dialog.enable_batch_choice(next.comparison.clone());
             }
             ctx.state.active_popup = ActivePopup::ConflictModal;
         } else {
@@ -5851,7 +5857,7 @@ mod win_app {
                     show_next_conflict(ctx);
                 }
             } else if let Some(choice) = answer && let Some(prompt) = ctx.state.conflicts.pop_front() {
-                let _ = prompt.send.send(choice);
+                let _ = prompt.send.send((choice, ctx.state.conflict_dialog.acknowledged()));
                 show_next_conflict(ctx);
             }
             kick_motion_timer(hwnd, ctx.state.motion_level);

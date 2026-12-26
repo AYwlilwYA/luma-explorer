@@ -1744,6 +1744,10 @@ mod win_app {
                 }
                 Action::OpenConflictDialog => {
                     self.demo_dialog.open_conflict("目标位置已有同名文件", "示例文档.txt\n替换时旧文件将备份在目标目录。", true);
+                    self.demo_dialog.enable_batch_choice(Some([
+                        ("2.6 MB".into(), "2026/12/26 11:35".into()),
+                        ("1.8 MB".into(), "2026/12/21 09:20".into()),
+                    ]));
                 }
                 Action::OpenDangerDialog => {
                     self.demo_dialog.open_guarded("移至回收站", "确定要删除选中的 3 个文件吗？可在回收站中随时恢复。", "移至回收站");

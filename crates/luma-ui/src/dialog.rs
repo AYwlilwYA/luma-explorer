@@ -37,7 +37,7 @@ struct Interaction {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ConflictAction { Replace, Merge, Cleanup }
+enum ConflictAction { Replace, Merge, Cleanup, Retry }
 
 pub struct LumaDialog {
     pub open: bool,
@@ -55,6 +55,8 @@ pub struct LumaDialog {
     pub acknowledged: bool,
     pub anim: SpringValue,
     interaction: Option<Interaction>,
+    batch: bool,
+    comparison: Option<[(String, String); 2]>,
     conflict: Option<bool>,
     conflict_action: ConflictAction,
 }
@@ -77,6 +79,8 @@ impl Default for LumaDialog {
             acknowledged: false,
             anim: SpringValue::snappy(0.0),
             interaction: None,
+            batch: false,
+            comparison: None,
             conflict: None,
             conflict_action: ConflictAction::Replace,
         }
@@ -91,6 +95,8 @@ impl LumaDialog {
         confirm: impl Into<String>,
     ) {
         self.interaction = None;
+        self.batch = false;
+        self.comparison = None;
         self.conflict = None;
         self.open = true;
         self.title = title.into();
@@ -146,6 +152,9 @@ impl LumaDialog {
     }
 
     pub fn acknowledgement_rect(&self, panel: RectF) -> Option<RectF> {
+        if self.batch {
+            return Some(RectF::new(panel.x + 20., panel.bottom() - 128., panel.w - 40., 26.));
+        }
         self.require_ack.then(|| {
             let by = panel.bottom() - 48.0;
             RectF::new(panel.x + 20.0, by - 34.0, panel.w - 40.0, 26.0)
@@ -153,6 +162,10 @@ impl LumaDialog {
     }
 
     pub fn toggle_acknowledgement(&mut self) {
+        if self.batch {
+            self.acknowledged = !self.acknowledged;
+            return;
+        }
         if !self.require_ack {
             return;
         }
@@ -174,6 +187,8 @@ impl LumaDialog {
         confirm: impl Into<String>,
     ) {
         self.interaction = None;
+        self.batch = false;
+        self.comparison = None;
         self.conflict = None;
         self.open = true;
         self.title = title.into();
@@ -265,6 +280,8 @@ impl LumaDialog {
         message: impl Into<String>,
         confirm: impl Into<String>,
     ) {
+        self.batch = false;
+        self.comparison = None;
         self.conflict = None;
         self.open = true;
         self.title = title.into();
@@ -294,6 +311,26 @@ impl LumaDialog {
         });
     }
 
+    pub fn enable_batch_choice(&mut self, comparison: Option<[(String, String); 2]>) {
+        if self.conflict != Some(true) || self.conflict_action == ConflictAction::Cleanup {
+            return;
+        }
+        self.batch = true;
+        self.comparison = comparison;
+        self.ack_label = if self.conflict_action == ConflictAction::Merge {
+            self.title = "目标位置已有同名文件夹".into();
+            "对本次任务中的其余同名文件夹应用此选择"
+        } else {
+            "对本次任务中其余可替换的同名文件应用此选择"
+        }.into();
+    }
+
+    pub fn open_retry(&mut self, title: &str, message: &str) {
+        self.open_conflict(title, message, false);
+        self.confirm_label = "重试此项".into();
+        self.conflict_action = ConflictAction::Retry;
+    }
+
     pub fn open_directory_conflict(&mut self, message: &str) {
         self.open_conflict("同名文件夹 · 合并时逐项询问", message, true);
         self.conflict_action = ConflictAction::Merge;
@@ -308,6 +345,14 @@ impl LumaDialog {
     }
 
     fn conflict_buttons(&self, panel: RectF) -> [(DialogHit, RectF); 4] {
+        if self.conflict_action == ConflictAction::Retry {
+            let w = (panel.w - 56.) / 3.;
+            let rect = |i: f32| RectF::new(panel.x + 18. + i * (w + 10.), panel.bottom() - 50., w, 32.);
+            return [
+                (DialogHit::Confirm, rect(0.)), (DialogHit::Skip, rect(1.)),
+                (DialogHit::Replace, RectF::default()), (DialogHit::Cancel, rect(2.)),
+            ];
+        }
         let w = (panel.w - 48.) * 0.5;
         let x = panel.x + 18.;
         let y = panel.bottom() - 92.;
@@ -436,7 +481,13 @@ impl LumaDialog {
                 return None;
             }
             if let Some(replace) = conflict {
-                let order: &[DialogHit] = if replace {
+                if self.batch && focus == DialogHit::Acknowledge && matches!(vk, 13 | 32) {
+                    self.acknowledged = !self.acknowledged;
+                    return None;
+                }
+                let order: &[DialogHit] = if self.batch {
+                    &[DialogHit::Confirm, DialogHit::Skip, DialogHit::Replace, DialogHit::Cancel, DialogHit::Acknowledge]
+                } else if replace {
                     &[DialogHit::Confirm, DialogHit::Skip, DialogHit::Replace, DialogHit::Cancel]
                 } else {
                     &[DialogHit::Confirm, DialogHit::Skip, DialogHit::Cancel]
@@ -495,7 +546,7 @@ impl LumaDialog {
     }
 
     pub fn panel_rect(&self, viewport: RectF) -> RectF {
-        let w = 400.0_f32.min((viewport.w - 32.0).max(260.0));
+        let w = (if self.batch { 460.0_f32 } else { 400. }).min((viewport.w - 32.0).max(260.0));
         // 普通提示超过两行时按行扩展面板，避免逐项失败清单被裁掉。
         let extra_lines = if self.conflict.is_some() || self.show_input {
             0
@@ -503,7 +554,7 @@ impl LumaDialog {
             self.message.lines().count().saturating_sub(2).min(14)
         };
         let ack_extra = if self.require_ack { 46.0 } else { 0.0 };
-        let h = if self.conflict.is_some() { 224. } else if self.show_input { 210.0 } else { 172.0 + ack_extra + extra_lines as f32 * 22.0 };
+        let h = if self.comparison.is_some() { 330. } else if self.batch { 248. } else if self.conflict.is_some() && self.conflict_action == ConflictAction::Retry { 172. } else if self.conflict.is_some() { 224. } else if self.show_input { 210.0 } else { 172.0 + ack_extra + extra_lines as f32 * 22.0 };
         let t = self.anim.value.clamp(0.0, 1.0);
         let scale = 0.92 + 0.08 * t;
         let sw = w * scale;
@@ -714,6 +765,24 @@ impl crate::widgets::d2d::LumaCanvas {
             );
         }
 
+        if let Some(pair) = &dialog.comparison {
+            let w = (panel.w - 50.) * 0.5;
+            for (i, (size, modified)) in pair.iter().enumerate() {
+                let x = panel.x + 20. + (w + 10.) * i as f32;
+                let y = panel.y + 106.;
+                let (label, tint) = if i == 0 { ("源文件", palette.accent) }
+                    else { ("目标文件", palette.text_secondary) };
+                self.fill_rounded(RectF::new(x, y, w, 78.), 9., tint.mul_alpha(0.09 * t));
+                for (text, dy, style, color) in [
+                    (label, 7., TextStyle::Caption, tint),
+                    (size.as_str(), 27., TextStyle::BodyBold, palette.text_primary),
+                    (modified.as_str(), 51., TextStyle::Caption, palette.text_secondary),
+                ] {
+                    self.draw_text(text, RectF::new(x + 12., y + dy, w - 24., 21.), style, color.mul_alpha(t));
+                }
+            }
+        }
+
         if let Some(ack_r) = dialog.acknowledgement_rect(panel) {
             let hot = dialog
                 .interaction
@@ -758,6 +827,9 @@ impl crate::widgets::d2d::LumaCanvas {
         };
         if let Some(replace) = dialog.conflict {
             for (hit, rect) in dialog.conflict_buttons(panel) {
+                if hit == DialogHit::Replace && dialog.conflict_action == ConflictAction::Retry {
+                    continue;
+                }
                 let (label, tone) = match hit {
                     DialogHit::Confirm => (dialog.confirm_label.as_str(), ButtonTone::Primary),
                     DialogHit::Skip => ("跳过此项", ButtonTone::Secondary),
@@ -823,6 +895,25 @@ impl crate::widgets::d2d::LumaCanvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_is_optional_and_resets_before_next_prompt() {
+        let mut d = LumaDialog::default();
+        d.open_conflict("文件", "a", true);
+        d.enable_batch_choice(Some(Default::default()));
+        assert!(d.confirm_allowed() && !d.acknowledged());
+        d.key(0x25, false);
+        assert_eq!(d.key(32, false), None);
+        assert!(d.acknowledged());
+        d.key(9, false);
+        assert_eq!(d.key(13, false), Some(DialogHit::Confirm));
+        d.open_directory_conflict("b");
+        d.enable_batch_choice(None);
+        assert!(!d.acknowledged() && d.comparison.is_none());
+        d.open_backup_review("c", true);
+        d.enable_batch_choice(None);
+        assert!(!d.batch);
+    }
 
     #[test]
     fn directory_and_recovery_default_to_non_destructive_choices() {

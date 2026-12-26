@@ -1955,7 +1955,7 @@ pub mod win {
         perms.set_readonly(true);
         input.set_permissions(perms).unwrap();
         drop(input);
-        let copy = || copy_single_file_cancellable(None, &src, &dst, Collision::Fail,
+        let copy = || copy_single_file_cancellable(open_copy_source(&src).unwrap(), None, &src, &dst, Collision::Fail,
             &mut 0, &Arc::default(), &Arc::default(), &Arc::default());
         copy().unwrap();
         let out = std::fs::metadata(&dst).unwrap();
@@ -2011,7 +2011,17 @@ pub mod win {
 
     mod storage { include!("storage_layout.rs"); }
 
+    fn open_copy_source(src: &Path) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::*;
+        std::fs::OpenOptions::new().read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags((FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT).0)
+            .open(src)
+    }
+
     fn copy_single_file_cancellable(
+        source: std::fs::File,
         replacement: Option<(CopyPair, &Path, &Path)>,
         src: &Path,
         dst: &Path,
@@ -2026,10 +2036,6 @@ pub mod win {
         use windows::Win32::{Foundation::{HANDLE, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS}, Storage::FileSystem::*};
 
         wait_transfer(cancel_flag, pause_flag)?;
-        let source = std::fs::OpenOptions::new().read(true)
-            .share_mode(FILE_SHARE_READ.0)
-            .custom_flags((FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT).0)
-            .open(src).map_err(|e| format!("无法打开源文件：{e}"))?;
         let src_handle = HANDLE(source.as_raw_handle());
         // 复核已经打开的源句柄，后续读取始终使用同一对象。
         if let Some((pair, _, _)) = replacement {
@@ -2291,7 +2297,7 @@ pub mod win {
                     let ready = &barrier;
                     pool.spawn(move || {
                         ready.wait();
-                        copy_single_file_cancellable(None, &from, &dest, Collision::KeepBoth,
+                        copy_single_file_cancellable(open_copy_source(&from).unwrap(), None, &from, &dest, Collision::KeepBoth,
                             &mut 0, &Arc::default(), &Arc::default(), &Arc::default()).unwrap();
                     });
                 }
@@ -3213,6 +3219,7 @@ pub mod win {
                                 std::fs::canonicalize(&dest_w).map_err(|e| e.to_string())?
                             };
                             let browser = if is_move { Some(Browser::start().map_err(|e| friendly_error(&e))?) } else { None };
+                            let mut choices = conflicts::BatchChoices::default();
                             for src in sources {
                                 wait_transfer(&cf_w, &pf_w)?;
                                 let fname = src.file_name().ok_or("无效的源名称")?;
@@ -3220,7 +3227,9 @@ pub mod win {
                                 let canonical = std::fs::canonicalize(&src).map_err(|e| e.to_string())?;
                                 check_transfer(&canonical, &local_dest, meta.is_dir(), is_move, is_shell_dest)?;
                                 use std::sync::atomic::Ordering::Relaxed;
-                                let mut prompt = |dst: &Path, kind| conflicts::ask(&ev_w, hwnd_raw, job_id, dst, kind, &cf_w, &pending);
+                                let mut prompt = |src: &Path, dst: &Path, kind| choices.decide(kind, || {
+                                    conflicts::ask(&ev_w, hwnd_raw, job_id, Some(src), dst, kind, &cf_w, &pending)
+                                });
                                 if let Some(browser) = &browser {
                                     let journal = data_dir().join("replacements");
                                     let mut tree = conflicts::CopyTree {
@@ -3266,6 +3275,8 @@ pub mod win {
 
                 let started_at = std::time::Instant::now();
                 let mut last_advance_at = started_at;
+                let mut sampled_at = started_at;
+                let mut idle = Duration::ZERO;
                 let mut last_bytes = 0u64;
                 let mut last_done = 0u64;
                 // r123 P1: True 1.5s sliding window for stable speed & ETA (no 0/4MiB quantization spikes!)
@@ -3290,13 +3301,20 @@ pub mod win {
                     let cur_done = done_items.load(std::sync::atomic::Ordering::Relaxed);
                     let is_paused = pause_flag.load(std::sync::atomic::Ordering::Acquire);
 
-                    if cur_bytes > last_bytes || cur_done > last_done || is_paused {
+                    let waiting = asking.load(std::sync::atomic::Ordering::Acquire);
+                    let inactive = waiting || is_paused;
+                    if inactive {
+                        idle += now.duration_since(sampled_at);
+                        speed_window.clear();
+                    }
+                    sampled_at = now;
+                    if cur_bytes > last_bytes || cur_done > last_done || inactive {
                         last_advance_at = now;
                     }
                     last_bytes = cur_bytes;
                     last_done = cur_done;
 
-                    let elapsed_s = started_at.elapsed().as_secs_f64().max(0.1);
+                    let elapsed_s = started_at.elapsed().saturating_sub(idle).as_secs_f64().max(0.1);
                     let avg_speed_bps = (cur_bytes as f64 / elapsed_s) as u64;
 
                     // r125 P1: 2.0s sliding window with >=1.0s warmup + single-frame cache-burst clamp
@@ -3308,7 +3326,7 @@ pub mod win {
                     {
                         speed_window.pop_front();
                     }
-                    let raw_window_bps = if is_paused {
+                    let raw_window_bps = if inactive {
                         0.0
                     } else if let Some(&(t0, b0)) = speed_window.front() {
                         let dt = now.duration_since(t0).as_secs_f64();
@@ -3327,7 +3345,7 @@ pub mod win {
                     } else {
                         raw_window_bps
                     };
-                    smoothed_bps = if is_paused {
+                    smoothed_bps = if inactive {
                         0.0
                     } else if smoothed_bps <= 1.0 {
                         clamped_bps
@@ -3346,13 +3364,14 @@ pub mod win {
 
                     // r131 P1: Strictly bounded balanced ETA — preserves display across pause/resume,
                     // tracks upward cooldown independently (>= 4.0s strictly), and caps upward step <= +15%.
-                    let raw_eta = if is_paused || elapsed_s < 1.5 || avg_speed_bps < 10_240 || total_bytes <= cur_bytes {
+                    let raw_eta = if inactive || elapsed_s < 1.5 || avg_speed_bps < 10_240 || total_bytes <= cur_bytes {
                         None
                     } else {
                         let secs = (total_bytes - cur_bytes) / avg_speed_bps;
                         if secs > 86_400 { None } else { Some(secs) }
                     };
                     let eta_secs = match raw_eta {
+                        None if waiting => None,
                         None => last_eta_display,
                         Some(s) => {
                             let dt_down = now.duration_since(last_eta_down_at).as_secs_f64();
@@ -3370,7 +3389,7 @@ pub mod win {
                         }
                     };
 
-                    if !ever_showed_window
+                    if !inactive && !ever_showed_window
                         && (elapsed_s > 2.0 || eta_secs.is_some_and(|e| e > 2))
                     {
                         ever_showed_window = true;
@@ -3378,9 +3397,9 @@ pub mod win {
 
                     // Non-fatal busy hint (>=60s without auto-abort)
                     let stall_secs = last_advance_at.elapsed().as_secs();
-                    let stall_hint = if asking.load(std::sync::atomic::Ordering::Acquire) {
-                        Some("等待处理同名项目".to_owned())
-                    } else if !is_paused && stall_secs >= 60 {
+                    let stall_hint = if waiting {
+                        Some("请在文件管理器中选择处理方式".to_owned())
+                    } else if !inactive && stall_secs >= 60 {
                         Some(format!("已 {stall_secs} 秒无进展，设备可能繁忙（仍在等待 I/O…）"))
                     } else {
                         None
@@ -3391,7 +3410,7 @@ pub mod win {
                     {
                         entry.0 = cur_bytes;
                     }
-                    let ring_st = if is_paused {
+                    let ring_st = if inactive {
                         shell_protocol::TransferRingState::Paused
                     } else {
                         shell_protocol::TransferRingState::Running
@@ -3402,7 +3421,9 @@ pub mod win {
                         &events,
                         hwnd_raw,
                         WorkerEvent::BatchProgress(BatchProgressUi {
-                            title: if is_paused {
+                            title: if waiting {
+                                format!("{verb} · 等待选择处理方式")
+                            } else if is_paused {
                                 format!("已暂停{verb}")
                             } else {
                                 format!("正在{verb}…")
@@ -3440,7 +3461,7 @@ pub mod win {
                 let final_failed = failed_count.load(std::sync::atomic::Ordering::Relaxed);
                 let was_cancelled = aborted.load(std::sync::atomic::Ordering::Acquire) || cancel_flag.load(std::sync::atomic::Ordering::Acquire) && final_done < total_items;
                 let err_detail = failed_reason.lock().ok().and_then(|g| g.clone());
-                let elapsed_s = started_at.elapsed().as_secs_f64().max(0.1);
+                let elapsed_s = started_at.elapsed().saturating_sub(idle).as_secs_f64().max(0.1);
                 let avg_speed_bps = (final_bytes as f64 / elapsed_s) as u64;
 
                 let mut final_title = if was_cancelled {
@@ -3455,8 +3476,8 @@ pub mod win {
                     format!("{verb}失败（共 {final_failed} 项）")
                 };
 
-                if let Ok(saved) = backups.lock() && let Some(first) = saved.first() {
-                    final_title.push_str(&format!(" · {} 份旧版保存在目标目录，首份 {}", saved.len(), first.display()));
+                if let Ok(saved) = backups.lock() && !saved.is_empty() {
+                    final_title.push_str(&format!(" · 已保留 {} 份旧版", saved.len()));
                 }
                 // Remove this job from active agg & publish final Dock ring state
                 if let Ok(mut g) = transfer_agg.lock() {

@@ -9,15 +9,50 @@ use std::sync::atomic::{
 };
 use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
 
+#[derive(Default)]
+pub(super) struct BatchChoices(Vec<(ConflictKind, DialogHit)>);
+
+impl BatchChoices {
+    pub(super) fn decide(
+        &mut self,
+        kind: ConflictKind,
+        ask: impl FnOnce() -> (DialogHit, bool),
+    ) -> DialogHit {
+        if let Some((_, hit)) = self.0.iter().find(|(k, _)| *k == kind) {
+            tracing::debug!(target: "luma_files::conflict", ?kind, ?hit, "batch_reuse");
+            return *hit;
+        }
+        let (hit, remember) = ask();
+        if remember && kind.batch_allowed()
+            && matches!(hit, DialogHit::Replace | DialogHit::Confirm | DialogHit::Skip)
+        {
+            self.0.push((kind, hit));
+        }
+        hit
+    }
+}
+
+fn file_summary(path: &Path) -> (String, String) {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !is_reparse(&m) => {
+            let size = if m.is_file() { crate::state::format_bytes_adaptive(m.len()) }
+                else { "文件夹".into() };
+            (size, format_sys_time(m.modified().ok()).1)
+        }
+        _ => ("无法比较".into(), String::new()),
+    }
+}
+
 pub(super) fn ask(
     events: &Arc<Mutex<Vec<WorkerEvent>>>,
     hwnd: isize,
     job_id: u64,
+    src: Option<&Path>,
     path: &Path,
     kind: ConflictKind,
     cancel: &Flag,
     pending: &Flag,
-) -> DialogHit {
+) -> (DialogHit, bool) {
     let (send, reply) = mpsc::channel();
     pending.store(true, Release);
     emit(
@@ -32,16 +67,18 @@ pub(super) fn ask(
                 .into_owned(),
             folder: path.parent().unwrap_or(path).display().to_string(),
             kind,
+            comparison: src.filter(|_| matches!(kind, ConflictKind::Move { .. } | ConflictKind::Copy { .. }))
+                .map(|source| [file_summary(source), file_summary(path)]),
             send,
         }),
     );
     let choice = loop {
         if cancel.load(Acquire) {
-            break DialogHit::Cancel;
+            break (DialogHit::Cancel, false);
         }
         match reply.recv_timeout(Duration::from_millis(150)) {
             Ok(hit) => break hit,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break DialogHit::Cancel,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break (DialogHit::Cancel, false),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
         }
     };
@@ -118,7 +155,7 @@ pub(super) struct CopyTree<'a> {
     pub(super) flags: &'a TransferFlags,
     pub(super) skipped: &'a AtomicU64,
     pub(super) saved: &'a Mutex<Vec<PathBuf>>,
-    pub(super) prompt: &'a mut dyn FnMut(&Path, ConflictKind) -> DialogHit,
+    pub(super) prompt: &'a mut dyn FnMut(&Path, &Path, ConflictKind) -> DialogHit,
     pub(super) stopped: &'a Flag,
     pub(super) journal: &'a Path,
 }
@@ -194,7 +231,7 @@ impl CopyTree<'_> {
                     can_replace: stamp.is_some(),
                 }
             };
-            match (self.prompt)(dst, kind) {
+            match (self.prompt)(src, dst, kind) {
                 DialogHit::Confirm => {
                     dest = resolve_dest_collision(parent, name, Collision::KeepBoth)?
                         .ok_or("找不到可用名称")?;
@@ -237,7 +274,44 @@ impl CopyTree<'_> {
                 directory_attrs(&source, &target)?;
             }
         } else if meta.is_file() {
+            // 只有尚未写入的源打开失败可以原地重试，已复制的兄弟项不重放。
+            let mut identity = None;
+            let source = loop {
+                wait_transfer(cancel, pause)?;
+                match open_copy_source(src) {
+                    Ok(file) => {
+                        if let Some((_, expected)) = &identity {
+                            if &source_id(&file)? != expected {
+                                return Err("重试时源文件已被替换，已停止复制".into());
+                            }
+                        }
+                        break file;
+                    }
+                    Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) && local_disk(src) => {
+                        if identity.is_none() {
+                            let file = OpenOptions::new().access_mode(0)
+                                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                                .open(src).map_err(|e| format!("无法确认占用文件身份：{e}"))?;
+                            let id = source_id(&file)?;
+                            identity = Some((file, id));
+                        }
+                        match (self.prompt)(src, src, ConflictKind::SourceBusy) {
+                            DialogHit::Confirm => continue,
+                            DialogHit::Skip => {
+                                self.skipped.fetch_add(1, Relaxed);
+                                return Ok(false);
+                            }
+                            _ => {
+                                self.stopped.store(true, Release);
+                                return Err("已取消复制，已完成的项目保留".into());
+                            }
+                        }
+                    }
+                    Err(e) => return Err(format!("无法打开源文件：{e}")),
+                }
+            };
             copy_single_file_cancellable(
+                source,
                 replacement
                     .as_ref()
                     .map(|(stamp, backup)| (*stamp, backup.as_path(), self.journal)),
@@ -260,6 +334,16 @@ impl CopyTree<'_> {
         }
         Ok(true)
     }
+}
+
+fn source_id(file: &File) -> Result<(u32, u32, u32), String> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|e| format!("无法确认占用文件身份：{e}"))?;
+    if (info.nFileIndexHigh, info.nFileIndexLow) == (0, 0) {
+        return Err("此设备无法确认占用文件身份".into());
+    }
+    Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
 }
 
 pub(super) fn local_disk(path: &Path) -> bool {
@@ -368,7 +452,7 @@ impl CopyTree<'_> {
                 let candidates = move_candidates(src, &dst);
                 let kind = if guards.is_some() { ConflictKind::MoveMerge }
                     else { ConflictKind::Move { can_replace: candidates.is_some() } };
-                match (self.prompt)(&dst, kind) {
+                match (self.prompt)(src, &dst, kind) {
                     DialogHit::Skip => {
                         self.skipped.fetch_add(1, Relaxed);
                         return Ok(false);
@@ -693,11 +777,12 @@ pub(super) fn review(events: &Arc<Mutex<Vec<WorkerEvent>>>, hwnd: isize) {
                 events,
                 hwnd,
                 job,
+                None,
                 &rec.backup,
                 kind,
                 &Flag::default(),
                 &Flag::default(),
-            )
+            ).0
         };
         let can_clean = rec.current().is_some();
         let result = match prompt(ConflictKind::Review { can_clean }) {
@@ -766,12 +851,55 @@ mod tests {
             flags: &TransferFlags::default(),
             skipped: &skipped,
             saved: &Mutex::default(),
-            prompt,
+            prompt: &mut |_, dst, kind| prompt(dst, kind),
             stopped: &Flag::default(),
             journal: &root.join("log"),
         };
         let copied = tree.copy(&root.join("in"), &root.join("out"), Collision::KeepBoth, 0)?;
         Ok((copied, skipped.load(Relaxed)))
+    }
+
+    #[test]
+    fn busy_source_retries_only_unpublished_file() {
+        for answer in [DialogHit::Confirm, DialogHit::Skip, DialogHit::Cancel] {
+            let root = sandbox();
+            let src = root.join("in");
+            fs::write(&src, "new").unwrap();
+            let mut guard = Some(OpenOptions::new().read(true).share_mode(0).open(&src).unwrap());
+            let result = run(&root, &mut |_, kind| {
+                assert_eq!(kind, ConflictKind::SourceBusy);
+                assert!(!root.join("out").exists());
+                drop(guard.take().unwrap());
+                answer
+            });
+            assert!(guard.is_none());
+            match answer {
+                DialogHit::Confirm => assert_eq!(result.unwrap(), (true, 0)),
+                DialogHit::Skip => assert_eq!(result.unwrap(), (false, 1)),
+                _ => assert!(result.is_err()),
+            }
+            assert_eq!(root.join("out").exists(), answer == DialogHit::Confirm);
+            assert_eq!(fs::read(src).unwrap(), b"new");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn busy_retry_rejects_different_file_at_same_path() {
+        let root = sandbox();
+        let src = root.join("in");
+        fs::write(&src, "first").unwrap();
+        let mut guard = Some(OpenOptions::new().read(true).share_mode(0).open(&src).unwrap());
+        let error = run(&root, &mut |_, kind| {
+            assert_eq!(kind, ConflictKind::SourceBusy);
+            drop(guard.take().unwrap());
+            fs::rename(&src, root.join("original")).unwrap();
+            fs::write(&src, "other").unwrap();
+            DialogHit::Confirm
+        }).unwrap_err();
+        assert!(error.contains("已被替换"), "{error}");
+        assert!(!root.join("out").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn move_lab() -> (PathBuf, PathBuf) {
@@ -805,7 +933,7 @@ mod tests {
         let saved = Mutex::default();
         let skipped = AtomicU64::default();
         let mut merges = 0;
-        let mut prompt = |path: &Path, kind| match kind {
+        let mut prompt = |_: &Path, path: &Path, kind| match kind {
             ConflictKind::MoveMerge => { merges += 1; DialogHit::Replace }
             ConflictKind::Move { can_replace: true } if path.ends_with("replace") => DialogHit::Replace,
             ConflictKind::Move { .. } if path.ends_with("skip") => DialogHit::Skip,
@@ -861,7 +989,7 @@ mod tests {
         let mut job = CopyTree {
             base: &mut 0, bytes: &Arc::default(), flags: &TransferFlags::default(),
             skipped: &AtomicU64::default(), saved: &Mutex::default(),
-            prompt: &mut |_, kind| if matches!(kind, ConflictKind::MoveMerge) {
+            prompt: &mut |_, _, kind| if matches!(kind, ConflictKind::MoveMerge) {
                 DialogHit::Replace
             } else { DialogHit::Cancel },
             stopped: &Flag::default(), journal: &src.join("log"),
@@ -1259,4 +1387,23 @@ mod tests {
         assert_eq!(fs::read(root.join("out")).unwrap(), b"old");
         assert_eq!(fs::read_dir(root).unwrap().count(), 3);
     }
+}
+
+#[test]
+fn batch_rules_never_cross_safety_boundaries() {
+    use ConflictKind::*;
+    use DialogHit::*;
+    let mut batch = BatchChoices::default();
+    let file = Copy { can_replace: true };
+    assert_eq!(batch.decide(file, || (Skip, false)), Skip);
+    assert_eq!(batch.decide(file, || (Cancel, true)), Cancel);
+    assert_eq!(batch.decide(file, || (Replace, true)), Replace);
+    assert_eq!(batch.decide(file, || panic!()), Replace);
+    for kind in [Copy { can_replace: false }, Move { can_replace: true }, Merge,
+                 MoveMerge, Review { can_clean: true }, Cleanup] {
+        assert_eq!(batch.decide(kind, || (Skip, true)), Skip);
+        let next = batch.decide(kind, || (Cancel, false));
+        assert_eq!(next, if kind.batch_allowed() { Skip } else { Cancel });
+    }
+    assert_eq!(BatchChoices::default().decide(file, || (Confirm, false)), Confirm);
 }

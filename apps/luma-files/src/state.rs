@@ -1766,8 +1766,9 @@ pub struct BatchProgressUi {
     pub can_undo: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictKind {
+    SourceBusy,
     MoveMerge,
     Move { can_replace: bool },
     Copy { can_replace: bool },
@@ -1776,13 +1777,21 @@ pub enum ConflictKind {
     Cleanup,
 }
 
+impl ConflictKind {
+    pub fn batch_allowed(self) -> bool {
+        matches!(self, Self::Copy { can_replace: true } | Self::Move { can_replace: true }
+            | Self::Merge | Self::MoveMerge)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConflictPromptUi {
     pub job_id: u64,
     pub file_name: String,
     pub folder: String,
     pub kind: ConflictKind,
-    pub send: std::sync::mpsc::Sender<luma_ui::DialogHit>,
+    pub comparison: Option<[(String, String); 2]>,
+    pub send: std::sync::mpsc::Sender<(luma_ui::DialogHit, bool)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
