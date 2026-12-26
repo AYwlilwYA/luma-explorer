@@ -926,7 +926,7 @@ pub struct AddressPending {
     pub request_id: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeleteIdentity {
     pub volume: Option<u32>,
     pub index: Option<u64>,

@@ -118,6 +118,7 @@ pub mod win {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+    pub(crate) mod zip_external {include!("zip_external.rs");}
     mod zip_edit {include!("zip_edit.rs");}
     pub(crate) mod portable {include!("portable.rs");}
     mod devices {include!("device_actions.rs");}
@@ -217,6 +218,8 @@ pub mod win {
             sources: Vec<PathBuf>,
             dest_zip: PathBuf,
         },
+        CheckZipEdits(bool),
+        CommitZipEdit(zip_external::Offer),
         UpdateZip {file:PathBuf,stamp:DeleteIdentity,prefix:PathBuf,add:Vec<PathBuf>,remove:Vec<PathBuf>},
         ZipMerge { archive:PathBuf, dest_dir:PathBuf },
         ZipExtract {
@@ -308,6 +311,8 @@ pub mod win {
     #[derive(Debug, Clone)]
     pub enum WorkerEvent {
         TextOverview{serial:u64,done:bool,result:Result<crate::fulltext::Overview,String>},
+        ZipPending(bool,Result<Vec<zip_external::Offer>,String>),
+        ZipSaved(Result<(),String>),
         IndexOverview(Option<(Vec<crate::index_daemon::VolumeIndexInfo>,Vec<char>)>),
         GalleryMonths{tab_id:u64,pane:PaneId,req_gen:u64,months:Vec<u32>},
         PlaybackEnd{id:u64,failed:bool},
@@ -5877,6 +5882,22 @@ pub mod win {
                     let task = browser.zip_create(dest_zip, sources);
                     finish_archive(task, "压缩", events.clone(), hwnd_raw, active_transfers.clone(), next_transfer());
                 }
+                Ok(WorkerCmd::CheckZipEdits(manual))=>{
+                    let queue=events.clone();
+                    if std::thread::Builder::new().name("files-zip-check".into()).spawn(move||{
+                        emit(&queue,hwnd_raw,WorkerEvent::ZipPending(manual,zip_external::pending(manual)));
+                    }).is_err(){emit(&events,hwnd_raw,WorkerEvent::ZipPending(manual,Err("无法检查编辑副本".into())));}
+                }
+                Ok(WorkerCmd::CommitZipEdit(offer))=>{
+                    let queue=events.clone();
+                    if std::thread::Builder::new().name("files-zip-commit".into()).spawn(move||{
+                        let result=zip_external::commit(offer);
+                        if result.is_ok(){
+                            for side in [PaneId::Left,PaneId::Right]{emit(&queue,hwnd_raw,WorkerEvent::RefreshPane(side));}
+                        }
+                        emit(&queue,hwnd_raw,WorkerEvent::ZipSaved(result));
+                    }).is_err(){emit(&events,hwnd_raw,WorkerEvent::ZipSaved(Err("无法启动写回任务".into())));}
+                }
                 Ok(WorkerCmd::UpdateZip{file,stamp,prefix,add,remove})=>{
                     let queue=events.clone();
                     let _=std::thread::Builder::new().name("files-zip-update".into()).spawn(move||{
@@ -7811,6 +7832,10 @@ fn openable_path(path: std::path::PathBuf) -> Result<std::path::PathBuf, String>
         return Ok(path);
     };
     if member.is_empty() {return Ok(archive.into());}
+    #[cfg(windows)]
+    if archive.to_ascii_lowercase().ends_with(".zip"){
+        return win::zip_external::prepare(std::path::Path::new(&archive), &member);
+    }
     let (real, dir) = extract_archive_member_to_new_cache(&archive, &member, "open")?;
     tracing::info!("archive_open_cache cache={} archive_len={} member_len={}",
         archive_cache_label(&dir), archive.len(), member.len());

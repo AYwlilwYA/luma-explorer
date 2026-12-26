@@ -1077,6 +1077,8 @@ mod win_app {
         search_history: crate::search_expr::History,
         pending_menu: Option<PendingMenu>,
         tag_job: Option<std::sync::mpsc::Receiver<tags::Reply>>,
+        zip_dismissed:Vec<crate::engine_worker::win::zip_external::Offer>,
+        zip_busy:bool,
         guarded_action:Option<WorkerCmd>,
         batch_edit:Option<crate::daily::RenameSet>,
         tag_edit: Option<tags::Edit>,
@@ -2781,7 +2783,9 @@ mod win_app {
                     ctx_menu_hwnd,
                     pending_menu: None,
                     tag_job: None,
-                    guarded_action:None,
+                    zip_dismissed:vec![],
+                            zip_busy:false,
+                            guarded_action:None,
                     batch_edit:None,
                     tag_edit: None,
                     player:None,
@@ -2817,6 +2821,7 @@ mod win_app {
                     menu_source: "",
                 });
                 if let Some(ctx) = cell.borrow_mut().as_mut() {
+                    schedule_zip_check(ctx.hwnd);
                     submit_tags(ctx, None);
                     if let Some(payload)=detached {resume_tab(ctx,payload);}
                 }
@@ -5974,6 +5979,15 @@ mod win_app {
         handled
     }
 
+    const TIMER_ZIP_EDITS:usize=0x6D43;
+    fn schedule_zip_check(hwnd:HWND){
+        unsafe {let _=SetTimer(Some(hwnd),TIMER_ZIP_EDITS,650,None);}
+    }
+    fn zip_ready(ctx:&AppContext)->bool{
+        ctx.state.active_popup==ActivePopup::None && ctx.state.input_focus==InputFocus::None
+            && ctx.drag_start.is_none() && !ctx.state.conflict_dialog.open && ctx.guarded_action.is_none()
+            && unsafe{windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()}==ctx.hwnd
+    }
     fn show_transfer_reports(ctx: &mut AppContext) {
         let state = &mut ctx.state;
         if state.conflict_dialog.open || !state.conflicts.is_empty() { return; }
@@ -6139,7 +6153,11 @@ mod win_app {
             };
             if ctx.guarded_action.is_some(){
                 if let Some(choice)=answer{
+                    if choice!=luma_ui::DialogHit::Confirm && matches!(ctx.guarded_action,Some(WorkerCmd::CommitZipEdit(_))){
+                        set_toast(ctx,"副本已保留，可从“更多”重新检查 ZIP 编辑");
+                    }
                     if let Some(cmd)=ctx.guarded_action.take() && choice==luma_ui::DialogHit::Confirm{
+                        if matches!(cmd,WorkerCmd::CommitZipEdit(_)){ctx.zip_busy=true;}
                         let msg=if matches!(cmd,WorkerCmd::Portable{..}){"正在请求设备删除…"}else{"正在更新 ZIP…"};
                         ctx.engine.send(cmd);
                         set_toast(ctx,msg);
@@ -6691,6 +6709,17 @@ mod win_app {
             }
             WM_TIMER => {
                 let tid = wparam.0;
+                if tid==TIMER_ZIP_EDITS{
+                    unsafe {let _=KillTimer(Some(hwnd),tid);}
+                    APP.with(|cell|{
+                        if let Ok(mut guard)=cell.try_borrow_mut() && let Some(ctx)=guard.as_mut()
+                            && !ctx.zip_busy && zip_ready(ctx) {
+                            ctx.zip_busy=true;
+                            ctx.engine.send(WorkerCmd::CheckZipEdits(false));
+                        }
+                    });
+                    return LRESULT(0);
+                }
                 if tid == TIMER_TAB_DELIVERY {
                     poll_delivery(hwnd);
                     return LRESULT(0);
@@ -7195,6 +7224,37 @@ mod win_app {
                                         match result{
                                             Ok(info)=>ctx.state.text_info=info,
                                             Err(e)=>set_toast(ctx,e),
+                                        }
+                                    }
+                                }
+                                WorkerEvent::ZipSaved(result)=>{
+                                    ctx.zip_busy=false;
+                                    match result{
+                                        Ok(())=>{set_toast(ctx,"已写回 ZIP，原件可在替换备份中查看");schedule_zip_check(ctx.hwnd);}
+                                        Err(e)=>set_toast(ctx,format!("{e} · 更多 → 打开 ZIP 编辑副本")),
+                                    }
+                                }
+                                WorkerEvent::ZipPending(manual,result)=>{
+                                    ctx.zip_busy=false;
+                                    match result{
+                                        Err(e)=>set_toast(ctx,e),
+                                        Ok(list)=>{
+                                            ctx.zip_dismissed.retain(|e|list.contains(e));
+                                            let next=list.iter().find(|e|!ctx.zip_dismissed.contains(e))
+                                                .or_else(||if manual{ctx.zip_dismissed.first()}else{None}).cloned();
+                                            if let Some(offer)=next{
+                                                if zip_ready(ctx){
+                                                    ctx.zip_dismissed.retain(|e|e!=&offer);
+                                                    ctx.zip_dismissed.push(offer.clone());
+                                                    ctx.state.open_popup(ActivePopup::ConflictModal);
+                                                    ctx.state.conflict_dialog.open_guarded("将外部编辑写回压缩包？",
+                                                        format!("{}\n写回会备份原包，取消会保留编辑副本。",offer.label()),"写回 ZIP");
+                                                    ctx.guarded_action=Some(WorkerCmd::CommitZipEdit(offer));
+                                                    if motion_timer_ms(ctx.state.motion_level).is_none(){ctx.state.conflict_dialog.anim.snap(1.);}
+                                                    kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
+                                                    repaint(ctx.hwnd);
+                                                }else if manual{set_toast(ctx,"请关闭其他弹窗后重试");}
+                                            }else if manual{set_toast(ctx,"没有待写回的 ZIP 编辑");}
                                         }
                                     }
                                 }
@@ -9871,6 +9931,7 @@ mod win_app {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_ACTIVATEAPP | windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE => {
+                if wparam.0 & 0xffff != 0 {schedule_zip_check(hwnd);}
                 if wparam.0 & 0xffff == 0 {
                     APP.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut()
@@ -12363,6 +12424,15 @@ URL=https://
                     }
                     "redo" => ctx.engine.send(WorkerCmd::RedoLast),
                     "undo" => ctx.engine.send(WorkerCmd::UndoLast),
+                    "zip_check" if !ctx.zip_busy=>{
+                        ctx.zip_busy=true;
+                        ctx.engine.send(WorkerCmd::CheckZipEdits(true));
+                    }
+                    "zip_check"=>set_toast(ctx,"正在处理 ZIP 编辑…"),
+                    "zip_copies"=>match crate::engine_worker::win::zip_external::root(){
+                        Ok(root) if root.is_dir()=>open_files_window(ctx,root.to_string_lossy().into_owned()),
+                        _=>set_toast(ctx,"还没有 ZIP 编辑副本"),
+                    },
                     "transfer_reports" => show_transfer_reports(ctx),
                     "review_replacements" => ctx.engine.send(WorkerCmd::ReviewReplacements),
                     "cross_vol_backups" => {

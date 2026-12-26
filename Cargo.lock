@@ -687,6 +687,7 @@ dependencies = [
 name = "luma-files"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "key-shell-file-engine",
  "luma-ui",
  "platform-win32",

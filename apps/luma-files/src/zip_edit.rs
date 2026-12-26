@@ -9,6 +9,16 @@ pub(super) fn update(
     add: &[PathBuf],
     remove: &[PathBuf],
 ) -> Result<usize, String> {
+    update_with_receipt(file, stamp, prefix, add, remove).map(|(n, _)| n)
+}
+
+pub(super) fn update_with_receipt(
+    file: &Path,
+    stamp: &DeleteIdentity,
+    prefix: &Path,
+    add: &[PathBuf],
+    remove: &[PathBuf],
+) -> Result<(usize, Option<TargetStamp>), String> {
     let parent = file.parent().ok_or("缺少压缩包路径")?;
     if !file.is_absolute()
         || !file
@@ -102,7 +112,11 @@ pub(super) fn update(
             )),
             || rename_locked(&stage, file),
         )?;
-        Ok(n)
+        // 已发布的文件不能再按失败暂存文件清理。
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let receipt = unsafe { GetFileInformationByHandle(HANDLE(stage.as_raw_handle()), &mut info) }
+            .ok().map(|_| TargetStamp::from_info(info));
+        Ok((n, receipt))
     })();
     if result.is_err() {
         discard_stage(HANDLE(stage.as_raw_handle()));

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+crc32fast = "1"
 file-engine = { package = "key-shell-file-engine", path = "../../crates/file-engine" }
 luma-ui = { path = "../../crates/luma-ui" }
 shell-core = { path = "../../crates/shell-core" }
