@@ -33,9 +33,7 @@ pub(super) fn update(
     {
         return Err("确认后压缩包已变更，请刷新".into());
     }
-    if !named_streams(file, HANDLE(src.as_raw_handle()))?.is_empty() {
-        return Err("压缩包具有附加数据流，保留原件".into());
-    }
+    let streams = named_streams(file, HANDLE(src.as_raw_handle()))?;
     let backup = conflicts::backup_path(file)?;
     let tmp = parent.join(format!(
         ".luma-zip-{}-{}.partial",
@@ -61,6 +59,37 @@ pub(super) fn update(
         let dup = |f: &std::fs::File| f.try_clone().map_err(|e| e.to_string());
         let n = file_engine::archive::rewrite_zip(dup(&src)?, dup(&stage)?, prefix, add, remove)
             .map_err(|e| friendly_error(&e))?;
+        // 保留下载来源等备用流，持有读取句柄直到替换操作结束。
+        let mut held = Vec::new();
+        let idle = Flag::default();
+        for (name, len) in &streams {
+            let mut from = file.as_os_str().to_owned();
+            from.push(name);
+            let mut into = tmp.as_os_str().to_owned();
+            into.push(name);
+            let mut reader = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0)
+                .open(from)
+                .map_err(|e| format!("无法读取压缩包备用流，保留原件 · {e}"))?;
+            let mut writer = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .share_mode(FILE_SHARE_DELETE.0)
+                .open(into)
+                .map_err(|e| format!("无法保留压缩包备用流，保留原件 · {e}"))?;
+            if std::io::copy(&mut reader, &mut writer).map_err(|e| e.to_string())? != *len {
+                return Err("压缩包备用流长度已变，保留原件".into());
+            }
+            writer.sync_all().map_err(|e| e.to_string())?;
+            verify_named_stream(&reader, &writer, &idle, &idle)?;
+            held.push((reader, writer));
+        }
+        if named_streams(file, HANDLE(src.as_raw_handle()))? != streams {
+            return Err("压缩包备用流已变化，保留原件".into());
+        }
+        tracing::debug!(target:"luma_files::zip",streams=streams.len(),"verified");
         publish_locked_replacement(
             file,
             key,
@@ -92,12 +121,19 @@ fn zip_roundtrip() {
     let f = dir.join("data.zip");
     let a = dir.join("目标.txt");
     std::fs::write(&f, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+    let zone = dir.join("data.zip:Zone.Identifier");
+    let note = dir.join("data.zip:note");
+    let marker = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+    std::fs::write(&zone, marker).unwrap();
+    std::fs::write(&note, [0, 1, 2, 3, 255]).unwrap();
     let before = capture_delete_identity(&f).unwrap();
     std::fs::write(&a, b"original").unwrap();
     let add =
         |key: &DeleteIdentity| update(&f, key, Path::new("sub"), std::slice::from_ref(&a), &[]);
     assert_eq!(add(&before).unwrap(), 1);
     assert!(add(&before).is_err());
+    assert_eq!(std::fs::read(&zone).unwrap(), marker);
+    assert_eq!(std::fs::read(&note).unwrap(), [0, 1, 2, 3, 255]);
     std::fs::write(&a, b"updated").unwrap();
     assert_eq!(add(&capture_delete_identity(&f).unwrap()).unwrap(), 1);
     let rows =
@@ -107,10 +143,10 @@ fn zip_roundtrip() {
     let read = dir.join("read.txt");
     file_engine::archive::extract_zip_member(&f, &member, &read, 100).unwrap();
     assert_eq!(std::fs::read(read).unwrap(), b"updated");
-    let browser=Browser::start().unwrap();
-    let (temp,items)=stage(&browser,&f,&dir,&TransferFlags::default()).unwrap();
-    let dest=items.as_slice()[0].join("目标.txt");
-    assert_eq!(std::fs::read(&dest).unwrap(),b"updated");
+    let browser = Browser::start().unwrap();
+    let (temp, items) = stage(&browser, &f, &dir, &TransferFlags::default()).unwrap();
+    let dest = items.as_slice()[0].join("目标.txt");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"updated");
     drop(temp);
     assert!(!dest.exists());
     assert_eq!(
@@ -124,6 +160,8 @@ fn zip_roundtrip() {
         .unwrap(),
         1
     );
+    assert_eq!(std::fs::read(&zone).unwrap(), marker);
+    assert_eq!(std::fs::read(&note).unwrap(), [0, 1, 2, 3, 255]);
 }
 
 pub(super) fn stage(
