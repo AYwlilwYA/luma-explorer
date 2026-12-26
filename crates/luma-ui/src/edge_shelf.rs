@@ -238,3 +238,144 @@ mod tests {
         assert_eq!(transition(0., 40.), (0, 0.));
     }
 }
+
+/// 共用一条时间轴，中途反向沿原轨迹返回。
+#[derive(Default)]
+pub struct DwellMotion {
+    pub closing: bool,
+    pub phase: f32,
+}
+
+impl DwellMotion {
+    pub fn advance(&mut self, dt: f32, animate: bool) -> bool {
+        let old = self.phase;
+        let step = if animate { dt / 0.28 } else { 1. };
+        self.phase = (old + if self.closing { -step } else { step }).clamp(0., 1.);
+        self.phase != old
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DwellRow {
+    pub primary: i32,
+    pub local: i32,
+    left: i32,
+    right: i32,
+    center: i32,
+    gap: i32,
+    swap: bool,
+}
+
+impl DwellRow {
+    pub fn new(
+        bounds: (i32, i32),
+        center: i32,
+        gap: i32,
+        minimum: i32,
+        primary: i32,
+        local: i32,
+    ) -> Self {
+        let (left, right) = bounds;
+        let width = (right - left).max(0);
+        let pool = width - gap;
+        let swap = pool < 2 * minimum;
+        let (primary, local) = if swap {
+            (width, width)
+        } else {
+            // 比例只用于两侧都拥挤的情况，空闲空间让给另一侧。
+            let share = (pool * 3 / 5).clamp(minimum, pool - minimum);
+            let a = primary.max(minimum);
+            let b = local.max(minimum);
+            let split = if a + b <= pool {
+                a + (pool - a - b) / 2
+            } else {
+                share.clamp((pool - b).max(minimum), a.min(pool - minimum))
+            };
+            (split, pool - split)
+        };
+        Self {
+            primary,
+            local,
+            left,
+            right,
+            center,
+            gap,
+            swap,
+        }
+    }
+
+    /// 返回主栏、副栏的屏幕横坐标和向下偏移。只在左侧腾出足够空间后入场。
+    pub fn positions(self, a: i32, b: i32, distance: i32, t: f32) -> [(i32, i32); 2] {
+        let ease = |u: f32| {
+            let v = u.clamp(0., 1.);
+            v * v * (3. - 2. * v)
+        };
+        let center =
+            |w: i32| (self.center - w / 2).clamp(self.left, (self.right - w).max(self.left));
+        let dy = |fraction: f32| (distance as f32 * fraction).round() as i32;
+        if self.swap || a + b + self.gap > self.right - self.left {
+            return [
+                (center(a), dy(1. - ease(2. * t - 1.))),
+                (center(b), dy(ease(2. * t))),
+            ];
+        }
+        let start = center(b);
+        let end = center(a + self.gap + b) + a + self.gap;
+        let crowded = start - self.left < a + self.gap;
+        let move_end = if crowded { 0.48 } else { 0.86 };
+        let rise_start = if crowded { move_end } else { 0.08 };
+        let x = start + ((end - start) as f32 * ease(t / move_end)).round() as i32;
+        [
+            (
+                (x - self.gap - a).max(self.left),
+                dy(1. - ease((t - rise_start) / (1. - rise_start))),
+            ),
+            (x, 0),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod dwell_row_tests {
+    use super::*;
+    #[test]
+    fn bounded_and_separate_throughout_entry() {
+        for minimum in [92, 138, 160, 240] {
+            for width in [minimum, 2 * minimum + 11, 2 * minimum + 12, 580, 1024, 2560] {
+                for (a, b) in [(1300, 270), (180, 1700), (1600, 1600), (70, 90)] {
+                    let row = DwellRow::new((-2530, -2530 + width), -1280, 12, minimum, a, b);
+                    let a = a.max(minimum).min(row.primary);
+                    let b = b.max(minimum).min(row.local);
+                    let mut last = (-2530, 100);
+                    for i in 0..=100 {
+                        let [(x, y), (u, v)] = row.positions(a, b, 100, i as f32 / 100.);
+                        assert!(
+                            x >= -2530
+                                && u >= -2530
+                                && x + a <= -2530 + width
+                                && u + b <= -2530 + width
+                        );
+                        assert!(y == 100 || v == 100 || x + a + 12 <= u);
+                        assert!(u >= last.0 && y <= last.1);
+                        last = (u, y);
+                    }
+                    assert_eq!(last.1, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_and_reduced_motion() {
+        let mut motion = DwellMotion::default();
+        motion.advance(0.07, true);
+        motion.closing = true;
+        motion.advance(0.035, true);
+        assert!((motion.phase - 0.125).abs() < 0.001);
+        motion.advance(0.01, false);
+        assert_eq!(motion.phase, 0.);
+        motion.closing = false;
+        motion.advance(0.01, false);
+        assert_eq!(motion.phase, 1.);
+    }
+}

@@ -957,6 +957,15 @@ fn run_windows_host() {
                 DockRegionState::Full
             }
         };
+        // 入场时只显示落在本屏内的部分，避免从下方显示器顶部穿出。
+        let visible = dock.host_monitor.bounds.bottom - dock.screen_rect.top;
+        let desired = if visible < dock.screen_rect.height() {
+            let top = match desired {
+                DockRegionState::CapsuleClip {top,..} => top,
+                DockRegionState::Full => 0,
+            };
+            DockRegionState::CapsuleClip { w:dock.screen_rect.width(), h:visible.max(top), top }
+        } else { desired };
         if dock.region_state != desired {
             dock.region_state = desired;
             match desired {
@@ -4040,6 +4049,8 @@ fn run_windows_host() {
         corner_dwell: zones::Dwell,
         secondary_dwell: dock_dwell::Dwell,
         dwell_anchor: i32,
+        dwell_motion: luma_ui::edge_shelf::DwellMotion,
+        dwell_pair: Option<(usize, usize, luma_ui::edge_shelf::DwellRow)>,
         state: ShellState,
         registry: Arc<WindowIdRegistry>,
         inbox: Arc<EventInbox<Win32WakerBackend>>,
@@ -4192,16 +4203,18 @@ fn run_windows_host() {
             let h = (dock_height_dip_for_mode(compact, self.config.topbar_bottom) * scale).round() as i32;
             let w = (compute_dock_width_dip_styled(primary.rendered_ids.len(),
                 (host.bounds.width() as f32 / scale - 96.).max(120.), compact) * scale).round() as i32;
-            if h * 2 + 32 > host.bounds.height() { return; }
+            let (left,right) = self.bottom_island_corridor_px(host.id, host.bounds, host.dpi);
+            let min_width = if compact { 92.0 } else { 160.0 };
+            if h + 32 > host.bounds.height() || right-left < (min_width * scale).ceil() as i32 { return; }
             let Some(e) = self.emerged_primary.take() else { return };
             let rect = Rect { left: x - w / 2, right: x - w / 2 + w, top: host.bounds.bottom - h, bottom: host.bounds.bottom };
             let mut dock = DockInstance::local(e.hwnd, e.surface, &host, &owner, rect);
             dock.custom_order = primary.custom_order.clone();
             dock.intra_group_order = primary.intra_group_order.clone();
             dock.screen_rect = Rect::default();
-            let distance = (h.max(56) + 28) as f32;
-            dock.slide_y_spring.snap(distance);
-            dock.slide_y_spring.set_target(0.);
+            dock.slide_y_spring.snap(0.);
+            self.dwell_motion = Default::default();
+            self.dwell_motion.advance(0., luma_ui::effective_motion_level()!=0);
             self.dwell_anchor = x;
             let hwnd = dock.hwnd;
             self.docks.push(dock);
@@ -4209,7 +4222,7 @@ fn run_windows_host() {
             let dpi = host.dpi.max(96) as f32;
             luma_ui::edge_shelf::pass_through(hwnd, false);
             if self.gpu.resize_surface(&mut dock.surface, w as u32, h as u32, dpi).is_err()
-                || self.gpu.set_shelf_motion(&mut dock.surface, 1., None, 0.).is_err()
+                || self.gpu.set_shelf_motion(&mut dock.surface, 0., None, 0.).is_err()
                 || self.render_all_docks().is_err()
             {
                 self.recycle_dwell_dock();
@@ -4218,7 +4231,7 @@ fn run_windows_host() {
             }
             set_bar_window_visible(hwnd, true);
             self.ensure_anim_running();
-            log_input_event("dock", "dwell open");
+            log_input_event("dock", &format!("dwell open corridor={} dpi={}",right-left,host.dpi));
         }
 
         fn recycle_dwell_dock(&mut self) {
@@ -4240,7 +4253,37 @@ fn run_windows_host() {
             });
             self.secondary_dwell = Default::default();
             self.update_edge_timer();
+            self.dwell_motion = Default::default();
+            self.dwell_pair = None;
+            let _ = self.render_all_docks();
             log_input_event("dock", "dwell closed");
+        }
+
+        // 纯位移复用现有交换链和布局，内容变化仍走完整渲染。
+        fn move_dwell_pair(&mut self) -> bool {
+            let Some((a, b, row)) = self.dwell_pair else { return false };
+            let Some(main) = self.docks.get(a).filter(|d| d.is_dwell()) else { return false };
+            let Some(local) = self.docks.get(b).filter(|d| !d.dodged &&
+                d.host_monitor.id == main.host_monitor.id) else { return false };
+            let margin = (DOCK_MARGIN_BOTTOM_DIP * main.host_monitor.dpi as f32 / 96.).round() as i32;
+            let distance = main.screen_rect.height() + margin;
+            let positions = row.positions(main.screen_rect.width(), local.screen_rect.width(),
+                distance, self.dwell_motion.phase);
+            let headroom = self.config.dock_style != DockStyle::DetailedPill || self.config.topbar_bottom;
+            for (index, (left, dy)) in [(b, positions[1]), (a, positions[0])] {
+                let d = &mut self.docks[index];
+                let (w, h) = (d.screen_rect.width(), d.screen_rect.height());
+                let top = d.host_monitor.bounds.bottom - h - margin + dy;
+                if d.screen_rect.left == left && d.screen_rect.top == top { continue; }
+                d.hover_motion.break_path();
+                d.pos_x_spring.snap(left as f32);
+                d.base_y = top;
+                d.screen_rect = Rect { left, top, right: left+w, bottom: top+h };
+                let offset = luma_ui::edge_shelf::transition(d.slide_y_spring.value,(h.max(56)+28) as f32).0;
+                sync_dock_hit_region(d, headroom);
+                reposition_shell_window(d.hwnd, dock_visual_left(d), top + offset, w, h);
+            }
+            true
         }
 
         fn poll_dwell_dock(&mut self) {
@@ -4255,22 +4298,36 @@ fn run_windows_host() {
                 let dock = &self.docks[idx];
                 if dragging { return; }
                 let preview = self.dock_preview.as_ref().is_some_and(|p| p.visible && p.source_dock_idx == idx);
-                if !self.dwell_enabled() || self.fullscreen.is_monitor_fullscreen(dock.host_monitor.id)
+                let host = &dock.host_monitor;
+                let (left,right) = self.bottom_island_corridor_px(host.id,host.bounds,host.dpi);
+                let min = if self.config.dock_style == DockStyle::DetailedPill {160.} else {92.};
+                if right-left < (min * host.dpi.max(96) as f32 / 96.).ceil() as i32
+                    || !self.dwell_enabled() || self.fullscreen.is_monitor_fullscreen(dock.host_monitor.id)
                     || snip_guard::covers_monitor(dock.host_monitor.bounds)
                 {
                     if preview { self.begin_close_dock_preview(); }
                     self.recycle_dwell_dock();
                     return;
                 }
-                let close = self.secondary_dwell.dismiss(now, cursor, &dock.host_monitor, dock.screen_rect, menu || preview);
-                if close && dock.slide_y_spring.target > 0. && dock.slide_y_spring.is_settled() {
+                let same_host = |d: &DockInstance| d.host_monitor.id == dock.host_monitor.id;
+                let mut strip = dock.screen_rect;
+                strip.left = strip.left.min(self.dwell_anchor);
+                strip.right = strip.right.max(self.dwell_anchor);
+                strip.top = strip.top.min(dock.host_monitor.bounds.bottom - strip.height());
+                for d in self.docks.iter().filter(|d| same_host(d) && !d.dodged) {
+                    strip.left = strip.left.min(d.screen_rect.left);
+                    strip.right = strip.right.max(d.screen_rect.right);
+                    strip.top = strip.top.min(d.screen_rect.top);
+                }
+                let held = self.dock_preview.as_ref().is_some_and(|p| p.visible &&
+                    self.docks.get(p.source_dock_idx).is_some_and(same_host));
+                let close = self.secondary_dwell.dismiss(now, cursor, &dock.host_monitor, strip, menu || held);
+                if close && self.dwell_motion.closing && self.dwell_motion.phase == 0. {
                     self.recycle_dwell_dock();
                     return;
                 }
-                if close != (dock.slide_y_spring.target > 0.) {
-                    let dock = &mut self.docks[idx];
-                    let distance = (dock.screen_rect.height().max(56) + 28) as f32;
-                    dock.slide_y_spring.set_target(if close { distance } else { 0. });
+                if close != self.dwell_motion.closing {
+                    self.dwell_motion.closing = close;
                     self.ensure_anim_running();
                 }
                 return;
@@ -5396,7 +5453,7 @@ fn run_windows_host() {
             let left_px = mon_bounds.left + ((parts.start.1 + 12.) * scale).ceil() as i32;
             let right_px = (mon_bounds.left + ((parts.status.0 - 12.) * scale).floor() as i32)
                 .min(mon_bounds.right - 12)
-                .max(left_px + 120);
+                .max(left_px);
             (left_px, right_px)
         }
 
@@ -12234,12 +12291,26 @@ fn run_windows_host() {
             let dock_corridors: Vec<(i32, i32)> = self
                 .docks
                 .iter()
-                .map(|d| if d.is_dwell() {
-                    (d.host_monitor.bounds.left + 12, d.host_monitor.bounds.right - 12)
-                } else {
-                    self.bottom_island_corridor_px(d.host_monitor.id, d.host_monitor.bounds, d.host_monitor.dpi)
-                })
+                .map(|d| self.bottom_island_corridor_px(d.host_monitor.id, d.host_monitor.bounds, d.host_monitor.dpi))
                 .collect();
+            let pair = self.docks.last().filter(|d| d.is_dwell()).map(|d| {
+                let main = self.docks.len()-1;
+                let host = &d.host_monitor;
+                let local = self.docks.iter().position(|other| other.host_monitor.id==host.id
+                    && !other.is_dwell() && !other.is_remote_proxy && !other.dodged);
+                let scale = host.dpi.max(96) as f32 / 96.;
+                let px = |dip:f32| (dip*scale).round() as i32;
+                let natural = |dock:&DockInstance| {
+                    let n = dock.rendered_ids.len()+dock.overflow_left+dock.overflow_right;
+                    px(compute_dock_width_dip_styled(n, f32::MAX, is_compact))
+                };
+                let mut row = luma_ui::edge_shelf::DwellRow::new(dock_corridors[main],
+                    host.bounds.left+host.bounds.width()/2,px(DOCK_SPLIT_GAP_DIP),
+                    px(if is_compact {92.} else {160.}),natural(&self.docks[0]),
+                    local.map_or(0,|i| natural(&self.docks[i])));
+                if local.is_none() { row.primary = dock_corridors[main].1-dock_corridors[main].0; }
+                (main,local,row)
+            });
 
             // Compute desired items & widths for each dock (primary spatial + secondary local).
             let mut per_dock_items: Vec<(Vec<DockItemVisual>, Vec<WindowId>, Vec<Vec<WindowId>>, Vec<String>, i32, i32, usize, usize)> =
@@ -12278,6 +12349,11 @@ fn run_windows_host() {
                     }
                 };
 
+                let max_w_dip = match pair {
+                    Some((a,_,row)) if di==a => row.primary as f32 / h_scale,
+                    Some((_,Some(b),row)) if di==b => row.local as f32 / h_scale,
+                    _ => max_w_dip,
+                };
                 let all_wins: Vec<_> = self
                     .state
                     .dock_windows()
@@ -12686,6 +12762,20 @@ fn run_windows_host() {
             let mut right_cursor = primary_x + primary_w + gap_px;
             let mut left_cursor = primary_x - gap_px;
 
+            self.dwell_pair = pair.and_then(|(a,b,row)| b.map(|i| (a,i,row)));
+            let paired_positions = pair.map(|(a,b,row)| {
+                let (w,h) = (per_dock_items[a].4,per_dock_items[a].5);
+                let host = &self.docks[a].host_monitor;
+                let distance = h + (DOCK_MARGIN_BOTTOM_DIP * host.dpi as f32/96.).round() as i32;
+                let phase = self.dwell_motion.phase;
+                let positions = if let Some(i) = b {
+                    row.positions(w,per_dock_items[i].4,distance,phase)
+                } else {
+                    let center = host.bounds.left + host.bounds.width()/2;
+                    [(dock_dwell::left(center,w,dock_corridors[a]),(distance as f32*(1.-phase)).round() as i32),(0,0)]
+                };
+                (a,b,positions)
+            });
             let mut any_slot_anim_started = false;
             for (dock_idx, (items, ids, groups, gkeys, desired_w, desired_h, ov_left, ov_right)) in
                 per_dock_items.into_iter().enumerate()
@@ -12990,6 +13080,12 @@ fn run_windows_host() {
                     .collect();
 
                 let sec_corr = dock_corridors.get(dock_idx).copied();
+                let paired = match paired_positions {
+                    Some((a,_,p)) if dock_idx==a => Some(p[0]),
+                    Some((_,Some(b),p)) if dock_idx==b => Some(p[1]),
+                    _ => None,
+                };
+                dock.scroll_offset = ov_left;
                 dock.overflow_left = ov_left;
                 dock.overflow_right = ov_right;
                 let (x, y, w, h) = if dock_idx == 0 {
@@ -13021,16 +13117,9 @@ fn run_windows_host() {
                         dock.host_monitor.bounds.right - 12,
                     ));
                     let cw = desired_w.min((sr - sl).max(120));
-                    let sx = if dock.is_dwell() {
-                        dock_dwell::left(self.dwell_anchor, cw, (sl, sr))
-                    } else {
-                        let ideal = dock.host_monitor.bounds.left + (dock.host_monitor.bounds.width() - cw) / 2;
-                        ideal.clamp(sl, (sr - cw).max(sl))
-                    };
-                    let lift = if dock.is_dwell() {
-                        desired_h + (DOCK_SPLIT_GAP_DIP * h_scale).round() as i32
-                    } else { 0 };
-                    let sy = dock.host_monitor.bounds.bottom - desired_h - mb - lift;
+                    let ideal = dock.host_monitor.bounds.left + (dock.host_monitor.bounds.width() - cw) / 2;
+                    let (sx,dy) = paired.unwrap_or((ideal.clamp(sl, (sr-cw).max(sl)),0));
+                    let sy = dock.host_monitor.bounds.bottom - desired_h - mb + dy;
                     (sx, sy, cw, desired_h)
                 };
 
@@ -13058,7 +13147,7 @@ fn run_windows_host() {
                     .iter()
                     .map(|sl| sl.presence.value.clamp(0.0, 1.0))
                     .collect();
-                let live_w_dip = if is_compact && !presences_now.is_empty() {
+                let live_w_dip = if paired.is_none() && is_compact && !presences_now.is_empty() {
                     compute_dock_live_width_dip(&presences_now, max_w_dip_now, true)
                 } else {
                     w as f32 / h_scale_now
@@ -13079,7 +13168,7 @@ fn run_windows_host() {
                 dock.width_spring.damping = 36.0;
                 dock.pos_x_spring.stiffness = 320.0;
                 dock.pos_x_spring.damping = 36.0;
-                if is_compact && !presences_now.is_empty() && (has_moving_slots || has_exiting) {
+                if paired.is_some() || (is_compact && !presences_now.is_empty() && (has_moving_slots || has_exiting)) {
                     dock.width_spring.snap(live_w_px as f32);
                 } else if (dock.width_spring.target - target_w_px as f32).abs() > 0.5 {
                     dock.width_spring.set_target(target_w_px as f32);
@@ -13116,7 +13205,7 @@ fn run_windows_host() {
                 } else {
                     sec_corr.unwrap_or((dock.host_monitor.bounds.left + 12, dock.host_monitor.bounds.right - 12))
                 };
-                let raw_canvas_w = if animating_w {
+                let raw_canvas_w = if animating_w && paired.is_none() {
                     w.max(draw_w_px).max(dock.screen_rect.width())
                 } else {
                     w
@@ -13132,7 +13221,7 @@ fn run_windows_host() {
                 } else {
                     raw_win_x
                 };
-                if canvas_w_px != dock.screen_rect.width() {
+                if paired.is_some() || canvas_w_px != dock.screen_rect.width() {
                     // Transparent canvas width changed (e.g. post-exit shrink back to exact pill width):
                     // snap pos_x_spring in lockstep with canvas_w_px so `win_x + ox` stays pixel-locked
                     // and icons never jump left then bounce back right!
@@ -13789,7 +13878,8 @@ fn run_windows_host() {
                     active |= dock.host_maximized && !dock.dodged;
                     reveal |= dock.win_reveal;
                 }
-                let enabled = floating && active && !reveal && !bar.hidden_by_fullscreen;
+                let enabled = floating && active && !reveal && !bar.hidden_by_fullscreen
+                    && !self.docks.iter().any(|d| d.host_monitor.id==host && d.is_dwell());
                 let top_strip = (!self.config.topbar_bottom).then_some((bar.appbar_rect.top,bar.appbar_rect.bottom));
                 let switched = bar.edge.poll(enabled,held,pointer,(top,bounds.bottom),
                     &[(bounds.left,bounds.right)],bar.surface.dpi,top_strip);
@@ -15940,6 +16030,9 @@ fn run_windows_host() {
             }
             let app_icons_arrived = self.drain_ready_app_icons();
             let mut docks_dirty = app_icons_arrived && !self.config.pinned_dock_apps.is_empty();
+            let dwell_moved = self.docks.last().is_some_and(DockInstance::is_dwell)
+                && self.dwell_motion.advance(dt, luma_ui::effective_motion_level()!=0);
+            any_active |= dwell_moved;
             let mut docks_hover_mask: u64 = 0;
 
             // 1. Dock hover wave & width transition springs
@@ -17104,7 +17197,7 @@ fn run_windows_host() {
                 }
             }
 
-            if docks_dirty {
+            if docks_dirty || (dwell_moved && !self.move_dwell_pair()) {
                 let _ = self.render_all_docks();
             } else if docks_hover_mask != 0 {
                 for di in 0..self.docks.len().min(64) {
@@ -18953,6 +19046,8 @@ fn run_windows_host() {
             corner_dwell: Default::default(),
             secondary_dwell: Default::default(),
             dwell_anchor: 0,
+            dwell_motion: Default::default(),
+            dwell_pair: None,
             state,
             registry: Arc::clone(&registry),
             inbox: Arc::clone(&inbox),
@@ -19361,8 +19456,7 @@ fn run_windows_host() {
                     let center_x = (d.screen_rect.left + d.screen_rect.right) / 2;
                     let max_x = (corr_r - dock_w).max(min_x);
                     let dock_x = (center_x - dock_w / 2).clamp(min_x, max_x);
-                    let lift = if d.is_dwell() { dock_h + (DOCK_SPLIT_GAP_DIP * scale).round() as i32 } else { 0 };
-                    let dock_y = d.host_monitor.bounds.bottom - dock_h - margin_b - lift;
+                    let dock_y = d.host_monitor.bounds.bottom - dock_h - margin_b;
                     d.screen_rect = Rect {
                         left: dock_x,
                         top: dock_y,
@@ -19404,7 +19498,10 @@ fn run_windows_host() {
                         }
                     }
                     let _ = app.render_all_docks();
-                    return Some((dock_x, dock_y, dock_w, dock_h));
+                    return app.docks.iter().find(|d| d.hwnd==hwnd).map(|dock| {
+                        let r = dock.screen_rect;
+                        (dock_visual_left(dock),r.top,r.width(),r.height())
+                    });
                 } else if let Some(em) = &mut app.emerged_primary
                     && em.hwnd == hwnd
                 {
@@ -21308,6 +21405,7 @@ fn run_windows_host() {
                                             .first().filter(|_| app.config.takeover_taskbar)
                                             .and_then(|p| build_emerged_primary_dock(&app.gpu, p));
                                         app.secondary_dwell = Default::default();
+                                        app.dwell_pair = None;
                                         app.update_edge_timer();
 
                                         if let Some(primary) = new_monitors.first() {
