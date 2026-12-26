@@ -163,7 +163,7 @@ pub mod win {
         CopyStatusPath,
         PreviewOpen(std::path::PathBuf),
         PreviewOpenWith,
-        PreviewPlay,
+        PreviewTransport,
         PreviewQuickLook,
         PreviewCopyText,
         PreviewSetTag(Option<FileTag>),
@@ -393,6 +393,7 @@ pub mod win {
         pub right_pane_rect: (f32, f32, f32, f32),
         pub preview_pane_rect: (f32, f32, f32, f32),
         pub preview_box_rect: (f32, f32, f32, f32),
+        pub transport_layout: Option<luma_ui::media_transport::Layout>,
         pub preview_max_scroll: f32,
         pub quick_look_max_scroll: f32,
         pub settings_max_scroll: f32,
@@ -619,6 +620,7 @@ pub mod win {
                     right_pane_rect: (0.0, 0.0, 0.0, 0.0),
                     preview_pane_rect: (0.0, 0.0, 0.0, 0.0),
                     preview_box_rect: (0.0, 0.0, 0.0, 0.0),
+                    transport_layout: None,
                     preview_max_scroll: 0.0,
                     quick_look_max_scroll: 0.0,
                 settings_max_scroll: 0.0,
@@ -1652,6 +1654,7 @@ pub mod win {
         }
 
         pub fn render(&mut self, state: &LumaFilesState, width: f32, height: f32) {
+            self.transport_layout=None;
             self.drain_ready_images();
             if self.menu_canvas.is_none() {
                 use windows::core::Interface;
@@ -4273,19 +4276,25 @@ pub mod win {
             let txt_r = r - 24.0;
             let txt_b = box_b - 12.0;
             self.preview_box_rect = (txt_l, txt_t, txt_r, txt_b);
-            if matches!(state.displayed_preview(),PreviewContentUi::Media{..}) && let Some(canvas)=&self.menu_canvas
-                && txt_b-txt_t>=76. && selected_row.is_some_and(|row|row.full_path.is_absolute()) {
-                let area=luma_ui::RectF::new(txt_l,txt_b-30.,txt_r-txt_l,30.);
-                let (hover,pressed)=self.btn_hover_t(state,area.x,area.y,area.right(),area.bottom());
-                canvas.draw_button(area,if state.playing{"停止播放"}else{"播放预览"},luma_ui::ButtonTone::Tinted,&crate::appearance::palette(),hover,pressed as u8 as f32,1.);
-                self.push_hit(area.x,area.y,area.right(),area.bottom(),HitTarget::PreviewPlay);
+            let mut txt_b=txt_b;
+            if matches!(state.preview,PreviewContentUi::Media{..}) && let Some(canvas)=&self.menu_canvas
+                && selected_row.is_some_and(|row|row.full_path.is_absolute())
+                && let Some(layout)=luma_ui::media_transport::Layout::fit(
+                    luma_ui::RectF::new(txt_l,txt_t,txt_r-txt_l,txt_b-txt_t),state.media.mode) {
+                state.media.draw(canvas,layout,&crate::appearance::palette(),1.);
+                self.transport_layout=Some(layout);
+                self.push_hit(txt_l,layout.top,txt_r,txt_b,HitTarget::PreviewTransport);
+                txt_b=layout.top;
+                self.preview_box_rect.3=txt_b;
             }
             self.cached_preview_body = body.clone();
             self.preview_max_scroll = 0.0;
 
             if let PreviewContentUi::Image { width: iw, height: ih, png_bytes, .. } = state.displayed_preview() {
                 if let Some(bmp) = self.ensure_preview_bitmap(png_bytes, *iw, *ih) {
-                    if matches!(state.preview, PreviewContentUi::Image {pdf_page_count:Some(_),..}) {
+                    if self.transport_layout.is_some() {
+                        if txt_b>txt_t {self.draw_bitmap_fitted(&bmp,txt_l,txt_t,txt_r,txt_b);}
+                    } else if matches!(state.preview, PreviewContentUi::Image {pdf_page_count:Some(_),..}) {
                         self.draw_bitmap_fitted(&bmp, l+12., box_t+8., r-12., box_b-42.);
                         self.pdf_controls(state,l+14.,r-14.,box_b-36.);
                     } else {
@@ -4343,7 +4352,7 @@ pub mod win {
                     }
                 }
                 self.pop_clip();
-                let text_bottom=if matches!(state.displayed_preview(),PreviewContentUi::Media{..}){txt_b-32.}else{box_b};
+                let text_bottom=if matches!(state.displayed_preview(),PreviewContentUi::Media{..}){txt_b}else{box_b};
                 self.push_hit(l + 12.0, box_t, r - 12.0, text_bottom, HitTarget::PreviewTextArea);
             }
 

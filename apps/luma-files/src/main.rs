@@ -224,6 +224,8 @@ pub(crate) const LUMA_FILES_MERGE_TAB_MAGIC: usize = 0x4C46_4D54; // "LFMT"
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MergeTabPayload {
     #[serde(default)]
+    receipt: Option<u128>,
+    #[serde(default)]
     pub panes:Option<[crate::handoff::Snapshot;2]>,
     pub left_path: String,
     pub right_path: String,
@@ -351,7 +353,7 @@ mod win_app {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, GetAncestor, GetClassNameW, GetClientRect, GA_ROOT, HWND_BROADCAST, RegisterWindowMessageW,
         GetMessageW, GetSystemMetrics, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW,
-        DestroyWindow, GetCursorPos, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+        DestroyWindow, GetCursorPos, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
         SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS,
         CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
         SW_HIDE, ULW_ALPHA, WM_ACTIVATEAPP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -924,11 +926,9 @@ mod win_app {
             cursor: POINT,
         },
         MultiTabDetachOrMerge {
-            tab_idx: usize,
             tab_id: u64,
             payload: crate::MergeTabPayload,
             cursor: POINT,
-            client_pt: POINT,
         },
     }
 
@@ -955,6 +955,7 @@ mod win_app {
     ) -> Option<crate::MergeTabPayload> {
         let tab = state.tabs.get(tab_idx)?;
         Some(crate::MergeTabPayload {
+            receipt: None,
             panes:Some([crate::handoff::Snapshot::capture(&tab.left),crate::handoff::Snapshot::capture(&tab.right)]),
             left_path: tab.left.current_path.clone(),
             right_path: tab.right.current_path.clone(),
@@ -1028,30 +1029,7 @@ mod win_app {
         ctx.found
     }
 
-    fn send_merge_tab_payload(
-        sender_hwnd: HWND,
-        target_hwnd: HWND,
-        payload: &crate::MergeTabPayload,
-    ) -> bool {
-        let Ok(bytes) = serde_json::to_vec(payload) else {
-            return false;
-        };
-        if bytes.len()>crate::handoff::LIMIT{return false;}
-        let cds = COPYDATASTRUCT {
-            dwData: crate::LUMA_FILES_MERGE_TAB_MAGIC,
-            cbData: bytes.len() as u32,
-            lpData: bytes.as_ptr() as *mut std::ffi::c_void,
-        };
-        let res = unsafe {
-            SendMessageW(
-                target_hwnd,
-                WM_COPYDATA,
-                Some(WPARAM(sender_hwnd.0 as usize)),
-                Some(LPARAM(&cds as *const COPYDATASTRUCT as isize)),
-            )
-        };
-        res.0 != 0
-    }
+    include!("tab_delivery.rs");
 
     struct PendingMenu {
         awaiting: bool,
@@ -1090,6 +1068,8 @@ mod win_app {
     }
 
     struct AppContext {
+        outgoing: Option<OutgoingTab>,
+        incoming: Vec<IncomingTab>,
         address_choices: crate::navigation::AddressCycle,
         address_jobs: crate::navigation::AddressJobs,
         search_history: crate::search_expr::History,
@@ -2767,6 +2747,7 @@ mod win_app {
 
             APP.with(|cell| {
                 *cell.borrow_mut() = Some(AppContext {
+                    outgoing: None, incoming: Vec::new(),
                     address_choices: Default::default(),
                     address_jobs: Default::default(),
                     search_history: Default::default(),
@@ -4465,6 +4446,12 @@ mod win_app {
     fn resume_tab(ctx:&mut AppContext,payload:crate::MergeTabPayload) {
         let Some(panes)=payload.panes else{return};
         let dual=ctx.state.current_tab().dual_pane;
+        let key = normalize_path_key(&ctx.state.current_tab().pane(payload.active_pane).current_path);
+        if ctx.state.active_view() != payload.view_mode {
+            ctx.state.folder_view_overrides.insert(key,payload.view_mode);
+        }
+        ctx.state.sort_field=payload.sort_col;
+        ctx.state.sort_asc=payload.sort_asc;
         let active=if dual{payload.active_pane}else{PaneId::Left};
         ctx.state.current_tab_mut().active_pane=active;
         for (side,snapshot) in [PaneId::Left,PaneId::Right].into_iter().zip(panes){
@@ -4474,6 +4461,12 @@ mod win_app {
                 send_search(ctx,side,snapshot.query.clone(),snapshot.local.then(||PathBuf::from(base)));
             }
             snapshot.queue(ctx.state.current_tab_mut().pane_mut(side));
+        }
+        if let Some(id)=payload.receipt {
+            let tab=ctx.state.current_tab();
+            ctx.incoming.retain(|t|t.started.elapsed().as_secs()<15);
+            ctx.incoming.push(IncomingTab{tab:tab.id, id, started:Instant::now(),
+                pending:[Some(tab.left.active_request_id),dual.then_some(tab.right.active_request_id)]});
         }
         ctx.state.search_input.set_all(ctx.state.current_tab().active().search_query.clone(),false);
     }
@@ -6479,7 +6472,7 @@ mod win_app {
             unsafe { let _ = KillTimer(Some(hwnd), TIMER_HOVER_PREWARM); }
             repaint(hwnd);
         }
-        if address_popup_input(hwnd,msg,wparam,lparam) || pin_input(hwnd,msg,lparam) || conflict_input(hwnd, msg, wparam, lparam) {
+        if media_input(hwnd,msg,wparam,lparam) || address_popup_input(hwnd,msg,wparam,lparam) || pin_input(hwnd,msg,lparam) || conflict_input(hwnd, msg, wparam, lparam) {
             return LRESULT(0);
         }
         match msg {
@@ -6605,6 +6598,7 @@ mod win_app {
             }
             WM_PAINT => {
                 let mut ime_pt = None;
+                let mut release_media=false;
                 let mut borrowed = false;
                 APP.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut()
@@ -6619,17 +6613,29 @@ mod win_app {
                                     dir_path:PathBuf::from(&p.current_path),files:p.entries.iter().map(|r|r.full_path.clone()).collect(), columns:ctx.state.extra_columns.clone() });
                             }
                         }
-                        if ctx.player.as_ref().is_some_and(|p|p.generation!=ctx.state.preview_gen ||
-                            ctx.state.current_tab().active().primary_selected.as_deref().map(std::path::Path::new)!=Some(p.path.as_path())||
-                            !matches!(ctx.state.active_popup,ActivePopup::None)|| !ctx.state.preview_open||ctx.state.details_mode) {ctx.player=None;}
-                        ctx.state.playing=ctx.player.is_some();
+                        if ctx.player.as_ref().is_some_and(|p| {
+                            let tab=ctx.state.current_tab();
+                            p.tab!=tab.id || p.pane!=tab.active_pane ||
+                            tab.active().primary_selected.as_deref().map(std::path::Path::new)!=Some(p.path.as_path()) ||
+                            !ctx.state.preview_open || ctx.state.details_mode
+                        }){
+                            ctx.player=None;
+                        }
+                        if ctx.player.is_none() && ctx.state.media.mode!=luma_ui::media_transport::Mode::Idle {
+                            release_media=ctx.state.media.captured();
+                            ctx.state.media=Default::default();
+                        }
                         ctx.renderer.render(&ctx.state, ctx.width, ctx.height);
-                        if ctx.player.as_ref().is_some_and(|p|p.rect!=ctx.renderer.preview_box_rect){ctx.player=None;ctx.state.playing=false;repaint(hwnd);}
+                        if let Some(player)=&ctx.player {
+                            let visible=ctx.state.active_popup==ActivePopup::None && !ctx.state.conflict_dialog.is_visible()
+                                && ctx.renderer.transport_layout.is_some();
+                            player.layout(visible.then_some(ctx.renderer.preview_box_rect));
+                        }
                         schedule_visible_dir_sizes(ctx);
                         if ctx.renderer.has_deferred_icons && motion_timer_ms(ctx.state.motion_level).is_none() {
                             unsafe { let _ = SetTimer(Some(hwnd), TIMER_DEFERRED_ICONS, 24, None); }
                         }
-                        if ctx.state.settings_scrollbar.borrow().is_animating() || ctx.state.preferences.borrow().active() || ctx.state.suggestions.flyout.borrow().is_animating() || ctx.state.ctx_menu_anim.active || ctx.renderer.has_active_thumb_fade || ctx.renderer.has_deferred_icons {
+                        if ctx.state.media.animating() || ctx.state.settings_scrollbar.borrow().is_animating() || ctx.state.preferences.borrow().active() || ctx.state.suggestions.flyout.borrow().is_animating() || ctx.state.ctx_menu_anim.active || ctx.renderer.has_active_thumb_fade || ctx.renderer.has_deferred_icons {
                             kick_motion_timer(hwnd, ctx.state.motion_level);
                         }
                         if ctx.state.input_focus != InputFocus::None {
@@ -6637,6 +6643,7 @@ mod win_app {
                         }
                     }
                 });
+                if release_media && unsafe{GetCapture()==hwnd}{unsafe{let _=ReleaseCapture();}}
                 if !borrowed {
                     unsafe {
                         let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None);
@@ -6681,6 +6688,10 @@ mod win_app {
             }
             WM_TIMER => {
                 let tid = wparam.0;
+                if tid == TIMER_TAB_DELIVERY {
+                    poll_delivery(hwnd);
+                    return LRESULT(0);
+                }
                 if tid == TIMER_DEFERRED_ICONS {
                     unsafe { let _ = KillTimer(Some(hwnd), tid); }
                     repaint(hwnd);
@@ -7289,12 +7300,27 @@ mod win_app {
                                         finish_listing(ctx, ti, pane);
                                     }
                                 }
+                                WorkerEvent::SearchFinished {tab_id,pane,req_gen} => {
+                                    if let Some(ti)=ctx.state.tabs.iter().position(|t|t.id==tab_id && t.pane(pane).active_request_id==req_gen && t.pane(pane).handoff.is_some()) {
+                                        restore_delivery(ctx,ti,pane);
+                                        if ti==ctx.state.active_tab_idx && pane==ctx.state.current_tab().active_pane {sync_preview_for_active_tab(ctx);}
+                                    }
+                                }
                                 WorkerEvent::SearchStatus { tab_id, pane, req_gen, message, more } => {
                                     if let Some(tab) = ctx.state.tabs.iter_mut().find(|t| t.id == tab_id) {
                                         let p = tab.pane_mut(pane);
                                         if p.active_request_id == req_gen && p.search_active {
                                             p.search_status = message;
                                             p.search_more = more;
+                                            if more && let Some((generation,snapshot))=&p.handoff && *generation==req_gen {
+                                                if snapshot.loaded>p.entries.len() {
+                                                    p.search_more=false;
+                                                    ctx.engine.send(WorkerCmd::SearchMore{tab_id,pane,req_gen});
+                                                } else if let Some(ti)=ctx.state.tabs.iter().position(|t|t.id==tab_id) {
+                                                    restore_delivery(ctx,ti,pane);
+                                                    if ti==ctx.state.active_tab_idx && pane==ctx.state.current_tab().active_pane {sync_preview_for_active_tab(ctx);}
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -7352,7 +7378,9 @@ mod win_app {
                                             p.scroll_target_y = 0.0;
                                         }
                                     }
-                                    crate::handoff::Snapshot::restore(ctx.state.tabs[ti].pane_mut(pane));
+                                    if !ctx.state.tabs[ti].pane(pane).structured_search {
+                                        restore_delivery(ctx,ti,pane);
+                                    }
                                     let _ = prune_selection_to_visible(ctx, ti, pane);
                                     if ti == ctx.state.active_tab_idx && pane == ctx.state.current_tab().active_pane {
                                         sync_preview_for_active_tab(ctx);
@@ -7424,9 +7452,15 @@ mod win_app {
                                         if p.active_request_id==req_gen {p.gallery_months=months;}
                                     }
                                 }
+                                WorkerEvent::PlaybackProgress{id,paused,position,duration}=>{
+                                    if ctx.player.as_ref().is_some_and(|p|p.id==id){
+                                        ctx.state.media.progress(paused,position,duration);
+                                        repaint(hwnd);
+                                    }
+                                }
                                 WorkerEvent::PlaybackEnd{id,failed}=>{
                                     if ctx.player.as_ref().is_some_and(|p|p.id==id){
-                                        ctx.player=None;ctx.state.playing=false;
+                                        ctx.player=None;
                                         if failed{set_toast(ctx,"系统解码器无法播放此文件，可选择打开方式");}
                                         repaint(hwnd);
                                     }
@@ -8909,11 +8943,9 @@ mod win_app {
                                 let tab_id = tab.id;
                                 if let Some(payload) = build_merge_tab_payload(&ctx.state, drag.tab_idx, None) {
                                     pending_tab_release = Some(PendingTabRelease::MultiTabDetachOrMerge {
-                                        tab_idx: drag.tab_idx,
                                         tab_id,
                                         payload,
                                         cursor: cur_pt,
-                                        client_pt: POINT { x: x.round() as i32, y: y.round() as i32 },
                                     });
                                 }
                             } else if let Some(armed_ti) = pending_tab
@@ -8995,88 +9027,14 @@ mod win_app {
                 }
                 if let Some(release_action) = pending_tab_release {
                     match release_action {
-                        PendingTabRelease::SingleWindowMerge { mut payload, cursor } => {
-                            if let Some((target_hwnd, target_rect)) = find_merge_target_window(hwnd, cursor) {
-                                payload.insert_ratio_x = Some(crate::compute_tab_bar_insert_ratio(
-                                    cursor.x,
-                                    target_rect.left,
-                                    target_rect.right,
-                                ));
-                                if send_merge_tab_payload(hwnd, target_hwnd, &payload) {
-                                    unsafe {
-                                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                                    }
-                                    return LRESULT(0);
-                                }
+                        PendingTabRelease::SingleWindowMerge { payload, cursor } => {
+                            if let Some(target)=find_merge_target_window(hwnd,cursor) {
+                                begin_delivery(hwnd, None, payload, cursor, Some(target));
                             }
                         }
-                        PendingTabRelease::MultiTabDetachOrMerge {
-                            tab_idx,
-                            tab_id,
-                            mut payload,
-                            cursor,
-                            mut client_pt,
-                        } => {
-                            let merged = if let Some((target_hwnd, target_rect)) =
-                                find_merge_target_window(hwnd, cursor)
-                            {
-                                payload.insert_ratio_x = Some(crate::compute_tab_bar_insert_ratio(
-                                    cursor.x,
-                                    target_rect.left,
-                                    target_rect.right,
-                                ));
-                                send_merge_tab_payload(hwnd, target_hwnd, &payload)
-                            } else {
-                                false
-                            };
-                            if !merged {
-                                // r128 P1/P2: Tear off into a new luma-files window anchored at drop point.
-                                let _ = unsafe { ClientToScreen(hwnd, &mut client_pt) };
-                                let (work, _dpi) = monitor_work_and_dpi_at(client_pt);
-                                let win_w = 1260;
-                                let win_h = 800;
-                                let max_x = (work.right - win_w).max(work.left);
-                                let max_y = (work.bottom - win_h).max(work.top);
-                                let wx = (client_pt.x - 180).clamp(work.left, max_x);
-                                let wy = (client_pt.y - 20).clamp(work.top, max_y);
-                                if let Ok(exe) = std::env::current_exe() {
-                                    let mut cmd = std::process::Command::new(exe);
-                                    cmd.arg("--open")
-                                        .arg(&payload.left_path)
-                                        .arg("--pos")
-                                        .arg(format!("{wx},{wy}"));
-                                    if payload.dual_pane {
-                                        cmd.arg("--dual").arg(&payload.right_path);
-                                    }
-                                    use std::io::Write;
-                                    let Ok(bytes)=serde_json::to_vec(&payload) else{return LRESULT(0)};
-                                    if bytes.len()>crate::handoff::LIMIT{return LRESULT(0)}
-                                    let Ok(mut child)=cmd.arg("--tab-stdin").stdin(std::process::Stdio::piped()).spawn() else{return LRESULT(0)};
-                                    if !child.stdin.take().is_some_and(|mut input|input.write_all(&bytes).is_ok()){return LRESULT(0)}
-                                }else{return LRESULT(0)}
-                            }
-                            APP.with(|cell| {
-                                if let Ok(mut guard) = cell.try_borrow_mut()
-                                    && let Some(ctx) = guard.as_mut()
-                                    && ctx.state.tabs.len() > 1
-                                {
-                                    let close_idx = ctx
-                                        .state
-                                        .tabs
-                                        .iter()
-                                        .position(|t| t.id == tab_id)
-                                        .unwrap_or(tab_idx);
-                                    if close_idx < ctx.state.tabs.len() {
-                                        let tid = ctx.state.tabs[close_idx].id;
-                                        ctx.engine.send(WorkerCmd::CloseTab { tab_id: tid });
-                                        cancel_size_requests(ctx); ctx.state.close_tab(close_idx);
-                                        ctx.state.breadcrumb_scroll_x = f32::INFINITY;
-                                        ensure_active_tab_visible(ctx);
-                                        sync_preview_for_active_tab(ctx);
-                                        need_paint = true;
-                                    }
-                                }
-                            });
+                        PendingTabRelease::MultiTabDetachOrMerge {tab_id,payload,cursor} => {
+                            let target=find_merge_target_window(hwnd,cursor);
+                            begin_delivery(hwnd,Some(tab_id),payload,cursor,target);
                         }
                     }
                 }
@@ -10275,8 +10233,8 @@ mod win_app {
     }
 
     fn finish_listing(ctx: &mut AppContext, ti: usize, side: PaneId) {
+        restore_delivery(ctx,ti,side);
         let pane = ctx.state.tabs[ti].pane_mut(side);
-        crate::handoff::Snapshot::restore(pane);
         let requested = pane.pending_select.is_some();
         let folder_rename = pane.rename_created_folder.take()
             .is_some_and(|created| pane.pending_select.as_deref() == Some(created.as_str()));
@@ -11062,6 +11020,91 @@ mod win_app {
         let query=crate::navigation::AddressQuery{tab:tab.id,pane:tab.active_pane,session:s.address_submit_seq,
             base:tab.active().current_path.clone(),text,reverse:false,suggest:true,dirs_only,hidden:s.show_hidden};
         let _=ctx.address_jobs.submit(query,ctx.engine.event_handle());
+    }
+
+    fn media_action(ctx:&mut AppContext,action:luma_ui::media_transport::Action){
+        use luma_ui::media_transport::{Action,Mode};
+        if action==Action::Stop {
+            ctx.player=None;
+            ctx.state.media=Default::default();
+        } else if let Some(player)=&ctx.player {
+            player.dispatch(action);
+        } else if action==Action::Toggle
+            && let PreviewContentUi::Media{mime_type,..}=&ctx.state.preview
+            && let Some(path)=ctx.state.current_tab().active().primary_selected.as_ref(){
+            let video=mime_type.starts_with("video/");
+            let tab=ctx.state.current_tab();
+            let (l,t,r,b)=ctx.renderer.preview_box_rect;
+            let top=ctx.renderer.transport_layout.map_or(b,|layout|layout.opened_top(t));
+            ctx.player=crate::playback::Player::start(PathBuf::from(path),video,ctx.hwnd.0 as isize,
+                (l,t,r,top),tab.id,tab.active_pane,ctx.engine.event_handle());
+            if ctx.player.is_some(){ctx.state.media.mode=Mode::Opening;}
+            else{set_toast(ctx,"无法启动播放线程");}
+        }
+    }
+
+    fn media_input(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->bool {
+        use windows::Win32::UI::WindowsAndMessaging::WM_KILLFOCUS;
+        if !matches!(msg,WM_MOUSEMOVE|WM_MOUSELEAVE|WM_LBUTTONDOWN|WM_LBUTTONDBLCLK|WM_LBUTTONUP|
+            WM_KILLFOCUS|WM_CANCELMODE|WM_CAPTURECHANGED|WM_RBUTTONDOWN|WM_KEYDOWN|WM_CHAR){return false}
+        let mut capture=false;
+        let mut release=false;
+        let handled=APP.with(|cell|{
+            let Ok(mut guard)=cell.try_borrow_mut() else{return false};
+            let Some(ctx)=guard.as_mut() else{return false};
+            let m=&mut ctx.state.media;
+            let layout=ctx.renderer.transport_layout;
+            let captured=m.captured();
+            if !captured && layout.is_none() && !m.focused{return false}
+            let (x,y)=(lp.0 as i16 as f32,(lp.0>>16) as i16 as f32);
+            let enabled=ctx.state.active_popup==ActivePopup::None && !ctx.state.conflict_dialog.is_visible();
+            let inside=enabled && layout.is_some() && matches!(ctx.renderer.hit_test(x,y),Some(HitTarget::PreviewTransport));
+            let mut action=None;
+            let consumed=match msg {
+                WM_CAPTURECHANGED if !captured=>return false,
+                WM_CANCELMODE|WM_KILLFOCUS|WM_CAPTURECHANGED|WM_RBUTTONDOWN=>{
+                    m.cancel(); release=captured && msg!=WM_CAPTURECHANGED; false
+                }
+                WM_MOUSEMOVE|WM_MOUSELEAVE=>{
+                    let target=if msg==WM_MOUSEMOVE && (captured || inside){layout}else{None};
+                    m.hover(target,x,y);
+                    if !captured && !m.animating(){return false}
+                    captured
+                }
+                WM_LBUTTONDOWN|WM_LBUTTONDBLCLK=>{
+                    if !inside {
+                        if !m.focused{return false}
+                        m.cancel();false
+                    }else{
+                        capture=layout.is_some_and(|l|m.press(l,x,y));
+                        capture
+                    }
+                }
+                WM_LBUTTONUP if captured=>{
+                    release=true;
+                    if let Some(l)=layout.filter(|_|enabled){action=m.release(l,x,y);}
+                    else{m.cancel();}
+                    true
+                }
+                WM_CHAR if m.focused && enabled && ctx.state.input_focus==InputFocus::None && matches!(wp.0,13|32)=>return true,
+                WM_KEYDOWN if m.focused && enabled && ctx.state.input_focus==InputFocus::None
+                    && !is_ctrl_down() && !is_alt_down() && !is_shift_down()=>{
+                    action=m.key(wp.0 as u16);
+                    if matches!(wp.0,13|32) && lp.0 & (1<<30)!=0{return true}
+                    action.is_some()
+                }
+                _=>return false,
+            };
+            if let Some(a)=action{media_action(ctx,a);}
+            if ctx.state.media.animating(){kick_motion_timer(hwnd,ctx.state.motion_level);}
+            repaint(hwnd);
+            consumed
+        });
+        unsafe{
+            if capture{let _=SetCapture(hwnd);}
+            if release && GetCapture()==hwnd{let _=ReleaseCapture();}
+        }
+        handled
     }
 
     fn address_popup_input(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->bool {
@@ -12528,15 +12571,7 @@ URL=https://
                     });
                 }
             }
-            HitTarget::PreviewPlay=>{
-                if ctx.player.take().is_none() && let PreviewContentUi::Media{mime_type,..}=ctx.state.displayed_preview()
-                    && let Some(path)=ctx.state.current_tab().active().primary_selected.as_ref(){
-                    let video=mime_type.starts_with("video/");
-                    ctx.player=crate::playback::Player::start(PathBuf::from(path),video,ctx.hwnd.0 as isize,ctx.renderer.preview_box_rect,ctx.state.preview_gen,ctx.engine.event_handle());
-                    if ctx.player.is_none(){set_toast(ctx,"无法启动播放线程");}
-                }
-                repaint(ctx.hwnd);
-            }
+            HitTarget::PreviewTransport=>{}
             HitTarget::PreviewQuickLook => {
                 ctx.state.quick_look_hold_mode = false;
                 ctx.state.open_popup(ActivePopup::QuickLookModal);
@@ -13394,6 +13429,7 @@ mod tests {
     #[test]
     fn merge_tab_payload_json_roundtrip_preserves_all_fields() {
         let payload = MergeTabPayload {
+            receipt: None,
             panes:None,
             left_path: r"C:\Users\Demo\Documents".to_string(),
             right_path: r"D:\Projects\Luma".to_string(),

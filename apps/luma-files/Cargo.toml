@@ -18,6 +18,7 @@ tracing-subscriber.workspace = true
 workspace = true
 features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_UI_Controls",
     "Win32_System_Environment",
     "Win32_Graphics_Direct2D",

@@ -14,6 +14,8 @@ pub(crate) struct Snapshot {
     y: f32,
     pub query: String,
     pub local: bool,
+    #[serde(default)]
+    pub loaded: usize,
 }
 impl Snapshot {
     pub fn capture(p: &PaneState) -> Self {
@@ -34,6 +36,11 @@ impl Snapshot {
                 String::new()
             },
             local: p.search_current_dir_only,
+            loaded: if p.structured_search {
+                p.entries.len()
+            } else {
+                0
+            },
         }
     }
     pub fn queue(mut self, p: &mut PaneState) {
@@ -103,5 +110,60 @@ mod tests {
         b.scroll_y = 0.;
         Snapshot::restore(&mut b);
         assert_eq!(b.scroll_y, 0.);
+    }
+}
+
+// 每次移交独占一个会话内事件。旧窗口不回执时源标签仍保留。
+#[cfg(windows)]
+pub mod receipt {
+    use windows::{
+        Win32::{
+            Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
+            System::{
+                Com::CoCreateGuid,
+                Threading::{
+                    CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
+                },
+            },
+        },
+        core::HSTRING,
+    };
+    fn name(id: u128) -> HSTRING {
+        format!(r"Local\LumaFiles.Tab.{id:032x}").into()
+    }
+    pub struct Receipt(HANDLE);
+    impl Drop for Receipt {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    impl Receipt {
+        pub fn new() -> windows::core::Result<(Self, u128)> {
+            unsafe {
+                let id = CoCreateGuid()?.to_u128();
+                Ok((Self(CreateEventW(None, true, false, &name(id))?), id))
+            }
+        }
+        pub fn wait(&self) -> bool {
+            unsafe { WaitForSingleObject(self.0, 14000) == WAIT_OBJECT_0 }
+        }
+    }
+    pub fn confirm(id: u128) {
+        unsafe {
+            if let Ok(handle) = OpenEventW(EVENT_MODIFY_STATE, false, &name(id)) {
+                let event = Receipt(handle);
+                let _ = SetEvent(event.0);
+            }
+        }
+    }
+    #[test]
+    fn only_matching_transfer_is_confirmed() {
+        let (first, id) = Receipt::new().unwrap();
+        let (other, _) = Receipt::new().unwrap();
+        confirm(id);
+        assert!(first.wait());
+        assert_ne!(unsafe { WaitForSingleObject(other.0, 0) }, WAIT_OBJECT_0);
     }
 }

@@ -310,6 +310,7 @@ pub mod win {
         IndexOverview(Option<(Vec<crate::index_daemon::VolumeIndexInfo>,Vec<char>)>),
         GalleryMonths{tab_id:u64,pane:PaneId,req_gen:u64,months:Vec<u32>},
         PlaybackEnd{id:u64,failed:bool},
+        PlaybackProgress{id:u64,paused:bool,position:u32,duration:u32},
         AddressChoices { query: crate::navigation::AddressQuery, paths: Vec<String> },
         FolderCreated { tab_id: u64, pane: PaneId, parent_dir: PathBuf, result: Result<PathBuf,String> },
         SidebarBranch { tab_id: u64, pane: PaneId, path: String, tree: crate::navigation::Tree },
@@ -347,6 +348,7 @@ pub mod win {
             token: std::sync::Weak<()>,
             labels: (String, String, String),
         },
+        SearchFinished {tab_id:u64,pane:PaneId,req_gen:u64},
         SearchStatus { tab_id: u64, pane: PaneId, req_gen: u64, message: String, more: bool },
         SearchResults {
             tab_id: u64,
@@ -455,7 +457,7 @@ pub mod win {
     struct UndoStack {
         entries: Vec<(i64, String)>,
         redo: Vec<(session::Redo, String)>,
-        local:HashMap<i64,session::Change>,
+        local:HashMap<i64,Vec<session::Change>>,
         serial:i64,
         blocked: bool,
     }
@@ -2914,6 +2916,7 @@ pub mod win {
                 let io_handle = std::thread::Builder::new()
                     .name("luma-delete-io".to_string())
                     .spawn(move || {
+                        let mut group=session::Group::default();
                         let recycle=(!permanent).then(Browser::start);
                         for (t, expected) in targets_w {
                             if cf_w.load(std::sync::atomic::Ordering::Acquire) {
@@ -2954,7 +2957,7 @@ pub mod win {
                                         .and_then(|_|{
                                             let b=recycle.as_ref().and_then(|r|r.as_ref().ok()).ok_or("无法连接回收站")?;
                                             let change=session::Change::recycle(b,&t,None)?;
-                                            session::record(&history,change,format!("删除 {}",t.file_name().unwrap_or_default().to_string_lossy()),&queue,hwnd_raw);
+                                            group.add(change);
                                             Ok(())
                                         })
                                         .map_err(|e| (e, -3));
@@ -2976,6 +2979,7 @@ pub mod win {
                                 }
                             }
                         }
+                        group.publish("删除",&history,&queue,hwnd_raw);
                         ff_w.store(true, std::sync::atomic::Ordering::Release);
                     });
 
@@ -3249,6 +3253,7 @@ pub mod win {
                 let io_handle = std::thread::Builder::new()
                     .name("luma-transfer-io".to_string())
                     .spawn(move || {
+                        let mut group=session::Group::default();
                         let mut outcomes = Vec::with_capacity(sources.len());
                         let mut base_bytes = 0u64;
                         let control = TransferFlags { cancel: cf_w.clone(), pause: pf_w.clone() };
@@ -3299,7 +3304,7 @@ pub mod win {
                                         let result=copy.copy_recorded(src,&dest_w.join(fname),collision,0,&mut output);
                                         if matches!(result,Ok(true)){
                                             let change=output.and_then(|p|session::Change::created(&p));
-                                            session::record(&undo_log,change,format!("复制 {}",fname.to_string_lossy()),&ev_w,hwnd_raw);
+                                            group.add(change);
                                         }
                                         return result;
                                     }
@@ -3317,6 +3322,7 @@ pub mod win {
                             }
                             Ok(())
                         })();
+                        group.publish("复制",&undo_log,&ev_w,hwnd_raw);
                         if let Err(e) = transfer && !stopped.load(std::sync::atomic::Ordering::Acquire) {
                             if !cf_w.load(std::sync::atomic::Ordering::Acquire) {
                                 fc_w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5297,6 +5303,8 @@ pub mod win {
                             };
                             if let Err(message) = scan(&q_trimmed, within_dir, rx, send, query_row, include_hidden, include_system) {
                                 send(Batch::Status(message.into(), false));
+                            } else {
+                                emit(&ev,hwnd_raw,WorkerEvent::SearchFinished{tab_id,pane,req_gen});
                             }
                         });
                         if task.is_err() {

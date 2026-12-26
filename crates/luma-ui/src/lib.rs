@@ -16,6 +16,7 @@ pub mod chart;
 pub mod click_feedback;
 pub mod control_center;
 pub mod monitor;
+pub mod media_transport;
 #[cfg(windows)]
 pub mod control_panel;
 pub mod dialog;

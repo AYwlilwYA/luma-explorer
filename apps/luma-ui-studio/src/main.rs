@@ -193,6 +193,7 @@ mod win_app {
         RevealIntensity,
         Ripple,
         DemoSlider,
+        MediaSeek,
         CcVolume,
         CcBrightness,
         PanelVolume(bool),
@@ -208,6 +209,7 @@ mod win_app {
                 Self::RevealIntensity => 4,
                 Self::Ripple => 5,
                 Self::DemoSlider => 6,
+                Self::MediaSeek => 11,
                 Self::CcVolume => 7,
                 Self::CcBrightness => 8,
                 Self::PanelVolume(input) => 9 + input as usize,
@@ -373,6 +375,7 @@ mod win_app {
         ToggleDisclosure,
         ClickBreadcrumb(usize, f32, f32),
         SetProgress(f32),
+        MediaDemo(bool),
         OpenSheet,
         CloseSheet,
         TogglePopover,
@@ -751,7 +754,8 @@ mod win_app {
         tag_demo_filter: Option<u8>,
         tag_demo_applied: Option<u8>,
         ripples: RipplePool,
-        slider_springs: [SpringValue; 11],
+        slider_springs: [SpringValue; 12],
+        media_demo: luma_ui::media_transport::Transport,
         particles: ParticleBurst,
         tracking_mouse: bool,
         pressed_id: Option<u32>,
@@ -1030,7 +1034,9 @@ mod win_app {
                     SpringValue::snappy(0.84),
                     SpringValue::snappy(0.38),
                     SpringValue::snappy(0.72),
+                    SpringValue::snappy(0.),
                 ],
+                media_demo: Default::default(),
                 particles: ParticleBurst::default(),
                 tracking_mouse: false,
                 pressed_id: None,
@@ -1219,6 +1225,8 @@ mod win_app {
                 || !self.disclosure_spring.is_settled()
                 || !self.stepper_pulse.is_settled()
                 || !self.demo_progress_spring.is_settled()
+                || self.media_demo.animating()
+                || (matches!(self.active_cat,0|4) && self.media_demo.mode==luma_ui::media_transport::Mode::Playing)
                 || self.popover.is_animating()
                 || !self.sheet_spring.is_settled()
                 || self.ctx_menu.is_animating()
@@ -1310,6 +1318,12 @@ mod win_app {
             self.disclosure_spring.step(dt);
             self.stepper_pulse.step(dt);
             self.demo_progress_spring.step(dt);
+            self.media_demo.tick(dt);
+            if matches!(self.active_cat,0|4) && self.media_demo.mode==luma_ui::media_transport::Mode::Playing
+                && !matches!(self.dragging_slider,Some((SliderKind::MediaSeek,..))) {
+                self.media_demo.position+= (dt*1000.).round() as u32;
+                if self.media_demo.position>=self.media_demo.duration {self.media_demo=Default::default();}
+            }
             self.popover.step(dt);
             self.sheet_spring.step(dt);
             self.ctx_menu.tick(dt);
@@ -1427,6 +1441,7 @@ mod win_app {
                 SliderKind::RevealRadius => self.tokens.reveal_radius = (50.0 + n * 190.0).round(),
                 SliderKind::RevealIntensity => self.tokens.reveal_intensity = n * 1.2,
                 SliderKind::Ripple => self.tokens.ripple_strength = n * 0.45,
+                SliderKind::MediaSeek => self.media_demo.position=(n*self.media_demo.duration as f32).round() as u32,
                 SliderKind::DemoSlider => {
                     self.demo_slider_val = n;
                     self.demo_progress_spring.set_target(n);
@@ -1656,6 +1671,10 @@ mod win_app {
                 Action::ClickBreadcrumb(i, rel_x, w) => {
                     self.breadcrumb_active = i;
                     self.crumb_indicator.set_target(rel_x, w);
+                }
+                Action::MediaDemo(stop)=>{
+                    if stop{self.media_demo=Default::default();}
+                    else{self.media_demo.progress(self.media_demo.mode==luma_ui::media_transport::Mode::Playing,self.media_demo.position,185000);}
                 }
                 Action::SetProgress(v) => {
                     let c = v.clamp(0.0, 1.0);
@@ -2976,6 +2995,19 @@ mod win_app {
                 }
                 y += 140.0;
 
+                let demo=RectF::new(gx,y+dy,gw,104.);
+                draw_mid_card(&canvas,&mut self.card_rects,demo,a,&self.ripples);
+                canvas.draw_text("媒体预览 · 模拟时间轴",RectF::new(gx+16.,demo.y+40.,166.,24.),TextStyle::Body,palette.text_primary.mul_alpha(a));
+                let area=RectF::new(gx+184.,demo.y+12.,gw-204.,78.);
+                if let Some(l)=luma_ui::media_transport::Layout::fit(area,self.media_demo.mode){
+                    let (x,y)=self.cursor_pos.unwrap_or((-1.,-1.));
+                    self.media_demo.hover(Some(l),x,y);
+                    self.media_demo.draw(&canvas,l,&palette,a);
+                    self.hits.push(HitRegion{id:515,rect:l.toggle,action:Action::MediaDemo(false),overlay:false});
+                    if let Some(rect)=l.stop{self.hits.push(HitRegion{id:516,rect,action:Action::MediaDemo(true),overlay:false});}
+                    if let Some(rect)=l.track{self.sliders.push(SliderRegion{id:517,rect,kind:SliderKind::MediaSeek});}
+                }
+                y+=118.;
                 let half = (gw - 12.0) * 0.5;
                 canvas.draw_banner(RectF::new(gx, y + dy, half, 54.0), radius, "提示 Banner (Info)", "支持 Info / Success / Warning / Danger 四种语义状态", BannerTone::Info, &palette, a);
                 canvas.draw_banner(RectF::new(gx + half + 12.0, y + dy, half, 54.0), radius, "警告 Banner (Warning)", "高风险操作前可用于内联提醒或确认提示", BannerTone::Warning, &palette, a);

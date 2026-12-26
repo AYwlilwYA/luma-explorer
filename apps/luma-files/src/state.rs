@@ -2172,7 +2172,7 @@ pub struct LumaFilesState {
     pub hovered_tooltip: Option<(String, f32, f32)>,
     pub preview: PreviewContentUi,
     pub registered_preview: Option<PreviewContentUi>,
-    pub playing:bool,
+    pub media:luma_ui::media_transport::Transport,
     pub preview_gen: u64,
     pub next_req_gen: u64,
     pub address_submit_seq: u64,
@@ -2382,7 +2382,7 @@ impl LumaFilesState {
             hovered_tooltip: None,
             preview: PreviewContentUi::Empty,
             registered_preview: None,
-            playing:false,
+            media:Default::default(),
             preview_gen: 0,
             next_req_gen: 1,
             address_submit_seq: 0,
@@ -3049,6 +3049,7 @@ impl LumaFilesState {
         }
         active |= self.sidebar_width_anim.step(dt_secs);
         active |= self.settings_scrollbar.get_mut().tick(dt_secs);
+        active |= self.media.tick(dt_secs);
         active |= self.preferences.get_mut().tick(dt_secs);
         active |= self.settings_indicator.tick(dt_secs);
         active |= self.suggestions.flyout.get_mut().tick(dt_secs);
