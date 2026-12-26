@@ -358,6 +358,7 @@ pub mod win {
             req_gen: u64,
             preview: PreviewContentUi,
         },
+        TransferReport(Arc<crate::transfer_report::Report>),
         BatchProgress(BatchProgressUi),
         Toast(String),
         AddressResolved {
@@ -3242,9 +3243,13 @@ pub mod win {
                 let stopped = aborted.clone();
                 let backups = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
                 let saved = backups.clone();
+                use crate::transfer_report::{Report, Outcome};
+                let selected = Arc::new(sources);
+                let sources = Arc::clone(&selected);
                 let io_handle = std::thread::Builder::new()
                     .name("luma-transfer-io".to_string())
                     .spawn(move || {
+                        let mut outcomes = Vec::with_capacity(sources.len());
                         let mut base_bytes = 0u64;
                         let control = TransferFlags { cancel: cf_w.clone(), pause: pf_w.clone() };
                         let transfer = (|| -> Result<(), String> {
@@ -3255,45 +3260,54 @@ pub mod win {
                             };
                             let browser = if is_move { Some(Browser::start().map_err(|e| friendly_error(&e))?) } else { None };
                             let mut choices = conflicts::BatchChoices::default();
-                            for src in sources {
+                            for src in sources.iter() {
+                                use std::sync::atomic::Ordering::{Acquire, Relaxed};
                                 wait_transfer(&cf_w, &pf_w)?;
-                                let fname = src.file_name().ok_or("无效的源名称")?;
-                                let meta = std::fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
-                                let canonical = std::fs::canonicalize(&src).map_err(|e| e.to_string())?;
-                                check_transfer(&canonical, &local_dest, meta.is_dir(), is_move, is_shell_dest)?;
-                                use std::sync::atomic::Ordering::Relaxed;
-                                let mut prompt = |src: &Path, dst: &Path, kind| choices.decide(kind, || {
-                                    conflicts::ask(&ev_w, hwnd_raw, job_id, Some(src), dst, kind, &cf_w, &pending)
-                                });
-                                if let Some(browser) = &browser {
-                                    let journal = data_dir().join("replacements");
-                                    let mut tree = conflicts::CopyTree {
-                                        base: &mut base_bytes, bytes: &bd_w, flags: &control, skipped: &sc_w, saved: &saved,
-                                        prompt: &mut prompt, stopped: &stopped, journal: &journal,
-                                    };
-                                    let mut record = |id: Option<i64>, output: &Path| {
-                                        let entry = id.map(|id| (id, format!("移动 {}", output.file_name().unwrap_or(fname).to_string_lossy())));
-                                        record_undo(&undo_log, entry, &ev_w, hwnd_raw);
-                                    };
-                                    if tree.move_item(browser, &src, &dest_w, collision, 0, &mut record)? {
-                                        di_w.fetch_add(1, Relaxed);
+                                let before = sc_w.load(Relaxed);
+                                let result = (|| -> Result<bool, String> {
+                                    let fname = src.file_name().ok_or("无效的源名称")?;
+                                    let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+                                    let canonical = std::fs::canonicalize(src).map_err(|e| e.to_string())?;
+                                    check_transfer(&canonical, &local_dest, meta.is_dir(), is_move, is_shell_dest)?;
+                                    let mut prompt = |src: &Path, dst: &Path, kind| choices.decide(kind, || {
+                                        conflicts::ask(&ev_w, hwnd_raw, job_id, Some(src), dst, kind, &cf_w, &pending)
+                                    });
+                                    if let Some(browser) = &browser {
+                                        let journal = data_dir().join("replacements");
+                                        let mut tree = conflicts::CopyTree {
+                                            base: &mut base_bytes, bytes: &bd_w, flags: &control, skipped: &sc_w, saved: &saved,
+                                            prompt: &mut prompt, stopped: &stopped, journal: &journal,
+                                        };
+                                        let mut record = |id: Option<i64>, output: &Path| {
+                                            let entry = id.map(|id| (id, format!("移动 {}", output.file_name().unwrap_or(fname).to_string_lossy())));
+                                            record_undo(&undo_log, entry, &ev_w, hwnd_raw);
+                                        };
+                                        return tree.move_item(browser, src, &dest_w, collision, 0, &mut record);
                                     }
-                                    continue;
-                                }
-                                if is_shell_dest {
-                                    if is_reparse(&meta) || !meta.is_file() { return Err("不支持此设备项目".into()); }
-                                    let name = crate::engine_worker::sanitize_mtp_filename(&fname.to_string_lossy());
-                                    copy_local_to_shell_sink(&src, &dest_w.to_string_lossy(), &name,
-                                        &mut base_bytes, &bd_w, &cf_w, &pf_w)?;
-                                } else {
-                                    let journal = data_dir().join("replacements");
-                                    let mut copy = conflicts::CopyTree {
-                                        base: &mut base_bytes, bytes: &bd_w, flags: &control, skipped: &sc_w, saved: &saved,
-                                        prompt: &mut prompt, stopped: &stopped, journal: &journal,
-                                    };
-                                    if !copy.copy(&src, &dest_w.join(fname), collision, 0)? { continue; }
-                                }
-                                di_w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if is_shell_dest {
+                                        if is_reparse(&meta) || !meta.is_file() { return Err("不支持此设备项目".into()); }
+                                        let name = crate::engine_worker::sanitize_mtp_filename(&fname.to_string_lossy());
+                                        copy_local_to_shell_sink(&src, &dest_w.to_string_lossy(), &name,
+                                            &mut base_bytes, &bd_w, &cf_w, &pf_w)?;
+                                    } else {
+                                        let journal = data_dir().join("replacements");
+                                        let mut copy = conflicts::CopyTree {
+                                            base: &mut base_bytes, bytes: &bd_w, flags: &control, skipped: &sc_w, saved: &saved,
+                                            prompt: &mut prompt, stopped: &stopped, journal: &journal,
+                                        };
+                                        return copy.copy(src, &dest_w.join(fname), collision, 0);
+                                    }
+                                    Ok(true)
+                                })();
+                                let skipped = sc_w.load(Relaxed).saturating_sub(before);
+                                outcomes.push(match &result {
+                                    Ok(true) if skipped > 0 => Outcome::Partial(skipped),
+                                    Ok(true) => Outcome::Complete,
+                                    Ok(false) => Outcome::Skipped,
+                                    Err(_) if cf_w.load(Acquire) || stopped.load(Acquire) => Outcome::Stopped,
+                                    Err(_) => Outcome::Failed,
+                                });
+                                if result? { di_w.fetch_add(1, Relaxed); }
                             }
                             Ok(())
                         })();
@@ -3306,6 +3320,7 @@ pub mod win {
                             }
                         }
                         ff_w.store(true, std::sync::atomic::Ordering::SeqCst);
+                        outcomes
                     });
 
                 let started_at = std::time::Instant::now();
@@ -3485,7 +3500,8 @@ pub mod win {
                     );
                 }
 
-                if !io_handle.is_ok_and(|h| h.join().is_ok()) {
+                let outcomes = io_handle.ok().and_then(|h| h.join().ok());
+                if outcomes.is_none() {
                     failed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     *failed_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some("传输任务中断，请核对结果".into());
                 }
@@ -3499,16 +3515,21 @@ pub mod win {
                 let elapsed_s = started_at.elapsed().saturating_sub(idle).as_secs_f64().max(0.1);
                 let avg_speed_bps = (final_bytes as f64 / elapsed_s) as u64;
 
-                let mut final_title = if was_cancelled {
-                    format!("已取消{verb}（已完成 {final_done}/{total_items}）")
-                } else if final_failed == 0 && final_skipped == 0 {
-                    format!("{verb}完成（{final_done}/{total_items}）")
-                } else if final_failed == 0 {
-                    format!("{verb}完成：成功 {final_done}，跳过 {final_skipped}")
-                } else if final_done > 0 {
-                    format!("{verb}部分完成：成功 {final_done}，跳过 {final_skipped}，失败 {final_failed}")
+                let mut final_title = if let Some(outcomes) = outcomes {
+                    let report = Arc::new(Report::new(job_id, verb, dest_dir.clone(), selected, outcomes, err_detail.clone()));
+                    let title = if was_cancelled {
+                        format!("已取消{verb} · {}", report.summary)
+                    } else if final_failed > 0 && report.outcomes.is_empty() {
+                        format!("{verb}未能开始 · {}", report.summary)
+                    } else if final_failed == 0 && final_skipped == 0 && final_done == total_items {
+                        format!("{verb}完成（{final_done}/{total_items}）")
+                    } else {
+                        format!("{verb} · {}", report.summary)
+                    };
+                    emit(&events, hwnd_raw, WorkerEvent::TransferReport(report));
+                    title
                 } else {
-                    format!("{verb}失败（共 {final_failed} 项）")
+                    format!("{verb}中断，请核对目标位置")
                 };
 
                 if let Ok(saved) = backups.lock() && !saved.is_empty() {

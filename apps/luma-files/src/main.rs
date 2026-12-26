@@ -22,6 +22,7 @@ mod state;
 mod tags;
 #[cfg(windows)]
 mod transfer_sources;
+mod transfer_report;
 #[cfg(windows)]
 mod registered_preview;
 
@@ -5713,6 +5714,22 @@ mod win_app {
         }
     }
 
+    fn show_transfer_reports(ctx: &mut AppContext) {
+        let state = &mut ctx.state;
+        if state.conflict_dialog.open || !state.conflicts.is_empty() { return; }
+        if !state.transfer_history.available() {
+            set_toast(ctx, "本窗口还没有已结束的复制或移动任务");
+            return;
+        }
+        state.transfer_history.open(ctx.height);
+        state.transfer_history.show(&mut state.conflict_dialog, 0);
+        state.open_popup(ActivePopup::ConflictModal);
+        if motion_timer_ms(state.motion_level).is_none() {
+            state.conflict_dialog.anim.snap(1.);
+        }
+        kick_motion_timer(ctx.hwnd, state.motion_level);
+    }
+
     fn show_next_conflict(ctx: &mut AppContext) {
         if ctx.tag_edit.is_some() || ctx.state.delete_pending.is_some() || ctx.state.delete_report.is_some() { return; }
         if let Some(next) = ctx.state.conflicts.front() {
@@ -5781,6 +5798,7 @@ mod win_app {
         let handled = APP.with(|cell| {
             let Ok(mut guard) = cell.try_borrow_mut() else { return false };
             let Some(ctx) = guard.as_mut() else { return false };
+            let reporting = ctx.state.transfer_history.active();
             let editing = ctx.tag_edit.is_some();
             let dialog = &mut ctx.state.conflict_dialog;
             if !dialog.open {
@@ -5789,6 +5807,11 @@ mod win_app {
             let vp = luma_ui::RectF::new(0., 0., ctx.width, ctx.height);
             let (x, y) = (lparam.0 as i16 as f32, (lparam.0 >> 16) as i16 as f32);
             let answer = match msg {
+                WM_MOUSEWHEEL if reporting => {
+                    let delta = (wparam.0 >> 16) as i16;
+                    dialog.key(if delta > 0 { 0x21 } else { 0x22 }, false)
+                }
+                WM_KEYDOWN if reporting && wparam.0 == 0x43 && is_ctrl_down() => Some(luma_ui::DialogHit::Confirm),
                 WM_MOUSEMOVE => {
                     ctx.state.hover_pos = (x,y);
                     dialog.pointer_move(vp, x, y);
@@ -5854,7 +5877,24 @@ mod win_app {
                 }
                 _ => return true,
             };
-            if let Some(choice) = answer && editing {
+            if let Some(choice) = answer && reporting {
+                use luma_ui::DialogHit;
+                match choice {
+                    DialogHit::Confirm => {
+                        let ok = copy_text_to_clipboard(hwnd, &ctx.state.transfer_history.text());
+                        dialog.confirm_label = if ok { "已复制" } else { "复制失败" }.into();
+                    }
+                    DialogHit::Skip | DialogHit::Replace => {
+                        ctx.state.transfer_history.show(dialog, if choice == DialogHit::Skip { -1 } else { 1 });
+                    }
+                    _ => {
+                        ctx.state.transfer_history.close();
+                        dialog.close();
+                        ctx.state.active_popup = ActivePopup::None;
+                        maybe_show_delete_report(ctx);
+                    }
+                }
+            } else if let Some(choice) = answer && editing {
                 finish_tag_prompt(ctx, choice);
             } else if let Some(choice) = answer && ctx.state.delete_pending.is_some() {
                 finish_delete_confirm(ctx, choice);
@@ -7061,7 +7101,12 @@ mod win_app {
                                         }
                                     }
                                 }
+                                WorkerEvent::TransferReport(report) => ctx.state.transfer_history.push(report),
                                 WorkerEvent::Conflict(prompt) => {
+                                    if ctx.state.transfer_history.active() {
+                                        ctx.state.transfer_history.close();
+                                        ctx.state.conflict_dialog.close();
+                                    }
                                     let first = ctx.state.conflicts.is_empty();
                                     ctx.state.conflicts.push_back(prompt);
                                     if first {
@@ -9212,6 +9257,7 @@ mod win_app {
                                         if !ctx.state.collapsed_groups.is_empty() { prune_filtered_tabs(ctx); }
                                     }
                                 }
+                                0x4A if !is_repeat && shift => show_transfer_reports(ctx),
                                 0x59 if !is_repeat && !shift => ctx.engine.send(WorkerCmd::RedoLast),
                                 0x5A if !is_repeat && !shift => {
                                     ctx.engine.send(WorkerCmd::UndoLast);
@@ -11494,6 +11540,7 @@ URL=https://
                     }
                     "redo" => ctx.engine.send(WorkerCmd::RedoLast),
                     "undo" => ctx.engine.send(WorkerCmd::UndoLast),
+                    "transfer_reports" => show_transfer_reports(ctx),
                     "review_replacements" => ctx.engine.send(WorkerCmd::ReviewReplacements),
                     "cross_vol_backups" => {
                         ctx.state.cross_vol_confirm_discard_id = None;

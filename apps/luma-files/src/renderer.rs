@@ -4885,6 +4885,7 @@ pub mod win {
                         (format!("启动时打开 · {}", ["默认","此电脑","主页"][state.startup as usize]), "startup", false, true),
                         (undo, "undo", false, state.last_undo_label.is_some()),
                         (state.last_redo_label.as_ref().map(|label| format!("重做：{label}")).unwrap_or_else(|| "重做".into()), "redo", false, state.last_redo_label.is_some()),
+                        ("最近复制与移动…".into(), "transfer_reports", false, state.transfer_history.available()),
                         ("替换备份与恢复…".into(), "review_replacements", false, true),
                         ("跨卷移动备份管理…".into(), "cross_vol_backups", false, true),
                         ("连接到媒体服务器".into(), "media_server", true, true),
@@ -4895,7 +4896,7 @@ pub mod win {
                         ("系统文件夹选项…".into(), "folder_options", true, true),
                         ("系统索引选项…".into(), "index_options", false, true),
                         ("选项（Luma Files 设置）".into(), "luma_settings", false, true),
-                    ].map(|(label, action, sep, enabled)| (label, match action { "preview_pane" => "Alt+P", "details_pane" => "Alt+Shift+P", "redo" => "Ctrl+Y", "undo" => "Ctrl+Z", _ => "" }, sep, enabled, false, HitTarget::MoreAction(action)));
+                    ].map(|(label, action, sep, enabled)| (label, match action { "transfer_reports" => "Ctrl+Shift+J", "preview_pane" => "Alt+P", "details_pane" => "Alt+Shift+P", "redo" => "Ctrl+Y", "undo" => "Ctrl+Z", _ => "" }, sep, enabled, false, HitTarget::MoreAction(action)));
                     self.draw_unified_menu(state, ((width - 274.).max(12.), 114.), 264., &items, None);
                 }
                 ActivePopup::TabContextMenu { .. } | ActivePopup::ColumnMenu { .. } => {}
