@@ -1262,10 +1262,21 @@ pub struct FileRow {
     pub modified_epoch: i64,
     pub modified_display: String,
     pub created_display: String,
+    pub cloud: Option<crate::cloud::Status>,
     pub cloud_placeholder: bool,
     pub tag: Option<FileTag>,
     pub drive_used_ratio: Option<f32>,
 }
+
+impl FileRow {
+    pub fn type_display(&self) -> std::borrow::Cow<'_, str> {
+        match self.cloud {
+            Some(status) => format!("{} · {}",self.file_type,status.label()).into(),
+            None => self.file_type.as_str().into(),
+        }
+    }
+}
+
 
 impl FileRow {
     pub fn drive_root(&self) -> Option<&str> {
@@ -4121,6 +4132,7 @@ mod tests {
             modified_epoch: modified,
             modified_display: "2026-12-04".to_string(),
             created_display: "2026-12-01".to_string(),
+            cloud: None,
             cloud_placeholder: false,
             drive_used_ratio: None,
             tag,
@@ -4404,6 +4416,7 @@ mod tests {
                 modified_epoch: now - 100,
                 modified_display: String::new(),
                 created_display: String::new(),
+                cloud: None,
                 cloud_placeholder: false,
                 tag: None,
                 drive_used_ratio: None,
@@ -4419,6 +4432,7 @@ mod tests {
                 modified_epoch: now - 3 * 86_400,
                 modified_display: String::new(),
                 created_display: String::new(),
+                cloud: None,
                 cloud_placeholder: false,
                 tag: None,
                 drive_used_ratio: None,
@@ -4434,6 +4448,7 @@ mod tests {
                 modified_epoch: now - 50,
                 modified_display: String::new(),
                 created_display: String::new(),
+                cloud: None,
                 cloud_placeholder: false,
                 tag: None,
                 drive_used_ratio: None,

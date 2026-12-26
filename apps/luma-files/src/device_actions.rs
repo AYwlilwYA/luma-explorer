@@ -1,6 +1,6 @@
 use file_engine::shell::{NativeVerb, ShellLocation, invoke_native};
 use std::{
-    os::windows::{fs::MetadataExt, process::CommandExt},
+    os::windows::process::CommandExt,
     path::Path,
     process::Command,
 };
@@ -9,21 +9,6 @@ use windows::Win32::Foundation::HWND;
 #[link(name = "shell32")]
 unsafe extern "system" {
     fn SHFormatDrive(owner: HWND, drive: u32, format: u32, options: u32) -> u32;
-}
-
-pub(super) fn availability(attrs: u32) -> Option<&'static str> {
-    if attrs & 0x400 == 0 {
-        return None;
-    }
-    if attrs & (0x400000 | 0x1000 | 0x40000) != 0 {
-        Some(" · 联机占位")
-    } else if attrs & 0x80000 != 0 {
-        Some(" · 保留在设备")
-    } else if attrs & 0x100000 != 0 {
-        Some(" · 按需下载")
-    } else {
-        None
-    }
 }
 
 fn system_tool(exe: &str) -> Result<Command, &'static str> {
@@ -76,28 +61,6 @@ pub(super) fn perform(act: &str, path: &Path, owner: isize) -> Result<&'static s
                 _ => Ok("格式化已完成"),
             }
         }
-        "cloud_keep" | "cloud_release" => {
-            let m = path.symlink_metadata().map_err(|_| "项目已移动或不可用")?;
-            if availability(m.file_attributes()).is_none() || m.is_dir() {
-                return Err("此文件不支持云端保留设置");
-            }
-            let mut cmd = system_tool("attrib.exe")?;
-            let args = if act == "cloud_keep" {
-                ["+P", "-U"]
-            } else {
-                ["-P", "+U"]
-            };
-            if cmd
-                .args(args)
-                .arg(path)
-                .output()
-                .is_ok_and(|o| o.status.success() && o.stderr.is_empty() && o.stdout.is_empty())
-            {
-                Ok("已提交，实际下载或释放由同步应用处理")
-            } else {
-                Err("同步应用未接受请求，请检查同步状态和权限")
-            }
-        }
         "image_mount" | "image_unmount" => {
             let ext = path
                 .extension()
@@ -128,12 +91,4 @@ pub(super) fn perform(act: &str, path: &Path, owner: isize) -> Result<&'static s
         }
         _ => Err("不支持的设备操作"),
     }
-}
-
-#[test]
-fn availability_keeps_junctions_and_ordinary_files_unmarked() {
-    assert_eq!(availability(0x400), None);
-    assert_eq!(availability(0x1000), None);
-    assert_eq!(availability(0x80400), Some(" · 保留在设备"));
-    assert_eq!(availability(0x400400), Some(" · 联机占位"));
 }

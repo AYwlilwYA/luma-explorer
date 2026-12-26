@@ -878,9 +878,6 @@ pub fn build_item_menu(
             }else if matches!(primary_ext.as_str(),"iso"|"vhd"|"vhdx") {
                 specials.push(("image_mount","只读挂载",CommandSource::Object));
                 specials.push(("image_unmount","卸载映像",CommandSource::Object));
-            }else if let Some(row)=p.entries.iter().find(|r|r.id.eq_ignore_ascii_case(&selected[0])) {
-                if row.file_type.ends_with(" · 联机占位")||row.file_type.ends_with(" · 按需下载") {specials.push(("cloud_keep","始终保留在此设备上",CommandSource::Object));}
-                if row.file_type.ends_with(" · 保留在设备") {specials.push(("cloud_release","释放空间",CommandSource::Object));}
             }
         }
         if active_path.eq_ignore_ascii_case("shell:Home") && !primary_is_dir && !state.quick.config.file(&selected[0]) {
@@ -917,6 +914,17 @@ pub fn build_item_menu(
                 pos,
                 core_command(action, label, "", false, source, HitTarget::CtxAction(action)),
             );
+        }
+    }
+
+    if !drives && !in_recycle && !is_archive_virtual_path(active_path) {
+        let (keep,release)=crate::cloud::options(&p.entries,&selected);
+        for (allowed,action,label) in [(release,"cloud_release","释放空间"),(keep,"cloud_keep","始终保留在此设备上")] {
+            if allowed {
+                let pos=1.min(core.len());
+                builtin_keys.insert(pos,(action,false));
+                core.insert(pos,core_command(action,label,"",false,CommandSource::Object,HitTarget::CtxAction(action)));
+            }
         }
     }
 
@@ -1447,10 +1455,28 @@ mod tests {
             modified_epoch: modified,
             modified_display: "2026-12-04".to_owned(),
             created_display: "2026-12-01".to_owned(),
+            cloud: None,
             cloud_placeholder: false,
             drive_used_ratio: None,
             tag: None,
         }
+    }
+
+    #[test]
+    fn cloud_options_require_every_real_target_and_ignore_labels() {
+        let mut rows = [mk_row_named(r"C:\x.txt",false,1,1),mk_row_named(r"C:\y.txt",false,1,1)];
+        let targets = vec![r"C:\x.txt".into(),r"C:\y.txt".into()];
+        rows[0].file_type = "文件 · 联机占位".into();
+        let options = crate::cloud::options;
+        assert_eq!(options(&rows,&targets[..1]),(false,false));
+        rows[0].cloud=crate::cloud::classify(0x400400,0x9000001a);
+        assert_eq!(options(&rows,&targets[..1]),(true,false));
+        assert_eq!(options(&rows,&targets),(false,false));
+        rows[1].cloud=rows[0].cloud;
+        assert_eq!(options(&rows,&targets),(true,false));
+        assert_eq!(options(&rows[..1],&targets),(false,false));
+        rows[1].is_dir=true;
+        assert_eq!(options(&rows,&targets),(false,false));
     }
 
     fn ext_entry(id: &str, label: &str, command: &str) -> ShellExtEntry {

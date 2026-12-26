@@ -242,6 +242,7 @@ pub mod win {
             pane: PaneId,
         },
         Portable { paths:Vec<PathBuf>,dest:Option<PathBuf>,owner:isize },
+        CloudAction { keep: bool, paths: Vec<PathBuf> },
         DeviceAction { action: &'static str, path: PathBuf, owner: isize },
         ShowProperties {
             path: PathBuf,
@@ -914,6 +915,7 @@ pub mod win {
                         modified_epoch: mod_ep,
                         modified_display: mod_disp,
                         created_display: "—".to_string(),
+                        cloud: None,
                         cloud_placeholder: false,
                         tag: None,
                         drive_used_ratio: None,
@@ -1040,6 +1042,7 @@ pub mod win {
                                         modified_epoch: mod_ep,
                                         modified_display: mod_disp,
                                         created_display: "—".to_string(),
+                                        cloud: None,
                                         cloud_placeholder: false,
                                         tag: None,
                                         drive_used_ratio: None,
@@ -1119,6 +1122,7 @@ pub mod win {
                                         modified_epoch: 0,
                                         modified_display: "—".to_string(),
                                         created_display: "—".to_string(),
+                                        cloud: None,
                                         cloud_placeholder: false,
                                         tag: None,
                                         drive_used_ratio: None,
@@ -1150,6 +1154,7 @@ pub mod win {
                     modified_epoch: 0,
                     modified_display: "—".to_string(),
                     created_display: "—".to_string(),
+                    cloud: None,
                     cloud_placeholder: false,
                     tag: None,
                     drive_used_ratio: None,
@@ -1421,6 +1426,7 @@ pub mod win {
                 modified_epoch: it.modified_epoch,
                 modified_display: mod_disp,
                 created_display: "—".to_string(),
+                cloud: None,
                 cloud_placeholder: false,
                 tag: None,
                 drive_used_ratio: None,
@@ -1488,6 +1494,7 @@ pub mod win {
                         modified_epoch: mod_ep,
                         modified_display: mod_disp,
                         created_display: format_sys_time(meta.as_ref().and_then(|m| m.created().ok())).1,
+                        cloud: None,
                         cloud_placeholder: false,
                         tag: None,
                         drive_used_ratio: None,
@@ -3647,6 +3654,7 @@ pub mod win {
         name: String,
         is_dir: bool,
         is_reparse: bool,
+        cloud: Option<crate::cloud::Status>,
         size: Option<u64>,
         modified: Option<std::time::SystemTime>,
         created: Option<std::time::SystemTime>,
@@ -3662,6 +3670,7 @@ pub mod win {
     /// Fast single-syscall batched directory enumeration using `FindFirstFileExW` with
     /// `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH` (eliminates per-entry `stat()` calls).
     fn scan_dir_find_first_ex(dir: &std::path::Path) -> Vec<FastFindEntry> {
+        let _metadata = file_engine::PlaceholderMetadata::expose();
         use std::os::windows::ffi::OsStrExt;
         use windows::Win32::Storage::FileSystem::{
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
@@ -3707,6 +3716,7 @@ pub mod win {
                 let size = (!is_dir)
                     .then_some(((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64));
                 out.push(FastFindEntry {
+                    cloud: crate::cloud::classify(attrs,data.dwReserved0),
                     name: String::from_utf16_lossy(name_u16),
                     is_dir,
                     is_reparse,
@@ -3736,7 +3746,8 @@ pub mod win {
             modified_epoch: epoch,
             modified_display: mod_disp,
             created_display: format_sys_time(ent.created).1,
-            cloud_placeholder: false,
+            cloud: ent.cloud,
+            cloud_placeholder: ent.cloud.is_some_and(crate::cloud::Status::remote),
             tag: None,
             drive_used_ratio: None,
             name: ent.name,
@@ -3751,7 +3762,7 @@ pub mod win {
     fn query_row(dir: &Path, name: String, is_dir: bool, placeholder: bool,
                  size: Option<u64>, modified: Option<SystemTime>, created: Option<SystemTime>) -> FileRow {
         let mut row = fast_entry_to_file_row(dir, FastFindEntry {
-            name, is_dir, is_reparse: placeholder, size, modified, created
+            name, is_dir, is_reparse: placeholder, cloud: None, size, modified, created
         });
         row.cloud_placeholder = placeholder;
         row
@@ -4830,6 +4841,7 @@ pub mod win {
                                 modified_epoch: 0,
                                 modified_display: "—".to_string(),
                                 created_display: "—".to_string(),
+                                cloud: None,
                                 cloud_placeholder: false,
                                 tag: None,
                                 drive_used_ratio: Some(used_ratio),
@@ -4956,8 +4968,8 @@ pub mod win {
                         let full_path = loc.path().join(&e.name);
                         let created_disp = format_sys_time(e.created).1;
                         let (mod_ep, mod_disp) = format_sys_time(e.modified);
-                        let mut ftype = file_type_label(&e.display_name, e.is_directory);
-                        if let Some(status)=devices::availability(e.attributes) {ftype.push_str(status);}
+                        let ftype = file_type_label(&e.display_name, e.is_directory);
+                        let cloud = crate::cloud::classify(e.attributes, e.reparse_tag);
                         FileRow {
                             id: full_path.to_string_lossy().into_owned(),
                             name: e.display_name,
@@ -4969,7 +4981,8 @@ pub mod win {
                             modified_epoch: mod_ep,
                             modified_display: mod_disp,
                             created_display: created_disp,
-                            cloud_placeholder: e.attributes & (SIZE_SKIP & !0x400) != 0,
+                            cloud,
+                            cloud_placeholder: cloud.is_some_and(crate::cloud::Status::remote) || e.attributes & (SIZE_SKIP & !0x400) != 0,
                             tag: None,
                             drive_used_ratio: None,
                         }
@@ -6209,6 +6222,14 @@ pub mod win {
                         for pane in [PaneId::Left,PaneId::Right]{emit(&queue,hwnd_raw,WorkerEvent::RefreshPane(pane));}
                     }).map_err(|_|emit(&events,hwnd_raw,WorkerEvent::Toast("无法启动设备操作".into())));
                 }
+                Ok(WorkerCmd::CloudAction{keep,paths})=>{
+                    let queue=events.clone();
+                    if std::thread::Builder::new().name("luma-cloud".into()).spawn(move||{
+                        let msg=crate::cloud::perform(&paths,keep);
+                        emit(&queue,hwnd_raw,WorkerEvent::Toast(msg));
+                        for side in [PaneId::Left,PaneId::Right] {emit(&queue,hwnd_raw,WorkerEvent::RefreshPane(side));}
+                    }).is_err(){emit(&events,hwnd_raw,WorkerEvent::Toast("无法启动云文件操作".into()));}
+                }
                 Ok(WorkerCmd::DeviceAction{action,path,owner})=>{
                     let queue=events.clone();
                     if std::thread::Builder::new().name("luma-device".into()).spawn(move||{
@@ -7186,6 +7207,7 @@ pub(crate) fn build_archive_dir_rows(
                     modified_epoch: entry.modified_secs.unwrap_or(0),
                     modified_display: String::new(),
                     created_display: String::new(),
+                    cloud: None,
                     cloud_placeholder: false,
                     tag: None,
                     drive_used_ratio: None,
@@ -7210,6 +7232,7 @@ pub(crate) fn build_archive_dir_rows(
                     modified_epoch: entry.modified_secs.unwrap_or(0),
                     modified_display: String::new(),
                     created_display: String::new(),
+                    cloud: None,
                     cloud_placeholder: false,
                     tag: None,
                     drive_used_ratio: None,
@@ -7243,6 +7266,7 @@ pub(crate) fn build_archive_dir_rows(
                 modified_epoch: entry.modified_secs.unwrap_or(0),
                 modified_display: String::new(),
                 created_display: String::new(),
+                cloud: None,
                 cloud_placeholder: false,
                 tag: None,
                 drive_used_ratio: None,

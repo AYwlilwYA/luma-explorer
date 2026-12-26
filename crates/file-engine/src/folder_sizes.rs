@@ -112,7 +112,7 @@ mod tests {
     fn cached_folder_totals_survive_reopen_but_not_changes_or_expiry() {
         let path = std::env::temp_dir().join(format!("luma-folder-test-{}-{}.db", std::process::id(), stamp(SystemTime::now()).unwrap()));
         let loc = |id| LocationRef { path: "D:\\".into(), volume: "volume1".into(), directory_id: id };
-        let entry = |id, attributes, size| RawEntry { id:Some(id), attributes, size, name:"test".into(), created:None, modified:Some(UNIX_EPOCH) };
+        let entry = |id, attributes, size| RawEntry { id:Some(id), attributes, reparse_tag:0, size, name:"test".into(), created:None, modified:Some(UNIX_EPOCH) };
         let t = now();
         let index = FolderSizes::open(&path).unwrap();
         index.merge(&loc(2), 0, &mut [entry(21,0,Some(7)),entry(22,2,Some(13))], t);

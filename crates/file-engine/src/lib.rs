@@ -33,7 +33,7 @@ pub use browse::folder_sizes::FolderSizes;
 #[cfg(windows)]
 pub use browse::{
     Browser, DirectoryCursor, DirectoryEntry, DirectoryPage, DirectorySort, KnownFolder,
-    ListOptions, LocationRef, Locator, Place,
+    ListOptions, LocationRef, Locator, Place, PlaceholderMetadata,
 };
 pub use index::{Entry, ItemRef, Match, Query, SearchCursor, SearchFilter, SearchPage};
 #[cfg(windows)]

@@ -49,7 +49,9 @@ impl Inspection {
             if unknown == 0 {
                 fields.push(("精确大小", format!("{bytes} 字节")));
             }
-            if row.cloud_placeholder {
+            if let Some(status) = row.cloud {
+                fields.push(("存储状态", status.label().into()));
+            } else if row.cloud_placeholder {
                 fields.push(("存储状态", "云端占位".into()));
             }
             return Self {

@@ -256,3 +256,10 @@
 - activation.rs 按应用替换失败提示，最多保留 8 条，直接启动成功或重试成功清除对应提示。main.rs 复用 luma-ui 的 notification_center.rs 和 notification_banner.rs 横幅、按钮和计时器。Windows 设置的失败卡片额外提供打开 Luma 设置按钮，只匹配系统设置 AUMID。设置 initial_bounds 避让同屏实际可见的状态栏，已预留工作区时不重复扣减。
 - Win10 17763 固定客机，guestlab/activation.cmd，vm-out/activation。缺失应用返回 0x80270254，注册入口返回 0x80070490，点击重试产生第二次激活，失败后移出 5254 ms 收起。平台 apps_index 6 项通过。guestlab/mixedact.cmd 与 pureact.cmd 使用同版 AF7615A1 的 Dock 系统设置固定项做对照，混合模式在前台实际打开 Windows 设置，独立模式退出 Explorer 后 shell-host 持有桌面，系统返回 0x87B20C15，WinRT 入口返回 0x80004005。随后加上设置替代入口，最终版 3B7230E8 的独立模式回归在 vm-out/activation-pure 20:57，点击通知后确认前台 luma-settings，矩形 16,42,980,653，explorer=False，原生设置未启动。shell-host 常规 119 通过 2 忽略，设置窗口定位单测通过。截图 after.png 和 late.png。
 - 独立模式仅在客机退出 Explorer 后用纯壳参数启动，没有改变登录策略。原生设置与商店在非受管独立桌面下的兼容仍未通过。未验证真实 Win11、设备管理登录、双屏、通知中心卡片内按钮及断网等场景。
+
+### 第五批 · 云文件保留与释放
+
+- 普通文件夹枚举和快速查找在工作线程作用域内请求显示占位标签，离开恢复。目录记录直接解码，无需逐个打开文件。文件类型排序保留原始类型，详情列与检查窗格显示存储状态。menu_model.rs 只在所选每一项都支持操作时添加命令，继续使用 renderer.rs 调用 crates/luma-ui/src/file_menu.rs 的 FileMenu，无独立绘制或新动画。
+- cloud.rs 在后台以不召回内容的句柄检查文件和同步状态，同一句柄设置并回读保留意图。未同步拒绝释放。不递归目录，不强制移除本地数据。RUST_LOG=luma_files::cloud=debug 配合 LUMA_MENU_LOG_FILE 记录数量、出错阶段、错误码。
+- 2026-12-26 固定 Win10 17763 客机，release 单测文件管理器 249 通过 9 忽略，文件引擎 45 通过 2 忽略。另跑忽略项 cloud_guest_roundtrip 通过。仅限专用客机，用 guestlab/cloud.cmd 创建临时 NTFS 同步目录，预置完整目录列表，创建 8192 字节的在线占位文件。vm-out/cloud 下 run.log 与 cloud_guest_roundtrip.log 可核对。首次未显式请求标签时 tag=0，按需枚举无提供程序时返回 0x8007016A。最终 Browser 和 FindFirstFileW 均得到 9000401a，属性依次 401620、481620、501620。保留位变更且文件始终在线，未把请求误报成下载完成。
+- 尚未覆盖真实同步客户端传输、释放后实际空间变化、同步中断、目录递归和不同云商的独立扩展。没有带标签的查询结果不推断可操作。混选与菜单条件为代码测试，未做 GUI 手感验收。

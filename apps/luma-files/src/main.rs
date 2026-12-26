@@ -23,6 +23,7 @@ mod renderer;
 #[cfg(any(windows, test))]
 mod ink;
 mod state;
+mod cloud;
 mod tags;
 #[cfg(windows)]
 mod transfer_sources;
@@ -12878,7 +12879,10 @@ URL=https://
                     }
                     "device_delete"=>dispatch_delete_selected(ctx,paths,true),
                     "folder_sharing" if paths.len()==1 => ctx.engine.send(WorkerCmd::ShowProperties{path:paths[0].clone(),owner_hwnd:ctx.hwnd.0 as isize,page:Some("共享".into())}),
-                    "image_mount"|"image_unmount"|"cloud_keep"|"cloud_release"|"drive_eject"|"drive_format" if paths.len()==1 => {
+                    "cloud_keep"|"cloud_release" if !paths.is_empty() => {
+                        ctx.engine.send(WorkerCmd::CloudAction { keep: act=="cloud_keep", paths });
+                    }
+                    "image_mount"|"image_unmount"|"drive_eject"|"drive_format" if paths.len()==1 => {
                         ctx.engine.send(WorkerCmd::DeviceAction{action:act,path:paths[0].clone(),owner:ctx.hwnd.0 as isize});
                     }
                     "gallery_source" | "recent_hide" if paths.len()==1 => {

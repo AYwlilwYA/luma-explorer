@@ -129,6 +129,7 @@ pub struct DirectoryEntry {
     pub created: Option<SystemTime>,
     pub modified: Option<SystemTime>,
     pub attributes: u32,
+    pub reparse_tag: u32,
 }
 
 impl DirectoryEntry {
@@ -609,9 +610,34 @@ pub(crate) struct RawEntry {
     pub name: OsString,
     pub id: Option<u64>,
     pub(crate) attributes: u32,
+    pub(crate) reparse_tag: u32,
     size: Option<u64>,
     pub(crate) created: Option<SystemTime>,
     modified: Option<SystemTime>,
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlSetThreadPlaceholderCompatibilityMode(mode: i8) -> i8;
+}
+
+/// 仅在当前工作线程读取元数据时显示真实云标签，离开作用域恢复原模式。
+#[must_use]
+pub struct PlaceholderMetadata(i8, std::marker::PhantomData<*mut ()>);
+
+impl PlaceholderMetadata {
+    pub fn expose() -> Self {
+        const PHCM_EXPOSE_PLACEHOLDERS: i8 = 2;
+        Self(unsafe { RtlSetThreadPlaceholderCompatibilityMode(PHCM_EXPOSE_PLACEHOLDERS) }, std::marker::PhantomData)
+    }
+}
+
+impl Drop for PlaceholderMetadata {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe { RtlSetThreadPlaceholderCompatibilityMode(self.0); }
+        }
+    }
 }
 
 fn enumerate(
@@ -621,6 +647,7 @@ fn enumerate(
     cancel: &AtomicBool,
     sizes: Option<&folder_sizes::FolderSizes>,
 ) -> Result<Vec<DirectoryEntry>, Error> {
+    let _metadata = PlaceholderMetadata::expose();
     let mut buffer = DirectoryBuffer([0; 65_536]);
     let mut rows = Vec::new();
     loop {
@@ -659,6 +686,7 @@ fn enumerate(
                         name: item.file_name(),
                         id: None,
                         attributes: metadata.file_attributes(),
+                        reparse_tag: 0,
                         size: metadata.is_file().then_some(metadata.len()),
                         created: metadata.created().ok(),
                         modified: metadata.modified().ok(),
@@ -706,6 +734,7 @@ fn enumerate(
                     created: row.created,
                     modified: row.modified,
                     attributes: row.attributes,
+                    reparse_tag: row.reparse_tag,
                 },
             )
         })
@@ -759,13 +788,16 @@ pub(crate) fn decode_directory(
                 return Err(Error::InvalidRecord);
             }
             let id = u64::from_le_bytes(read_le(buffer, offset_of!(Layout, FileId))?);
+            let attributes = u32::from_le_bytes(read_le(buffer, offset_of!(Layout, FileAttributes))?);
+            // MS-FSCC 规定重解析点复用 EaSize 存放标签。
+            let reparse_tag = if attributes & 0x400 != 0 {
+                u32::from_le_bytes(read_le(buffer, offset_of!(Layout, EaSize))?)
+            } else { 0 };
             entries.push(RawEntry {
                 name: OsString::from_wide(&units),
                 id: (id != 0).then_some(id),
-                attributes: u32::from_le_bytes(read_le(
-                    buffer,
-                    offset_of!(Layout, FileAttributes),
-                )?),
+                attributes,
+                reparse_tag,
                 size: u64::try_from(i64::from_le_bytes(read_le(
                     buffer,
                     offset_of!(Layout, EndOfFile),
@@ -845,4 +877,20 @@ pub(crate) fn browse_error(error: windows::core::Error) -> Error {
         return Error::Unsupported;
     }
     Error::Windows(code.0 as u32)
+}
+
+#[test]
+fn reparse_tag_never_comes_from_ordinary_ea_length() {
+    type Layout = FILE_ID_BOTH_DIR_INFO;
+    let mut buf = vec![0u8; size_of::<Layout>()];
+    let mut put = |at: usize, value: u32| buf[at..at+4].copy_from_slice(&value.to_le_bytes());
+    put(offset_of!(Layout, FileNameLength), 2);
+    put(offset_of!(Layout, EaSize), 0x9000001a);
+    buf[offset_of!(Layout, FileName)] = b'x';
+    let mut rows = Vec::new();
+    decode_directory(&buf, &mut rows).unwrap();
+    buf[offset_of!(Layout, FileAttributes) + 1] = 4;
+    decode_directory(&buf, &mut rows).unwrap();
+    assert_eq!(rows[0].reparse_tag, 0);
+    assert_eq!(rows[1].reparse_tag, 0x9000001a);
 }

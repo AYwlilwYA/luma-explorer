@@ -778,7 +778,7 @@ pub mod win {
                         self.measure_text_width(s, &self.font_small) + 18.0
                     }
                     crate::state::DetailsColKind::FileType => {
-                        self.measure_text_width(&row.file_type, &self.font_small) + 18.0
+                        self.measure_text_width(&row.type_display(), &self.font_small) + 18.0
                     }
                     crate::state::DetailsColKind::Extension => {
                         let ext = if row.is_dir {
@@ -3940,7 +3940,7 @@ pub mod win {
                                     let value: &str = match key {
                                         "System.DateModified" => &row.modified_display,
                                         "System.DateCreated" => if row.created_display.is_empty() { "—" } else { &row.created_display },
-                                        "System.ItemTypeText" => &row.file_type,
+                                        "System.ItemTypeText" => { ext = row.type_display().into_owned(); &ext },
                                         "System.FileExtension" => {
                                             ext = if row.is_dir { "—".to_string() } else {
                                                 row.full_path.extension().and_then(|e|e.to_str()).map(|e|format!(".{e}")).unwrap_or_else(||"—".to_string())
