@@ -770,7 +770,15 @@ pub fn build_item_menu(
                 false,
                 CommandSource::Core,
             ),
+            "rename" if sel_cnt > 1 => push("rename", format!("批量重命名（{sel_cnt} 项）"), "F2", true, CommandSource::Core),
             "rename" if sel_cnt <= 1 => {
+                if let Some(path) = primary_path.as_deref().filter(|path| std::path::Path::new(path).is_absolute()) {
+                    let caption = match (state.is_pinned(path),primary_is_dir) {
+                        (true,true)=>"从快速访问取消固定", (true,false)=>"取消收藏",
+                        (false,true)=>"固定到快速访问", (false,false)=>"添加到收藏",
+                    };
+                    push("pin_quick",caption.into(),"",true,CommandSource::Core);
+                }
                 push("rename", "重命名".into(), "F2", true, CommandSource::Core);
                 push(
                     "set_alias",

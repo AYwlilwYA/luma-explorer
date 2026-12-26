@@ -2097,6 +2097,8 @@ pub struct LumaFilesState {
     pub tag_filter: Option<FileTag>,
     pub tags: HashMap<String, FileTag>,
     pub tag_catalog: crate::tags::Catalog,
+    pub quick: crate::daily::Quick,
+    pub layouts: crate::daily::Layouts,
     pub sidebar_places: Vec<SidebarPlace>,
     pub sidebar_drives: Vec<SidebarPlace>,
     pub active_popup: ActivePopup,
@@ -2233,6 +2235,7 @@ pub struct LumaFilesState {
     /// True when main window was hidden during an active transfer so process auto-exits on finish.
     pub main_hidden_for_transfer: bool,
     pub input_focus: InputFocus,
+    pub suggestions: crate::daily::Suggestions,
     pub address_input: TextInputState,
     pub search_input: TextInputState,
     pub rename_target_path: Option<PathBuf>,
@@ -2296,6 +2299,7 @@ impl LumaFilesState {
             tag_filter: None,
             tags: HashMap::new(),
             tag_catalog: Default::default(),
+            layouts:Default::default(), quick:Default::default(),
             sidebar_places: Vec::new(),
             sidebar_drives: Vec::new(),
             active_popup: ActivePopup::None,
@@ -2402,6 +2406,7 @@ impl LumaFilesState {
             drag_tab_offset_x: 0.0,
             main_hidden_for_transfer: false,
             input_focus: InputFocus::None,
+            suggestions: Default::default(),
             address_input: TextInputState::default(),
             search_input: TextInputState::default(),
             rename_target_path: None,
@@ -2959,6 +2964,8 @@ impl LumaFilesState {
             active |= pm.template_indicator.tick(dt_secs);
         }
         active |= self.sidebar_width_anim.step(dt_secs);
+        active |= self.suggestions.scroll.get_mut().tick(dt_secs);
+        for row in self.quick.rows.iter_mut().chain(&mut self.suggestions.rows) { active |= row.get_mut().tick(dt_secs); }
         for row in &mut self.workspace_rows { active |= row.get_mut().tick(dt_secs); }
         active |= self.printer_nav_row.get_mut().tick(dt_secs);
         active |= self.preview_width_anim.step(dt_secs);
@@ -3211,6 +3218,8 @@ impl LumaFilesState {
 
     pub fn has_active_ui_anims(&self) -> bool {
         self.header.animating() || self.sidebar_width_anim.active
+            || self.suggestions.scroll.borrow().is_animating()
+            || self.quick.rows.iter().chain(&self.suggestions.rows).any(|r| r.borrow().is_animating())
             || self.workspace_rows.iter().any(|r| r.borrow().is_animating())
             || self.printer_nav_row.borrow().is_animating()
             || self.preview_width_anim.active
@@ -3610,7 +3619,7 @@ impl LumaFilesState {
     pub fn effective_group_by(&self, pane: &PaneState) -> GroupByField {
         if self.group_by != GroupByField::None {
             self.group_by
-        } else if self.template_for(&pane.current_path, pane.active_template) == FolderTemplate::Downloads
+        } else if !self.layouts.dirs.contains_key(&normalize_path_key(&pane.current_path)) && !self.layouts.templates.contains_key(&FolderTemplate::Downloads) && self.template_for(&pane.current_path, pane.active_template) == FolderTemplate::Downloads
             && self.pane_view(pane) == ViewStyle::Details
         {
             GroupByField::Modified

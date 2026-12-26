@@ -225,6 +225,8 @@ pub mod win {
             sources: Vec<PathBuf>,
             dest_dir: PathBuf,
         },
+        PrepareRename { tab:u64,pane:PaneId,paths:Vec<PathBuf> },
+        RenameMany { set:crate::daily::RenameSet,base:String },
         Rename {
             path: PathBuf,
             new_name: String,
@@ -358,6 +360,7 @@ pub mod win {
             req_gen: u64,
             preview: PreviewContentUi,
         },
+        RenameReady(crate::daily::RenameSet),
         TransferReport(Arc<crate::transfer_report::Report>),
         BatchProgress(BatchProgressUi),
         Toast(String),
@@ -5883,6 +5886,60 @@ pub mod win {
                     );
                     emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Left));
                     emit(&events, hwnd_raw, WorkerEvent::RefreshPane(PaneId::Right));
+                }
+                Ok(WorkerCmd::PrepareRename { tab,pane,paths }) => {
+                    let items:Result<Vec<_>,_>=paths.into_iter().map(|p|{
+                        capture_delete_identity(&p).map(|id|(p,id))
+                    }).collect();
+                    let event=match items{
+                        Ok(items)=>WorkerEvent::RenameReady(crate::daily::RenameSet{tab,pane,items}),
+                        Err((reason,_))=>WorkerEvent::Toast(format!("无法准备重命名：{reason}")),
+                    };
+                    emit(&events,hwnd_raw,event);
+                }
+                Ok(WorkerCmd::RenameMany { set, base }) => {
+                    let mut count=0;
+                    let mut skipped=0;
+                    let mut no_undo=0;
+                    let result=(||->Result<(),String>{
+                        let mut actions=Vec::new();
+                        for (i,(path,id)) in set.items.iter().enumerate(){
+                            let name=set.name(i,&base)?;
+                            verify_delete_identity(path,id).map_err(|e|e.0)?;
+                            if path.file_name()==Some(std::ffi::OsStr::new(&name)){skipped+=1;continue;}
+                            match std::fs::symlink_metadata(path.with_file_name(&name)){
+                                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                                Ok(_)=>return Err(format!("“{name}”已存在，未改动任何项目")),
+                                Err(e)=>return Err(format!("无法检查“{name}”：{e}")),
+                            }
+                            let source=browser.resolve_file_target(path.clone()).and_then(wait_result).map_err(|e|friendly_error(&e))?;
+                            verify_delete_identity(path,id).map_err(|e|e.0)?;
+                            actions.push((i,FileAction::Rename{source,name:name.into()}));
+                        }
+                        for (i,action) in actions{
+                            let (path,id)=&set.items[i];
+                            verify_delete_identity(path,id).map_err(|e|e.0)?;
+                            let batch=browser.file_batch(vec![action],Collision::Fail).map_err(|e|friendly_error(&e))?;
+                            match wait_result(batch.request).map_err(|e|friendly_error(&e))?.pop(){
+                                Some(ItemResult::Done{undo,recovery_id,..})=>{
+                                    count+=1;
+                                    let receipt=persist_undo(&browser,undo,recovery_id).ok();
+                                    if receipt.is_none(){no_undo+=1;}
+                                    record_undo(&undo_log,receipt.map(|n|(n,format!("重命名 {}",path.file_name().unwrap_or_default().to_string_lossy()))),&events,hwnd_raw);
+                                }
+                                Some(ItemResult::Failed(e))=>return Err(friendly_error(&e)),
+                                _=>return Err("结果未知，请核对当前目录".into()),
+                            }
+                        }
+                        Ok(())
+                    })();
+                    tracing::debug!(target:"luma_files::daily",count,skipped,no_undo,ok=result.is_ok(),"rename_many");
+                    let mut text=format!("批量重命名 · 已完成 {count} 项");
+                    if skipped>0{text.push_str(&format!("，名称未变 {skipped} 项"));}
+                    if no_undo>0{text.push_str(&format!("，{no_undo} 项未保存撤销记录"));}
+                    if let Err(reason)=result{text.push_str(&format!(" · 已停止：{reason}"));}
+                    emit(&events,hwnd_raw,WorkerEvent::RefreshPane(set.pane));
+                    emit(&events,hwnd_raw,WorkerEvent::Toast(text));
                 }
                 Ok(WorkerCmd::Rename { path, new_name, pane }) => {
                     let trimmed = new_name.trim();

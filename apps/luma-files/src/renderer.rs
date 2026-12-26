@@ -114,6 +114,9 @@ pub mod win {
         NavForward,
         NavUp,
         NavRefresh,
+        AddressHistory,
+        CrumbList(String),
+        AddressChoice(usize),
         AddressBar,
         Breadcrumb(String),
         CopyAddressPath,
@@ -1957,7 +1960,7 @@ pub mod win {
             let addr_focused = state.editing_address();
             let addr_shaking = state.addr_shake_anim.active && shell_core::anim::effective_motion_level() > 0;
             let active_pane = state.current_tab().active();
-            let addr_inner_r = addr_r - copy_btn_w - 6.0;
+            let addr_inner_r = addr_r - copy_btn_w - 32.0;
             let (addr_ht, _) = self.btn_hover_t(state, addr_l, 45.0, addr_inner_r, 73.0);
             let addr_bg = if !addr_focused && addr_ht > 0.01 {
                 rgba(surface2.r + 0.025 * addr_ht, surface2.g + 0.028 * addr_ht, surface2.b + 0.036 * addr_ht, 1.0)
@@ -1978,6 +1981,12 @@ pub mod win {
                 self.draw_focus_ring(addr_l, 45.0, addr_r, 73.0, 6.0);
             }
             self.addr_text_left = addr_l + 10.0;
+            if let Some(canvas)=&self.menu_canvas {
+                let r=luma_ui::RectF::new(addr_inner_r+2.,47.,24.,24.);
+                let (hover,press)=self.btn_hover_t(state,r.x,r.y,r.right(),r.bottom());
+                canvas.draw_button_rounded(r,5.,"⌄",luma_ui::ButtonTone::Ghost,&pal,hover,if press{1.}else{0.},1.);
+                self.push_hit(r.x,r.y,r.right(),r.bottom(),HitTarget::AddressHistory);
+            }
             // Register blank AddressBar click underneath breadcrumbs so clicking empty right space enters edit mode!
             self.push_hit(addr_l, 45.0, addr_inner_r, 73.0, HitTarget::AddressBar);
             if addr_focused {
@@ -2015,7 +2024,12 @@ pub mod win {
                 for (ci, ((seg_lbl, seg_path), &est_w)) in crumbs.iter().zip(seg_widths.iter()).enumerate() {
                     if ci > 0 {
                         if bx + 12.0 >= bc_clip_l && bx <= bc_clip_r {
-                            self.draw_text("/", &self.font_center, bx, 45.0, bx + 12.0, 73.0, text_dim);
+                            let parent=&crumbs[ci-1].1;
+                            if std::path::Path::new(parent).is_absolute() && let Some(canvas)=&self.menu_canvas {
+                                let (h,p)=self.btn_hover_t(state,bx,46.,bx+12.,72.);
+                                canvas.draw_button_rounded(luma_ui::RectF::new(bx,46.,12.,26.),4.,"›",luma_ui::ButtonTone::Ghost,&pal,h,if p{1.}else{0.},1.);
+                                self.push_hit(bx.max(bc_clip_l),46.,(bx+12.).min(bc_clip_r),72.,HitTarget::CrumbList(parent.clone()));
+                            }else{self.draw_text("/", &self.font_center, bx, 45.0, bx + 12.0, 73.0, text_dim);}
                         }
                         bx += 12.0;
                     }
@@ -2494,24 +2508,30 @@ pub mod win {
             }
             sy += 22.0;
             if !state.quick_access_collapsed {
-                for place in state.sidebar_places.iter() {
-                    let hit_t = sy.max(body_top);
-                    let hit_b = (sy + 26.0).min(body_bottom);
-                    if hit_b > hit_t {
-                        let selected = active_norm == normalize_path_key(&place.path);
-                        let (sht, sp) = self.btn_hover_t(state, 8.0, hit_t, sidebar_w - 8.0, hit_b);
-                        let sdy = if sp { 1.0 } else { 0.0 };
-                        self.bind_row(luma_ui::RectF::new(8., sy + sdy, sidebar_w - 16., 26.), 6., selected, sht, sp, 1.);
-                        self.draw_text(
-                            &place.label,
-                            &self.font_ui,
-                            20.0,
-                            sy,
-                            sidebar_w - 12.0,
-                            sy + 26.0,
-                            if selected { accent } else { text_main },
-                        );
-                        self.push_hit(8.0, hit_t, sidebar_w - 8.0, hit_b, HitTarget::SidebarPlace(place.path.clone()));
+                let mut order:Vec<usize>=(0..state.sidebar_places.len()).collect();
+                if let (Some((path,_,_,true)),Some(to))=(&state.quick.dragging,state.quick.drop_at)
+                    && let Some(from)=state.sidebar_places.iter().position(|p|p.path==*path)
+                    && to<order.len() {
+                    order.remove(from);order.insert(to,from);
+                }
+                for (slot,i) in order.into_iter().enumerate() {
+                    let place=&state.sidebar_places[i];
+                    let bounds=luma_ui::RectF::new(8.,sy,sidebar_w-16.,26.);
+                    let view=luma_ui::RectF::new(0.,body_top,sidebar_w,body_bottom-body_top);
+                    if let Some(row)=state.quick.rows.get(i) && let Some(canvas)=self.menu_canvas.as_ref() {
+                        let mut row=row.borrow_mut();
+                        let hot=state.active_popup==ActivePopup::None && luma_ui::SideNavRow::visible_rect(bounds,view)
+                            .is_some_and(|r|r.contains(state.hover_pos.0,state.hover_pos.1));
+                        row.set_hover(hot);
+                        let dragging=state.quick.dragging.as_ref().is_some_and(|(p,_,_,moving)|*moving&&*p==place.path);
+                        row.set_pressed(dragging || hot && state.pressed_pos.is_some());
+                        let spec=luma_ui::SideNavRowSpec{label:&place.label,
+                            icon:if state.quick.config.file(&place.path){luma_ui::LumaIcon::File}else{luma_ui::LumaIcon::Folder},
+                            selected:dragging || active_norm==normalize_path_key(&place.path)};
+                        if let Some(r)=canvas.draw_side_nav_row(bounds,view,&spec,&row,&pal,1.) {
+                            if let Some(surface)=luma_ui::SideNavRow::click_surface(bounds,view){self.ink.borrow_mut().rows.push(surface);}
+                            self.push_hit(r.x,r.y,r.right(),r.bottom(),HitTarget::SidebarPlace(state.sidebar_places[slot].path.clone()));
+                        }
                     }
                     sy += 27.0;
                 }
@@ -3135,6 +3155,37 @@ pub mod win {
                 canvas.draw_ripples_for_layer(&state.ripples, luma_ui::RippleLayer::Overlay, &pal, 1.);
             }
 
+            let list=&state.suggestions;
+            if addr_focused && state.active_popup==ActivePopup::None && !list.paths.is_empty() {
+                let n=list.paths.len().min(list.rows.len());
+                let panel=luma_ui::RectF::new(addr_l,76.,addr_r-addr_l,12.+n as f32*32.);
+                if let Some(canvas)=&self.menu_canvas {canvas.draw_flyout_glass_shell(panel,10.,&pal,1.);}
+                self.push_hit(panel.x,panel.y,panel.right(),panel.bottom(),HitTarget::AddressChoice(usize::MAX));
+                for (j,path) in list.paths.iter().skip(list.first).take(n).enumerate() {
+                    let i=j+list.first;
+                    let r=luma_ui::RectF::new(panel.x+6.,panel.y+6.+j as f32*32.,panel.w-if list.paths.len()>n{23.}else{12.},32.);
+                    let mut row=list.rows[j].borrow_mut();
+                    let hot=r.contains(state.hover_pos.0,state.hover_pos.1);
+                    row.set_hover(hot);
+                    row.set_pressed(hot && state.pressed_pos.is_some());
+                    let mut label=std::borrow::Cow::Borrowed(path.as_str());
+                    let max=((r.w-50.)/9.).max(8.) as usize;
+                    if let Some((cut,_))=path.char_indices().rev().nth(max-1) {
+                        label=std::borrow::Cow::Owned(format!("…{}",&path[cut..]));
+                    }
+                    let spec=luma_ui::SideNavRowSpec{label:&label,icon:if list.history || path.ends_with(['/', '\\'])||path.starts_with("shell:"){luma_ui::LumaIcon::Folder}else{luma_ui::LumaIcon::File},selected:list.highlight==Some(i)};
+                    if let Some(canvas)=&self.menu_canvas && let Some(b)=canvas.draw_side_nav_row(r,panel,&spec,&row,&pal,1.) {
+                        self.push_hit(b.x,b.y,b.right(),b.bottom(),HitTarget::AddressChoice(i));
+                    }
+                }
+                if let Some(canvas)=&self.menu_canvas && list.paths.len()>n {
+                    let m=luma_ui::ScrollMetrics::vertical(panel.inset(3.,6.),(list.paths.len()-n) as f32*32.,list.first as f32*32.);
+                    list.metrics.set(Some(m));
+                    let mut scroll=list.scroll.borrow_mut();
+                    scroll.set_hover_from_cursor(m,Some(state.hover_pos));
+                    scroll.draw(canvas,m,pal.text_secondary);
+                }
+            }
             if state.conflict_dialog.is_visible() {
                 use windows_core::Interface;
                 if self.menu_canvas.is_none() {
@@ -4643,7 +4694,12 @@ pub mod win {
                     let mut items: Vec<(String, &'static str)> = vec![
                         (format!("打开 {label}"), "open"),
                     ];
-                    if !is_recycle && !is_network {
+                    if std::path::Path::new(path).is_absolute() {
+                        let label=if !state.is_pinned(path) {"固定到快速访问"} else if state.quick.config.file(path) {"取消收藏"} else {"取消固定"};
+                        items.push((label.into(),"pin_quick"));
+                        if state.is_pinned(path){items.push(("移到顶部".into(),"quick_top"));}
+                    }
+                    if !is_recycle && !is_network && !state.quick.config.file(path) {
                         items.push(("在新标签页中打开".to_string(), "open_new_tab"));
                     }
                     if !is_this_pc && !is_recycle && !is_network {

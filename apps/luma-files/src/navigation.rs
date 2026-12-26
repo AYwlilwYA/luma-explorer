@@ -175,6 +175,8 @@ pub struct AddressQuery {
     pub text: String,
     pub base: String,
     pub reverse: bool,
+    pub suggest: bool,
+    pub dirs_only: bool,
     pub hidden: bool,
 }
 
@@ -224,6 +226,7 @@ impl AddressQuery {
                 continue;
             }
             let folder = item.file_type().is_ok_and(|ft| ft.is_dir());
+            if self.dirs_only && !folder { continue; }
             let separator = if folder { "\\" } else { "" };
             matches.push((!folder, format!("{parent}{name}{separator}")));
             if matches.len() == 256 {
@@ -237,7 +240,7 @@ impl AddressQuery {
 
 #[derive(Default)]
 pub struct AddressJobs {
-    tx: Option<std::sync::mpsc::SyncSender<AddressQuery>>,
+    tx: Option<std::sync::mpsc::Sender<AddressQuery>>,
 }
 
 impl AddressJobs {
@@ -247,11 +250,12 @@ impl AddressJobs {
         sink: crate::engine_worker::win::EventHandle,
     ) -> bool {
         if self.tx.is_none() {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<AddressQuery>(1);
+            let (tx, rx) = std::sync::mpsc::channel::<AddressQuery>();
             if std::thread::Builder::new()
                 .name("files-completion".into())
                 .spawn(move || {
-                    for query in rx {
+                    while let Ok(mut query) = rx.recv() {
+                        while let Ok(newer) = rx.try_recv() { query = newer; }
                         let paths = query.candidates();
                         sink.send(crate::engine_worker::win::WorkerEvent::AddressChoices {
                             query,
@@ -267,7 +271,7 @@ impl AddressJobs {
         }
         self.tx
             .as_ref()
-            .is_some_and(|tx| tx.try_send(query).is_ok())
+            .is_some_and(|tx| tx.send(query).is_ok())
     }
 }
 
@@ -313,7 +317,7 @@ mod tests {
             base: "C:\\".into(),
             text: "工具".into(),
             hidden: false,
-            reverse: false,
+            reverse: false, suggest:false,dirs_only:false,
         };
         assert!(query.current(&state));
         state.clear_input_focus();

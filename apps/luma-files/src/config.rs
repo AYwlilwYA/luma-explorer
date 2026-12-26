@@ -286,6 +286,12 @@ pub fn update_config_field_atomic(mutate: impl FnOnce(&mut LumaFilesConfig)) -> 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FolderViewsStore {
     #[serde(default)]
+    pub layouts: std::collections::HashMap<String,crate::daily::Layout>,
+    #[serde(default)]
+    pub layouts_by_type: std::collections::HashMap<crate::state::FolderTemplate,crate::daily::Layout>,
+    #[serde(default)]
+    pub quick: crate::daily::QuickConfig,
+    #[serde(default)]
     pub template_views: std::collections::HashMap<crate::state::FolderTemplate, ViewStyle>,
     #[serde(default)]
     device_grid_version: u8,
@@ -414,7 +420,7 @@ pub fn save_folder_views(store: &FolderViewsStore) {
     });
 }
 
-fn update_views(mutate: impl FnOnce(&mut FolderViewsStore)) -> bool {
+pub(crate) fn update_views(mutate: impl FnOnce(&mut FolderViewsStore)) -> bool {
     let path = folder_views_path();
     with_file_lock(&path, || {
         let mut merged = match std::fs::read_to_string(&path) {
@@ -431,9 +437,11 @@ fn update_views(mutate: impl FnOnce(&mut FolderViewsStore)) -> bool {
     }).unwrap_or(false)
 }
 
-pub fn set_template_view(key: &str, template: crate::state::FolderTemplate, view: Option<ViewStyle>) -> bool {
+pub fn set_template_view(key: &str, template: crate::state::FolderTemplate, view: Option<ViewStyle>, layout: crate::daily::Layout) -> bool {
     update_views(|store| {
         store.views.remove(key);
+        store.layouts.remove(key);
+        if view.is_some(){ store.layouts_by_type.insert(template,layout); } else { store.layouts_by_type.remove(&template); }
         if let Some(v) = view { store.template_views.insert(template, v); }
         else { store.template_views.remove(&template); }
     })
@@ -442,6 +450,7 @@ pub fn set_template_view(key: &str, template: crate::state::FolderTemplate, view
 pub fn update_folder_template(key: &str, template: Option<crate::state::FolderTemplate>) -> bool {
     update_views(|store| {
         store.views.remove(key);
+        store.layouts.remove(key);
         if let Some(t) = template { store.templates.insert(key.to_owned(), t); }
         else { store.templates.remove(key); }
     })
