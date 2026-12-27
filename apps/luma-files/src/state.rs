@@ -1467,7 +1467,7 @@ pub struct PaneState {
     pub structured_search: bool,
     pub search_status: String,
     pub search_more: bool,
-    pub search_current_dir_only: bool,
+    pub content_pending: bool,
     pub active_request_id: u64,
     layouts: std::cell::RefCell<Vec<std::rc::Rc<RowLayout>>>,
     pub pending_select: Option<String>,
@@ -1510,7 +1510,7 @@ impl PaneState {
             structured_search: false,
             search_status: String::new(),
             search_more: false,
-            search_current_dir_only: false,
+            content_pending: false,
             active_request_id: 0,
             layouts: Default::default(),
             pending_select: None,
@@ -1546,6 +1546,7 @@ impl PaneState {
         self.max_scroll = 0.0;
         self.search_active = false;
         self.search_query.clear();
+        self.content_pending = false;
         self.selected_paths.clear();
         self.primary_selected = None;
         self.selection_anchor = None;
@@ -1607,6 +1608,7 @@ impl PaneState {
         self.max_scroll = 0.0;
         self.search_active = false;
         self.search_query.clear();
+        self.content_pending = false;
         self.selected_paths.clear();
         self.primary_selected = None;
         self.selection_anchor = None;
@@ -1631,6 +1633,7 @@ impl PaneState {
         self.max_scroll = 0.0;
         self.search_active = false;
         self.search_query.clear();
+        self.content_pending = false;
         self.selected_paths.clear();
         self.primary_selected = None;
         self.selection_anchor = None;
@@ -1667,7 +1670,7 @@ impl PaneState {
 
     // 高级搜索已在后台匹配，二次用表达式过滤文件名会丢失命中。
     fn local_name_filter(&self) -> String {
-        if self.search_active && self.structured_search { String::new() }
+        if self.content_pending || (self.search_active && self.structured_search) { String::new() }
         else { self.search_query.trim().to_ascii_lowercase() }
     }
 
@@ -4252,6 +4255,19 @@ mod tests {
             drive_used_ratio: None,
             tag,
         }
+    }
+
+    #[test]
+    fn pending_content_does_not_filter_filenames_or_drop_selection() {
+        let mut p = PaneState::new("test");
+        p.entries = vec![mk_row("report.txt", false, 10, 0, None)];
+        p.search_query = "content:meeting".into();
+        p.content_pending = true;
+        let tags = HashMap::new();
+        p.select_all(None, &tags);
+        assert_eq!(p.selected_visible(None, &tags).len(), 1);
+        p.navigate_to("next".into());
+        assert!(!p.content_pending);
     }
 
     #[test]

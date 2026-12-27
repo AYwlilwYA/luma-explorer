@@ -13,7 +13,10 @@ pub(crate) struct Snapshot {
     x: f32,
     y: f32,
     pub query: String,
-    pub local: bool,
+    // 旧版按此字段决定是否传搜索根，新版始终使用各窗格路径。
+    local: bool,
+    #[serde(default)]
+    draft: String,
     #[serde(default)]
     pub loaded: usize,
 }
@@ -30,13 +33,14 @@ impl Snapshot {
                 .map(|r| r.full_path.to_string_lossy().into_owned()),
             x: p.details_scroll_x,
             y: p.scroll_y,
-            query: if p.search_active {
+            query: if p.search_active && !p.content_pending {
                 p.search_query.clone()
             } else {
                 String::new()
             },
-            local: p.search_current_dir_only,
-            loaded: if p.structured_search {
+            local: true,
+            draft: if p.content_pending { p.search_query.clone() } else { String::new() },
+            loaded: if p.structured_search && !p.content_pending {
                 p.entries.len()
             } else {
                 0
@@ -47,7 +51,11 @@ impl Snapshot {
         p.history_back = std::mem::take(&mut self.back);
         p.history_forward = std::mem::take(&mut self.forward);
         p.search_query = self.query.clone();
-        p.search_current_dir_only = self.local;
+        p.content_pending = self.query.is_empty() && !self.draft.is_empty();
+        if p.content_pending {
+            p.search_query = std::mem::take(&mut self.draft);
+            p.search_status = CONTENT_PROMPT.into();
+        }
         p.handoff = Some((p.active_request_id, self));
     }
     pub fn restore(p: &mut PaneState) {
@@ -85,11 +93,33 @@ impl Snapshot {
         tracing::debug!(target:"luma_files::handoff",count=p.selected_paths.len(),scroll_y=p.scroll_y,back=p.history_back.len(),forward=p.history_forward.len(),"restored");
     }
 }
+pub const CONTENT_PROMPT: &str = "按 Enter 搜索正文";
 pub const LIMIT: usize = 8 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn content_draft_is_never_executed_by_receiver() {
+        let mut a = PaneState::new(r"D:\scope");
+        a.search_query = "content:report".into();
+        a.content_pending = true;
+        for was_active in [false, true] {
+            a.search_active = was_active;
+            let snapshot = Snapshot::capture(&a);
+            assert!(snapshot.query.is_empty());
+            let mut b = PaneState::new(&a.current_path);
+            snapshot.queue(&mut b);
+            Snapshot::restore(&mut b);
+            assert_eq!(b.search_query, a.search_query);
+            assert!(b.content_pending && !b.search_active);
+        }
+        a.content_pending = false;
+        let submitted = Snapshot::capture(&a);
+        assert_eq!(submitted.query, a.search_query);
+        assert!(submitted.local && submitted.draft.is_empty());
+    }
+
     #[test]
     fn transfer_restores_both_stacks_but_not_deleted_files() {
         let mut a = PaneState::new(r"D:\a");

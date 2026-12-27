@@ -4460,6 +4460,7 @@ mod win_app {
 
     fn resume_tab(ctx:&mut AppContext,payload:crate::MergeTabPayload) {
         let Some(panes)=payload.panes else{return};
+        unsafe { let _ = KillTimer(Some(ctx.hwnd), TIMER_SEARCH_DEBOUNCE); }
         let dual=ctx.state.current_tab().dual_pane;
         let key = normalize_path_key(&ctx.state.current_tab().pane(payload.active_pane).current_path);
         if ctx.state.active_view() != payload.view_mode {
@@ -4472,8 +4473,8 @@ mod win_app {
         for (side,snapshot) in [PaneId::Left,PaneId::Right].into_iter().zip(panes){
             if side==PaneId::Right && !dual{break}
             if !snapshot.query.is_empty(){
-                let base=ctx.state.current_tab().pane(side).current_path.clone();
-                send_search(ctx,side,snapshot.query.clone(),snapshot.local.then(||PathBuf::from(base)));
+                tracing::debug!(target:"luma_files::handoff",?side,loaded=snapshot.loaded,"resume scoped search");
+                send_search(ctx, side, snapshot.query.clone());
             }
             snapshot.queue(ctx.state.current_tab_mut().pane_mut(side));
         }
@@ -4539,12 +4540,18 @@ mod win_app {
         });
     }
 
-    fn send_search(ctx: &mut AppContext, pane: PaneId, query: String, within_dir: Option<PathBuf>) {
+    fn send_search(ctx: &mut AppContext, pane: PaneId, query: String) {
         let tab_id = ctx.state.current_tab().id;
         let req_gen = ctx.state.next_req_gen;
         ctx.state.next_req_gen += 1;
         let p = ctx.state.current_tab_mut().pane_mut(pane);
         p.active_request_id = req_gen;
+        // 接收旧标签也不允许把目录搜索扩大到全部磁盘。
+        let within_dir = Some(PathBuf::from(&p.current_path));
+        p.content_pending = false;
+        p.handoff = None;
+        p.pending_navigation = false;
+        p.error_message = None;
         p.search_active = !query.trim().is_empty();
         p.search_more = false;
         p.search_status = "搜索中…".into();
@@ -7119,8 +7126,7 @@ mod win_app {
                                 let pane = ctx.state.current_tab().active_pane;
                                 let q = ctx.state.current_tab().pane(pane).search_query.clone();
                                 if !q.trim().is_empty() {
-                                    let root = ctx.state.current_tab().pane(pane).current_path.clone();
-                                    send_search(ctx, pane, q, Some(PathBuf::from(root)));
+                                    send_search(ctx, pane, q);
                                 }
                             }
                             _ => {}
@@ -7497,6 +7503,7 @@ mod win_app {
                                             p.search_more = more;
                                             if more && let Some((generation,snapshot))=&p.handoff && *generation==req_gen {
                                                 if snapshot.loaded>p.entries.len() {
+                                                    tracing::debug!(target:"luma_files::handoff",?pane,rows=p.entries.len(),loaded=snapshot.loaded,"resume next page");
                                                     p.search_more=false;
                                                     ctx.engine.send(WorkerCmd::SearchMore{tab_id,pane,req_gen});
                                                 } else if let Some(ti)=ctx.state.tabs.iter().position(|t|t.id==tab_id) {
@@ -9675,7 +9682,8 @@ mod win_app {
                             ctx.state.input_focus = InputFocus::SearchBox;
                         } else if ctx.state.active_popup == ActivePopup::None && !ctx.ime_composing
                             && (ctx.state.input_focus == InputFocus::None || ctx.state.search_focused())
-                            && ctrl && vk == VK_RETURN.0 && ctx.state.current_tab().active().search_active {
+                            && ctrl && vk == VK_RETURN.0 && ctx.state.current_tab().active().search_active
+                            && !ctx.state.current_tab().active().content_pending {
                             let tab = ctx.state.current_tab();
                             let p = tab.active();
                             if !is_repeat && p.search_more {
@@ -9687,13 +9695,12 @@ mod win_app {
                                 p.search_more = false;
                                 p.search_status = "搜索中…".into();
                             } else if !is_repeat && !p.structured_search && !p.search_query.trim().is_empty() {
-                                let root = PathBuf::from(&p.current_path);
                                 let q = format!("({})", p.search_query);
                                 let pane = tab.active_pane;
                                 ctx.state.current_tab_mut().pane_mut(pane).search_query = q.clone();
                                 ctx.state.search_input.set_all(q.clone(), false);
                                 unsafe { let _ = KillTimer(Some(ctx.hwnd), TIMER_SEARCH_DEBOUNCE); }
-                                send_search(ctx, pane, q, Some(root));
+                                send_search(ctx, pane, q);
                             }
                         } else if ctx.state.search_focused() && !ctx.ime_composing && ctrl && shift && vk == VK_DELETE.0 {
                             ctx.search_history = Default::default();
@@ -10423,8 +10430,7 @@ mod win_app {
                 ctx.state.suggestions.replace(vec![]);
                 ctx.state.suggestions.search_draft=Some(q.clone());
                 ctx.search_history.push(&q);
-                let root = ctx.state.current_tab().active().current_path.clone();
-                send_search(ctx, pane, q, Some(PathBuf::from(root)));
+                send_search(ctx, pane, q);
             }
             InputFocus::InlineRename => {
                 if ctx.state.alias_editing {
@@ -10631,7 +10637,9 @@ mod win_app {
                     p.selection_anchor = None;
                 }
             }
-            ctx.state.current_tab_mut().pane_mut(pane).search_query = q.clone();
+            let editing = ctx.state.current_tab_mut().pane_mut(pane);
+            editing.search_query = q.clone();
+            editing.content_pending = crate::search_expr::explicit_content(&q);
             if prune_selection_to_visible(ctx, ti, pane) {
                 sync_preview_for_active_tab(ctx);
             }
@@ -10648,7 +10656,7 @@ mod win_app {
             } else if crate::search_expr::explicit_content(&q) {
                 unsafe { let _ = KillTimer(Some(ctx.hwnd), TIMER_SEARCH_DEBOUNCE); }
                 let p = ctx.state.current_tab_mut().pane_mut(pane);
-                p.search_status = "按 Enter 搜索正文 · 仅限本地 UTF-8 / UTF-16 文本 ≤ 2 MiB".into();
+                p.search_status = crate::handoff::CONTENT_PROMPT.into();
                 p.search_more = false;
             } else {
                 unsafe {
@@ -11855,6 +11863,7 @@ mod win_app {
                 let cur_path = {
                     let p = ctx.state.current_tab_mut().pane_mut(ap);
                     p.search_query.clear();
+                    p.content_pending = false;
                     p.search_active = false;
                     p.current_path.clone()
                 };

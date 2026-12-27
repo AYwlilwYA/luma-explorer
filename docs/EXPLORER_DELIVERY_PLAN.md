@@ -434,3 +434,10 @@
 - apps/luma-files/src/engine_worker.rs 的 RenameMany 按一次确认收集实际改名凭据，跳过同名项。session_ops.rs 的 record_renames 沿用 Step::Saved 与 Replay，在改名中途停止时也发布已成功部分。复用现有 luma-ui 对话框与撤销菜单，无新增控件。回退点 rollback/rename-group-0456596。
 - guestlab/rename18.cmd 以隔离文件夹和文本文件运行，检查两个方向同名保护、连续往返、第二个项目占用时首项的撤销与重做。调试目标 luma_files::history 输出 rename group recorded 数量，luma_files::daily 记录 rename_many。构建 25E2630B，执行证据以 vm-out/rename18 为准。
 - 固定客机 vm-out/rename18，文件管理器 261 通过、13 忽略，文件引擎 59 通过、3 忽略。tabs/report.log 12 项全通过，promptfirst.png 预览与文件名一致，app.log 成功 2 项与占用后仅成功 1 项的凭据数分别为 2、1。
+
+### 第一批 · 搜索标签交接范围与草稿（2026-12-27）
+
+- 旧 Snapshot 从未更新的 search_current_dir_only 读取范围，普通目录接收端会传 None，结构化检索会遍历本地固定盘。main.rs 的 send_search 现在统一使用各自窗格的当前路径，保留 shell:ThisPc 的全盘语义。handoff.rs 保留旧 local 字段供旧版接收，接收旧快照不依赖该标记。SearchStatus 续页增加 luma_files::handoff 调试计数，不记录路径和表达式。
+- state.rs 区分编辑中的正文草稿与已提交搜索。未提交草稿不作为文件名过滤，不在交接时启动，输入框和底部状态沿用现有控件。重用 tab_delivery.rs 的双请求回执、SharedAxisAnim 和现有 luma-ui 搜索输入。回退点 rollback/search-tab-daf9df9。
+- 固定客机 guestlab/tab19.cmd，输出 vm-out/tab19。三个路径分别准备 530 个同名样本，两窗格预期分别恢复 500 和 530 项，检查选中路径、加载下一页与未提交正文草稿。另含 content_draft_is_never_executed_by_receiver 和 pending_content_does_not_filter_filenames_or_drop_selection。
+- 构建 AB3FCE3B 和测试 3A965F6F 编译通过，脚本语法检查通过。UE 连续启动，避让后客机关机，尚无本版运行结果。
