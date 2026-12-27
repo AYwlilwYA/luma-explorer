@@ -19,6 +19,77 @@ impl Watch {
     }
 }
 
+// 来源保留离线目录，身份校验只在工作区线程进行。
+#[derive(PartialEq, Eq)]
+enum SourceState {
+    Offline,
+    Online(Option<crate::fulltext::RootId>),
+}
+
+fn source_state(path: &Path) -> SourceState {
+    use windows::{core::HSTRING, Win32::Storage::FileSystem::GetDriveTypeW};
+    if !safe_local(path) || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return SourceState::Offline;
+    }
+    let root = path.ancestors().last().unwrap_or(path);
+    let drive = unsafe { GetDriveTypeW(&HSTRING::from(root.as_os_str())) };
+    if !matches!(drive, 2 | 3 | 5 | 6) || !visible_directory(path) {
+        return SourceState::Offline;
+    }
+    SourceState::Online(crate::fulltext::directory_identity(path))
+}
+
+fn config_stamp() -> Option<(SystemTime, u64)> {
+    let meta = crate::config::folder_views_path().metadata().ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn custom_roots() -> Vec<String> {
+    crate::config::load_folder_views().quick.gallery_roots
+}
+
+struct Sources {
+    paths: Vec<(PathBuf, SourceState)>,
+    custom: Vec<String>,
+    stamp: Option<(SystemTime, u64)>,
+    next: usize,
+    dirty: bool,
+}
+
+impl Sources {
+    fn read(mut paths: Vec<PathBuf>) -> Self {
+        let stamp = config_stamp();
+        let custom = custom_roots();
+        paths.extend(custom.iter().map(PathBuf::from));
+        paths.retain(|p| safe_local(p));
+        paths.sort();
+        paths.dedup();
+        let paths = paths.into_iter().map(|p| {
+            let state = source_state(&p);
+            (p, state)
+        }).collect();
+        Self { paths, custom, stamp, next: 0, dirty: false }
+    }
+
+    fn changed(&mut self) -> bool {
+        if self.dirty { return true; }
+        let stamp = config_stamp();
+        if self.stamp != stamp {
+            self.stamp = stamp;
+            self.dirty = self.custom != custom_roots();
+        }
+        if !self.paths.is_empty() {
+            let (path, old) = &self.paths[self.next];
+            self.next = (self.next + 1) % self.paths.len();
+            self.dirty |= source_state(path) != *old;
+        }
+        if self.dirty {
+            tracing::debug!(target:"luma_files::gallery",sources=self.paths.len(),"sources_changed");
+        }
+        self.dirty
+    }
+}
+
 // 工作区线程只发变更提示，不在无图库窗口时扫描磁盘。
 pub(crate) fn needs_refresh() -> bool {
     CACHE.with(|slot| {
@@ -33,7 +104,8 @@ pub(crate) fn needs_refresh() -> bool {
         if c.notified.is_some_and(|t| t.elapsed().as_secs() < 3) {
             return false;
         }
-        if c.started.elapsed().as_secs() >= 600 || c.watches.iter().any(|w| w.0.has_changes()) {
+        if c.epoch != EPOCH.load(Ordering::Relaxed) || c.sources.changed()
+            || c.started.elapsed().as_secs() >= 600 || c.watches.iter().any(|w| w.0.has_changes()) {
             c.notified = Some(Instant::now());
             true
         } else {
@@ -98,6 +170,7 @@ impl Photo {
     }
 }
 struct Catalog {
+    sources: Sources,
     roots: Vec<PathBuf>,
     photos: Vec<Photo>,
     months: BTreeMap<u32, std::ops::Range<usize>>,
@@ -289,21 +362,21 @@ impl Catalog {
     }
 }
 pub(super) fn load(
-    mut roots: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
     page: usize,
     month: Option<u32>,
     stale: impl Fn() -> bool,
     partial: impl Fn(&[FileRow]),
     months: impl FnOnce(crate::state::GallerySummary),
 ) -> Vec<FileRow> {
-    roots.sort();
-    roots.dedup();
-    roots.retain(|p| safe_local(p) && visible_directory(p));
+    let sources = Sources::read(roots);
+    let roots: Vec<_> = sources.paths.iter().filter(|(_, state)| *state != SourceState::Offline)
+        .map(|(p, _)| p.clone()).collect();
     let mut months = Some(months);
     if let Some(rows) = CACHE.with(|slot| {
         let mut hold = slot.borrow_mut();
         let old = hold.as_mut()?;
-        if !old.refresh(&roots, &stale) {
+        if old.sources.paths != sources.paths || old.sources.dirty || !old.refresh(&roots, &stale) {
             return None;
         }
         tracing::debug!(target:"luma_files::gallery",page,total=old.photos.len(),"cache_hit");
@@ -313,7 +386,7 @@ pub(super) fn load(
     }
     let mut previous = CACHE
         .with(|slot| slot.take())
-        .filter(|c| c.epoch == EPOCH.load(Ordering::Relaxed))
+        .filter(|c| c.epoch == EPOCH.load(Ordering::Relaxed) && !c.sources.dirty && c.sources.paths == sources.paths)
         .map(|c| {
             c.photos
                 .into_iter()
@@ -324,6 +397,7 @@ pub(super) fn load(
     let mut todo = std::collections::VecDeque::from(roots.clone());
     let mut visited = HashSet::new();
     let mut cat = Catalog {
+        sources,
         dirs: HashSet::new(),
         touched: Instant::now(),
         notified: None,
@@ -554,6 +628,44 @@ mod tests {
         assert_eq!(stamp(), before);
         assert_eq!(CACHE.with(|c| c.borrow().as_ref().unwrap().last_scan), 0);
     }
+    #[test]
+    #[ignore = "固定 Windows 客机图库来源"]
+    fn reconnect_and_replace_gallery_root() {
+        use std::fs;
+        let lab = PathBuf::from(std::env::var_os("LUMA_OPS_LAB").unwrap()).join("source-cycle");
+        let root = lab.join("相机");
+        let get = || load(vec![], 0, None, || false, |_| {}, |_| {});
+        fs::create_dir_all(&lab).unwrap();
+        assert!(get().is_empty());
+        assert!(crate::config::update_views(|s| s.quick.gallery_roots.push(root.to_string_lossy().into())));
+        assert!(needs_refresh());
+        assert!(get().is_empty());
+        assert!(!needs_refresh());
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("first.png"), b"old").unwrap();
+        assert!(needs_refresh());
+        let rows = get();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].full_path, root.join("first.png"));
+        fs::rename(&root, lab.join("prior")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("second.jpg"), b"new").unwrap();
+        assert!(needs_refresh());
+        let rows = get();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].full_path, root.join("second.jpg"));
+        fs::rename(&root, lab.join("away")).unwrap();
+        assert!(needs_refresh());
+        assert!(get().is_empty());
+        fs::rename(lab.join("prior"), &root).unwrap();
+        assert!(needs_refresh());
+        assert_eq!(get()[0].full_path, root.join("first.png"));
+        assert!(crate::config::update_views(|s| s.quick.gallery_roots.clear()));
+        assert!(needs_refresh());
+        assert!(get().is_empty());
+        assert!(!needs_refresh());
+    }
+
     #[test]
     #[ignore = "固定 Windows 客机万张相册"]
     fn large_live_gallery() {

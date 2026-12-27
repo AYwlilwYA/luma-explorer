@@ -543,3 +543,9 @@
 - 回退点 rollback/paused-surface46。播放线程用 MCI_DGV_STATUS_HWND 查询解码器窗口并校验本进程与直接父窗口。遮挡期间隐藏子窗口，恢复时再次核对身份并无激活显示，位置未变化不重发 put。无有效窗口时保留 MCI 驱动路径。沿用 luma_ui::media_transport::Layout::video_fit，日志 LUMA_MEDIA_PROBE / luma_files::media 仅记录遮挡模式与位置，不存帧。
 - 版本 F862F381，固定客机 guestlab/read46.cmd。vm-out/read46 的 files 271、ui 281、studio 12 通过，16 忽略。GUI 51/51。打开文件夹选项两次，第二次在弹层内缩到 900×600，关闭后恢复至 970×650。两次暂停位置均保持 3275ms，逐次比对 2340 点 diff=0、bleed=0。modal_narrow.png 核实中间尺寸正常。日志两次 paused=true direct=true。
 - 同一版本 guestlab/read47.cmd 在 vm-out/read47 扩展到 56/56。暂停保持 3800ms，恢复播放 4841ms，播放中打开选项 7056ms，关闭后 8111ms，点击进度条定位至 22013ms，画面采样仍 858 点，切换到文本后结束。客机已 Stop→Reset→Status，Running False / key-shell-clean。只覆盖 Win10 虚拟机本地 AVI 和文件夹选项，未验证第三方解码器、拒绝窗口查询的 MCI 设备、硬件解码和所有模态框。
+
+### 第三批 · 图库来源掉线与跨窗口更新
+- 回退点 rollback/gallery48。workspace::gallery::Sources 保留暂时不可用的本机来源，工作区线程空闲时每 750ms 轮查一个目录及配置文件版本。目录身份复用 fulltext::directory_identity，各调用方保留自己的路径校验。当前识别本机固定盘、可移动盘、光盘和内存盘，排除网络映射与隐藏、脱机和重解析目录。容量很大时变更来源仍会重编目录。
+- 来源变更后失效本进程缓存，其他窗口通过配置变化发现来源变化。menu_model 分离 gallery_add 与 gallery_remove，QuickConfig::set_gallery_root 按打开菜单时的意图更新最新配置，重复同一命令不翻转结果。沿用 luma-ui FileMenu、底部 document::Pager 与原有切页动画，来源同步不重播切页动画。RUST_LOG=luma_files::gallery=debug 仅记录来源数和编目量。
+- 固定 Win10 客机 guestlab/album49.cmd，777C5306，vm-out/album49。files 272、ui 281、studio 12 通过，17 个默认忽略中另跑 pages_reuse_and_invalidate、large_live_gallery、reconnect_and_replace_gallery_root 三项通过。模拟 10,100 个条目冷编目 81ms，翻页 106ms 得到 10,000 唯一路径，目录替换只扫 100 项，溢出后重建 10,300 项。
+- GUI 11/11。518 张 8×8 透明 PNG 验证翻页、增删、末页回退。保持图库页面打开并修改隔离配置，添加来源、移走、恢复、同名替换、删除来源依次 517/516/517/519/516 项，558–1062ms。截图 replacement.png 有 new1–3，source_removed.png 无三项，底栏总数一致。模拟双窗口操作意图用单测，未实际并开两窗口点菜单。掉线用本地目录改名模拟，非真实拔盘。未验证真实高分辨率万图解码、多根长期运行。客机已关机复位。

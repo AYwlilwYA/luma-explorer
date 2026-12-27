@@ -170,6 +170,23 @@ pub struct QuickConfig {
     pub order: Vec<String>,
 }
 impl QuickConfig {
+    pub fn has_gallery_root(&self, path: &str) -> bool {
+        let key = normalize_path_key(path);
+        self.gallery_roots.iter().any(|v| normalize_path_key(v) == key)
+    }
+
+    // 按菜单打开时的动作执行，另一窗口已完成同一操作时不反向切换。
+    pub fn set_gallery_root(&mut self, path: String, add: bool) -> bool {
+        if self.has_gallery_root(&path) == add { return false; }
+        if add {
+            self.gallery_roots.push(path);
+        } else {
+            let key = normalize_path_key(&path);
+            self.gallery_roots.retain(|v| normalize_path_key(v) != key);
+        }
+        true
+    }
+
     pub fn toggle(&mut self, pin: Pin, remove: bool) {
         let key = normalize_path_key(&pin.path);
         self.hidden.retain(|k| k != &key);
@@ -357,6 +374,18 @@ impl Suggestions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gallery_commands_from_two_windows_keep_the_original_intent() {
+        let mut config = QuickConfig::default();
+        assert!(config.set_gallery_root(r"C:\Photos".into(), true));
+        assert!(!config.set_gallery_root(r"c:\photos".into(), true));
+        assert_eq!(config.gallery_roots.len(), 1);
+        assert!(config.set_gallery_root(r"C:\Other".into(), true));
+        assert!(config.set_gallery_root(r"c:\PHOTOS".into(), false));
+        assert!(!config.set_gallery_root(r"C:\Photos".into(), false));
+        assert_eq!(config.gallery_roots, [r"C:\Other"]);
+    }
+
     #[test]
     fn legacy_and_custom_layout_roundtrip() {
         let mut store: crate::config::FolderViewsStore = serde_json::from_str("{}").unwrap();

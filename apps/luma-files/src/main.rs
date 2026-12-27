@@ -13164,21 +13164,29 @@ URL=https://
                     "image_mount"|"image_unmount"|"drive_eject"|"drive_format" if paths.len()==1 => {
                         ctx.engine.send(WorkerCmd::DeviceAction{action:act,path:paths[0].clone(),owner:ctx.hwnd.0 as isize});
                     }
-                    "gallery_source" | "recent_hide" if paths.len()==1 => {
+                    "gallery_add" | "gallery_remove" | "recent_hide" if paths.len()==1 => {
                         let path=paths[0].to_string_lossy().to_string();
                         let key=normalize_path_key(&path);
-                        let mut added=false;
+                        let gallery = act != "recent_hide";
+                        let add = act == "gallery_add";
+                        let mut changed = false;
                         let mut quick=ctx.state.quick.config.clone();
                         if !crate::config::update_views(|v|{
-                            if act=="gallery_source" {
-                                let roots=&mut v.quick.gallery_roots;
-                                added=!roots.iter().any(|p|normalize_path_key(p)==key);
-                                if added {roots.push(path);} else {roots.retain(|p|normalize_path_key(p)!=key);}
+                            if gallery {
+                                changed = v.quick.set_gallery_root(path, add);
                             }else if !v.quick.hidden_recent.contains(&key) {v.quick.hidden_recent.push(key);}
                             quick=v.quick.clone();
                         }){set_toast(ctx,"无法保存设置");return;}
                         ctx.state.quick.config=quick;
-                        if act=="gallery_source" {set_toast(ctx,if added {"已添加图库来源"}else{"已移除自定义来源，图片库仍保留"});}
+                        if gallery {
+                            if changed { crate::engine_worker::win::invalidate_gallery(); }
+                            set_toast(ctx, match (add, changed) {
+                                (true, true) => "已添加图库来源",
+                                (true, false) => "该文件夹已在图库来源中",
+                                (false, true) => "已移除自定义来源，图片库仍保留",
+                                (false, false) => "该文件夹已从自定义来源移除",
+                            });
+                        }
                         else {let pane=ctx.state.current_tab().active_pane;send_navigate(ctx,pane,"shell:Home".into(),None);}
                     }
                     "drive_properties" | "bitlocker" | "optimize" => {

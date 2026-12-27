@@ -142,9 +142,7 @@ pub(super) fn load(
         }
     } else {
         paths.extend(folders(FOLDERID_PicturesLibrary, FOLDERID_Pictures));
-        if gallery {
-            paths.extend(crate::config::load_folder_views().quick.gallery_roots.into_iter().map(PathBuf::from));
-        } else {
+        if !gallery {
             paths.extend(folders(FOLDERID_DocumentsLibrary, FOLDERID_Documents));
             paths.extend(folders(FOLDERID_MusicLibrary, FOLDERID_Music));
             paths.extend(folders(FOLDERID_VideosLibrary, FOLDERID_Videos));

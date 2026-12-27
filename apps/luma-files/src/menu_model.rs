@@ -888,8 +888,11 @@ pub fn build_item_menu(
         }
         if primary_is_dir {
             if selected[0].as_bytes().get(1)==Some(&b':') {
-                let exists=state.quick.config.gallery_roots.iter().any(|v|crate::state::normalize_path_key(v)==crate::state::normalize_path_key(&selected[0]));
-                specials.push(("gallery_source",if exists {"从图库来源移除"}else{"添加到图库"},CommandSource::Object));
+                specials.push(if state.quick.config.has_gallery_root(&selected[0]) {
+                    ("gallery_remove", "从图库来源移除", CommandSource::Object)
+                } else {
+                    ("gallery_add", "添加到图库", CommandSource::Object)
+                });
             }
             specials.push(("open_in_terminal", "在终端中打开", CommandSource::Object));
             specials.push(("new_window", "在新窗口中打开", CommandSource::Object));

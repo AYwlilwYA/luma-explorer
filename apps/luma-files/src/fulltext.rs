@@ -709,12 +709,17 @@ struct Maintenance {
     reset: bool,
 }
 
-#[derive(PartialEq, Eq)]
-struct RootId(u32, u32, u32);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RootId(u32, u32, u32);
 
 fn root_id(root: &Path) -> Option<RootId> {
-    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
     if !safe_root(root) { return None; }
+    directory_identity(root)
+}
+
+// 调用方先按各自的来源策略校验路径。
+pub(crate) fn directory_identity(root: &Path) -> Option<RootId> {
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
     let f = File::options().access_mode(FILE_READ_ATTRIBUTES.0)
         .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
         .open(root).ok()?;
