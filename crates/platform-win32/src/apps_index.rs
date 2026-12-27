@@ -369,6 +369,104 @@ pub fn packaged_id(path: &str) -> Option<&str> {
     (id.len() <= 128 && valid(name) && valid(publisher) && valid(app)).then_some(id)
 }
 
+// 只接管直接指向“应用”虚拟目录成员的无参数快捷方式。
+// 普通桌面程序也能设置 AppUserModelID，不能仅凭该属性改变启动语义。
+#[cfg(windows)]
+pub fn packaged_shortcut(path: &str) -> Option<String> {
+    use windows::{
+        core::{HSTRING, Interface},
+        Win32::{
+            System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ},
+            UI::{Shell::{FOLDERID_AppsFolder, ILIsParent, IShellLinkDataList, IShellLinkW,
+                SHGetKnownFolderIDList, SHGetNameFromIDList, SIGDN_PARENTRELATIVEPARSING,
+                SLDF_RUNAS_USER, ShellLink}, WindowsAndMessaging::SW_SHOWNORMAL},
+        },
+    };
+    if !local_shortcut(path) {return None;}
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        file.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        let flags = link.cast::<IShellLinkDataList>().ok()?.GetFlags().ok()?;
+        if flags & SLDF_RUNAS_USER.0 as u32 != 0 || link.GetShowCmd().ok()? != SW_SHOWNORMAL {
+            return None;
+        }
+        let mut arguments = [0u16; 2];
+        link.GetArguments(&mut arguments).ok()?;
+        if arguments[0] != 0 {return None;}
+        let pidl = link.GetIDList().ok()?;
+        if pidl.is_null() {return None;}
+        let target = (|| {
+            let parent = SHGetKnownFolderIDList(&FOLDERID_AppsFolder, 0, None).ok()?;
+            if parent.is_null() {return None;}
+            let direct = ILIsParent(parent, pidl, true).as_bool();
+            CoTaskMemFree(Some(parent.cast()));
+            if !direct {return None;}
+            let text = SHGetNameFromIDList(pidl, SIGDN_PARENTRELATIVEPARSING).ok()?;
+            if text.is_null() {return None;}
+            let id = text.to_string().ok();
+            CoTaskMemFree(Some(text.0.cast()));
+            let path = app_item_target(&id?, || None)?;
+            packaged_id(&path)?;
+            Some(path)
+        })();
+        CoTaskMemFree(Some(pidl.cast()));
+        target
+    }
+}
+
+pub fn local_shortcut(path: &str) -> bool {
+    path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && path.get(1..3) == Some(":\\") && !path[3..].contains([':', '"', '\0'])
+        && path.get(path.len().saturating_sub(4)..).is_some_and(|s|s.eq_ignore_ascii_case(".lnk"))
+}
+
+#[cfg(test)]
+#[test]
+fn only_direct_local_shortcuts_are_candidates() {
+    assert!(local_shortcut(r"D:\应用\计算器.LNK"));
+    for path in [r"\\server\share\app.lnk",r"app.lnk",r"C:\app.lnk:other.lnk",
+        r"C:\app.exe",r"shell:AppsFolder\Any_A!App",r"C:\foo.lnk /a"] {
+        assert!(!local_shortcut(path));
+    }
+}
+
+#[cfg(all(test,windows))]
+#[test]
+#[ignore = "仅隔离客机创建应用快捷方式样本"]
+fn packaged_shortcut_guest() {
+    use windows::{core::{HSTRING,w},Win32::{
+        System::Com::{CLSCTX_INPROC_SERVER,CoCreateInstance,CoInitializeEx,CoTaskMemFree,
+            CoUninitialize,COINIT_APARTMENTTHREADED,IPersistFile},
+        UI::Shell::{IShellLinkW,ShellLink,SHParseDisplayName},
+    }};
+    use windows::core::Interface;
+    let dir=std::env::var_os("LUMA_LINK_LAB").map(std::path::PathBuf::from).unwrap();
+    assert_eq!(dir,std::path::PathBuf::from(r"C:\uwp54"));
+    let path=dir.join("settings.lnk");
+    let target=r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+    unsafe {
+        CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok().unwrap();
+        {
+            let link:IShellLinkW=CoCreateInstance(&ShellLink,None,CLSCTX_INPROC_SERVER).unwrap();
+            let mut pidl=std::ptr::null_mut();
+            SHParseDisplayName(&HSTRING::from(target),None,&mut pidl,0,None).unwrap();
+            link.SetIDList(pidl).unwrap();
+            CoTaskMemFree(Some(pidl.cast()));
+            let file:IPersistFile=link.cast().unwrap();
+            let save=|| file.Save(&HSTRING::from(path.as_os_str()),true).unwrap();
+            save();
+            assert!(packaged_shortcut(path.to_str().unwrap()).is_some_and(|p|p.eq_ignore_ascii_case(target)));
+            link.SetArguments(w!("--keep-original")).unwrap();
+            save();
+            assert!(packaged_shortcut(path.to_str().unwrap()).is_none());
+            link.SetArguments(w!("")).unwrap();
+            save();
+        }
+        CoUninitialize();
+    }
+}
+
 #[cfg(windows)]
 fn elevated_host() -> Option<bool> {
     use windows::Win32::{
@@ -533,9 +631,11 @@ pub fn launch_app_path(path: &str) {
             };
             unsafe {
                 let co = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                if packaged_id(&owned).is_some() {
+                let shortcut=co.is_ok().then(||packaged_shortcut(&owned)).flatten();
+                let target=shortcut.as_deref().unwrap_or(&owned);
+                if packaged_id(target).is_some() {
                     if co.is_ok() {
-                        let _ = activate_packaged_app(&owned);
+                        let _ = activate_packaged_app(target);
                     } else {
                         crate::log_input_event("app_activate", &format!("stage=com hr=0x{:08X}", co.0));
                     }

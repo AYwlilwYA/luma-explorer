@@ -471,14 +471,20 @@ pub(crate) fn open(path: &str) {
         open_package(path, origin, None);
         return;
     }
-    let Some(origin)=origin else{
+    if origin.is_none() && !platform_win32::apps_index::local_shortcut(path) {
         platform_win32::launch_app_path(path);
-        return
-    };
+        return;
+    }
     let target = path.to_owned();
     let result = std::thread::Builder::new().name("luma-launch-screen".into()).spawn(move || {
         unsafe {
             let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            if com.is_ok() && let Some(package)=platform_win32::apps_index::packaged_shortcut(&target) {
+                CoUninitialize();
+                log_input_event("app_activate","stage=shortcut");
+                open_package(&package,origin,None);
+                return;
+            }
             let file = HSTRING::from(target.as_str());
             let mut request = SHELLEXECUTEINFOW {
                 cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -488,18 +494,20 @@ pub(crate) fn open(path: &str) {
                 nShow: SW_SHOWNORMAL.0,
                 ..Default::default()
             };
-            if let Some(monitor) = origin.monitor() {
+            if let Some(monitor) = origin.as_ref().and_then(Origin::monitor) {
                 request.fMask |= SEE_MASK_HMONITOR;
                 request.Anonymous = SHELLEXECUTEINFOW_0 { hMonitor: HANDLE(monitor.0) };
             }
             let result = ShellExecuteExW(&mut request);
             let handle = request.hProcess;
             let pid = if handle.is_invalid() { 0 } else { GetProcessId(handle) };
-            let image = if result.is_ok() { expected_image(&target) } else { None };
+            let image = if result.is_ok() && origin.is_some() { expected_image(&target) } else { None };
             if com.is_ok() { CoUninitialize(); }
             if result.is_ok() {
-                let fresh = pid != 0 && origin.started_process(handle);
-                track(origin, pid, image, false, fresh);
+                if let Some(origin)=origin {
+                    let fresh = pid != 0 && origin.started_process(handle);
+                    track(origin, pid, image, false, fresh);
+                }
             } else {
                 log_input_event("launch", "stage=shell failed");
             }

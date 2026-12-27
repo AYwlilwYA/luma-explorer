@@ -569,3 +569,9 @@
 - crates/luma-ui/src/sheet_grid.rs 的 Grid 按可见范围查询单格，双轴复用 scrollbar::ScrollBar 的命中、拖动、悬停和收起动画。renderer.rs 的 draw_sheet 同时用于侧栏及空格速览，main.rs 的 sheet_input 绑定方向键、Page Up/Down、Home/End、Ctrl+Home/End、Ctrl+C。UI Studio 通过 DemoSheet 使用同一网格。复制 TSV 保持中间空格和空行，转义引号与分隔符，整个矩形超过 16 MiB 时可单独复制选中值。
 - RUST_LOG=file_engine::preview::sheet=debug,luma_files::workbook=debug 可查读取量、页序、滚动偏移和选格坐标，不记录内容。验收入口 guestlab/book52.cmd，使用 AX510 和 A510 样本，定位远端、拖动双轴、跨隐藏工作表和复制，另查 XFD1048576 稀疏坐标与复制保护。
 - 构建 F444A296。固定 Win10 客机 vm-out/book52/engine_tests.log 与 ui_tests.log 定向 3+2 项通过，覆盖稀疏存储、TSV 转义与空行、隐藏工作表、选格和键盘定位边界。GUI 脚本路径检查已修正，重跑前 UnrealEditor 重启，已关机复位。保留 guestlab/grid52.cmd 仅续测 GUI，不重跑以上用例。未完成真实鼠标拖动、剪贴板与 XLSB 验收。
+
+### 第五批 · 直接应用快捷方式
+
+- 对照 irondes/winrust 的 [应用激活](https://github.com/irondes/winrust/blob/de8f62f60f25a223788ff1ed04c414da57fe912f/plugins/topbar/src/main.rs#L2323-L2361)和[原生设置](https://github.com/irondes/winrust/blob/de8f62f60f25a223788ff1ed04c414da57fe912f/common/src/settings.rs#L115-L190)，其失败路径依赖 Explorer。Luma 保留零 Explorer 约束，不复制临时恢复系统桌面的做法。
+- rollback/uwplink54。apps_index::packaged_shortcut 检查本地无参快捷方式的目标是否直接属于 AppsFolder，再用完整包族与清单 ID 激活。launch_placement::open 保留点击屏、失败通知和重试，沿用 app_activate 日志的 stage=shortcut。普通链接与需特殊启动语义的链接仍按原文件打开。无新增 UI。
+- 固定 Win10 客机 guestlab/uwp54.cmd 用已安装的系统设置生成实际链接与带参反例。vm-out/uwp54/run.log 两项通过，未启动目标应用。入口解析不能初始化缺失的系统应用管理器，原生纯壳冷启动仍待解决。
