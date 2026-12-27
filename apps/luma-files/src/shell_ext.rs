@@ -855,7 +855,7 @@ fn last_menu_session() -> u64 {
 
 struct CtxScheduler {
     epoch: u64,
-    active_workers: usize,
+    active_workers: [bool; 2],
     queue: std::collections::VecDeque<SelectionJob>,
     waiters: std::collections::HashMap<String, Vec<(isize, u32, u64)>>,
 }
@@ -865,7 +865,7 @@ fn ctx_scheduler() -> &'static std::sync::Mutex<CtxScheduler> {
     SCHED.get_or_init(|| {
         std::sync::Mutex::new(CtxScheduler {
             epoch: 1,
-            active_workers: 0,
+            active_workers: [false; 2],
             queue: std::collections::VecDeque::new(),
             waiters: std::collections::HashMap::new(),
         })
@@ -946,6 +946,30 @@ const LIVE_CTX_MAX_ENTRIES: usize = 256;
 /// Named pipe and single-instance mutex for the on-demand persistent Shell helper.
 pub const SHELL_HELPER_PIPE_NAME: &str = r"\\.\pipe\luma-shell-ext-helper-v2";
 pub const SHELL_HELPER_MUTEX_NAME: &str = r"Local\LumaShellExtHelperV2";
+// 预热和实际点击使用独立进程，各自保持一个 COM STA。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryLane { Warm, Click }
+
+impl QueryLane {
+    fn for_priority(priority: u8) -> Self {
+        if priority >= 2 { Self::Click } else { Self::Warm }
+    }
+    fn pipe(self) -> &'static str {
+        match self {
+            Self::Click => SHELL_HELPER_PIPE_NAME,
+            Self::Warm => r"\\.\pipe\luma-shell-ext-helper-warm-v2",
+        }
+    }
+    fn mutex(self) -> &'static str {
+        match self {
+            Self::Click => SHELL_HELPER_MUTEX_NAME,
+            Self::Warm => r"Local\LumaShellExtHelperWarmV2",
+        }
+    }
+    fn command(self) -> &'static str {
+        match self { Self::Click => "serve", Self::Warm => "serve-warm" }
+    }
+}
 /// Helper automatically exits cleanly after 75s idle (within 60-90s window) releasing all COM DLLs.
 pub const SHELL_HELPER_IDLE_EXIT_SECS: u64 = 75;
 pub const HOVER_PREWARM_DEBOUNCE_MS: u64 = 65;
@@ -1680,6 +1704,7 @@ pub fn menu_scope(paths: &[String], dirs: &[bool]) -> &'static str {
 
 #[derive(Debug)]
 struct SelectionJob {
+    queued: std::time::Instant,
     paths: Vec<String>,
     dirs: Vec<bool>,
     epoch: u64,
@@ -1689,6 +1714,31 @@ struct SelectionJob {
 }
 
 impl CtxScheduler {
+    fn claim_lane(&mut self, lane: QueryLane) -> bool {
+        if self.active_workers[lane as usize] ||
+            !self.queue.iter().any(|job| QueryLane::for_priority(job.priority) == lane) {
+            return false;
+        }
+        self.active_workers[lane as usize] = true;
+        true
+    }
+
+    fn take_next(&mut self, lane: QueryLane) -> Option<SelectionJob> {
+        if let Some(i) = self.queue.iter().position(|j| QueryLane::for_priority(j.priority) == lane) {
+            return self.queue.remove(i);
+        }
+        self.active_workers[lane as usize] = false;
+        None
+    }
+
+    fn cancel_lane(&mut self, lane: QueryLane) -> Vec<(isize, u32, u64)> {
+        let mut cancelled = Vec::new();
+        while let Some(job) = self.take_next(lane) {
+            cancelled.extend(self.waiters.remove(&job.key).unwrap_or_default());
+        }
+        cancelled
+    }
+
     fn queue_selection(&mut self, job: SelectionJob, notify: Option<(isize, u32, u64)>) -> bool {
         if job.epoch != self.epoch { return false; }
         if let Some(waiters) = self.waiters.get_mut(&job.key) {
@@ -1742,27 +1792,33 @@ fn enqueue_selection(paths: Vec<String>, dirs: Vec<bool>, priority: u8, notify: 
         return;
     }
     let mut state = ctx_scheduler().lock().unwrap_or_else(|e| e.into_inner());
-    if !state.queue_selection(SelectionJob { paths, dirs, key, priority, epoch, modifiers }, notify) {
+    if !state.queue_selection(SelectionJob { queued: std::time::Instant::now(), paths, dirs, key, priority, epoch, modifiers }, notify) {
         drop(state);
         win_reg::notify_ctx_waiters(notify.as_slice());
         return;
     }
-    if state.active_workers != 0 { return; }
-    state.active_workers = 1;
-    if std::thread::Builder::new().name("luma-menu-cache".into()).spawn(move || {
+    let lane = QueryLane::for_priority(priority);
+    if !state.claim_lane(lane) { return; }
+    let worker = if lane == QueryLane::Click { "luma-menu-click" } else { "luma-menu-cache" };
+    if std::thread::Builder::new().name(worker.into()).spawn(move || {
         loop {
             let job = {
                 let mut state = ctx_scheduler().lock().unwrap_or_else(|e| e.into_inner());
-                let Some(job) = state.queue.pop_front() else { state.active_workers = 0; return; };
+                let Some(job) = state.take_next(lane) else { return; };
                 job
             };
             let started = std::time::Instant::now();
             let mut publish = None;
             let extended = extended_verbs(job.modifiers);
-            let fetched = win_reg::query_via_persistent_helper(&job.paths, extended, 2500);
+            let fetched = win_reg::query_via_persistent_helper(lane, &job.paths, extended, 2500);
             tracing::debug!(
                 target: "luma_files::menu",
                 source = "shell-helper",
+                lane = ?lane,
+                queued_us = started.saturating_duration_since(job.queued).as_micros() as u64,
+                query_us = started.elapsed().as_micros() as u64,
+                total_us = job.queued.elapsed().as_micros() as u64,
+                received = fetched.is_some(),
                 extended,
                 count = fetched.as_ref().map_or(0, Vec::len),
                 "menu query"
@@ -1784,9 +1840,7 @@ fn enqueue_selection(paths: Vec<String>, dirs: Vec<bool>, priority: u8, notify: 
             }
         }
     }).is_err() {
-        state.active_workers = 0;
-        state.queue.clear();
-        let waiters = state.waiters.drain().flat_map(|(_, w)| w).collect::<Vec<_>>();
+        let waiters = state.cancel_lane(lane);
         drop(state);
         win_reg::notify_ctx_waiters(&waiters);
     }
@@ -2780,7 +2834,7 @@ mod win_reg {
             return Vec::new();
         }
         let paths = [target_path.to_string()];
-        if let Some(res) = query_via_persistent_helper(&paths, false, 2500) {
+        if let Some(res) = query_via_persistent_helper(QueryLane::Click, &paths, false, 2500) {
             return res;
         }
         static_registry_fallback_entries_for_selection(&paths, &[Path::new(target_path).is_dir()])
@@ -3143,13 +3197,13 @@ mod win_reg {
         }
     }
 
-    fn spawn_persistent_shell_helper_on_demand() {
+    fn spawn_persistent_shell_helper_on_demand(lane: QueryLane) {
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if let Ok(exe) = std::env::current_exe() {
             let _ = Command::new(exe)
-                .args(["--shell-helper", "serve"])
+                .args(["--shell-helper", lane.command()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -3325,6 +3379,7 @@ mod win_reg {
     }
 
     fn exchange_with_persistent_helper(
+        lane: QueryLane,
         req: &ShellHelperRequest,
         timeout_ms: u64,
     ) -> Option<ShellHelperResponse> {
@@ -3343,7 +3398,7 @@ mod win_reg {
         let _ = std::thread::Builder::new()
             .name("luma-shell-pipe-req".into())
             .spawn(move || {
-                let pipe_w = HSTRING::from(SHELL_HELPER_PIPE_NAME);
+                let pipe_w = HSTRING::from(lane.pipe());
                 let mut spawned = false;
                 let handle = loop {
                     if Instant::now() >= deadline {
@@ -3366,7 +3421,7 @@ mod win_reg {
                             let err = unsafe { GetLastError() };
                             if err == ERROR_FILE_NOT_FOUND && !spawned {
                                 spawned = true;
-                                spawn_persistent_shell_helper_on_demand();
+                                spawn_persistent_shell_helper_on_demand(lane);
                                 std::thread::sleep(Duration::from_millis(15));
                             } else if err == ERROR_PIPE_BUSY {
                                 let rem = deadline
@@ -3406,6 +3461,7 @@ mod win_reg {
     /// Queries the on-demand persistent named-pipe helper with a strict bounded timeout.
     /// Spawns `--shell-helper serve` on first use; returns `None` cleanly on pipe failure or timeout.
     pub(super) fn query_via_persistent_helper(
+        lane: QueryLane,
         paths: &[String],
         extended: bool,
         timeout_ms: u64,
@@ -3414,6 +3470,7 @@ mod win_reg {
             return Some(Vec::new());
         }
         match exchange_with_persistent_helper(
+            lane,
             &ShellHelperRequest::Query {
                 paths: paths.to_vec(), extended,
             },
@@ -3425,11 +3482,11 @@ mod win_reg {
     }
 
     /// Runs the single-instance on-demand persistent Shell helper (`--shell-helper serve`).
-    /// - Single instance guarded by `SHELL_HELPER_MUTEX_NAME`.
+    /// - Each query lane owns its pipe, mutex and worker process.
     /// - Reuses a dedicated single COM STA thread so loaded COM DLLs stay warm across requests.
     /// - Automatically exits cleanly after `SHELL_HELPER_IDLE_EXIT_SECS` (75s) of idle time,
     ///   uninitializing COM and returning all memory to zero.
-    pub(crate) fn run_shell_helper_server() -> i32 {
+    pub(super) fn run_shell_helper_server(lane: QueryLane) -> i32 {
         use std::time::{Duration, Instant};
         use windows::Win32::Foundation::{
             CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING,
@@ -3450,7 +3507,8 @@ mod win_reg {
             CreateEventW, CreateMutexW, ResetEvent, WaitForSingleObject,
         };
 
-        let mutex_w = HSTRING::from(SHELL_HELPER_MUTEX_NAME);
+        if lane == QueryLane::Warm { set_current_thread_below_normal(); }
+        let mutex_w = HSTRING::from(lane.mutex());
         let Ok(mh) = (unsafe { CreateMutexW(None, false, &mutex_w) }) else {
             return 1;
         };
@@ -3467,6 +3525,7 @@ mod win_reg {
         let sta_thread = std::thread::Builder::new()
             .name("luma-shell-helper-sta".into())
             .spawn(move || {
+                if lane == QueryLane::Warm { set_current_thread_below_normal(); }
                 let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
                 while let Ok((req, reply)) = sta_rx.recv() {
                     let resp = match req {
@@ -3498,7 +3557,7 @@ mod win_reg {
             })
             .ok();
 
-        let pipe_w = HSTRING::from(SHELL_HELPER_PIPE_NAME);
+        let pipe_w = HSTRING::from(lane.pipe());
         let idle_limit = Duration::from_secs(SHELL_HELPER_IDLE_EXIT_SECS);
         let mut last_activity = Instant::now();
         let ev = unsafe { CreateEventW(None, true, false, None) };
@@ -3623,7 +3682,7 @@ mod win_reg {
     }
 
     pub(super) fn warm_helper() {
-        let _ = exchange_with_persistent_helper(&ShellHelperRequest::Ping, 2500);
+        let _ = exchange_with_persistent_helper(QueryLane::Click, &ShellHelperRequest::Ping, 2500);
     }
 
     pub(super) fn notify_ctx_waiters(waiters: &[(isize, u32, u64)]) {
@@ -5257,7 +5316,7 @@ mod win_reg {
     pub fn query_live_context_menu_items(_target_path: &str) -> Vec<ShellExtEntry> { Vec::new() }
     pub(super) fn notify_ctx_waiters(_waiters: &[(isize, u32, u64)]) {}
     pub fn prefetch_live_context_menu_async(_target_path: String, _notify_hwnd_raw: isize, _notify_msg: u32, _session_id: u64) {}
-    pub(crate) fn run_shell_helper_server() -> i32 { 0 }
+    pub(super) fn run_shell_helper_server(_lane: QueryLane) -> i32 { 0 }
 }
 
 #[cfg(windows)]
@@ -5442,12 +5501,79 @@ mod tests {
     }
 
     #[test]
-    fn menu_scheduler_merges_waiters_prioritizes_click_and_drops_old_hover() {
-        let mut queue = CtxScheduler {
-            epoch: 9, active_workers: 0, queue: Default::default(), waiters: Default::default(),
+    fn menu_scheduler_separates_warm_and_click_backlogs() {
+        use QueryLane::{Click, Warm};
+        assert_ne!(Click.pipe(), Warm.pipe());
+        assert_ne!(Click.mutex(), Warm.mutex());
+        let mut q = CtxScheduler {
+            epoch: 9, active_workers: [false; 2], queue: Default::default(), waiters: Default::default(),
         };
         let job = |key: &str, priority| SelectionJob {
-            key: key.into(), epoch: 9, priority, paths: vec![key.into()], dirs: vec![false],
+            queued: std::time::Instant::now(), key: key.into(), epoch: 9, priority,
+            paths: vec![key.into()], dirs: vec![false], modifiers: 0,
+        };
+        assert!(q.queue_selection(job("slow", 0), None));
+        assert!(q.claim_lane(Warm));
+        let slow = q.take_next(Warm).unwrap();
+        assert!(q.queue_selection(job("slow", 2), Some((1, 2, 3))));
+        assert!(!q.claim_lane(Click));
+        assert!(q.queue_selection(job("next", 1), None));
+        assert!(q.queue_selection(job("click", 2), Some((4, 5, 6))));
+        assert!(q.claim_lane(Click));
+        assert!(!q.claim_lane(Click));
+        assert_eq!(q.take_next(Click).unwrap().key, "click");
+        assert!(q.take_next(Click).is_none());
+        assert!(q.queue_selection(job("fail", 2), Some((7, 8, 9))));
+        assert!(q.claim_lane(Click));
+        assert_eq!(q.cancel_lane(Click), vec![(7, 8, 9)]);
+        assert_eq!(q.waiters[&slow.key], vec![(1, 2, 3)]);
+        assert_eq!(q.take_next(Warm).unwrap().key, "next");
+        assert!(q.take_next(Warm).is_none());
+        assert_eq!(q.active_workers, [false; 2]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires both helper processes on the isolated menu guest"]
+    fn guest_menu_click_bypasses_blocked_warm_pipe() {
+        assert_eq!(std::env::var("LUMA_MENU_LAB").as_deref(), Ok("lane77"));
+        let sample = std::env::var("LUMA_MENU_SAMPLE").unwrap();
+        let warm = vec![format!(r"{sample}\a_shift.e2bshift")];
+        let click = vec![format!(r"{sample}\b25.e2bp25")];
+        let hold = std::fs::OpenOptions::new().read(true).write(true)
+            .open(QueryLane::Warm.pipe()).unwrap();
+        enqueue_selection(warm.clone(), vec![false], 0, None, false);
+        let start = std::time::Instant::now();
+        let scheduler = || ctx_scheduler().lock().unwrap();
+        while start.elapsed().as_millis() < 500 && !scheduler().queue.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(scheduler().active_workers[QueryLane::Warm as usize]);
+        enqueue_selection(click.clone(), vec![false], 2, None, false);
+        while start.elapsed().as_millis() < 1500 {
+            if let Some(items) = cached_selection_for(&click, &[false], false, 0).0 {
+                assert!(items.len() >= 25);
+                assert!(cached_selection_for(&warm, &[false], false, 0).0.is_none());
+                eprintln!("click_ms={} items={} warm_pending=true", start.elapsed().as_millis(), items.len());
+                drop(hold);
+                while start.elapsed().as_millis() < 3000 {
+                    if cached_selection_for(&warm, &[false], false, 0).0.is_some() { return; }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                panic!("warm lane did not recover");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("click stalled behind warm request");
+    }
+
+    #[test]
+    fn menu_scheduler_merges_waiters_prioritizes_click_and_drops_old_hover() {
+        let mut queue = CtxScheduler {
+            epoch: 9, active_workers: [false; 2], queue: Default::default(), waiters: Default::default(),
+        };
+        let job = |key: &str, priority| SelectionJob {
+            queued: std::time::Instant::now(), key: key.into(), epoch: 9, priority, paths: vec![key.into()], dirs: vec![false],
             modifiers: 0,
         };
         assert!(queue.queue_selection(job("sample", 0), None));
@@ -5600,7 +5726,8 @@ pub fn try_run_shell_helper_cli() -> Option<i32> {
         return None;
     }
     match args.next().as_deref() {
-        Some("serve") => Some(win_reg::run_shell_helper_server()),
+        Some("serve") => Some(win_reg::run_shell_helper_server(QueryLane::Click)),
+        Some("serve-warm") => Some(win_reg::run_shell_helper_server(QueryLane::Warm)),
         #[cfg(windows)]
         Some("selection") => {
             let mut extended = false;
