@@ -493,3 +493,7 @@
 - text28/left.png 中 End 选择第 500 项但名称被状态栏遮挡。crates/luma-ui/src/file_grid.rs 的 FileRows 按窗格可见高度、列头、行高及内边距计算滚动范围和翻页步长，renderer 复用列头及行起点。main::move_keyboard_selection 和 ensure_path_visible_in_pane 共用定位；翻页留一行上下文，远跳只对尾段做惯性过渡，关闭动效直接落位。沿用原键盘日志。回退点 rollback/reveal28。
 - guestlab/text29.cmd 增加详情双栏 970×500、紧凑行模式的 PageUp 500→492、PageDown 492→500、Home、End 与跨窗恢复。对照 vm-out/text28/left.png 和 text29 的 left、end、home、pageup 截图。
 - text29 脚本误写只读 HOME，修正后以 guestlab/text30.cmd 完整重跑。vm-out/text30/report.log 22/22，home、end、left 截图可见首尾文件。管理器 266、UI 278、Studio 12 通过，管理器默认忽略 16 项中另跑 4 项通过。
+
+### 双 Dock 让位与入场衔接
+- 公共库 crates/luma-ui/src/edge_shelf.rs 的 DwellRow::positions 用左侧空间缺口占让位行程的比例计算开始上升的时间。副屏只需略移时两栏同步入场，完全挤满时先横移，收起沿原轨迹返回。shell-host::render_all_docks 与 move_dwell_pair 共用，保留原 280ms、减少动效、独立滚动和极窄同排交替。沿用 LUMA_DEBUG=dock。回退点 rollback/dwell-rise29。
+- 固定客机 guestlab/text30.cmd，vm-out/text30/ui_tests.log 中 dwell_row_tests 五项通过，含只差一像素时两栏同时在动、移动中不相交、反向与无动效。shell_tests 120 通过、2 忽略。为单屏布局模拟，双屏不同缩放下的实际画面待验。

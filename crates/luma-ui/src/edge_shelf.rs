@@ -403,9 +403,12 @@ impl DwellRow {
         }
         let start = center(b);
         let end = center(a + self.gap + b) + a + self.gap;
-        let crowded = start - self.left < a + self.gap;
-        let move_end = if crowded { 0.48 } else { 0.86 };
-        let rise_start = if crowded { move_end } else { 0.08 };
+        // 按还差多少空间安排上升。缓动值不小于 u²，开方给出安全让位时刻。
+        let missing = (self.left + a + self.gap - start).max(0);
+        let fraction = missing as f32 / (end - start).max(1) as f32;
+        let clearance = fraction.sqrt();
+        let move_end = 0.86 - 0.38 * clearance;
+        let rise_start = (move_end * clearance).max(0.08);
         let x = start + ((end - start) as f32 * ease(t / move_end)).round() as i32;
         [
             (
@@ -489,6 +492,16 @@ mod dwell_row_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn small_shortfall_rises_while_local_is_still_moving() {
+        // 初始左侧 399，主栏连同间距需要 400。
+        let row = DwellRow::new((-998, 0), -499, 12, 92, 388, 200);
+        let [(x, y), (u, v)] = row.positions(388, 200, 100, 0.3);
+        let [_, (end, _)] = row.positions(388, 200, 100, 1.);
+        assert!(x + 400 <= u && u < end);
+        assert!(y > 0 && y < 100 && v == 0);
     }
 
     #[test]
