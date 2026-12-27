@@ -364,16 +364,22 @@ fn resume_package(path: &str, origin: Option<&Origin>, current: impl Fn() -> boo
         if !current() { break; }
         let owner = read_window_pid_tid(hwnd);
         if !eligible(hwnd) || !matches_package_window(hwnd, owner.0, path) { continue; }
+        // 避免先把无响应或仅剩框架的后台窗口拉到前台。
+        if !unsafe { IsIconic(hwnd).as_bool() } && !presentation::ready_now(hwnd, path) { continue; }
         if !current() || read_window_pid_tid(hwnd) != owner { return false; }
         unsafe {
             if IsIconic(hwnd).as_bool() { let _ = ShowWindowAsync(hwnd, SW_RESTORE); }
             let _ = SetForegroundWindow(hwnd);
         }
         // 前台切换异步完成，只有实际还原并获得焦点才撤销失败提示。
-        for _ in 0..20 {
+        let restoring = Instant::now();
+        while restoring.elapsed() < Duration::from_millis(750) {
             if !current() || read_window_pid_tid(hwnd) != owner { return false; }
-            if unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() } {
-                if !matches_package_window(hwnd, owner.0, path) || !presentation::ready_now(hwnd,path) { return false; }
+            if unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() }
+                && matches_package_window(hwnd, owner.0, path)
+                && presentation::ready_now(hwnd, path)
+                && current() && unsafe { GetForegroundWindow() } == hwnd
+            {
                 if let Some(origin) = origin.filter(|o| o.valid() && o.monitor().is_some()) {
                     let _ = move_to_monitor(hwnd, origin.monitor);
                 }
@@ -381,9 +387,20 @@ fn resume_package(path: &str, origin: Option<&Origin>, current: impl Fn() -> boo
             }
             std::thread::sleep(Duration::from_millis(15));
         }
+        log_input_event("app_activate", "stage=restore_unconfirmed");
         break;
     }
     false
+}
+
+// 仅无参数的系统设置入口可复用当前页面，带页面的 URI 和多实例应用仍交给系统。
+fn resume_settings(path: &str, origin: Option<&Origin>, start: Instant, generation: u64, click: u32) -> bool {
+    platform_win32::apps_index::packaged_id(path).is_some_and(crate::activation::is_settings)
+        && resume_package(path, origin, || {
+            start.elapsed() < Duration::from_millis(900)
+                && generation == LATEST.load(Ordering::Relaxed)
+                && click == platform_win32::last_lbutton_down_ms()
+        })
 }
 
 fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::PathBuf>) {
@@ -414,6 +431,11 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
                 }
                 return;
             }
+        }
+        if resume_settings(&target, origin.as_ref(), start, generation, click) {
+            log_input_event("app_activate", "stage=settings_reused");
+            crate::activation::report(&target, None);
+            return;
         }
         if host != 0 && !crate::uwp_session::await_ready(host) {
             log_input_event("app_activate", "stage=host_unavailable");
@@ -493,7 +515,19 @@ fn resume_guest_settings() {
     assert!(unsafe { IsIconic(hwnd).as_bool() });
     assert!(!presentation::ready_now(hwnd, settings));
     assert!(!resume_package(settings, None, || false));
-    assert!(resume_package(settings, None, || true));
+    let generation = LATEST.load(Ordering::Relaxed);
+    let click = platform_win32::last_lbutton_down_ms();
+    assert!(!resume_settings(CALCULATOR, None, Instant::now(), generation, click));
+    assert!(!resume_settings(settings, None, Instant::now(), generation.wrapping_add(1), click));
+    assert!(!resume_settings(settings, None, Instant::now(), generation, click.wrapping_add(1)));
+    assert!(unsafe { IsIconic(hwnd).as_bool() });
+    let start = Instant::now();
+    let resumed = std::thread::spawn(move || resume_settings(settings, None, start, generation, click)).join().unwrap();
+    eprintln!("resumed={resumed} elapsed={:?} foreground={:?} expected={hwnd:?} iconic={} ready={} current_click={} current_generation={}",
+        start.elapsed(),unsafe { GetForegroundWindow() }, unsafe { IsIconic(hwnd).as_bool() },
+        presentation::ready_now(hwnd,settings), click == platform_win32::last_lbutton_down_ms(), generation == LATEST.load(Ordering::Relaxed));
+    assert!(resumed);
+    eprintln!("settings warm resume {:?}", start.elapsed());
     assert_eq!(unsafe { GetForegroundWindow() }, hwnd);
     eprintln!("calculator_registered={:?}", platform_win32::apps_index::calculator_registered());
 }
