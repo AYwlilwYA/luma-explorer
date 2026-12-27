@@ -83,8 +83,14 @@ impl<T> Drop for Ticket<'_, T> {
 }
 
 // 超时仅结束等待。Windows 调用返回前保留名额，防止连续重试堆积线程。
-static ACTIVE: Mutex<Vec<String>> = Mutex::new(Vec::new());
-struct Lease(String);
+// 旧宿主的调用可能一直不返回。保留总限额，但不阻止新宿主处理用户再次点击。
+#[derive(Clone, PartialEq, Eq)]
+struct Slot {
+    app: String,
+    epoch: Option<Instant>,
+}
+static ACTIVE: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
+struct Lease(Slot);
 impl Drop for Lease {
     fn drop(&mut self) {
         ACTIVE
@@ -96,13 +102,17 @@ impl Drop for Lease {
 
 pub(super) fn bounded<T: Send + 'static>(
     path: &str,
+    epoch: Option<Instant>,
     limit: Duration,
     run: impl FnOnce(Instant) -> T + Send + 'static,
 ) -> Result<T, u32> {
     let deadline = Instant::now() + limit;
     let lease = {
         let mut list = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let key = path.to_ascii_lowercase();
+        let key = Slot {
+            app: path.to_ascii_lowercase(),
+            epoch,
+        };
         if list.contains(&key) {
             return Err(0x800703E5);
         }
@@ -135,25 +145,60 @@ mod tests {
     fn slow_activation_holds_slot_without_delivering_late_result() {
         let (release, wait) = std::sync::mpsc::channel();
         assert_eq!(
-            bounded("slow", Duration::from_millis(30), move |_| {
+            bounded("slow", None, Duration::from_millis(30), move |_| {
                 wait.recv().unwrap();
                 7
             }),
             Err(0x800705B4)
         );
         assert_eq!(
-            bounded("SLOW", Duration::from_secs(1), |_| 3),
+            bounded("SLOW", None, Duration::from_secs(1), |_| 3),
             Err(0x800703E5)
         );
-        assert_eq!(bounded("another", Duration::from_secs(2), |_| 4), Ok(4));
+        assert_eq!(
+            bounded("another", None, Duration::from_secs(2), |_| 4),
+            Ok(4)
+        );
         release.send(()).unwrap();
         let until = Instant::now() + Duration::from_secs(2);
-        while ACTIVE.lock().unwrap().iter().any(|k| k == "slow") {
+        while ACTIVE.lock().unwrap().iter().any(|k| k.app == "slow") {
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(bounded("slow", Duration::from_secs(2), |_| 9), Ok(9));
+        assert_eq!(bounded("slow", None, Duration::from_secs(2), |_| 9), Ok(9));
     }
+    #[test]
+    fn stalled_old_com_call_does_not_block_or_release_new_host() {
+        let old = Instant::now();
+        let new = old + Duration::from_millis(1);
+        let (a, first) = std::sync::mpsc::channel();
+        let (b, second) = std::sync::mpsc::channel();
+        for (epoch, gate) in [(old, first), (new, second)] {
+            assert_eq!(
+                bounded("Store", Some(epoch), Duration::from_millis(40), move |_| {
+                    gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                }),
+                Err(0x800705B4)
+            );
+        }
+        a.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while ACTIVE
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k.app == "store" && k.epoch == Some(old))
+        {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            bounded("STORE", Some(new), Duration::from_secs(1), |_| ()),
+            Err(0x800703E5)
+        );
+        b.send(()).unwrap();
+    }
+
     #[test]
     fn new_host_does_not_coalesce_with_failed_host() {
         let now = Instant::now();

@@ -488,7 +488,7 @@ fn elevated_host() -> Option<bool> {
 }
 
 #[cfg(windows)]
-fn launch_registered_entry(id: &str, deadline: Option<std::time::Instant>) -> windows::core::Result<()> {
+fn launch_registered_entry(id: &str, check: impl Fn() -> windows::core::Result<()>) -> windows::core::Result<()> {
     use windows::{
         Management::Deployment::PackageManager,
         Win32::{
@@ -500,15 +500,17 @@ fn launch_registered_entry(id: &str, deadline: Option<std::time::Instant>) -> wi
     let (family, _) = id.split_once('!').ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
     let result = (|| {
+        check()?;
         let packages = PackageManager::new()?.FindPackagesByUserSecurityIdPackageFamilyName(
             &HSTRING::new(), &HSTRING::from(family))?;
         for package in packages {
+            check()?;
             let Ok(entries) = package.GetAppListEntriesAsync().and_then(|op| op.join()) else { continue };
             for entry in entries {
                 if !entry.AppUserModelId().is_ok_and(|value| value.to_string_lossy().eq_ignore_ascii_case(id)) {
                     continue;
                 }
-                check_launch_time(deadline)?;
+                check()?;
                 return if entry.LaunchAsync()?.join()? { Ok(()) } else { Err(Error::from_hresult(E_FAIL)) };
             }
         }
@@ -527,7 +529,7 @@ fn unavailable_manager(hr: windows::core::HRESULT) -> bool {
 }
 
 #[cfg(windows)]
-fn activate_with_manager(id: &str) -> windows::core::Result<u32> {
+fn activate_with_manager(id: &str, check: impl Fn() -> windows::core::Result<()>) -> windows::core::Result<u32> {
     use windows::{
         core::{HSTRING, PCWSTR, Error},
         Win32::{
@@ -557,6 +559,8 @@ fn activate_with_manager(id: &str) -> windows::core::Result<u32> {
         }
         Err(err) => return Err(report("create", err)),
     };
+    // 创建管理器本身也可能跨过超时或桌面宿主切换。
+    check()?;
     let pid = unsafe { manager.ActivateApplication(&HSTRING::from(id), PCWSTR::null(), AO_NOERRORUI) }
         .map_err(|e| report("activate", e))?;
     if pid == 0 {
@@ -601,7 +605,23 @@ fn check_launch_time(deadline: Option<std::time::Instant>) -> windows::core::Res
 
 #[cfg(windows)]
 pub fn activate_packaged_until(path: &str, deadline: Option<std::time::Instant>) -> windows::core::Result<Option<u32>> {
-    check_launch_time(deadline)?;
+    activate_packaged_guarded(path, deadline, || true)
+}
+
+#[cfg(windows)]
+pub fn activate_packaged_guarded(
+    path: &str,
+    deadline: Option<std::time::Instant>,
+    current: impl Fn() -> bool + Copy + Send + 'static,
+) -> windows::core::Result<Option<u32>> {
+    let check = move || {
+        check_launch_time(deadline)?;
+        if !current() {
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(1223)));
+        }
+        Ok(())
+    };
+    check()?;
     use windows::{Win32::Foundation::{E_INVALIDARG, E_UNEXPECTED}, core::Error};
     let id = packaged_id(path).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
     if crate::input_log::is_input_log_enabled() {
@@ -609,13 +629,13 @@ pub fn activate_packaged_until(path: &str, deadline: Option<std::time::Instant>)
         crate::log_input_event("app_activate", &format!(
             "stage=request shell={shell} managed={} elevated={:?}", crate::shell_launcher::active(), elevated_host()));
     }
-    match activate_with_manager(id) {
+    match activate_with_manager(id, check) {
         Ok(pid) => Ok(Some(pid)),
         Err(err) if retry_entry(err.code()) => {
-            check_launch_time(deadline)?;
+            check()?;
             let id = id.to_owned();
             let result = std::thread::Builder::new().name("luma-app-entry".into())
-                .spawn(move || launch_registered_entry(&id, deadline))
+                .spawn(move || launch_registered_entry(&id, check))
                 .ok().and_then(|t| t.join().ok())
                 .unwrap_or_else(|| Err(Error::from_hresult(E_UNEXPECTED)));
             match result {
@@ -688,6 +708,15 @@ mod tests {
         assert_eq!(app_item_target("", invalid), None);
         assert_eq!(app_item_target("Desktop.Item", invalid).as_deref(), Some(r"shell:AppsFolder\Desktop.Item"));
         assert_eq!(app_item_target("shell:ControlPanelFolder", || None).as_deref(), Some("shell:ControlPanelFolder"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_host_and_elapsed_deadline_reject_before_dispatch() {
+        let cancelled = activate_packaged_guarded("", None, || false).unwrap_err();
+        assert_eq!(cancelled.code(), windows::core::HRESULT::from_win32(1223));
+        let expired = activate_packaged_guarded("", Some(std::time::Instant::now()), || true).unwrap_err();
+        assert_eq!(expired.code(), windows::core::HRESULT::from_win32(1460));
     }
 
     #[cfg(windows)]

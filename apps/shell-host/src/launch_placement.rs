@@ -446,21 +446,29 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
             crate::activation::report(&target, Some(0x800705B4));
             return;
         }
+        let current_host = move || host == crate::uwp_session::generation();
         let app = target.clone();
         let activate = move |deadline| {
+            if !current_host() {
+                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x800704C7u32 as i32)));
+            }
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             if com.is_err() { return Err(windows::core::Error::from_hresult(com)); }
-            let result = platform_win32::apps_index::activate_packaged_until(&app, deadline);
+            let result = platform_win32::apps_index::activate_packaged_guarded(&app, deadline, current_host);
             unsafe { CoUninitialize(); }
             result
         };
         let result = if guarded {
-            pending::bounded(&target, Duration::from_secs(8), move |until| activate(Some(until)))
+            pending::bounded(&target, host, Duration::from_secs(8), move |until| activate(Some(until)))
                 .unwrap_or_else(|hr| Err(windows::core::Error::from_hresult(windows::core::HRESULT(hr as i32))))
         } else { activate(None) };
         let mut confirmed = true;
         if host.is_some() && presentation::needs_check(&target) && let Ok(pid) = &result {
-            confirmed = presentation::wait(&target, *pid, Duration::from_secs(6));
+            confirmed = presentation::wait(&target, *pid, Duration::from_secs(6), current_host);
+        }
+        if !current_host() {
+            log_input_event("app_activate", "stage=host_changed_during_activation");
+            return;
         }
         let (origin, generation, click) = if let Some(ticket) = request {
             let Some((mut last, generation, click)) = ticket.finish() else { return };
@@ -508,8 +516,8 @@ fn resume_guest_settings() {
     assert!(!resume_package(r"shell:AppsFolder\Luma.None_abcdefghijklm!Missing", None, || true));
     assert!(resume_package(settings, None, || true));
     let hwnd = unsafe { GetForegroundWindow() };
-    assert!(presentation::wait(settings,None,Duration::from_secs(2)));
-    assert!(!presentation::wait(settings,Some(u32::MAX),Duration::from_millis(200)));
+    assert!(presentation::wait(settings,None,Duration::from_secs(2), || true));
+    assert!(!presentation::wait(settings,Some(u32::MAX),Duration::from_millis(200), || true));
     assert!(!presentation::ready_now(hwnd,CALCULATOR));
     unsafe { let _ = ShowWindowAsync(hwnd, SW_MINIMIZE); }
     for _ in 0..40 {

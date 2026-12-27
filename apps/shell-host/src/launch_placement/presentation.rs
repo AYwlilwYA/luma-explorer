@@ -91,13 +91,18 @@ fn stable(prev: Option<Sample>, next: Option<Sample>) -> bool {
 }
 
 // 只观察本次启动实际到过前台的窗口，不把后台残留进程视为成功。
-pub(super) fn wait(target: &str, pid: Option<u32>, budget: Duration) -> bool {
+pub(super) fn wait(
+    target: &str,
+    pid: Option<u32>,
+    budget: Duration,
+    current: impl Fn() -> bool,
+) -> bool {
     let start = Instant::now();
     let mut previous = None;
-    while start.elapsed() < budget {
+    while start.elapsed() < budget && current() {
         let frame = unsafe { GetForegroundWindow() };
         let now = sample(frame, target, pid);
-        if stable(previous, now) && frame == unsafe { GetForegroundWindow() } {
+        if stable(previous, now) && current() && frame == unsafe { GetForegroundWindow() } {
             return true;
         }
         previous = now;
