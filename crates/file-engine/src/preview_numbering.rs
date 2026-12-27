@@ -148,7 +148,7 @@ impl Numbering {
         })
     }
 }
-fn counter(mut n: u32, format: &str) -> String {
+pub(super) fn counter(mut n: u32, format: &str) -> String {
     match format {
         "decimalZero" => format!("{n:02}"),
         "upperLetter" | "lowerLetter" if (1..=676).contains(&n) => {

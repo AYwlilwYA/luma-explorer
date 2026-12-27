@@ -290,6 +290,48 @@ mod tests {
     }
 
     #[test]
+    fn word_margins_follow_page_variants_and_ignore_stale_results() {
+        let doc=br#"<w:document xmlns:w="w" xmlns:r="r"><w:body>
+          <w:p><w:r><w:t>Body</w:t><w:br w:type="page"/><w:t>Body</w:t><w:br w:type="page"/><w:t>Body</w:t></w:r></w:p>
+          <w:sectPr><w:titlePg/><w:pgSz w:w="8000" w:h="4000"/>
+          <w:pgMar w:left="400" w:right="400" w:top="800" w:bottom="800" w:header="200" w:footer="200"/>
+          <w:headerReference w:type="first" r:id="a"/><w:headerReference w:type="even" r:id="b"/><w:headerReference w:type="default" r:id="c"/>
+          <w:footerReference w:type="first" r:id="f"/><w:footerReference w:type="even" r:id="f"/><w:footerReference w:type="default" r:id="f"/>
+          </w:sectPr></w:body></w:document>"#;
+        let rel=br#"<Relationships><Relationship Id="a" Type="r/header" Target="first.xml"/>
+          <Relationship Id="b" Type="r/header" Target="second.xml"/><Relationship Id="c" Type="r/header" Target="regular.xml"/>
+          <Relationship Id="f" Type="r/footer" Target="bottom.xml"/><Relationship Id="s" Type="r/settings" Target="options.xml"/></Relationships>"#;
+        let header=|color:&str|format!(r#"<w:hdr xmlns:w="w"><w:p><w:r><w:rPr><w:color w:val="{color}"/><w:b/></w:rPr><w:t>HEADER</w:t></w:r></w:p></w:hdr>"#);
+        let (a,b,c)=(header("FF0000"),header("00FF00"),header("0000FF"));
+        let make=|fields:&str|{
+            let footer=format!(r#"<w:ftr xmlns:w="w"><w:sdt><w:sdtContent><w:p><w:pPr><w:jc w:val="right"/></w:pPr>{fields}</w:p></w:sdtContent></w:sdt></w:ftr>"#);
+            package(&[("word/document.xml",doc),("word/_rels/document.xml.rels",rel),
+                ("word/first.xml",a.as_bytes()),("word/second.xml",b.as_bytes()),("word/regular.xml",c.as_bytes()),
+                ("word/options.xml",br#"<w:settings xmlns:w="w"><w:evenAndOddHeaders/></w:settings>"#),
+                ("word/bottom.xml",footer.as_bytes())])
+        };
+        let actual=make(r#"<w:r><w:fldChar w:fldCharType="begin"/><w:instrText> PA</w:instrText><w:instrText>GE </w:instrText>
+            <w:fldChar w:fldCharType="separate"/><w:t>999</w:t><w:fldChar w:fldCharType="end"/><w:t>/</w:t></w:r>
+            <w:fldSimple w:instr="NUMPAGES"><w:r><w:t>888</w:t></w:r></w:fldSimple>"#);
+        for page in 0..3 {
+            let render=|data:&[u8]|{
+                let Preview::Png{bytes,pdf_page_count,..}=preview_page(data,"docx",800,page,&std::sync::atomic::AtomicBool::new(false)).unwrap() else{panic!()};
+                assert_eq!(pdf_page_count,Some(3));
+                image::load_from_memory(&bytes).unwrap().to_rgb8()
+            };
+            let im=render(&actual);
+            let expected=make(&format!("<w:r><w:t>{}</w:t><w:t>/</w:t><w:t>3</w:t></w:r>",page+1));
+            assert!(im==render(&expected));
+            assert!((20..65).any(|y|(40..160).any(|x|{
+                let rgb=im.get_pixel(x,y).0;
+                rgb[page as usize]>230 && rgb[(page as usize+1)%3]<90 && rgb[(page as usize+2)%3]<90
+            })));
+            assert!((345..385).any(|y|(710..760).any(|x|im.get_pixel(x,y).0[0]<120)));
+            assert!((80..115).any(|y|(40..125).any(|x|im.get_pixel(x,y).0[0]<120)));
+        }
+    }
+
+    #[test]
     fn word_pages_layout_and_cancellation() {
         use std::sync::atomic::AtomicBool;
         let cancel=AtomicBool::new(false);

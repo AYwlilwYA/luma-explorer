@@ -555,3 +555,10 @@
 - open_package 在系统返回 0x87B20C15 或 0x80270257 时尝试找回同一应用。icon_extract::matches_package_window 仅接受完整包应用标识，框架窗取唯一内容进程，排除失去响应、隐藏及不适合显示的窗口。两秒内有效，后续启动或鼠标左键操作使请求失效。取消、拒绝访问等错误保留原通知。恢复判定要求前台窗口相同且已退出最小化。沿用 app_activate 可关闭日志，成功为 stage=resumed。
 - 不改登录策略，不启动 Explorer。窗口复用不能解决纯壳无应用管理服务时的 UWP 冷启动。无新绘制组件，沿用原通知卡片。
 - 固定 Win10 客机 guestlab/activate50.cmd，vm-out/activate50/run.log 两项通过。真实设置窗口最小化后恢复至同一 HWND，错误标识与过期请求未触发恢复。普通桌面下直接调用恢复逻辑，未模拟整套纯壳登录。该机 calculator_registered=Ok(false)，未测现代计算器或物理键。已关机复位。
+
+### 第四批 · Word 页眉、页脚和当前页码
+
+- 回退点 rollback/word51。preview_word::render 完成分页后由 preview_word_margins::draw 在单节 DOCX 系列文档上按首页、奇偶页和普通页关系查找内部部件。复用字体、段落对齐、图片和表格排版以及图片预算。独立限制页边可用高度，越界或解析失败时舍弃对应页眉或页脚，保留正文。只读取包内关系，不执行外部域。日志 RUST_LOG=file_engine::preview::word=debug，记录 margin 类型、页序与变体。
+- 普通页眉页脚段落支持简单和复合 PAGE、NUMPAGES、SECTIONPAGES 域，按预览页数生成，支持当前节起始编号、罗马数字等。其他域仅保留已有显示结果。应用仍由 renderer.rs 的侧栏和速览使用 luma-ui 的 document::Pager、SharedAxisAnim，没有新增控件或改变翻页命中区域。
+- 固定 Win10 客机 guestlab/word51.cmd 与 vm-out/word51/run.log。两项通过。三页样本对照首页、偶数页、普通页的不同页眉颜色和正文位置，页脚内嵌内容控件的缓存值为 999/888，逐页像素与手写 1/3、2/3、3/3 的参照文档一致。原正文分页、图片、表格和取消测试通过。
+- 限制：多节不套用末节页眉页脚，表格内域不重算，浮动图形、复杂制表位、特殊字段开关及实际 Office 印刷分页不保证一致。未在安装 Word 的设备对照打印渲染。

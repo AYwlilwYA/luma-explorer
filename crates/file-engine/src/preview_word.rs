@@ -1,4 +1,4 @@
-//! 静态流式分页，只解析正文和内部位图关系。
+//! 静态流式分页，读取正文、页眉页脚和内部位图关系。
 use super::{Error, Preview, Relaxed, ooxml::*, open_zip, raster_preview, usvg::roxmltree::Node};
 use std::{
     collections::HashMap,
@@ -8,6 +8,8 @@ use std::{
 
 #[path = "preview_numbering.rs"]
 mod numbering;
+#[path = "preview_word_margins.rs"]
+mod margins;
 
 fn value<'a>(n: Node<'a, '_>, key: &str) -> Option<&'a str> {
     attr(child(n, key)?, "val")
@@ -504,10 +506,18 @@ fn render(data: &[u8], edge: u32, page: u16, cancel: &AtomicBool) -> Option<Prev
             s.y += dimension(prop("spacing"), "after", 4.).clamp(0., 80.)
         }
     }
-    if !s.painted || page > s.page || s.svg.len() > super::MAX_SVG || cancel.load(Relaxed) {
+    if page > s.page || s.svg.len() > super::MAX_SVG || cancel.load(Relaxed) {
         return None;
     }
     let total = s.page.checked_add(1)?;
+    if let Some(section) = sect
+        && !body.descendants().any(|n| n.has_tag_name("sectPr") && n != section)
+    {
+        margins::draw(&mut s, &mut zip, &rels, section, h, total, base, &styles);
+    }
+    if !s.painted || cancel.load(Relaxed) || s.svg.len() > super::MAX_SVG {
+        return None;
+    }
     s.svg.push_str("</svg>");
     tracing::debug!(target:"file_engine::preview::word",page,total,markers=numbering.emitted,images=s.images.len(),"layout");
     let mut image = super::render_svg(s.svg.as_bytes(), edge, Some(s.images)).ok()?;
