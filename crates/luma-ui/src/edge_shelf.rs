@@ -304,6 +304,47 @@ impl DwellRow {
         }
     }
 
+    /// 只借出不影响已显示图标的零头。相同代价优先保留副屏内容。
+    pub fn fit_slots(
+        &mut self,
+        minimum: i32,
+        counts: [usize; 2],
+        capacity: impl Fn(i32) -> usize,
+    ) {
+        if self.swap {
+            return;
+        }
+        let widths = [self.primary, self.local];
+        let visible = |i: usize, w| capacity(w).min(counts[i]);
+        let mut best = None;
+        for i in [1, 0] {
+            let j = 1 - i;
+            let current = visible(i, widths[i]);
+            let mut hi = widths[j] - minimum;
+            if hi <= 0 || current == counts[i] || visible(i, widths[i] + hi) <= current {
+                continue;
+            }
+            let mut lo = 1;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if visible(i, widths[i] + mid) > current {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            if visible(j, widths[j] - lo) == visible(j, widths[j])
+                && best.is_none_or(|delta: i32| lo < delta.abs())
+            {
+                best = Some(if i == 0 { lo } else { -lo });
+            }
+        }
+        if let Some(delta) = best {
+            self.primary += delta;
+            self.local -= delta;
+        }
+    }
+
     /// 返回主栏、副栏的屏幕横坐标和向下偏移。只在左侧腾出足够空间后入场。
     pub fn positions(self, a: i32, b: i32, distance: i32, t: f32) -> [(i32, i32); 2] {
         let ease = |u: f32| {
@@ -338,6 +379,32 @@ impl DwellRow {
 #[cfg(test)]
 mod dwell_row_tests {
     use super::*;
+    #[test]
+    fn spare_pixels_restore_slots_without_displacing_visible_apps() {
+        for (min, pad, step) in [(92, 19, 47), (160, 16, 84)] {
+            let cap = |w: i32| ((w - pad) / step).max(1) as usize;
+            for width in 2 * min..1200 {
+                let mut row = DwellRow::new((-width, 0), -width / 2, 12, min, 2000, 2000);
+                let before = [cap(row.primary), cap(row.local)];
+                row.fit_slots(min, [50, 50], cap);
+                if width < 2 * min + 12 {
+                    assert_eq!((row.primary, row.local), (width, width));
+                    continue;
+                }
+                assert_eq!(row.primary + row.local + 12, width);
+                assert!(row.primary >= min && row.local >= min);
+                assert!(cap(row.primary) >= before[0] && cap(row.local) >= before[1]);
+                let pool = width - 12;
+                let possible = (min..=pool - min)
+                    .map(|a| (cap(a), cap(pool - a)))
+                    .filter(|&(a, b)| a >= before[0] && b >= before[1])
+                    .map(|(a, b)| a + b)
+                    .max().unwrap();
+                assert_eq!(cap(row.primary) + cap(row.local), possible);
+            }
+        }
+    }
+
     #[test]
     fn bounded_and_separate_throughout_entry() {
         for minimum in [92, 138, 160, 240] {

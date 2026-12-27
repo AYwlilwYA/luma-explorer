@@ -12300,15 +12300,25 @@ fn run_windows_host() {
                     && !other.is_dwell() && !other.is_remote_proxy && !other.dodged);
                 let scale = host.dpi.max(96) as f32 / 96.;
                 let px = |dip:f32| (dip*scale).round() as i32;
-                let natural = |dock:&DockInstance| {
-                    let n = dock.rendered_ids.len()+dock.overflow_left+dock.overflow_right;
-                    px(compute_dock_width_dip_styled(n, f32::MAX, is_compact))
+                let count = |dock: &DockInstance| {
+                    (dock.rendered_ids.len() + dock.overflow_left + dock.overflow_right)
+                        .clamp(1, MAX_DOCK_ITEMS)
                 };
+                let counts = [count(&self.docks[0]), local.map_or(0, |i| count(&self.docks[i]))];
+                let natural = |n| px(compute_dock_width_dip_styled(n, f32::MAX, is_compact));
+                let minimum = px(if is_compact { 92. } else { 160. });
                 let mut row = luma_ui::edge_shelf::DwellRow::new(dock_corridors[main],
-                    host.bounds.left+host.bounds.width()/2,px(DOCK_SPLIT_GAP_DIP),
-                    px(if is_compact {92.} else {160.}),natural(&self.docks[0]),
-                    local.map_or(0,|i| natural(&self.docks[i])));
-                if local.is_none() { row.primary = dock_corridors[main].1-dock_corridors[main].0; }
+                    host.bounds.left + host.bounds.width() / 2, px(DOCK_SPLIT_GAP_DIP),
+                    minimum, natural(counts[0]), natural(counts[1]));
+                if local.is_none() {
+                    row.primary = dock_corridors[main].1 - dock_corridors[main].0;
+                } else {
+                    row.fit_slots(minimum, counts, |width| {
+                        let dip = width as f32 / scale;
+                        if is_compact { max_compact_items_for_width(dip) }
+                        else { max_detailed_items_for_width(dip) }
+                    });
+                }
                 (main,local,row)
             });
 

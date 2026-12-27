@@ -381,3 +381,9 @@
 
 - luma-ui/document.rs 的 PageView 在溢出轴复用 ScrollBar 与 ScrollMetrics。文件管理器 renderer.rs 为底部滑轨预留空间。main.rs 的 finish_listing 在归档列表刷新后重新请求仍选中的成员，旧请求不得覆盖新结果。
 - 固定客机 suite8.cmd，vm-out/zoom8 为文件管理器 256、UI 271、Studio 12 通过，13 个默认忽略，另跑 ZIP 外部编辑两项通过。速览 15 项覆盖适宽、横纵拖动、轨道点击、缩放、翻页和反向。vm-out/siblings8/ui 9 项包含两个副本分别改写、取消保留、写回后直接复制预览及重新选中第一项，截图与解包内容一致。回退基线 rollback/reader-47ce425。
+
+### 双 Dock 的窄屏回退（2026-12-27）
+
+- 副屏底边停留后，luma-ui/edge_shelf.rs 的 DwellRow::fit_slots 在原分配上核算整项容量。shell-host 的 render_all_docks 使用 GPU 布局同一套紧凑图标和详细卡片容量，按副屏缩放换算。只交换能多显示至少一项且另一侧不丢项的最少像素，等价时先给副屏。沿用 LUMA_DEBUG=dock 的可用宽度、DPI 和开关事件。
+- 双栏均拥挤时各自滚动；不足两栏最低宽度和间距时同排交替，单栏也放不下时保持原状。沿用可打断的底边转场，无第二行。回退点 rollback/dwell-slots-47ce425。
+- 固定客机脚本 guestlab/dock9.cmd，新增 spare_pixels_restore_slots_without_displacing_visible_apps 用逐像素枚举校验紧凑、详细模式，含临界宽度。已编译，待 UE 空闲执行。真实多屏混合 DPI 需另验。
