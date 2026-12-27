@@ -61,6 +61,8 @@ impl FileMenuPress {
     }
 }
 
+const ROW_GAP: f32 = 2.;
+
 #[derive(Default)]
 pub struct FileMenu<'a> {
     pub rows: Vec<FileRow<'a>>,
@@ -342,7 +344,9 @@ impl FileMenuLayout {
                 FileSlot::Child(_) => (self.child_bounds.inset(0., 8.), self.child_scroll, self.child_max_scroll),
                 _ => (rect, self.scroll, self.max_scroll),
             };
-            let delta = (rect.y - list.y).min(0.) + (rect.bottom() - list.bottom()).max(0.);
+            // 导航需滚完整行，末尾留白不属于点击热区。
+            let gap = if matches!(id, FileSlot::Row(_) | FileSlot::Child(_)) { ROW_GAP } else { 0. };
+            let delta = (rect.y - list.y).min(0.) + (rect.bottom() + gap - list.bottom()).max(0.);
             self.navigation.push((id, (current + delta).clamp(0., max)));
         }
         let clip = intersect(rect, viewport);
@@ -563,7 +567,7 @@ impl FileMenu<'_> {
             }
             out.push(
                 FileSlot::Row(i),
-                RectF::new(x + 6., top, w - 12. - right_gap, t.item_height - 2.),
+                RectF::new(x + 6., top, w - 12. - right_gap, t.item_height - ROW_GAP),
                 intersect(main, body),
                 anim.opening && !row.disabled,
             );
@@ -629,7 +633,7 @@ impl FileMenu<'_> {
                     offset += t.item_height;
                     out.push(
                         FileSlot::Child(i),
-                        RectF::new(sx + 6., top, (sw - 12. - gap).max(0.), t.item_height - 2.),
+                        RectF::new(sx + 6., top, (sw - 12. - gap).max(0.), t.item_height - ROW_GAP),
                         intersect(viewport, out.child),
                         anim.opening && child_anim.opening,
                     );
@@ -1100,7 +1104,10 @@ mod tests {
             let clipped = show(&menu, 110, 520, 0.);
             assert!(clipped.layout.max_scroll > 0.);
             assert_eq!(clipped.root, (-600, 110));
-            let end = show(&menu, 110, 520, clipped.layout.max_scroll);
+            let offset = clipped.layout.keyboard_rows().last().unwrap().1;
+            assert_eq!(offset, clipped.layout.max_scroll);
+            let end = show(&menu, 110, 520, offset);
+            assert_eq!(end.layout.keyboard_rows().next().unwrap().1, 0.);
             assert_eq!(end.root, clipped.root);
             assert!(end.root.1 + (end.height * scale).round() as i32 <= 520);
         }
@@ -1169,6 +1176,7 @@ mod tests {
         assert!(open.layout.keyboard_rows().all(|(id, _)| id != FileSlot::Row(2)));
         assert!(!open.layout.hits().any(|(id, _)| id == FileSlot::Child(41)));
         let offset = open.layout.keyboard_rows().find(|(id, _)| *id == FileSlot::Child(41)).unwrap().1;
+        assert_eq!(offset, open.layout.child_max_scroll);
         let tail = at(offset);
         assert!(offset > 0. && tail.layout.hits().any(|(id, _)| id == FileSlot::Child(41)));
         assert_eq!(open.root, tail.root);

@@ -532,3 +532,7 @@
 - 回退点 rollback/toolbar44。移除文件管理器内嵌的视图、排序、更多菜单。FilesRenderer::floating_model 绑定操作、快捷键、勾选和禁用态，按钮按实际命中框定位。公共库 crates/luma-ui/src/file_menu.rs 的 FileMenu::on_screen 处理左右对齐、向上翻转、屏幕限高和滚动。由 sync_floating_ctx_menu 复用独立菜单窗口、动效、键盘、触摸与外部点击关闭，日志沿用 luma_files::menu。
 - 固定客机 guestlab/read44.cmd，vm-out/read44 记录 files 271、shell 120、studio 12、ui 281 通过，18 忽略。含 DockWheel 两项、负坐标 96/120/144/192 DPI 工具栏布局和菜单状态绑定。单屏布局测试不能代替真实双屏。
 - 970×650 窗口 GUI 39/39。视频暂停 3437ms，独立右键、更多、视图、排序、关闭后画面采样均保留 858 点，继续播放至 4340ms。PDF 第 2 页续页和右键保留。更多右沿 960，视图右沿 784，排序左沿 482，三者顶部 114。End 选末项时 last_more.png 仍有向下箭头，单列处理。未覆盖真正隐藏播放器子窗口的其他模态界面。客机已关机复位。
+
+### 菜单键盘滚动末行
+- read44 的 last_more.png 显示末行已获焦，向下箭头仍在。FileMenuLayout::push 计算键盘滚动时计入 2 DIP 行间空白，主菜单与子菜单一致。只改变导航偏移，鼠标命中仍排除行间隙。回退点 rollback/menu-end45。
+- guestlab/read45.cmd 已备好，增加更多菜单首屏/End 后箭头蓝色像素对比、主菜单首尾偏移及子菜单末项断言。release 编译通过，UnrealEditor 运行中，客机待复测。沿用 luma_files::menu。
