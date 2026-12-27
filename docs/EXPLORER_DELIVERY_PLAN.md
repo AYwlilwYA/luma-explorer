@@ -363,3 +363,10 @@
 - 还原点 rollback/word-lists-4ecffad。preview_numbering.rs 解析内部 numbering 关系、模板与编号实例。独立计数，支持起始值覆盖、上级递进后重新编号、禁止重置、十进制、中文常用计数、拉丁字母、罗马数字和常见项目符号。preview_word.rs 对正文应用首行、悬挂与左右缩进，先计算前文再显示所请求页。数字仅由预览引擎生成，控件与翻页动画仍由 luma-ui 的 document::Pager 和 SharedAxisAnim 提供。
 - 边界包括表格内部列表、完整样式继承、图片项目符号、复杂节分隔、少见语言数字和自定义制表位。不能把预览页码当成 Office 打印页码。
 - guestlab/list7.cmd 样本三页，每页 7 个编号段落。检查 vm-out/list7 的 engine_tests.log 中 labels_follow_template_and_keep_instances_independent、word_numbers_draw_before_the_hanging_indent，以及 report.log 和 first、last、rapid 截图。预期第一、三、二页的首编号分别为 1、5、3，独立列表分别 7、9、8，悬挂缩进正文对齐。三个样本的 ZIP 校验、XML 解析、PowerShell 语法均已检查。客机运行尚待 UE 退出。
+
+### 第四批 · 字体映射回归与 ZIP 多成员编辑
+
+- 4ecffad，vm-out/word7c 同一份三页样本、原点击间隔，12/12 通过。10 次 raster 的 parse_ms 为 7 至 27，paint_ms 为 9 至 14，encode_ms 为 1 至 5。三段时间不包含输入、文档解包或窗口呈现。engine_tests 57 通过、3 忽略，files_tests 256 通过、12 忽略。
+- vm-out/dense7 12 章 192 段落样本。脚本未清除 ANSI，原 report.log 4 项误报保留。对原 app.log 去掉颜色控制码后四个原断言均满足，页索引 0 → 11 → 0 → 3。rapid.png 为第 4/12 页。解析 43 至 67 ms，整页缩放下正文仍小。脚本已修正，尚未重跑。
+- ZIP 还原点 rollback/zip-siblings-d8d2eba。编辑写回后仅用已核验的替换回执更新同路径、同旧身份、不同成员的编辑记录。保留其他副本的内容基线和时间。相同成员、外部替换、过期确认仍拒绝。取消后副本版本相同不重复提示，手动检查取最新回执。应用 main.rs 仍复用 luma-ui/dialog.rs 的 open_guarded。仅限本功能内部的连续单项写回，不对任意外部改包做合并。
+- 已编译，待固定客机 guestlab/siblings7.cmd，检查 vm-out/siblings7 里的 zip_external_roundtrip、zip_external_siblings、ui/report.log 和 peer-result.png。独立样本覆盖三目录同名、同一成员双副本、此前确认已过期，界面验证记事本打开两份后分别写回。每次均保留替换备份。

@@ -25,6 +25,13 @@ pub(crate) struct Offer {
     checksum: u32,
 }
 impl Offer {
+    pub(crate) fn same_copy_version(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.current == other.current
+            && self.checksum == other.checksum
+            && self.edit.member == other.edit.member
+            && self.edit.archive == other.edit.archive
+    }
     pub(crate) fn label(&self) -> String {
         let leaf = self
             .edit
@@ -269,6 +276,65 @@ fn same(identity: &DeleteIdentity, key: super::TargetStamp) -> bool {
         && identity.modified == ((u64::from(key.written.0) << 32) | u64::from(key.written.1))
         && identity.size == ((u64::from(key.size.0) << 32) | u64::from(key.size.1))
 }
+
+// 只把本次已验证的替换回执传给未被改写的成员。
+// 成员名匹配与 archive::rewrite_zip 一致，不能把同名旧副本升级成可覆盖的新版本。
+fn member_key(member: &Path) -> String {
+    member
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase()
+}
+fn record_replacement(id: &str, before: &Edit, applied: &Edit) -> Result<usize> {
+    let err = "已写回，但未能同步编辑记录，请保留编辑副本";
+    let mut db = db().map_err(|_| err)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| err)?;
+    let replaced = member_key(&before.member);
+    let mut others = Vec::new();
+    let mut found = false;
+    {
+        let mut stmt = tx.prepare("SELECT id,data FROM edits").map_err(|_| err)?;
+        let mut rows = stmt.query([]).map_err(|_| err)?;
+        while let Some(row) = rows.next().map_err(|_| err)? {
+            let key: String = row.get(0).map_err(|_| err)?;
+            let data: String = row.get(1).map_err(|_| err)?;
+            let Ok(mut peer) = serde_json::from_str::<Edit>(&data) else {
+                continue;
+            };
+            if key == id {
+                if peer != *before {
+                    return Err(err.into());
+                }
+                found = true;
+            } else if peer.source == before.source
+                && peer.archive.as_os_str() == before.archive.as_os_str()
+                && member_key(&peer.member) != replaced
+                && path(&key, &peer).is_ok()
+            {
+                peer.source = applied.source.clone();
+                others.push((key, serde_json::to_string(&peer).map_err(|_| err)?));
+            }
+        }
+    }
+    if !found {
+        return Err(err.into());
+    }
+    tx.execute(
+        "UPDATE edits SET data=?1,updated=unixepoch() WHERE id=?2",
+        params![serde_json::to_string(applied).map_err(|_| err)?, id],
+    )
+    .map_err(|_| err)?;
+    // 未写回的副本保留原编辑时间和内容基线。
+    for (key, data) in &others {
+        tx.execute("UPDATE edits SET data=?1 WHERE id=?2", params![data, key])
+            .map_err(|_| err)?;
+    }
+    tx.commit().map_err(|_| err)?;
+    Ok(others.len())
+}
 pub(crate) fn commit(offer: Offer) -> Result<()> {
     let copy = offer.path()?;
     if !valid_dir(&root()?) || !valid_dir(copy.parent().unwrap()) {
@@ -278,7 +344,7 @@ pub(crate) fn commit(offer: Offer) -> Result<()> {
     if regular(&copy)? != offer.current || checksum(&_guard)? != offer.checksum {
         return Err("确认期间又有保存，请重新检查".into());
     }
-    let mut edit = offer.edit;
+    let mut edit = offer.edit.clone();
     if regular(&edit.archive)? != edit.source {
         return Err("原压缩包已被修改或替换，未覆盖".into());
     }
@@ -291,8 +357,8 @@ pub(crate) fn commit(offer: Offer) -> Result<()> {
     }
     edit.baseline = offer.current;
     edit.checksum = offer.checksum;
-    persist(&offer.id, &edit).map_err(|_| "已写回，未能更新编辑状态".to_string())?;
-    tracing::debug!(target:"luma_files::zip","edit_committed");
+    let peers = record_replacement(&offer.id, &offer.edit, &edit)?;
+    tracing::debug!(target:"luma_files::zip",peers,"edit_committed");
     Ok(())
 }
 
@@ -342,4 +408,69 @@ fn zip_external_roundtrip() {
     assert!(commit(last).is_err());
     assert_eq!(std::fs::read(&zip).unwrap(), b"replacement");
     assert_eq!(std::fs::read(copy).unwrap(), b"unsaved");
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "固定客机"]
+fn zip_external_siblings() {
+    let dir = PathBuf::from(std::env::var_os("LUMA_OPS_LAB").unwrap()).join("siblings");
+    std::fs::create_dir_all(&dir).unwrap();
+    let zip = dir.join("多个成员.zip");
+    let source = dir.join("笔记.txt");
+    std::fs::write(&zip, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+    for parent in ["甲", "乙", "丙"] {
+        std::fs::write(&source, parent).unwrap();
+        zip_edit::update(
+            &zip,
+            &regular(&zip).unwrap(),
+            Path::new(parent),
+            std::slice::from_ref(&source),
+            &[],
+        )
+        .unwrap();
+    }
+    let a = prepare(&zip, "甲/笔记.txt").unwrap();
+    let duplicate = prepare(&zip, "甲/笔记.txt").unwrap();
+    let b = prepare(&zip, "乙/笔记.txt").unwrap();
+    let c = prepare(&zip, "丙/笔记.txt").unwrap();
+    let find = |p: &Path| {
+        pending(true)
+            .unwrap()
+            .into_iter()
+            .find(|o| o.path().unwrap() == p)
+    };
+    for (p, text) in [(&a, "first"), (&duplicate, "conflicting"), (&b, "second")] {
+        std::fs::write(p, text).unwrap();
+    }
+    let old = find(&b).unwrap();
+    commit(find(&a).unwrap()).unwrap();
+    let new = find(&b).unwrap();
+    assert!(new.same_copy_version(&old));
+    assert_ne!(new.edit.source, old.edit.source);
+    assert!(commit(old).is_err());
+    assert!(commit(find(&duplicate).unwrap()).is_err());
+    commit(new).unwrap();
+    std::fs::write(&c, "third").unwrap();
+    commit(find(&c).unwrap()).unwrap();
+    std::fs::write(&a, "first-again").unwrap();
+    commit(find(&a).unwrap()).unwrap();
+    assert!(commit(find(&duplicate).unwrap()).is_err());
+    assert_eq!(std::fs::read_to_string(duplicate).unwrap(), "conflicting");
+    for (parent, text) in [("甲", "first-again"), ("乙", "second"), ("丙", "third")] {
+        let verify = dir.join(parent);
+        file_engine::archive::extract_zip_member(
+            &zip,
+            &Path::new(parent).join("笔记.txt"),
+            &verify,
+            100,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(verify).unwrap(), text);
+    }
+    assert!(find(&a).is_none() && find(&b).is_none() && find(&c).is_none());
+    assert_eq!(
+        member_key(Path::new("a/B.txt")),
+        member_key(Path::new("A\\b.txt"))
+    );
 }

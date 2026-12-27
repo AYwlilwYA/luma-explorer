@@ -7294,7 +7294,11 @@ mod win_app {
                                     match result{
                                         Err(e)=>set_toast(ctx,e),
                                         Ok(list)=>{
-                                            ctx.zip_dismissed.retain(|e|list.contains(e));
+                                            ctx.zip_dismissed.retain_mut(|old|{
+                                                let Some(fresh)=list.iter().find(|item|item.same_copy_version(old)) else{return false};
+                                                *old=fresh.clone();
+                                                true
+                                            });
                                             let next=list.iter().find(|e|!ctx.zip_dismissed.contains(e))
                                                 .or_else(||if manual{ctx.zip_dismissed.first()}else{None}).cloned();
                                             if let Some(offer)=next{
