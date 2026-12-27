@@ -575,3 +575,11 @@
 - 对照 irondes/winrust 的 [应用激活](https://github.com/irondes/winrust/blob/de8f62f60f25a223788ff1ed04c414da57fe912f/plugins/topbar/src/main.rs#L2323-L2361)和[原生设置](https://github.com/irondes/winrust/blob/de8f62f60f25a223788ff1ed04c414da57fe912f/common/src/settings.rs#L115-L190)，其失败路径依赖 Explorer。Luma 保留零 Explorer 约束，不复制临时恢复系统桌面的做法。
 - rollback/uwplink54。apps_index::packaged_shortcut 检查本地无参快捷方式的目标是否直接属于 AppsFolder，再用完整包族与清单 ID 激活。launch_placement::open 保留点击屏、失败通知和重试，沿用 app_activate 日志的 stage=shortcut。普通链接与需特殊启动语义的链接仍按原文件打开。无新增 UI。
 - 固定 Win10 客机 guestlab/uwp54.cmd 用已安装的系统设置生成实际链接与带参反例。vm-out/uwp54/run.log 两项通过，未启动目标应用。入口解析不能初始化缺失的系统应用管理器，原生纯壳冷启动仍待解决。
+
+### 第五批 · 纯壳激活实验 55
+
+目标是在没有 Explorer、没有 Shell Launcher 的桌面上冷启设置等打包应用。参考 [Nickel 的独立宿主](https://github.com/shortontech/nickel/tree/5f17016f6c281feedef607075aedf5bb7b0abd32/crates/nickel-uwu)。只在实验目录编译，不随产品发布。它需要在桌面窗口未被注册时取得所有权。若后续接入，必须在 Login::from_args 和 prepare_recovery 完成检查后再初始化，退出和故障时结束自有宿主，不放宽登录监护条件。
+
+- 离线检查两份系统模块的 CodeView 与公开符号标识，再按名称匹配控制器、窗口创建、呈现回调和窗口包装四组。Win11 Pro 样本分别为 4/4、2/2、13/13、4/4。Win10 17763 为 3/4、1/2、6/13、0/4。这个检查只覆盖选取的符号，不能保证对象布局、启动和交互正确。
+- 实验程序分两个构建。Win11 保留上游自动呈现，17763 采用旧版构建器接口并关闭新版组件过滤和自动呈现。两者只读取匹配的本地符号，无诊断注入模块。两者离线编译通过，尚未运行。17763 即使激活成功也可能没有可交互窗口。
+- 固定客机先确认没有已启动的设置，再正常退出 Explorer。独立进程通过本轮私有目录中的就绪文件报告 PID，另核对桌面所有者。冷启和关窗重开分别核对激活结果、窗口与内容进程对应关系、前台、可见性、响应和连续截图。最后两次采样均需从内容窗口找到至少两个可见可用的交互控件。关闭前复核内容窗口身份。该检查不能代替页面操作验证。若系统回退、仅启动进程或只看到空框，都不能算通过。旧版客机结果不能代替 Win11 验证。商店、计算器、窗口缩放、关闭和二次打开仍需单独验证。
