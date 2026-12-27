@@ -13293,9 +13293,10 @@ fn run_windows_host() {
             // 按本屏 Dock 组的实际占用范围更新缩放中心。
             for bar in &self.bars {
                 let id = bar.monitor.id;
-                let bounds = self.docks.iter().filter(|d| d.host_monitor.id == id && !d.is_dwell())
-                    .map(|d| (d.screen_rect.left, d.screen_rect.right))
-                    .reduce(|(a,b), (l,r)| (a.min(l), b.max(r)));
+                let bounds = luma_ui::edge_shelf::dock_group_bounds(
+                    self.docks.iter().filter(|d| d.host_monitor.id == id && !d.is_dwell())
+                        .map(|d| (d.screen_rect.left, d.screen_rect.right)),
+                );
                 for d in self.docks.iter_mut().filter(|d| d.host_monitor.id == id && !d.is_dwell()) {
                     let previous = dock_visual_left(d);
                     d.compact_bounds = bounds;

@@ -138,6 +138,14 @@ impl BarSections {
     }
 }
 
+/// 单栏随当前矩形缩放，避免让位途中沿用上次布局的中心。
+pub fn dock_group_bounds(mut rects: impl Iterator<Item = (i32, i32)>) -> Option<(i32, i32)> {
+    let first = rects.next()?;
+    let merge = |(a, b): (i32, i32), (l, r)| (a.min(l), b.max(r));
+    let pair = merge(first, rects.next()?);
+    Some(rects.fold(pair, merge))
+}
+
 // 按同屏 Dock 组的边界投影各段画布，保留组内间距比例。
 pub fn dock_left(host: (i32, i32), rect: (i32, i32), progress: f32) -> i32 {
     let offset = ((host.0 - rect.0) + (host.1 - rect.1)) as f32 * 0.5;
@@ -412,6 +420,24 @@ impl DwellRow {
 #[cfg(test)]
 mod dwell_row_tests {
     use super::*;
+    #[test]
+    fn moving_local_dock_scales_at_live_center() {
+        let cached = dock_group_bounds([(-960, -640)].into_iter());
+        assert_eq!(cached, None);
+        assert_eq!(
+            dock_group_bounds([(-480, -160), (-140, 0), (-960, -640)].into_iter()),
+            Some((-960, 0))
+        );
+        for width in [338, 780, 1500] {
+            let row = DwellRow::new((-width, 0), -width / 2, 20, 160, 480, 320);
+            for i in 0..=100 {
+                let [_, (x, _)] = row.positions(row.primary, row.local, 100, i as f32 / 100.);
+                let rect = (x, x + row.local);
+                assert_eq!(dock_left(cached.unwrap_or(rect), rect, 1.), x);
+            }
+        }
+    }
+
     #[test]
     fn spare_pixels_restore_slots_without_displacing_visible_apps() {
         for (min, pad, step) in [(92, 19, 47), (160, 16, 84)] {

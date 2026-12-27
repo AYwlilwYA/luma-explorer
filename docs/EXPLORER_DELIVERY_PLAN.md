@@ -456,4 +456,9 @@
 - 客机 986B95D6，常规文件管理器 266、UI 275、Studio 12 项通过，15 项默认忽略中单独执行上述 4 项全通过。live_tree_changes 记录创建、改写、改名、仅大小写、移入、移出和排除各 408–419 ms。未覆盖长时退避或超过 32 个根的实机情况。tab21/report.log 同轮双栏 GUI 失败 7 项，left.png 显示选中文件后光标仍在搜索框，另行修复。
 
 ### 双栏搜索焦点交接
-- apps/luma-files/src/main.rs 鼠标按下文件行、名称、复选框或列表空白时结束地址栏或搜索框编辑，保留查询与松开时选中规则。由 guestlab/tab22.cmd 重跑 tab21 双栏交接、End、复制、交换和未提交草稿。编译通过，UE 避让，待客机回归。
+- apps/luma-files/src/main.rs 鼠标按下文件行、名称、复选框或列表空白时结束地址栏或搜索框编辑，保留查询与松开时选中规则。由 guestlab/tab22.cmd 重跑 tab21 双栏交接、End、复制、交换和未提交草稿。固定客机 vm-out/tab22/report.log 中 18/18 通过，左右各保留第 500 与 530 项，续页、交换、复制及草稿均通过。未另测复选框。
+
+### 双 Dock 避让时的缩放中心
+- luma-ui/edge_shelf.rs 的 dock_group_bounds 只为两段及以上的常驻栏保存组边界。shell-host 的 render_all_docks 更新边界，move_dwell_pair 每帧移动副屏栏时由 dock_visual_left 用实时矩形，避免紧凑态沿用上一帧组中心。已有溢出、滚动、交替和减少动态效果策略不变。回退点 rollback/dwell-center22。
+- guestlab/tab22.cmd 的 moving_local_dock_scales_at_live_center 覆盖负坐标 338、780、1500 px 各 101 帧及三段分组。另由 bounded_and_separate_throughout_entry 覆盖恰好并排。单屏夹具不代替物理双屏验证。
+- 固定客机 vm-out/tab22：shell_tests 120、ui_tests 276、studio_tests 12、files_tests 266 通过，17 个默认忽略中 4 个全文索引用例另跑通过。双 Dock 4 项布局测试全过。结束后 Stop、Reset、Status 确认关机和 key-shell-clean。
