@@ -749,3 +749,8 @@
 ### 83. 第五批 · 映射网络盘
 - 基于 377b374。Browser::is_share_path 由 engine_worker 的 Navigate、load_pane 及 Browser 共用。用 QueryDosDeviceW 查询本次盘符绑定，仅检查多字符串当前目标，识别 MUP、LanmanRedirector、WebDAV、Hgfs、VBoxMiniRdr 和直接指向 UNC 的目标。未识别提供程序、嵌套替代盘和查询失败沿用本地队列。没有更改主机映射或登录设置。
 - 单测 share_queue_tests::mapped_drive_uses_only_current_redirector 覆盖旧映射残留与相似设备名。真实 SMB、断线重连、混合映射和域环境仍待验。回退点 rollback/mapped83。
+
+### 84. 共享目录定位与可见区域
+- 固定客机 vm-out/unc82/run2.log，13 项通过。应用请求合并 4 项，队列与映射 2 项，VMware UNC 实际读取 65 项（取消重开、首屏 40、余页 25、无重名、定位目标与订阅）1 项，地址和发现回归 6 项。首轮 run.log 因 PowerShell 对窗口程序未捕获输出中止，复跑改为显式读取标准输出、错误和退出码。
+- 9409dab 实机界面证据 vm-out/map83。临时 Z 盘共享目标 Device/hgfs，mapped.png 中已选 item-045.txt 并显示内容，local.png 切回本地，unc.png 重新显示 65 项。fil_mapped.log 记录两次网络完成。mapped.png 目标行下半部被状态栏裁掉，不能按完整体验通过。
+- 修复由 crates/luma-ui/src/toolbar.rs 提供统一工作区边界与窗格宽高。apps/luma-files/src/renderer.rs 绘制和 main.rs 的 grid_viewport 共用，reflow_revealed_file 仅在定位后选中未变、未滚动且可见尺寸变化时校正。沿用 LUMA_LOCATION_PROBE。回退点 rollback/reveal84。guestlab/map84.cmd 备测缩放前后与切换，非真实 SMB。

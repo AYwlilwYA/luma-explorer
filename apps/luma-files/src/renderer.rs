@@ -2292,8 +2292,7 @@ pub mod win {
             }
 
             // 4. Main Workspace Body (118 .. height - 46) — Q16-P2 smooth animated sidebar & preview widths
-            let body_top = 118.0;
-            let body_bottom = (height - 46.0).max(body_top + 80.0);
+            let (body_top, body_bottom) = luma_ui::toolbar::workspace_body(height);
             let (sidebar_w, preview_w) = luma_ui::toolbar::workspace_widths(
                 width, state.sidebar_width_anim.value, state.preview_width_anim.value,
                 state.dual_split_anim.value,
@@ -2774,8 +2773,7 @@ pub mod win {
             let tab = state.current_tab();
             let dual_t = state.dual_split_anim.value.clamp(0.0, 1.0);
             if tab.dual_pane || dual_t > 0.01 {
-                let left_w = ((center_r - center_l) * (1.0 - 0.5 * dual_t)).max(120.0);
-                let mid = (center_l + left_w).min(center_r - 2.0);
+                let mid = luma_ui::toolbar::pane_divider(center_l, center_r, dual_t);
                 self.left_pane_rect = (center_l, body_top, mid - 1.0, body_bottom);
                 self.right_pane_rect = (mid + 1.0, body_top, center_r, body_bottom);
                 self.max_scroll_left = self.render_pane(

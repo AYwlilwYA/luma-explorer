@@ -1073,6 +1073,7 @@ mod win_app {
     }
 
     struct AppContext {
+        reveal_anchor: Option<(u64, PaneId, String, f32, (f32, f32))>,
         outgoing: Option<OutgoingTab>,
         incoming: Vec<IncomingTab>,
         address_choices: crate::navigation::AddressCycle,
@@ -2769,6 +2770,7 @@ mod win_app {
 
             APP.with(|cell| {
                 *cell.borrow_mut() = Some(AppContext {
+                    reveal_anchor: None,
                     outgoing: None, incoming: Vec::new(),
                     address_choices: Default::default(),
                     address_jobs: Default::default(),
@@ -5656,15 +5658,26 @@ mod win_app {
     }
 
     fn grid_viewport(ctx: &AppContext, id: PaneId) -> (f32, f32) {
-        let (l, t, r, b) = match id {
-            PaneId::Left => ctx.renderer.left_pane_rect,
-            PaneId::Right => ctx.renderer.right_pane_rect,
-        };
-        let dual = ctx.state.current_tab().dual_pane;
-        let w = if r > l { r - l } else { (ctx.width - 220.) / if dual { 2. } else { 1. } };
-        let tools = if dual { luma_ui::toolbar::pane_toolbar_height(w, id == PaneId::Left) } else { 0. };
-        let h = if b > t { b - t - tools } else { ctx.height - 200. };
-        (w.max(120.), h.max(40.))
+        luma_ui::toolbar::file_viewport(ctx.width, ctx.height, ctx.state.sidebar_width_anim.value,
+            ctx.state.preview_width_anim.value, ctx.state.dual_split_anim.value,
+            ctx.state.current_tab().dual_pane, id == PaneId::Left)
+    }
+
+    fn reflow_revealed_file(ctx: &mut AppContext) {
+        let Some((id, side, path, scroll, previous)) = &ctx.reveal_anchor else { return };
+        let tab = ctx.state.current_tab();
+        let pane = tab.active();
+        // 用户切换、滚动或重新选择后，尺寸变化不再拉回旧位置。
+        if tab.id != *id || tab.active_pane != *side || pane.primary_selected.as_ref() != Some(path)
+            || (pane.scroll_target_y - scroll).abs() > 0.5 || ctx.scrollbar_drag.is_some() {
+            ctx.reveal_anchor = None;
+            return;
+        }
+        if grid_viewport(ctx, *side) == *previous { return; }
+        let Some((_, side, path, _, _)) = ctx.reveal_anchor.take() else { return };
+        ensure_path_visible_in_pane(ctx, ctx.state.active_tab_idx, side, &path);
+        let p = ctx.state.current_tab().active();
+        ctx.reveal_anchor = Some((ctx.state.current_tab().id, side, path, p.scroll_target_y, grid_viewport(ctx, side)));
     }
 
     fn choose_file_view(ctx: &mut AppContext, next: ViewStyle) {
@@ -6778,6 +6791,7 @@ mod win_app {
                             ctx.state.system_clipboard_has_files = advertises_files();
                         }
                         ctx.state.toolbar_width = ctx.width;
+                        reflow_revealed_file(ctx);
                         ctx.renderer.render(&ctx.state, ctx.width, ctx.height);
                         if let Some(player)=&ctx.player {
                             // 独立菜单由系统叠放，保持视频表面不变。窗口内弹层才需要让出画面。
@@ -10664,6 +10678,8 @@ mod win_app {
             && (ctx.state.active_popup == ActivePopup::None || ctx.state.closing_ctx_menu);
         if let Some(path) = selection.filter(|_| !pruned) {
             ensure_path_visible_in_pane(ctx, ti, side, &path);
+            let tab = &ctx.state.tabs[ti];
+            ctx.reveal_anchor = Some((tab.id, side, path, tab.pane(side).scroll_target_y, grid_viewport(ctx, side)));
             trigger_preview_for_primary(ctx);
             if rename {
                 start_inline_rename(ctx);
@@ -11081,8 +11097,9 @@ mod win_app {
             };
             let p = tab.pane(pane_id);
             let layout = ctx.state.row_layout(p, ctx.state.pane_view(p));
-            let pos = p.entries.iter()
-                .position(|e| normalize_path_key(&e.full_path.to_string_lossy()) == norm_target)
+            let matches = |e: &crate::state::FileRow| normalize_path_key(&e.full_path.to_string_lossy()) == norm_target;
+            let pos = p.selection_anchor.filter(|&i| p.entries.get(i).is_some_and(matches))
+                .or_else(|| p.entries.iter().position(matches))
                 .and_then(|i| layout.position(i));
             (pos, layout, ctx.state.pane_view(p))
         };

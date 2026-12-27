@@ -179,6 +179,39 @@ pub fn workspace_widths(width:f32, sidebar:f32, preview:f32, split:f32) -> (f32,
     (show,preview)
 }
 
+pub fn workspace_body(height: f32) -> (f32, f32) {
+    (118., (height - 46.).max(198.))
+}
+
+pub fn pane_divider(left: f32, right: f32, split: f32) -> f32 {
+    (left + ((right - left) * (1. - 0.5 * split.clamp(0., 1.))).max(120.)).min(right - 2.)
+}
+
+/// 首帧与窗口调整期间不依赖上一帧的命中矩形。
+pub fn file_viewport(width: f32, height: f32, sidebar: f32, preview: f32,
+                     split: f32, dual: bool, left: bool) -> (f32, f32) {
+    let (l, preview) = workspace_widths(width, sidebar, preview, split);
+    let r = (width - preview).max(l + 220.);
+    let (top, bottom) = workspace_body(height);
+    let mid = pane_divider(l, r, split);
+    let w = if !dual && split <= 0.01 { r - l }
+        else if left { mid - 1. - l } else { r - mid - 1. };
+    let bar = if dual || split > 0.15 || !left { pane_toolbar_height(w, left) } else { 0. };
+    (w.max(120.), (bottom - top - bar).max(40.))
+}
+
+#[test]
+fn reveal_after_resize_accounts_for_both_toolbars() {
+    let (_, h) = file_viewport(996., 705., 196., 268., 1., true, true);
+    assert_eq!(h, 511.);
+    let rows = crate::file_grid::FileRows::new(h, true, 28., 65. * 28.);
+    let offset = rows.reveal(45. * 28., 795.);
+    assert_eq!(offset, 815.);
+    assert_eq!(rows.reveal(45. * 28., offset), offset);
+    let (_, narrow) = file_viewport(760., 705., 196., 258., 1., true, false);
+    assert!(narrow < h);
+}
+
 /// 同一优先级的命令一起折叠，保留原有阅读顺序。
 pub struct CommandSlot<'a> {
     pub icon: Option<crate::icons::LumaIcon>,
