@@ -497,3 +497,8 @@
 ### 双 Dock 让位与入场衔接
 - 公共库 crates/luma-ui/src/edge_shelf.rs 的 DwellRow::positions 用左侧空间缺口占让位行程的比例计算开始上升的时间。副屏只需略移时两栏同步入场，完全挤满时先横移，收起沿原轨迹返回。shell-host::render_all_docks 与 move_dwell_pair 共用，保留原 280ms、减少动效、独立滚动和极窄同排交替。沿用 LUMA_DEBUG=dock。回退点 rollback/dwell-rise29。
 - 固定客机 guestlab/text30.cmd，vm-out/text30/ui_tests.log 中 dwell_row_tests 五项通过，含只差一像素时两栏同时在动、移动中不相交、反向与无动效。shell_tests 120 通过、2 忽略。为单屏布局模拟，双屏不同缩放下的实际画面待验。
+
+### 此电脑普通搜索跨卷续页
+- 旧入口在 Ctrl+Enter 时将原词改写为括号表达式，清空结果。现在 shell:ThisPc 普通搜索也走 search_expr::paged，沿用原查询、选择、跨窗恢复和页尾提示。全机范围沿用 roots 的本地固定非云盘，外接或网络路径请在目标目录搜索。回退点 rollback/thispc30。
+- engine_worker::merge_name_pages 轮询就绪卷，每卷独立游标，合并每 250 项等待继续。已完成的卷不再枚举，未就绪及中途失败的卷在索引结果之后补扫，按已发路径去重并补足未满页。luma_files::query 仅记录数量。
+- guestlab/text31.cmd 已编译并备好。四卷夹具测试三卷轮询、第二页失效和未就绪卷，GUI 用 530 个文件检查此电脑 250/500/530 和原词，回归双栏交接。引擎占用期间未开机，客机执行与真实多卷索引待验。

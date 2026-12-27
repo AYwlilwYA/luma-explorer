@@ -686,7 +686,9 @@ mod tests {
     }
 }
 pub fn paged(raw: &str, root: Option<&Path>) -> bool {
-    advanced(raw) || (!raw.trim().is_empty() && root.is_some_and(Path::is_absolute))
+    advanced(raw) || (!raw.trim().is_empty() && root.is_some_and(|p| {
+        p.is_absolute() || p.as_os_str().eq_ignore_ascii_case("shell:ThisPc")
+    }))
 }
 
 #[cfg(test)]
@@ -707,12 +709,12 @@ pub fn scan(
     include_hidden: bool,
     include_system: bool,
 ) -> Parse<()> {
-    scan_after(raw, root, more, emit, row, include_hidden, include_system, Default::default())
+    scan_after(raw, roots(root)?, more, emit, row, include_hidden, include_system, Default::default())
 }
 
 pub fn scan_after(
     raw: &str,
-    root: Option<std::path::PathBuf>,
+    sources: Vec<std::path::PathBuf>,
     more: std::sync::mpsc::Receiver<()>,
     mut emit: impl FnMut(Batch),
     row: impl Fn(
@@ -738,11 +740,11 @@ pub fn scan_after(
     let (condition, recurse) = parse_scope(raw);
     let literal = (!advanced(raw)).then(|| raw.trim().to_lowercase());
     let query = if literal.is_none() { Some(Query::parse(condition)?) } else { None };
-    let mut dirs = std::collections::VecDeque::from(roots(root)?);
+    let mut dirs = std::collections::VecDeque::from(sources);
     let started = std::time::Instant::now();
     let mut last = started;
     let mut found = loaded.len();
-    let mut next = found + 250;
+    let mut next = found.max(1).div_ceil(250) * 250;
     let mut skipped = 0u64;
     let mut rows = Vec::new();
     let cancelled = || matches!(more.try_recv(), Err(TryRecvError::Disconnected));
