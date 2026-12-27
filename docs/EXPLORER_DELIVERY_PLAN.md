@@ -549,3 +549,9 @@
 - 来源变更后失效本进程缓存，其他窗口通过配置变化发现来源变化。menu_model 分离 gallery_add 与 gallery_remove，QuickConfig::set_gallery_root 按打开菜单时的意图更新最新配置，重复同一命令不翻转结果。沿用 luma-ui FileMenu、底部 document::Pager 与原有切页动画，来源同步不重播切页动画。RUST_LOG=luma_files::gallery=debug 仅记录来源数和编目量。
 - 固定 Win10 客机 guestlab/album49.cmd，777C5306，vm-out/album49。files 272、ui 281、studio 12 通过，17 个默认忽略中另跑 pages_reuse_and_invalidate、large_live_gallery、reconnect_and_replace_gallery_root 三项通过。模拟 10,100 个条目冷编目 81ms，翻页 106ms 得到 10,000 唯一路径，目录替换只扫 100 项，溢出后重建 10,300 项。
 - GUI 11/11。518 张 8×8 透明 PNG 验证翻页、增删、末页回退。保持图库页面打开并修改隔离配置，添加来源、移走、恢复、同名替换、删除来源依次 517/516/517/519/516 项，558–1062ms。截图 replacement.png 有 new1–3，source_removed.png 无三项，底栏总数一致。模拟双窗口操作意图用单测，未实际并开两窗口点菜单。掉线用本地目录改名模拟，非真实拔盘。未验证真实高分辨率万图解码、多根长期运行。客机已关机复位。
+
+### 第五批 · 完全接管时的计算器入口与已运行应用
+- 回退点 rollback/activate50。CAL 键从 pure_shortcuts 进入 launch_placement::open_calculator。工作线程查询当前账户的 WindowsCalculator 包，有包走统一激活和原有通知重试，无包或查询不可用时只启动一次系统目录的 calc.exe。传统入口仅确认进程创建。
+- open_package 在系统返回 0x87B20C15 或 0x80270257 时尝试找回同一应用。icon_extract::matches_package_window 仅接受完整包应用标识，框架窗取唯一内容进程，排除失去响应、隐藏及不适合显示的窗口。两秒内有效，后续启动或鼠标左键操作使请求失效。取消、拒绝访问等错误保留原通知。恢复判定要求前台窗口相同且已退出最小化。沿用 app_activate 可关闭日志，成功为 stage=resumed。
+- 不改登录策略，不启动 Explorer。窗口复用不能解决纯壳无应用管理服务时的 UWP 冷启动。无新绘制组件，沿用原通知卡片。
+- 固定 Win10 客机 guestlab/activate50.cmd，vm-out/activate50/run.log 两项通过。真实设置窗口最小化后恢复至同一 HWND，错误标识与过期请求未触发恢复。普通桌面下直接调用恢复逻辑，未模拟整套纯壳登录。该机 calculator_registered=Ok(false)，未测现代计算器或物理键。已关机复位。

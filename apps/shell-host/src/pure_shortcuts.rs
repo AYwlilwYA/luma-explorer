@@ -324,13 +324,7 @@ pub(crate) fn dispatch(hwnd: HWND, id: usize, data: isize, before: impl FnOnce()
         return false;
     };
     if key == Key::Calculator {
-        if let Some(dir) = system_dir() {
-            let path = dir.join("calc.exe");
-            crate::launch_placement::open(&path.to_string_lossy());
-            platform_win32::log_input_event("shortcut", "calculator requested");
-        } else {
-            platform_win32::log_input_event("shortcut", "calculator system_dir unavailable");
-        }
+        crate::launch_placement::open_calculator(system_dir().map(|dir| dir.join("calc.exe")));
         return true;
     }
     before();

@@ -468,6 +468,18 @@ fn activate_with_manager(id: &str) -> windows::core::Result<u32> {
 }
 
 #[cfg(windows)]
+pub fn calculator_registered() -> windows::core::Result<bool> {
+    use windows::{core::w, Win32::{Foundation::ERROR_INSUFFICIENT_BUFFER,
+        Storage::Packaging::Appx::GetPackagesByPackageFamily}};
+    let (mut count, mut len) = (0, 0);
+    let status = unsafe { GetPackagesByPackageFamily(
+        w!("Microsoft.WindowsCalculator_8wekyb3d8bbwe"), &mut count, None, &mut len, None
+    ) };
+    if status != ERROR_INSUFFICIENT_BUFFER { status.ok()?; }
+    Ok(count != 0)
+}
+
+#[cfg(windows)]
 fn retry_entry(hr: windows::core::HRESULT) -> bool {
     use windows::Win32::Foundation::{E_APPLICATION_MANAGER_NOT_RUNNING, E_APPLICATION_NOT_REGISTERED};
     unavailable_manager(hr) || hr.0 as u32 == 0x87B20C15

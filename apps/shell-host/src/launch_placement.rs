@@ -330,30 +330,146 @@ pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<()> {
     Ok(())
 }
 
+const CALCULATOR: &str = r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+
+pub(crate) fn open_calculator(legacy: Option<std::path::PathBuf>) {
+    open_package(CALCULATOR, Origin::capture(), legacy);
+}
+
+fn can_resume(hr: u32, elapsed: Duration, generation: u64, click: u32) -> bool {
+    matches!(hr, 0x87B20C15 | 0x80270257)
+        && elapsed < Duration::from_secs(2)
+        && generation == LATEST.load(Ordering::Relaxed)
+        && click == platform_win32::last_lbutton_down_ms()
+}
+
+fn resume_package(path: &str, origin: Option<&Origin>, current: impl Fn() -> bool) -> bool {
+    use platform_win32::icon_extract::matches_package_window;
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            unsafe { &mut *(data.0 as *mut Vec<HWND>) }.push(hwnd);
+        }
+        true.into()
+    }
+    let mut windows = Vec::<HWND>::new();
+    if unsafe { EnumWindows(Some(collect), LPARAM((&mut windows as *mut Vec<HWND>) as isize)) }.is_err() {
+        return false;
+    }
+    for hwnd in windows {
+        if !current() { break; }
+        let owner = read_window_pid_tid(hwnd);
+        if !eligible(hwnd) || !matches_package_window(hwnd, owner.0, path) { continue; }
+        if !current() || read_window_pid_tid(hwnd) != owner { return false; }
+        unsafe {
+            if IsIconic(hwnd).as_bool() { let _ = ShowWindowAsync(hwnd, SW_RESTORE); }
+            let _ = SetForegroundWindow(hwnd);
+        }
+        // 前台切换异步完成，只有实际还原并获得焦点才撤销失败提示。
+        for _ in 0..20 {
+            if !current() || read_window_pid_tid(hwnd) != owner { return false; }
+            if unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() } {
+                if !matches_package_window(hwnd, owner.0, path) { return false; }
+                if let Some(origin) = origin.filter(|o| o.valid() && o.monitor().is_some()) {
+                    let _ = move_to_monitor(hwnd, origin.monitor);
+                }
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        break;
+    }
+    false
+}
+
+fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::PathBuf>) {
+    let target = path.to_owned();
+    let generation = LATEST.load(Ordering::Relaxed);
+    let click = platform_win32::last_lbutton_down_ms();
+    let start = Instant::now();
+    let job = std::thread::Builder::new().name("luma-app-activate".into()).spawn(move || {
+        if let Some(exe) = legacy {
+            // LTSC 等没有计算器包的环境保留系统桌面程序，只派发一次。
+            if !platform_win32::apps_index::calculator_registered().unwrap_or(false) {
+                match Command::new(&exe).spawn() {
+                    Ok(child) => {
+                        log_input_event("app_activate", "stage=calculator_native");
+                        crate::activation::report(&target, None);
+                        follow(origin, child, exe.to_str().map(str::to_owned));
+                    }
+                    Err(err) => crate::activation::report(&target, Some(io_hr(err))),
+                }
+                return;
+            }
+        }
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let result = if com.is_err() {
+            Err(windows::core::Error::from_hresult(com))
+        } else {
+            let result = platform_win32::apps_index::activate_packaged_app(&target);
+            unsafe { CoUninitialize(); }
+            result
+        };
+        let hr = result.as_ref().err().map(|e| e.code().0 as u32);
+        if let Some(code) = hr {
+            let current = || can_resume(code, start.elapsed(), generation, click);
+            if current() && resume_package(&target, origin.as_ref(), current) {
+                log_input_event("app_activate", "stage=resumed");
+                crate::activation::report(&target, None);
+                return;
+            }
+            log_input_event("app_activate", &format!("stage=failed hr=0x{code:08X}"));
+        }
+        crate::activation::report(&target, hr);
+        if let (Some(origin), Ok(Some(pid))) = (origin, result) { track(origin, pid, None, true, false); }
+    });
+    if let Err(error) = job { crate::activation::report(path, Some(io_hr(error))); }
+}
+
+fn io_hr(error: std::io::Error) -> u32 {
+    error.raw_os_error().map(|code| windows::core::HRESULT::from_win32(code as u32).0 as u32)
+        .unwrap_or(0x80004005)
+}
+
+#[test]
+#[ignore = "仅在已打开设置的隔离客机执行"]
+fn resume_guest_settings() {
+    assert_eq!(std::env::var("LUMA_RESUME_LAB").as_deref(), Ok("activate50"));
+    let settings = r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+    assert!(!resume_package(r"shell:AppsFolder\Luma.None_abcdefghijklm!Missing", None, || true));
+    assert!(resume_package(settings, None, || true));
+    let hwnd = unsafe { GetForegroundWindow() };
+    unsafe { let _ = ShowWindowAsync(hwnd, SW_MINIMIZE); }
+    for _ in 0..40 {
+        if unsafe { IsIconic(hwnd).as_bool() } { break; }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(unsafe { IsIconic(hwnd).as_bool() });
+    assert!(!resume_package(settings, None, || false));
+    assert!(resume_package(settings, None, || true));
+    assert_eq!(unsafe { GetForegroundWindow() }, hwnd);
+    eprintln!("calculator_registered={:?}", platform_win32::apps_index::calculator_registered());
+}
+
+#[test]
+fn resume_only_recent_unavailable_shell_requests() {
+    let generation = LATEST.load(Ordering::Relaxed);
+    let click = platform_win32::last_lbutton_down_ms();
+    let check = |hr, ms, g, c| can_resume(hr, Duration::from_millis(ms), g, c);
+    assert!(check(0x87B20C15, 1, generation, click));
+    assert!(check(0x80270257, 1, generation, click));
+    assert!(!check(0x80070005, 1, generation, click));
+    assert!(!check(0x87B20C15, 2000, generation, click));
+    assert!(!check(0x87B20C15, 1, generation.wrapping_add(1), click));
+    assert!(!check(0x87B20C15, 1, generation, click.wrapping_add(1)));
+    assert!(platform_win32::apps_index::packaged_id(CALCULATOR).is_some());
+}
+
 // 保留原参数、Shell 默认操作和打包应用的系统激活路径。
 pub(crate) fn open(path: &str) {
     let origin=Origin::capture();
     if platform_win32::apps_index::packaged_id(path).is_some(){
-        let target=path.to_owned();
-        let job=std::thread::Builder::new().name("luma-app-activate".into()).spawn(move||{
-            let com=unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED)};
-            let result=if com.is_err(){
-                Err(windows::core::Error::from_hresult(com))
-            }else{
-                let result=platform_win32::apps_index::activate_packaged_app(&target);
-                unsafe{CoUninitialize();}
-                result
-            };
-            let hr=result.as_ref().err().map(|e|e.code().0 as u32);
-            if let Some(code)=hr{log_input_event("app_activate",&format!("stage=failed hr=0x{code:08X}"));}
-            crate::activation::report(&target,hr);
-            if let (Some(origin),Ok(Some(pid)))=(origin,result){track(origin,pid,None,true,false);}
-        });
-        if let Err(error)=job{
-            let hr=error.raw_os_error().map(|code|windows::core::HRESULT::from_win32(code as u32).0 as u32).unwrap_or(0x80004005);
-            crate::activation::report(path,Some(hr));
-        }
-        return
+        open_package(path, origin, None);
+        return;
     }
     let Some(origin)=origin else{
         platform_win32::launch_app_path(path);

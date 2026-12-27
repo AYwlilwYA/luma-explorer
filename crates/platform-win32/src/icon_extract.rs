@@ -364,6 +364,10 @@ mod win_icons {
 
     // 只从本框架的内容子窗取包身份，不按标题或宿主 PID 猜测。
     fn frame_item(hwnd: HWND, frame_pid: u32) -> Option<String> {
+        frame_content(hwnd, frame_pid).or_else(|| frame_property(hwnd))
+    }
+
+    fn frame_content(hwnd: HWND, frame_pid: u32) -> Option<String> {
         use windows::Win32::UI::WindowsAndMessaging::EnumChildWindows;
         unsafe extern "system" fn collect(child: HWND, data: LPARAM) -> windows::core::BOOL {
             let ids = unsafe { &mut *(data.0 as *mut Vec<u32>) };
@@ -375,7 +379,7 @@ mod win_icons {
         }
         let mut ids = Vec::<u32>::new();
         unsafe { let _ = EnumChildWindows(Some(hwnd), Some(collect), LPARAM((&mut ids as *mut Vec<u32>) as isize)); }
-        content_pid(&ids, frame_pid).and_then(process_item).or_else(|| frame_property(hwnd))
+        content_pid(&ids, frame_pid).and_then(process_item)
     }
 
     fn content_pid(ids: &[u32], frame_pid: u32) -> Option<u32> {
@@ -440,6 +444,17 @@ mod win_icons {
     }
 
     // 框架未就绪时保留重试机会，不把通用宿主图标当成应用图标。
+    // 激活只认真实包进程，不用窗口标题、图标或框架缓存属性推断。
+    pub fn matches_package_window(hwnd: HWND, pid: u32, path: &str) -> bool {
+        if pid == 0 || owner_pid(hwnd) != pid { return false; }
+        let app = if window_class_is(hwnd, "ApplicationFrameWindow") {
+            frame_content(hwnd, pid)
+        } else {
+            process_item(pid)
+        };
+        app.is_some_and(|s| s.eq_ignore_ascii_case(path)) && owner_pid(hwnd) == pid
+    }
+
     fn dock_icon(hwnd: HWND, pid: u32) -> (Option<String>, Option<ExtractedIcon>) {
         if pid == 0 || owner_pid(hwnd) != pid { return (None, None); }
         let exe = process_exe_name_for_pid(pid);
@@ -1203,6 +1218,7 @@ mod win_icons {
 
 #[cfg(windows)]
 pub use win_icons::{
+    matches_package_window,
     extract_exe_icon_bgra, extract_hicon_bgra, extract_shell_file_icon_bgra, extract_window_icon_bgra, process_exe_name_for_pid, process_exe_path_for_pid, IconExtractorWorker, IconWorkOutcome, ReadyIconItem,
 };
 
