@@ -226,6 +226,25 @@ fn explorer_owns_desktop() -> bool {
     })
 }
 
+// 留出两次窗口响应检查的时间。超时后不能再次投递相同的 URI。
+fn await_protocol(
+    mut poll: impl FnMut() -> Option<bool>,
+    expired: impl Fn() -> bool,
+    cancel: impl FnOnce(),
+) -> Result<bool, String> {
+    loop {
+        if expired() {
+            trace("protocol_timeout");
+            cancel();
+            return Err("Windows 设置启动超时，可在当前页面重试".into());
+        }
+        if let Some(accepted) = poll() {
+            return Ok(accepted);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
 pub(super) fn open_uri(uri: &str) -> Outcome {
     if !uri.starts_with("ms-settings:") {
         return Err("无效的系统设置地址".into());
@@ -233,11 +252,24 @@ pub(super) fn open_uri(uri: &str) -> Outcome {
     let started = Instant::now();
     let runtime = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
     let accepted = if runtime.is_ok() {
-        let launched = Uri::CreateUri(&HSTRING::from(uri))
-            .and_then(|u| Launcher::LaunchUriAsync(&u))
-            .and_then(|op| op.join());
+        use windows_future::AsyncStatus;
+        let launched =
+            match Uri::CreateUri(&HSTRING::from(uri)).and_then(|u| Launcher::LaunchUriAsync(&u)) {
+                Ok(op) => await_protocol(
+                    || match op.Status() {
+                        Ok(AsyncStatus::Started) => None,
+                        Ok(AsyncStatus::Completed) => Some(op.GetResults().unwrap_or(false)),
+                        _ => Some(false),
+                    },
+                    || started.elapsed() >= Duration::from_secs(6),
+                    || {
+                        let _ = op.Cancel();
+                    },
+                ),
+                Err(_) => Ok(false),
+            };
         unsafe { RoUninitialize() };
-        matches!(launched, Ok(true))
+        launched?
     } else {
         false
     };
@@ -283,6 +315,25 @@ pub(super) fn open_uri(uri: &str) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn protocol_timeout_cancels_once_without_shell_retry() {
+        let mut cancels = 0;
+        let mut polls = 0;
+        let result = await_protocol(
+            || {
+                polls += 1;
+                None
+            },
+            || true,
+            || cancels += 1,
+        );
+        assert!(result.is_err());
+        assert_eq!((polls, cancels), (0, 1));
+        for accepted in [true, false] {
+            let result = await_protocol(|| Some(accepted), || false, || panic!());
+            assert_eq!(result, Ok(accepted));
+        }
+    }
     #[test]
     fn popup_and_changing_content_do_not_confirm_settings() {
         assert!(!usable_class(
