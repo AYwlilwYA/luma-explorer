@@ -339,3 +339,16 @@
 - 还原点 rollback/page-b5e5632。PDF、多页 TIFF 和演示文稿复用 crates/luma-ui/src/document.rs 的 Pager。等待时按目标页决定上下页可用性，回到当前页则取消在途请求。新页就绪再做 155 ms 短距离平移与淡入。应用或系统关闭动画后直接落位。UI Studio 的工作表示例用同一页码动效。
 - apps/luma-files/src/main.rs 将速览左右、PageUp/Down、Home/End 接入 PdfStep。state.rs 发布请求代次，engine_worker.rs 跳过旧排队项，等待解析及预览期间每 24 ms 检查取消。归档提取和已进入外部解码器的工作不保证即时终止。renderer.rs 对移动的图片按预览边界裁剪。luma_files::pages=debug 追踪代次与页号。
 - 编译通过，cargo test --offline --release -p luma-files -p luma-ui -p luma-ui-studio -p key-shell-file-engine --lib --bins --no-run 及 cargo build --offline --release -p luma-files。固定客机 slides7 增加 Home、End、上下翻页和连续左左右左右，预期依次红、蓝、绿、蓝、绿。UE 运行期间未启客机，尚待运行和截图核对。
+
+### 第三、四批 · 2026-12-27 固定客机补验
+
+- 5105add 的 guestlab/album7.cmd 普通测试 311 通过、15 忽略。再单独跑 pages_reuse_and_invalidate、large_live_gallery、live_tree_changes 均通过。vm-out/album7/large_live_gallery.log 记录 10,100 项冷建、翻页得到 10,000 个唯一文件、替换目录只扫描 100 项、溢出重建 10,300 项。文件为合成样本，不能据此推断真实照片解码耗时。
+- guestlab/album7g.cmd 六项通过。核对 vm-out/album7/album7.log、gallery.log、clamp.png，518 张小图增减及底栏翻页生效，二月末页移走两张后显示 512 张、第 1/1 页。
+- 26efd1b 的 guestlab/slides7.cmd 包含 b5e5632。vm-out/slides7 下 engine、files、studio、ui 单测分别 56、256、12、269 通过，合计 15 忽略。report.log 的 14 组像素检查通过，rapid.png 显示绿页 2/3。覆盖首尾、连翻反向、速览、坏页保留。未测真实复杂 PPTX 和动画中间帧。两轮结束均 Stop、Reset，Status 为 Running False 和 key-shell-clean。
+
+### 第四批 · Word 静态排版
+
+- 还原点 rollback/word-26efd1b。DOCX、DOCM、DOTX、DOTM 读取正文、纸张及页边距、显式分页与自动溢出、标题样式、字号和颜色、常用表格及内部位图。OOXML 关系限当前文档根，不执行宏或加载外链。首页无法排版时沿用封面或摘录，后续页失败不切回封面。file_engine::preview::word 只以 debug 记录页码、总数和图片数。
+- 复用 crates/luma-ui/src/document.rs 的 Pager 和 SharedAxisAnim，apps/luma-files/src/state.rs 标识文档静态排版，renderer.rs 复用现有分页预览与速览。按估算字宽流式分页，尚不等同 Word 布局。多节尺寸、复杂编号、浮动对象、合并单元格、页眉页脚及公式可能缺失或不同。
+- 首轮 guestlab/word7.cmd 在 Win10 固定客机执行，vm-out/word7 下 engine_tests 57 通过、3 忽略，files_tests 256 通过、12 忽略。word_pages_layout_and_cancellation 覆盖表格及图片像素、显式与自动分页、越界与取消。GUI 三页图文首轮 12 项有 7 项失败。second.png 显示页码等待 1→2，app.log 显示切页请求在排版后被后续输入取消。两次未取消请求从 layout 到切页约 1386、1864 ms，不能据此推断某一具体步骤耗时。
+- 后续仅针对 Office 生成页启用双线性位图采样和不透明页快速 PNG 编码，透明页保留原去预乘处理。file_engine::preview::page 在 debug 下记录解析、绘制和编码耗时，不含路径和内容。待固定客机运行 guestlab/word7b.cmd，原样本、相同按键和检查间隔，检查 vm-out/word7b 下 report.log、app.log、首尾和速览截图。首轮失败保留，未换主机版本。

@@ -127,6 +127,10 @@ pub(super) fn preview_page(data: &[u8], ext: &str, edge: u32, page:u16, cancel:&
     if data.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") {
         return Err(Error::PreviewUnavailable);
     }
+    if format=="docx" {
+        let doc=super::word::preview(data,edge,page,cancel);
+        if page!=0 || doc.is_ok() || matches!(doc, Err(Error::Cancelled)){return doc;}
+    }
     if format=="pptx" {
         let slide=super::slides::preview(data,edge,page,cancel);
         if page!=0 || slide.is_ok() || matches!(slide, Err(Error::Cancelled)){return slide;}
@@ -267,6 +271,36 @@ mod tests {
             writer.write_all(data).unwrap();
         }
         writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn word_pages_layout_and_cancellation() {
+        use std::sync::atomic::AtomicBool;
+        let cancel=AtomicBool::new(false);
+        let mut png=Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[8u8,144,201,255].repeat(32),8,4,image::ExtendedColorType::Rgba8).unwrap();
+        let doc=r#"<w:document xmlns:w="w" xmlns:r="r"><w:body>
+          <w:tbl><w:tr><w:tc><w:tcPr><w:shd w:fill="CE2020"/></w:tcPr><w:p><w:r><w:t>示例</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+          <w:p><w:r><w:br w:type="page"/><w:drawing><extent cx="1270000" cy="635000"/><blip r:embed="one"/></w:drawing></w:r></w:p>
+          <w:p><w:r><w:t>Text &amp; &lt;safe&gt;</w:t></w:r></w:p>
+          <w:sectPr><w:pgSz w:w="8000" w:h="4000"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/></w:sectPr>
+          </w:body></w:document>"#;
+        let data=package(&[("word/document.xml",doc.as_bytes()),("word/media/image.png",&png),
+          ("word/_rels/document.xml.rels",br#"<Relationships><Relationship Id="one" Type="r/image" Target="media/image.png"/></Relationships>"#)]);
+        for (page,x,rgb) in [(0,300,[206,32,32]),(1,50,[8,144,201])] {
+            let Preview::Png{bytes,width,height,pdf_page_count,..}=preview_page(&data,"docx",400,page,&cancel).unwrap() else{panic!()};
+            assert_eq!((width,height,pdf_page_count),(400,200,Some(2)));
+            let im=image::load_from_memory(&bytes).unwrap().to_rgb8();
+            assert_eq!(im.get_pixel(x,30).0,rgb);
+            assert_eq!(im.get_pixel(5,5).0,[255;3]);
+        }
+        assert!(preview_page(&data,"docx",400,2,&cancel).is_err());
+        let long=doc.replace("Text &amp; &lt;safe&gt;",&"自动换行".repeat(400));
+        let flow=package(&[("word/document.xml",long.as_bytes())]);
+        assert!(matches!(preview_page(&flow,"docm",400,2,&cancel),Ok(Preview::Png{pdf_page_count:Some(3..),..})));
+        cancel.store(true,std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(preview_page(&data,"dotx",400,0,&cancel),Err(Error::Cancelled)));
     }
 
     #[test]

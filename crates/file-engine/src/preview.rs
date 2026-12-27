@@ -32,6 +32,10 @@ fn raw_extension(extension: &str) -> bool {
 mod images;
 #[path = "preview_photoshop.rs"]
 mod photoshop;
+#[path = "preview_ooxml.rs"]
+mod ooxml;
+#[path = "preview_word.rs"]
+mod word;
 #[path = "preview_slides.rs"]
 mod slides;
 #[path = "preview_office.rs"]
@@ -504,6 +508,8 @@ fn svg_preview(data: &[u8], edge: u32) -> Result<Preview, Error> {
 }
 
 fn render_svg(data: &[u8], edge:u32, pictures:Option<Vec<Arc<Vec<u8>>>>)->Result<Preview, Error>{
+    let office = pictures.is_some();
+    let start = std::time::Instant::now();
     static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     if data.starts_with(&[0x1f, 0x8b]) {
         return Err(Error::Unsupported);
@@ -515,6 +521,7 @@ fn render_svg(data: &[u8], edge:u32, pictures:Option<Vec<Arc<Vec<u8>>>>)->Result
     });
     let options = usvg::Options {
         fontdb: fonts.clone(),
+        image_rendering: if office { usvg::ImageRendering::Smooth } else { Default::default() },
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_string: Box::new(move |name, _| {
                 let i=name.strip_prefix("slide-")?.parse::<usize>().ok()?;
@@ -525,6 +532,7 @@ fn render_svg(data: &[u8], edge:u32, pictures:Option<Vec<Arc<Vec<u8>>>>)->Result
         ..Default::default()
     };
     let tree = usvg::Tree::from_data(data, &options).map_err(|_| Error::InvalidRecord)?;
+    let parsed = start.elapsed();
     let original = tree.size();
     let scale = (edge as f32 / original.width().max(original.height())).min(1.0);
     let width = (original.width() * scale).ceil().max(1.0) as u32;
@@ -536,7 +544,21 @@ fn render_svg(data: &[u8], edge:u32, pictures:Option<Vec<Arc<Vec<u8>>>>)->Result
         tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    let bytes = pixmap.encode_png().map_err(|_| Error::InvalidRecord)?;
+    let painted = start.elapsed();
+    // 文档页有不透明底色，可直接编码。透明图仍需还原预乘通道。
+    let bytes = if office && pixmap.data().chunks_exact(4).all(|p| p[3] == 255) {
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        let mut encoded = Vec::new();
+        PngEncoder::new_with_quality(&mut encoded, CompressionType::Fast, FilterType::Sub)
+            .write_image(pixmap.data(), pixmap.width(), pixmap.height(), image::ExtendedColorType::Rgba8)
+            .map_err(|_| Error::InvalidRecord)?;
+        encoded
+    } else {
+        pixmap.encode_png().map_err(|_| Error::InvalidRecord)?
+    };
+    if office {
+        tracing::debug!(target:"file_engine::preview::page",width,height,parse_ms=parsed.as_millis() as u64,paint_ms=(painted-parsed).as_millis() as u64,encode_ms=(start.elapsed()-painted).as_millis() as u64,"raster");
+    }
     Ok(Preview::Png {
         width: pixmap.width(),
         height: pixmap.height(),
