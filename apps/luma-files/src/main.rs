@@ -4601,40 +4601,8 @@ mod win_app {
     }
 
     fn sync_preview_for_active_tab(ctx: &mut AppContext) {
-        warm_active_selection(ctx);
-        ctx.engine.registered.cancel();
-        ctx.state.registered_preview = None;
-        ctx.state.advance_preview();
-        if ctx.state.details_mode && !preview_visible(&ctx.state) {
-            ctx.state.preview = PreviewContentUi::Empty;
-            ctx.state.reset_preview_view();
-            return;
-        }
-        ctx.state.preview = PreviewContentUi::Empty;
-        ctx.state.preview_pdf_page = 0;
-        ctx.state.reset_preview_view();
-        let active = ctx.state.current_tab().active();
-        if active.current_path != "shell:ThisPc"
-            && let Some(sel) = active.primary_selected.clone()
-        {
-            let req_gen = ctx.state.preview_gen;
-            ctx.state.preview = PreviewContentUi::Loading;
-            if crate::state::is_archive_virtual_path(&sel) && !preview_visible(&ctx.state) {
-                ctx.state.preview = PreviewContentUi::Empty;
-                return;
-            }
-            let archive_folder = crate::state::is_archive_virtual_path(&sel)
-                && ctx.state.current_tab().active().entries.iter()
-                    .any(|row| row.is_dir && row.full_path == std::path::Path::new(&sel));
-            ctx.engine.send(WorkerCmd::PreviewFile {
-                epoch: ctx.state.preview_epoch.clone(),
-                archive_folder,
-                req_gen,
-                path: PathBuf::from(sel),
-                max_edge: 1440,
-                pdf_page: 0,
-            });
-        }
+        // 此电脑搜索命中也是实际文件，按选中路径辨别驱动器和文件。
+        trigger_preview_for_primary(ctx);
     }
 
     fn on_navigated(ctx: &mut AppContext) {
@@ -4660,16 +4628,15 @@ mod win_app {
         ctx.engine.registered.cancel();
         ctx.state.registered_preview = None;
         ctx.state.advance_preview();
+        ctx.state.preview_pdf_page = 0;
+        ctx.state.reset_preview_view();
         if ctx.state.details_mode && !preview_visible(&ctx.state) {
             ctx.state.preview = PreviewContentUi::Empty;
-            ctx.state.reset_preview_view();
             return;
         }
         if let Some(sel) = ctx.state.current_tab().active().primary_selected.clone() {
             let req_gen = ctx.state.preview_gen;
             ctx.state.preview = PreviewContentUi::Loading;
-            ctx.state.preview_pdf_page = 0;
-            ctx.state.reset_preview_view();
             if crate::state::drive_root(std::path::Path::new(&sel)).is_some() {
                 let text = ctx.state.current_tab().active().entries.iter()
                     .find(|row| row.drive_root() == Some(sel.as_str()))
@@ -7555,35 +7522,19 @@ mod win_app {
                                                 "前 250 项 · Ctrl+Enter 深入搜索".into()
                                             } else { String::new() };
                                         }
-                                        if append {
-                                            if !entries.is_empty() {
-                                                let existing: std::collections::HashSet<String> = p
-                                                    .entries
-                                                    .iter()
-                                                    .map(|e| normalize_path_key(&e.full_path.to_string_lossy()))
-                                                    .collect();
-                                                for row in entries {
-                                                    let k = normalize_path_key(&row.full_path.to_string_lossy());
-                                                    if !existing.contains(&k) {
-                                                        p.entries.push(row);
-                                                    }
-                                                }
-                                            }
-                                            p.finish_loading();
-                                        } else {
-                                            p.reset_content();
-                                            p.entries = entries;
-                                            p.finish_loading();
-                                            p.scroll_y = 0.0;
-                                            p.scroll_target_y = 0.0;
-                                        }
+                                        p.apply_search_rows(entries, append);
                                     }
                                     if !ctx.state.tabs[ti].pane(pane).structured_search {
                                         restore_delivery(ctx,ti,pane);
                                     }
-                                    let _ = prune_selection_to_visible(ctx, ti, pane);
-                                    if ti == ctx.state.active_tab_idx && pane == ctx.state.current_tab().active_pane {
-                                        sync_preview_for_active_tab(ctx);
+                                    let active = ti == ctx.state.active_tab_idx && pane == ctx.state.current_tab().active_pane;
+                                    // 追加不会移除既有行。不要重置正在阅读的页、缩放和播放状态。
+                                    if !append {
+                                        let _ = prune_selection_to_visible(ctx, ti, pane);
+                                        if active { sync_preview_for_active_tab(ctx); }
+                                    } else if active {
+                                        tracing::debug!(target:"luma_files::query",rows=ctx.state.current_tab().active().entries.len(),
+                                            preview=ctx.state.preview_gen,"append without preview reset");
                                     }
                                 }
                                 WorkerEvent::OpenWithReady(mut modal) => {
@@ -10638,6 +10589,7 @@ mod win_app {
             let ti = ctx.state.active_tab_idx;
             let pane = ctx.state.current_tab().active_pane;
             let was_search_active = ctx.state.current_tab().pane(pane).search_active;
+            let mut cleared_preview = false;
             if was_search_active && ctx.state.current_tab().pane(pane).search_query != q {
                 let tab_id = ctx.state.current_tab().id;
                 ctx.engine.send(WorkerCmd::SearchCancel { tab_id, pane });
@@ -10651,6 +10603,7 @@ mod win_app {
                 if p.structured_search {
                     p.reset_content();
                     p.entries.clear();
+                    cleared_preview = p.primary_selected.is_some();
                     p.clear_selection();
                     p.selection_anchor = None;
                 }
@@ -10658,7 +10611,7 @@ mod win_app {
             let editing = ctx.state.current_tab_mut().pane_mut(pane);
             editing.search_query = q.clone();
             editing.content_pending = crate::search_expr::explicit_content(&q);
-            if prune_selection_to_visible(ctx, ti, pane) {
+            if cleared_preview || prune_selection_to_visible(ctx, ti, pane) {
                 sync_preview_for_active_tab(ctx);
             }
             if q.trim().is_empty() {

@@ -1642,6 +1642,24 @@ impl PaneState {
         Some(next)
     }
 
+    pub fn apply_search_rows(&mut self, entries: Vec<FileRow>, append: bool) {
+        if !append {
+            self.reset_content();
+            self.entries = entries;
+            self.scroll_y = 0.;
+            self.scroll_target_y = 0.;
+        } else if self.structured_search {
+            // 分页查询已在后台按路径去重，无需每批在界面线程重建全表集合。
+            self.entries.extend(entries);
+        } else if !entries.is_empty() {
+            let mut seen: HashSet<_> = self.entries.iter()
+                .map(|row| normalize_path_key(&row.full_path.to_string_lossy())).collect();
+            self.entries.extend(entries.into_iter().filter(|row|
+                seen.insert(normalize_path_key(&row.full_path.to_string_lossy()))));
+        }
+        self.finish_loading();
+    }
+
     pub fn reset_content(&mut self) {
         self.invalidate_layout();
         self.size_requests.clear();
@@ -4256,6 +4274,30 @@ mod tests {
             cloud_placeholder: false,
             drive_used_ratio: None,
             tag,
+        }
+    }
+
+    #[test]
+    fn search_append_keeps_selection_and_scroll_target() {
+        for paged in [false, true] {
+            let mut pane = PaneState::new("shell:ThisPc");
+            pane.structured_search = paged;
+            let row = |name| mk_row(name, false, 10, 0, None);
+            pane.apply_search_rows(vec![row("read.pdf")], false);
+            let path = pane.entries[0].full_path.to_string_lossy().into_owned();
+            pane.selected_paths.insert(path.clone());
+            pane.primary_selected = Some(path.clone());
+            pane.selection_anchor = Some(0);
+            pane.scroll_y = 110.;
+            pane.scroll_target_y = 144.;
+            let mut batch = vec![row("new.txt")];
+            if !paged { batch.extend([row("NEW.txt"), row("read.pdf")]); }
+            pane.apply_search_rows(batch, true);
+            assert_eq!(pane.entries.len(), 2);
+            assert_eq!((pane.scroll_y, pane.scroll_target_y), (110., 144.));
+            assert_eq!(pane.selection_anchor, Some(0));
+            assert!(pane.selected_paths.contains(&path));
+            assert_eq!(pane.primary_selected, Some(path));
         }
     }
 

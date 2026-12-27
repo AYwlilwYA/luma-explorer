@@ -507,3 +507,9 @@
 - 引擎守护进程、普通搜索和旧检索回退共用 fixed_drive_letters。通过 GetLogicalDrives 过滤空盘符，先看驱动器类型，再读固定盘标识。搜索无需查容量，云端驱动器与云盘均排除。云盘识别仍依赖 Shell 标签，不能覆盖所有第三方虚拟盘。显式目录可在本目录内继续搜索。回退点 rollback/search-disks31。
 - Browser::submit_search 按需启动独立的两条检索线程，队列上限 8，保留原有浏览队列。poll_name_page 每次只等 8ms，最多同时发两卷，超过 2 秒仍未就绪才回退。取消后丢弃请求，由 Request::drop 通知工作线程。沿用 search_committed_index 和 luma_files::query 日志。
 - guestlab/text32.cmd 覆盖 text31 及 slow_index_jobs_leave_browsing_available、slow_volume_yields_and_cancel_stops_all_volumes、skip_remote_probes_and_cloud_types。前者用实际队列，其余两项为受控回调。固定客机及真实多卷、断开的网络盘待验。
+- text32 合并验收 text31 与隔离队列。固定客机 26/26 GUI 通过，按 Ctrl+A 和 Ctrl+C 核对 250、500、530 条独立路径与未改写原词。engine 62、files 269、ui 278、studio 12 通过，另跑 6 个默认忽略用例通过。含实际检索线程饱和时普通读取可用、四卷模拟及慢卷取消。GUI 使用隔离 APPDATA 的无常驻索引回退。pc500.png 另发现选中仍在、预览被清空。Stop→Reset→Status 已确认关机和基线。
+
+### 搜索加载更多保留预览
+- text32/pc500.png 中仍选中 250 项，右侧已回到空提示。此前每批追加会重置预览代次，且此电脑内的选项不会恢复。main::sync_preview_for_active_tab 与直接选中合用请求逻辑，按路径区分磁盘、普通文件和归档。切换搜索词时立即清除失效的选中预览。
+- PaneState::apply_search_rows 追加后台已去重的分页结果时保留滚动、主选、阅读位置。SearchResults 只在替换时重新同步预览，沿用 luma_files::query 的数量和代次日志。回退点 rollback/search-preview32。
+- 固定客机 vm-out/text33 全部 30 项 GUI 通过。此电脑 250→500→530 的两次追加均保留第一项，first500/pc500 与 first530/pc530 文本区域均有 63 个亮像素，差 0。单测 engine 62、files 270、ui 278、studio 12 通过，默认忽略 20 项中另跑 6 项通过。已关机复位。PDF 翻页和视频续播需要专项验证。
