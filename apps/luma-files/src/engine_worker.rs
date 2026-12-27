@@ -1013,7 +1013,8 @@ pub mod win {
                             let key = parse.to_ascii_lowercase();
                             if !parse.is_empty() && seen_paths.insert(key) {
                                 let pbuf = PathBuf::from(&parse);
-                                let meta = std::fs::metadata(&pbuf).ok();
+                                // 网络列表只用 Shell 返回的名称，避免逐台唤醒或等待共享主机。
+                                let meta = if is_recycle_bin { std::fs::metadata(&pbuf).ok() } else { None };
                                 let is_dir = !is_recycle_bin || meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
                                 let sz = meta.as_ref().and_then(|m| if m.is_file() { Some(m.len()) } else { None });
                                 let (mod_ep, mod_disp) = format_sys_time(meta.as_ref().and_then(|m| m.modified().ok()));
@@ -1073,6 +1074,44 @@ pub mod win {
             out.sort_by(|a, b| b.modified_epoch.cmp(&a.modified_epoch).then_with(|| a.name.cmp(&b.name)));
         }
         out
+    }
+
+    fn network_snapshot(
+        deadline: Duration,
+        enumerate: impl FnOnce() -> Vec<FileRow> + Send + 'static,
+    ) -> Result<Vec<FileRow>, &'static str> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        if ACTIVE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 2).then_some(n+1)).is_err() {
+            return Err("网络发现仍在等待系统响应，可直接输入共享路径");
+        }
+        struct Permit;
+        impl Drop for Permit {
+            fn drop(&mut self) { ACTIVE.fetch_sub(1, Ordering::Relaxed); }
+        }
+        let permit = Permit;
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new().name("files-network-shell".into()).spawn(move || {
+            let rows = enumerate();
+            drop(permit);
+            let _ = tx.send(rows);
+        }).map_err(|_| "无法启动网络发现，请按 F5 重试")?;
+        rx.recv_timeout(deadline).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => "网络发现超时，按 F5 重试或直接输入共享路径",
+            mpsc::RecvTimeoutError::Disconnected => "网络发现已中断，请按 F5 重试",
+        })
+    }
+
+    #[test]
+    fn network_discovery_timeout_does_not_block_retry() {
+        let (release, wait) = mpsc::channel();
+        let stalled = network_snapshot(Duration::from_millis(40), move || {
+            let _ = wait.recv_timeout(Duration::from_secs(3));
+            vec![]
+        });
+        assert!(matches!(stalled, Err(msg) if msg.contains("超时")));
+        assert!(network_snapshot(Duration::from_secs(2), Vec::new).unwrap().is_empty());
+        let _ = release.send(());
     }
 
     fn enumerate_wsl_distros() -> Vec<FileRow> {
@@ -5094,21 +5133,28 @@ pub mod win {
                 return;
             }
             if path_str.eq_ignore_ascii_case("shell:NetworkPlacesFolder") {
-                let rows = enumerate_known_shell_folder_items(false);
-                emit(
-                    events,
-                    hwnd_raw,
-                    WorkerEvent::PaneLoaded {
-                        done: true,
-                        tab_id,
-                        req_gen,
-                        pane,
-                        path: "shell:NetworkPlacesFolder".to_string(),
-                        entries: rows,
-                        select_file,
-                        error: None,
-                    },
-                );
+                let sink = events.clone();
+                let generations = latest_gens.clone();
+                let finish = move |result: Result<Vec<FileRow>, &'static str>| {
+                    let current = generations.lock().ok()
+                        .and_then(|g| g.get(&(tab_id, pane)).copied()).unwrap_or(0);
+                    if req_gen != 0 && current != 0 && current != req_gen { return; }
+                    let (entries, error) = match result {
+                        Ok(rows) => (rows, None),
+                        Err(e) => (Vec::new(), Some(e.to_owned())),
+                    };
+                    tracing::debug!(target:"luma_files::network",req_gen,rows=entries.len(),failed=error.is_some(),"网络发现返回");
+                    emit(&sink, hwnd_raw, WorkerEvent::PaneLoaded {
+                        done:true, tab_id, req_gen, pane, path:"shell:NetworkPlacesFolder".into(),
+                        entries, select_file, error,
+                    });
+                };
+                let deliver = finish.clone();
+                if std::thread::Builder::new().name("files-network-wait".into()).spawn(move || {
+                    deliver(network_snapshot(Duration::from_secs(8), || enumerate_known_shell_folder_items(false)));
+                }).is_err() {
+                    finish(Err("无法启动网络发现，请按 F5 重试"));
+                }
                 return;
             }
             if path_str.eq_ignore_ascii_case("shell:Wsl") {

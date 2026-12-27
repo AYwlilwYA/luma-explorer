@@ -6842,6 +6842,7 @@ mod win_app {
                                 }
                                 tracing::debug!(target:"luma_files::address",seq=job.seq,"位置检查超时");
                                 s.invalidate_address_submit();
+                                mark_address(ctx);
                                 set_toast(ctx,"位置暂未响应，按 Enter 重试或 Esc 返回");
                             } else { s.invalidate_address_submit(); }
                         }
