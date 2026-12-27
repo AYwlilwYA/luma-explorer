@@ -502,3 +502,8 @@
 - 旧入口在 Ctrl+Enter 时将原词改写为括号表达式，清空结果。现在 shell:ThisPc 普通搜索也走 search_expr::paged，沿用原查询、选择、跨窗恢复和页尾提示。全机范围沿用 roots 的本地固定非云盘，外接或网络路径请在目标目录搜索。回退点 rollback/thispc30。
 - engine_worker::merge_name_pages 轮询就绪卷，每卷独立游标，合并每 250 项等待继续。已完成的卷不再枚举，未就绪及中途失败的卷在索引结果之后补扫，按已发路径去重并补足未满页。luma_files::query 仅记录数量。
 - guestlab/text31.cmd 已编译并备好。四卷夹具测试三卷轮询、第二页失效和未就绪卷，GUI 用 530 个文件检查此电脑 250/500/530 和原词，回归双栏交接。引擎占用期间未开机，客机执行与真实多卷索引待验。
+
+### 跨卷检索与目录读取隔离
+- 引擎守护进程、普通搜索和旧检索回退共用 fixed_drive_letters。通过 GetLogicalDrives 过滤空盘符，先看驱动器类型，再读固定盘标识。搜索无需查容量，云端驱动器与云盘均排除。云盘识别仍依赖 Shell 标签，不能覆盖所有第三方虚拟盘。显式目录可在本目录内继续搜索。回退点 rollback/search-disks31。
+- Browser::submit_search 按需启动独立的两条检索线程，队列上限 8，保留原有浏览队列。poll_name_page 每次只等 8ms，最多同时发两卷，超过 2 秒仍未就绪才回退。取消后丢弃请求，由 Request::drop 通知工作线程。沿用 search_committed_index 和 luma_files::query 日志。
+- guestlab/text32.cmd 覆盖 text31 及 slow_index_jobs_leave_browsing_available、slow_volume_yields_and_cancel_stops_all_volumes、skip_remote_probes_and_cloud_types。前者用实际队列，其余两项为受控回调。固定客机及真实多卷、断开的网络盘待验。

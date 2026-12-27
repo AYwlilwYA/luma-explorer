@@ -91,7 +91,7 @@ pub(crate) fn format_cross_volume_backup_path(
 }
 
 #[cfg(windows)]
-pub(crate) use win::{is_local_fixed_non_cloud_drive, mft_db_path};
+pub(crate) use win::{fixed_drive_letters, is_local_fixed_non_cloud_drive, mft_db_path};
 
 #[cfg(windows)]
 pub mod win {
@@ -1172,30 +1172,50 @@ pub mod win {
         }
     }
 
-    pub(crate) fn is_local_fixed_non_cloud_drive(ch: char) -> bool {
-        let (_, ftype, _, _) = resolve_drive_info(ch);
-        let low = ftype.to_ascii_lowercase();
-        if low.contains("云盘") || low.contains("网络") || low.contains("可移动") || low.contains("cd") {
-            return false;
-        }
-        #[cfg(windows)]
-        {
-            use windows::core::HSTRING;
-            use windows::Win32::Storage::FileSystem::GetDriveTypeW;
-            let root = HSTRING::from(format!("{}:\\", ch.to_ascii_uppercase()));
-            let dtype = unsafe { GetDriveTypeW(&root) };
-            dtype == 3 // DRIVE_FIXED
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = ch;
-            false
-        }
+    fn cloud_volume(label: &str) -> bool {
+        let lower = label.to_ascii_lowercase();
+        ["google drive", "onedrive", "dropbox", "云盘", "云端驱动器"]
+            .iter().any(|name| lower.contains(name))
     }
 
-    fn resolve_drive_info(ch: char) -> (String, String, String, f32) {
+    fn indexable_drive(kind: u32, labels: impl FnOnce() -> (String, String)) -> bool {
+        // 不向断开的网络盘、光驱和可移动盘请求名称或容量。
+        if kind != 3 { return false; }
+        let (name, ty) = labels();
+        !cloud_volume(&name) && !cloud_volume(&ty)
+            && !["网络", "可移动", "cd"].iter().any(|s| ty.to_ascii_lowercase().contains(s))
+    }
+
+    pub(crate) fn is_local_fixed_non_cloud_drive(ch: char) -> bool {
         use windows::core::HSTRING;
-        use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW};
+        use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+        if !ch.is_ascii_alphabetic() { return false; }
+        let root = HSTRING::from(format!("{}:\\", ch.to_ascii_uppercase()));
+        indexable_drive(unsafe { GetDriveTypeW(&root) }, || drive_labels(ch))
+    }
+
+    pub(crate) fn fixed_drive_letters() -> Vec<char> {
+        let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+        ('A'..='Z').enumerate().filter_map(|(n, d)| {
+            (mask & (1u32 << n) != 0 && is_local_fixed_non_cloud_drive(d)).then_some(d)
+        }).collect()
+    }
+
+    #[test]
+    fn skip_remote_probes_and_cloud_types() {
+        for kind in [0, 1, 2, 4, 5, 6] {
+            assert!(!indexable_drive(kind, || panic!("non-fixed volume queried")));
+        }
+        for label in ["Google Drive (H:)", "OneDrive", "DROPBOX", "网盘云盘", "云端驱动器"] {
+            assert!(!indexable_drive(3, || (label.into(), "Fixed".into())));
+            assert!(!indexable_drive(3, || (String::new(), label.into())));
+        }
+        assert!(indexable_drive(3, || ("数据 (E:)".into(), "本地磁盘".into())));
+    }
+
+    fn drive_labels(ch: char) -> (String, String) {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
         use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_TYPENAME};
 
         let root = format!("{ch}:\\");
@@ -1250,11 +1270,17 @@ pub mod win {
                 _ => "本地磁盘".to_string(),
             };
         }
-        let low = display.to_ascii_lowercase();
-        if low.contains("google drive") || low.contains("onedrive") || low.contains("dropbox") || low.contains("云盘") {
+        if cloud_volume(&display) {
             ftype = "云端驱动器".to_string();
         }
+        (display, ftype)
+    }
 
+    fn resolve_drive_info(ch: char) -> (String, String, String, f32) {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let (display, ftype) = drive_labels(ch);
+        let root_w = HSTRING::from(format!("{ch}:\\"));
         let mut free_avail = 0u64;
         let mut total_bytes = 0u64;
         let mut total_free = 0u64;
@@ -3778,19 +3804,44 @@ pub mod win {
         row
     }
 
-    // 每次仅读取一页。等待用户翻页时不持有数据库事务。
-    fn read_name_page(
+    enum VolumePage {
+        Pending,
+        Failed,
+        Rows(Vec<FileRow>, bool),
+    }
+
+    // 同一搜索最多让两个卷在途，等待用户翻页时没有打开的读取事务。
+    fn poll_name_page(
         reader: &Browser, drive: char, root: &Path, query: &mut Query,
+        cancelled: &impl Fn() -> bool,
+        tasks: &mut HashMap<char, (file_engine::SearchTask, std::time::Instant)>,
+    ) -> VolumePage {
+        if !tasks.contains_key(&drive) {
+            if tasks.len() >= 2 { return VolumePage::Pending; }
+            let Ok(task) = reader.search_committed_index(drive, mft_db_path(drive), query.clone())
+                else { return VolumePage::Failed; };
+            tasks.insert(drive, (task, std::time::Instant::now()));
+            return VolumePage::Pending;
+        }
+        let (task, start) = &tasks[&drive];
+        let output = task.wait(Duration::from_millis(8));
+        if matches!(output, Ok(None)) && start.elapsed() < Duration::from_secs(2) {
+            return VolumePage::Pending;
+        }
+        tasks.remove(&drive);
+        let Ok(Some(output)) = output else { return VolumePage::Failed };
+        let Some(page) = output.page else { return VolumePage::Failed };
+        match decode_name_page(root, query, page, cancelled) {
+            Some(rows) => VolumePage::Rows(rows, query.cursor.is_some()),
+            None => VolumePage::Failed,
+        }
+    }
+
+    fn decode_name_page(
+        root: &Path, query: &mut Query, page: file_engine::SearchPage,
         cancelled: &impl Fn() -> bool,
     ) -> Option<Vec<FileRow>> {
         let depth = query.filter.within.as_ref().map_or(0, |p| p.components().count());
-        let task = reader.search_committed_index(drive, mft_db_path(drive), query.clone()).ok()?;
-        let start = std::time::Instant::now();
-        let page = loop {
-            if cancelled() { return None; }
-            if let Some(output) = task.wait(Duration::from_millis(50)).ok()? { break output.page?; }
-            if start.elapsed() > Duration::from_secs(2) { return None; }
-        };
         let mut rows = Vec::with_capacity(page.items.len());
         for item in page.items {
             if cancelled() { return None; }
@@ -3811,25 +3862,25 @@ pub mod win {
     }
 
     fn indexed_name_pages(
-        reader: &Browser, raw: &str, roots: &mut Vec<PathBuf>,
+        reader: &Browser, raw: &str, roots: &mut Vec<PathBuf>, fixed_scope: bool,
         more: &std::sync::mpsc::Receiver<()>, send: &impl Fn(crate::search_expr::Batch),
         hidden: bool, system: bool, loaded: &mut std::collections::HashSet<PathBuf>,
     ) -> bool {
         use crate::index_daemon::{DaemonRequest, DaemonResponse, send_request};
-        let local = |root: &Path| crate::engine_worker::extract_drive_letter(root)
-            .filter(|&drive| is_local_fixed_non_cloud_drive(drive));
-        if !roots.iter().any(|r| local(r).is_some()) { return false; }
+        // 全机范围已经过滤；显式目录只探测当前卷一次，不跨查询缓存盘符。
+        if !fixed_scope && !roots.first().and_then(|root| crate::engine_worker::extract_drive_letter(root))
+            .is_some_and(is_local_fixed_non_cloud_drive) { return false; }
         let Ok(DaemonResponse::Status { volumes, .. }) = send_request(&DaemonRequest::Status, 600) else {
             crate::index_daemon::ensure_daemon_running();
             return false;
         };
         let cancelled = || matches!(more.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
-        let indexed = |root: &Path| local(root).filter(|&drive| volumes.iter().any(|v|
+        let indexed = |root: &Path| crate::engine_worker::extract_drive_letter(root).filter(|&drive| volumes.iter().any(|v|
             v.drive == drive && matches!(v.state.as_str(), "Ready" | "ReadOnly")));
         let exclude = (if hidden { 0 } else { 2 }) | (if system { 0 } else { 4 });
+        let mut tasks = HashMap::new();
         merge_name_pages(raw, roots, more, send, exclude, loaded, indexed,
-            |drive, root, q| read_name_page(reader, drive, root, q, &cancelled)
-                .map(|rows| (rows, q.cursor.is_some())))
+            |drive, root, q| poll_name_page(reader, drive, root, q, &cancelled, &mut tasks))
     }
 
     fn merge_name_pages(
@@ -3837,7 +3888,7 @@ pub mod win {
         send: &impl Fn(crate::search_expr::Batch), exclude: u32,
         loaded: &mut std::collections::HashSet<PathBuf>,
         indexed: impl Fn(&Path) -> Option<char>,
-        mut read: impl FnMut(char, &Path, &mut Query) -> Option<(Vec<FileRow>, bool)>,
+        mut read: impl FnMut(char, &Path, &mut Query) -> VolumePage,
     ) -> bool {
         use crate::search_expr::Batch;
         let mut pending = std::collections::VecDeque::new();
@@ -3855,10 +3906,17 @@ pub mod win {
         let cancelled = || matches!(more.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
         while let Some((drive, root, mut query)) = pending.pop_front() {
             if cancelled() { return true; }
-            let Some((rows, has_next)) = read(drive, &root, &mut query) else {
-                if cancelled() { return true; }
-                roots.push(root);
-                continue;
+            let (rows, has_next) = match read(drive, &root, &mut query) {
+                VolumePage::Pending => {
+                    pending.push_back((drive, root, query));
+                    continue;
+                }
+                VolumePage::Failed => {
+                    if cancelled() { return true; }
+                    roots.push(root);
+                    continue;
+                }
+                VolumePage::Rows(rows, more) => (rows, more),
             };
             let mut batch = Vec::new();
             for row in rows {
@@ -3904,16 +3962,40 @@ pub mod win {
             calls.push(drive);
             assert_eq!((q.limit, q.name.as_str(), q.filter.exclude_attributes), (84, "OR", 6));
             let page = q.request_id;
-            if drive == 'D' && page == 2 { return None; }
+            if drive == 'D' && page == 2 { return VolumePage::Failed; }
             q.request_id += 1;
             let rows = (0..84).map(|i| query_row(root, format!("OR-{page}-{i}"), false, false, None, None, None)).collect();
-            Some((rows, page < 3))
+            VolumePage::Rows(rows, page < 3)
         });
         assert!(!done);
         assert_eq!(calls, "CDECDECE");
         assert_eq!(roots, [PathBuf::from(r"F:\"), PathBuf::from(r"D:\")]);
         assert_eq!(pages.into_inner(), [250, 500]);
         assert_eq!((shown.borrow().len(), loaded.len()), (588, 588));
+    }
+
+    #[test]
+    fn slow_volume_yields_and_cancel_stops_all_volumes() {
+        use crate::search_expr::Batch;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let keep = std::cell::RefCell::new(Some(tx));
+        let mut calls = String::new();
+        let mut loaded = Default::default();
+        let mut roots = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")];
+        let done = merge_name_pages("note", &mut roots, &rx, &|event| {
+            if let Batch::Rows(rows) = event {
+                assert_eq!(rows[0].full_path, Path::new(r"D:\note.txt"));
+                keep.borrow_mut().take();
+            }
+        }, 0, &mut loaded, crate::engine_worker::extract_drive_letter, |drive, root, _| {
+            calls.push(drive);
+            assert!(calls.len() <= 2);
+            if drive == 'C' { return VolumePage::Pending; }
+            VolumePage::Rows(vec![query_row(root, "note.txt".into(), false, false, None, None, None)], true)
+        });
+        assert!(done);
+        assert_eq!(calls, "CD");
+        assert_eq!(loaded.len(), 1);
     }
 
     #[test]
@@ -5544,6 +5626,7 @@ pub mod win {
                                     tab_id, req_gen, pane, message, more
                                 }),
                             };
+                            let fixed_scope = within_dir.as_deref().is_none_or(|p| !p.is_absolute());
                             let mut sources = match crate::search_expr::roots(within_dir) {
                                 Ok(roots) => roots,
                                 Err(message) => {
@@ -5554,7 +5637,7 @@ pub mod win {
                             };
                             let mut loaded = std::collections::HashSet::new();
                             if !crate::search_expr::advanced(&q_trimmed)
-                                && indexed_name_pages(&reader, &q_trimmed, &mut sources, &rx, &send,
+                                && indexed_name_pages(&reader, &q_trimmed, &mut sources, fixed_scope, &rx, &send,
                                     include_hidden, include_system, &mut loaded)
                             {
                                 emit(&ev,hwnd_raw,WorkerEvent::SearchFinished{tab_id,pane,req_gen});
@@ -5639,13 +5722,7 @@ pub mod win {
                             building_drives.insert(td);
                         }
                     } else {
-                        let mut fixed_drives = Vec::new();
-                        for drv in 'C'..='Z' {
-                            let root_str = format!("{drv}:\\");
-                            if Path::new(&root_str).exists() && is_local_fixed_non_cloud_drive(drv) {
-                                fixed_drives.push(drv);
-                            }
-                        }
+                        let fixed_drives = fixed_drive_letters();
                         let mut started_cold = mft_engines.values().any(|eng| {
                             matches!(eng.index_status().state, IndexState::Building | IndexState::Rebuilding)
                         });

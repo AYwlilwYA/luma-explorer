@@ -161,6 +161,7 @@ pub struct Browser {
     sizes: Option<folder_sizes::FolderSizes>,
     pub(crate) session: u64,
     jobs: SyncSender<Job>,
+    searches: Arc<std::sync::OnceLock<Option<SyncSender<Job>>>>,
     mutations: SyncSender<Job>,
     previews: SyncSender<Job>,
     snapshots: Arc<Mutex<VecDeque<Snapshot>>>,
@@ -200,13 +201,13 @@ impl Browser {
         self
     }
 
-    pub fn start() -> Result<Self, Error> {
-        let (jobs, receive) = mpsc::sync_channel::<Job>(32);
+    fn read_pool(name: &str, capacity: usize) -> Result<SyncSender<Job>, Error> {
+        let (jobs, receive) = mpsc::sync_channel::<Job>(capacity);
         let receive = Arc::new(Mutex::new(receive));
         for position in 1..=2 {
             let queue = receive.clone();
             thread::Builder::new()
-                .name(format!("file-engine-browse-{position}"))
+                .name(format!("file-engine-{name}-{position}"))
                 .spawn(move || {
                     loop {
                         let work = queue
@@ -220,6 +221,11 @@ impl Browser {
                     }
                 })?;
         }
+        Ok(jobs)
+    }
+
+    pub fn start() -> Result<Self, Error> {
+        let jobs = Self::read_pool("browse", 32)?;
         let (mutations, receive_mutations) = mpsc::sync_channel::<Job>(32);
         thread::Builder::new()
             .name("file-engine-mutations".into())
@@ -239,6 +245,7 @@ impl Browser {
         Ok(Self {
             session: crate::request::next_session(),
             jobs,
+            searches: Arc::default(),
             mutations,
             previews,
             snapshots: Arc::default(),
@@ -388,6 +395,16 @@ impl Browser {
         self.submit_inner(&self.jobs, operation, true, run)
     }
 
+    // 首次查索引才创建，所有窗格共用，慢卷不占浏览目录的线程。
+    pub(crate) fn submit_search<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&Arc<AtomicBool>) -> Result<T, Error> + Send + 'static,
+    ) -> Result<Request<T>, Error> {
+        let queue = self.searches.get_or_init(|| Self::read_pool("index", 8).ok())
+            .as_ref().ok_or(Error::Busy)?;
+        self.submit_inner(queue, "search_committed_index", true, run)
+    }
+
     pub(crate) fn submit_preview<T: Send + 'static>(
         &self,
         run: impl FnOnce(&AtomicBool) -> Result<T, Error> + Send + 'static,
@@ -438,6 +455,31 @@ impl Browser {
             TrySendError::Disconnected(_) => Error::Closed,
         })?;
         Ok(Request { cancel, reply })
+    }
+}
+
+#[test]
+fn slow_index_jobs_leave_browsing_available() {
+    let browser = Browser::start().unwrap();
+    assert!(browser.searches.get().is_none());
+    let (started, rx) = mpsc::channel();
+    let mut holds = Vec::new();
+    for _ in 0..2 {
+        let (release, wait) = mpsc::channel();
+        let ready = started.clone();
+        let task = browser.clone().submit_search(move |_| {
+            ready.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(6));
+            Ok(())
+        }).unwrap();
+        holds.push((release, task));
+    }
+    for _ in 0..2 { rx.recv_timeout(Duration::from_secs(2)).unwrap(); }
+    let browse = browser.submit_read("browse_probe", |_| Ok(42)).unwrap();
+    assert_eq!(browse.wait(Duration::from_secs(1)).unwrap(), Some(42));
+    for (release, task) in holds {
+        release.send(()).unwrap();
+        assert_eq!(task.wait(Duration::from_secs(1)).unwrap(), Some(()));
     }
 }
 

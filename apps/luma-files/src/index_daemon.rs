@@ -770,15 +770,7 @@ mod win_impl {
                         break;
                     }
                     // Discover fixed non-cloud NTFS volumes
-                    let mut fixed_drives = Vec::new();
-                    for drv in 'C'..='Z' {
-                        let root_str = format!("{drv}:\\");
-                        if Path::new(&root_str).exists()
-                            && crate::engine_worker::is_local_fixed_non_cloud_drive(drv)
-                        {
-                            fixed_drives.push(drv);
-                        }
-                    }
+                    let fixed_drives = crate::engine_worker::fixed_drive_letters();
 
                     // Check if any volume is currently doing a cold build
                     let mut any_cold_building = state

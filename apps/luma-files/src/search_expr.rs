@@ -593,14 +593,8 @@ pub fn roots(root: Option<std::path::PathBuf>) -> Parse<Vec<std::path::PathBuf>>
             return Err("请在文件夹或此电脑中搜索");
         }
     }
-    use windows::Win32::Storage::FileSystem::GetLogicalDrives;
-    let mask = unsafe { GetLogicalDrives() };
-    let roots: Vec<_> = ('A'..='Z')
-        .enumerate()
-        .filter(|(n, d)| {
-            mask & (1u32 << n) != 0 && crate::engine_worker::is_local_fixed_non_cloud_drive(*d)
-        })
-        .map(|(_, d)| std::path::PathBuf::from(format!("{d}:\\")))
+    let roots: Vec<_> = crate::engine_worker::fixed_drive_letters().into_iter()
+        .map(|d| std::path::PathBuf::from(format!("{d}:\\")))
         .collect();
     if roots.is_empty() {
         return Err("未找到可搜索的本地磁盘");

@@ -549,7 +549,7 @@ impl crate::Browser {
         }
         let drive = drive.to_ascii_uppercase();
         query.session = self.session;
-        self.submit_read("search_committed_index", move |cancel| {
+        self.submit_search(move |cancel| {
             let source = Index::open_reader(&database)?;
             let coverage = IndexStatus {
                 drive,
