@@ -2956,7 +2956,7 @@ mod win_app {
             tracing::debug!(target: "luma_files::menu", session, discard = "target_changed", elapsed_us = req.started.elapsed().as_micros() as u64, "files menu tail");
             return;
         }
-        let Some(items) = crate::shell_ext::get_cached_live_context_menu_items_for_selection(&req.paths, &req.dirs)
+        let Some(items) = crate::shell_ext::menu_snapshot(&req.paths, &req.dirs, false, req.extended_verbs).0
             else {
                 tracing::debug!(target: "luma_files::menu", session, discard = "cache_miss", elapsed_us = req.started.elapsed().as_micros() as u64, "files menu tail");
                 return;
@@ -3008,7 +3008,7 @@ mod win_app {
         }
         ctx.last_anim_tick = Some(Instant::now());
         kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
-        crate::shell_ext::set_menu_modifiers(modifiers);
+        let extended_verbs = crate::shell_ext::extended_verbs(modifiers);
         // 先冻结目标，再判断是否请求扩展；超过扩展上限或虚拟目录时仍保留完整快照。
         ctx.state.capture_menu_target(pane, primary_dir, modifiers);
         tracing::debug!(target: "luma_files::menu", session, modifiers, classic = classic_menu, x, y, "files menu open");
@@ -3019,7 +3019,7 @@ mod win_app {
         };
         let epoch = crate::shell_ext::current_live_ctx_epoch();
         let scope = crate::shell_ext::menu_scope(&paths, &dirs);
-        let (cached, exact) = crate::shell_ext::immediate_menu(&paths, &dirs);
+        let (cached, exact) = crate::shell_ext::menu_snapshot(&paths, &dirs, true, extended_verbs);
         let items = cached.unwrap_or_else(|| {
             if paths.len() != 1 { return vec![]; }
             let cat = &ctx.state.shell_ext_catalog;
@@ -3038,17 +3038,17 @@ mod win_app {
                 let (paths, dirs) = (paths.clone(), dirs.clone());
                 let _ = std::thread::Builder::new().name("luma-menu-slow-test".into()).spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                    crate::shell_ext::request_menu(paths, dirs, hwnd_raw, WM_MENU_READY, session);
+                    crate::shell_ext::request_menu(paths, dirs, hwnd_raw, WM_MENU_READY, session, extended_verbs);
                 });
             } else {
-                crate::shell_ext::request_menu(paths.clone(), dirs.clone(), ctx.hwnd.0 as isize, WM_MENU_READY, session);
+                crate::shell_ext::request_menu(paths.clone(), dirs.clone(), ctx.hwnd.0 as isize, WM_MENU_READY, session, extended_verbs);
             }
         }
         let tab = ctx.state.current_tab();
         ctx.pending_menu = Some(PendingMenu {
             session, epoch, tab: tab.id, pane, paths, dirs, started,
             request: tab.pane(pane).active_request_id, awaiting: !exact,
-            extended_verbs: classic_menu && modifiers & 1 != 0,
+            extended_verbs,
         });
     }
 
@@ -3087,7 +3087,6 @@ mod win_app {
         if std::env::var("LUMA_MENU_BENCH_COLD").ok().as_deref() == Some("1") {
             crate::shell_ext::invalidate_live_context_menu_cache();
         }
-        crate::shell_ext::set_menu_modifiers(0);
         ctx.state.system_clipboard_has_files = system_clipboard_has_files(ctx.hwnd);
         ctx.state.activate_pane(pane);
         ctx.state.current_tab_mut().pane_mut(pane).clear_selection();

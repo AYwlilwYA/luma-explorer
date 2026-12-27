@@ -161,7 +161,7 @@ fn builtin_anchor(verb: &str, label: &str) -> Option<&'static str> {
         "open" | "打开" => "open",
         "openas" | "openwith" | "open with" | "打开方式" => "open_with",
         "sendto" | "send to" | "发送到" => "sendto",
-        "copyaspath" | "copy as path" | "复制文件地址" | "复制文件路径" | "复制路径" | "复制为路径" => "copy_path",
+        "copypath" | "copyaspath" | "copy as path" | "复制文件地址" | "复制文件路径" | "复制路径" | "复制为路径" => "copy_path",
         "cut" | "剪切" => "cut",
         "copy" | "复制" => "copy",
         "paste" | "粘贴" => "paste",
@@ -427,7 +427,7 @@ fn builtin_label_verbs(label: &str) -> Option<&'static [&'static str]> {
         "属性" | "properties" => &["properties"],
         "发送到" | "send to" => &["sendto"],
         "在终端中打开" | "open in terminal" => &["openinterminal"],
-        "复制文件地址" | "复制文件路径" | "复制路径" | "copy as path" => &["copyaspath"],
+        "复制文件地址" | "复制文件路径" | "复制路径" | "copy as path" => &["copyaspath","copypath"],
         "以管理员身份运行" | "run as administrator" => &["runas", "runasuser"],
         "打开方式" | "open with" | "openas" => &["openas", "openwith"],
         "压缩为 zip 文件" | "compress to zip file" => &["compresstozip"],
@@ -617,6 +617,8 @@ fn is_builtin_or_noisy_verb(key_name: &str) -> bool {
             | "rename"
             | "cut"
             | "copy"
+            | "copypath"
+            | "copyaspath"
             | "paste"
             | "pintohome"
             | "pintostartscreen"
@@ -834,12 +836,11 @@ pub fn parse_appx_com_class_dlls(xml: &str) -> std::collections::HashMap<String,
 
 static LIVE_CTX_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static LAST_MENU_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static MENU_MODIFIERS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 const LIVE_CTX_MAX_QUEUE: usize = 32;
 
-// 记录本次菜单打开时的修饰键，使 Shell 缓存按修饰键隔离。
-pub fn set_menu_modifiers(modifiers: u8) {
-    MENU_MODIFIERS.store(modifiers, std::sync::atomic::Ordering::Release);
+// Shift+F10 是键盘打开菜单，只有显式 Shift 右键请求扩展动词。
+pub fn extended_verbs(modifiers: u8) -> bool {
+    modifiers & 3 == 3
 }
 
 fn note_menu_session(session: u64) {
@@ -943,8 +944,8 @@ pub const LIVE_CTX_TTL_EMPTY_SECS: u64 = 3;
 const LIVE_CTX_MAX_ENTRIES: usize = 256;
 
 /// Named pipe and single-instance mutex for the on-demand persistent Shell helper.
-pub const SHELL_HELPER_PIPE_NAME: &str = r"\\.\pipe\luma-shell-ext-helper-v1";
-pub const SHELL_HELPER_MUTEX_NAME: &str = r"Local\LumaShellExtHelperV1";
+pub const SHELL_HELPER_PIPE_NAME: &str = r"\\.\pipe\luma-shell-ext-helper-v2";
+pub const SHELL_HELPER_MUTEX_NAME: &str = r"Local\LumaShellExtHelperV2";
 /// Helper automatically exits cleanly after 75s idle (within 60-90s window) releasing all COM DLLs.
 pub const SHELL_HELPER_IDLE_EXIT_SECS: u64 = 75;
 pub const HOVER_PREWARM_DEBOUNCE_MS: u64 = 65;
@@ -954,7 +955,7 @@ pub const HOVER_PREWARM_DEBOUNCE_MS: u64 = 65;
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ShellHelperRequest {
     Ping,
-    Query { paths: Vec<String> },
+    Query { paths: Vec<String>, extended: bool },
     Warmup { paths: Vec<String> },
     Invoke { command: String, target: String },
 }
@@ -1326,8 +1327,7 @@ pub fn get_cached_live_context_menu_items(target_path: &str) -> Option<Vec<Shell
 
 // 精确键保留原始路径、顺序、主项和类型，避免短哈希、多选顺序和大小写碰撞。
 fn selection_key(paths: &[String], dirs: &[bool], epoch: u64) -> Option<String> {
-    let modifiers = MENU_MODIFIERS.load(std::sync::atomic::Ordering::Acquire);
-    selection_key_with_modifiers(paths, dirs, epoch, modifiers)
+    selection_key_with_modifiers(paths, dirs, epoch, 0)
 }
 
 fn selection_key_with_modifiers(
@@ -1373,9 +1373,13 @@ fn valid_template(entry: &ShellExtEntry, target: &str) -> bool {
             && (s.command.starts_with("icom_sub:") || s.command.starts_with("ecmd_sub:")))
 }
 
-fn cached_selection(paths: &[String], dirs: &[bool], template: bool) -> (Option<Vec<ShellExtEntry>>, bool) {
+pub fn menu_snapshot(paths: &[String], dirs: &[bool], template: bool, extended: bool) -> (Option<Vec<ShellExtEntry>>, bool) {
+    cached_selection_for(paths, dirs, template, if extended { 3 } else { 0 })
+}
+
+fn cached_selection_for(paths: &[String], dirs: &[bool], template: bool, modifiers: u8) -> (Option<Vec<ShellExtEntry>>, bool) {
     let epoch = current_live_ctx_epoch();
-    let Some(key) = selection_key(paths, dirs, epoch) else { return (None, false) };
+    let Some(key) = selection_key_with_modifiers(paths, dirs, epoch, modifiers) else { return (None, false) };
     let Ok(mut guard) = live_ctx_cache().lock() else { return (None, false) };
     if current_live_ctx_epoch() != epoch { return (None, false); }
     if let Some((ts, entries)) = guard.get(&key) {
@@ -1384,7 +1388,7 @@ fn cached_selection(paths: &[String], dirs: &[bool], template: bool) -> (Option<
         }
         guard.remove(&key);
     }
-    if !template || paths.len() != 1 || is_drive_root(&paths[0]) || paths[0].to_ascii_lowercase().ends_with(".lnk") {
+    if !template || modifiers != 0 || paths.len() != 1 || is_drive_root(&paths[0]) || paths[0].to_ascii_lowercase().ends_with(".lnk") {
         return (None, false);
     }
     let bucket = type_bucket_key_for_path_at_epoch(&paths[0], dirs[0], epoch);
@@ -1401,11 +1405,11 @@ fn cached_selection(paths: &[String], dirs: &[bool], template: bool) -> (Option<
 }
 
 pub fn immediate_menu(paths: &[String], dirs: &[bool]) -> (Option<Vec<ShellExtEntry>>, bool) {
-    cached_selection(paths, dirs, true)
+    menu_snapshot(paths, dirs, true, false)
 }
 
 pub fn get_cached_live_context_menu_items_for_selection(paths: &[String], dirs: &[bool]) -> Option<Vec<ShellExtEntry>> {
-    cached_selection(paths, dirs, false).0
+    menu_snapshot(paths, dirs, false, false).0
 }
 
 fn insert_cache_bounded(
@@ -1422,20 +1426,21 @@ fn insert_cache_bounded(
     guard.insert(key, (now, val));
 }
 
+#[cfg(test)]
 fn store_live_ctx_cache_for_epoch(target_path: &str, req_epoch: u64, items: &[ShellExtEntry]) -> bool {
     let is_dir = Path::new(target_path).is_dir();
     store_live_ctx_cache_for_selection_at_epoch(&[target_path.to_string()], &[is_dir], req_epoch, items)
 }
 
 // 多选只存完整选择，单选另存可重验的展示模板。
+#[cfg(test)]
 pub fn store_live_ctx_cache_for_selection_at_epoch(
     paths: &[String],
     is_dir_flags: &[bool],
     req_epoch: u64,
     items: &[ShellExtEntry],
 ) -> bool {
-    let modifiers = MENU_MODIFIERS.load(std::sync::atomic::Ordering::Acquire);
-    store_live_ctx_cache_with_modifiers(paths, is_dir_flags, req_epoch, items, modifiers)
+    store_live_ctx_cache_with_modifiers(paths, is_dir_flags, req_epoch, items, 0)
 }
 
 fn store_live_ctx_cache_with_modifiers(
@@ -1455,7 +1460,7 @@ fn store_live_ctx_cache_with_modifiers(
     if current_live_ctx_epoch() != req_epoch { return false; }
     let mut bucket_key = String::new();
     let mut bucket_items = Vec::new();
-    if modifiers & 2 == 0 && paths.len() == 1 {
+    if modifiers == 0 && paths.len() == 1 {
         bucket_key = type_bucket_key_for_path_at_epoch(&paths[0], is_dir_flags[0], req_epoch);
         bucket_items = templatize_bucket_entries(items, &paths[0]);
         retain_entries(&mut bucket_items, |entry| valid_template(entry, &paths[0]));
@@ -1679,7 +1684,6 @@ struct SelectionJob {
     dirs: Vec<bool>,
     epoch: u64,
     modifiers: u8,
-    classic: bool,
     key: String,
     priority: u8,
 }
@@ -1726,20 +1730,19 @@ impl CtxScheduler {
 }
 
 #[cfg(windows)]
-fn enqueue_selection(paths: Vec<String>, dirs: Vec<bool>, priority: u8, notify: Option<(isize, u32, u64)>) {
+fn enqueue_selection(paths: Vec<String>, dirs: Vec<bool>, priority: u8, notify: Option<(isize, u32, u64)>, extended: bool) {
     let epoch = current_live_ctx_epoch();
-    let modifiers = MENU_MODIFIERS.load(std::sync::atomic::Ordering::Acquire);
+    let modifiers = if extended { 3 } else { 0 };
     let Some(key) = selection_key_with_modifiers(&paths, &dirs, epoch, modifiers) else {
         win_reg::notify_ctx_waiters(notify.as_slice());
         return;
     };
-    if get_cached_live_context_menu_items_for_selection(&paths, &dirs).is_some() {
+    if cached_selection_for(&paths, &dirs, false, modifiers).0.is_some() {
         win_reg::notify_ctx_waiters(notify.as_slice());
         return;
     }
-    let classic = modifiers & 2 != 0;
     let mut state = ctx_scheduler().lock().unwrap_or_else(|e| e.into_inner());
-    if !state.queue_selection(SelectionJob { paths, dirs, key, priority, epoch, modifiers, classic }, notify) {
+    if !state.queue_selection(SelectionJob { paths, dirs, key, priority, epoch, modifiers }, notify) {
         drop(state);
         win_reg::notify_ctx_waiters(notify.as_slice());
         return;
@@ -1755,21 +1758,16 @@ fn enqueue_selection(paths: Vec<String>, dirs: Vec<bool>, priority: u8, notify: 
             };
             let started = std::time::Instant::now();
             let mut publish = None;
-            let extended = job.classic && job.modifiers & 1 != 0;
-            let fetched = if job.classic {
-                Some(win_reg::query_classic_context_menu_items(&job.paths, extended))
-            } else {
-                win_reg::query_via_persistent_helper(&job.paths, 2500)
-            };
+            let extended = extended_verbs(job.modifiers);
+            let fetched = win_reg::query_via_persistent_helper(&job.paths, extended, 2500);
             tracing::debug!(
                 target: "luma_files::menu",
-                classic = job.classic,
+                source = "shell-helper",
                 extended,
                 count = fetched.as_ref().map_or(0, Vec::len),
                 "menu query"
             );
             if job.epoch == current_live_ctx_epoch()
-                && get_cached_live_context_menu_items_for_selection(&job.paths, &job.dirs).is_none()
                 && let Some(items) = fetched
                 && store_live_ctx_cache_with_modifiers(
                     &job.paths, &job.dirs, job.epoch, &items, job.modifiers,
@@ -1912,15 +1910,15 @@ pub fn execute_for_selection(command: &str, paths: &[String], dirs: &[bool], ext
 }
 
 #[cfg(windows)]
-pub fn request_menu(paths: Vec<String>, dirs: Vec<bool>, hwnd: isize, msg: u32, session: u64) {
+pub fn request_menu(paths: Vec<String>, dirs: Vec<bool>, hwnd: isize, msg: u32, session: u64, extended: bool) {
     note_menu_session(session);
     tracing::debug!(target: "luma_files::menu", session, count = paths.len(), "files menu request");
-    enqueue_selection(paths, dirs, 2, Some((hwnd, msg, session)));
+    enqueue_selection(paths, dirs, 2, Some((hwnd, msg, session)), extended);
 }
 
 #[cfg(windows)]
 pub fn prewarm_selection(paths: Vec<String>, dirs: Vec<bool>) {
-    enqueue_selection(paths, dirs, 1, None);
+    enqueue_selection(paths, dirs, 1, None, false);
 }
 
 pub fn prewarm_common_shell_ext_buckets() {
@@ -1946,13 +1944,13 @@ pub fn prefetch_directory_shell_ext_async(
         let epoch = current_live_ctx_epoch();
         let mut types = HashSet::new();
         if let Some(dir) = sample_subdir {
-            enqueue_selection(vec![dir], vec![true], 0, None);
+            enqueue_selection(vec![dir], vec![true], 0, None, false);
         }
         for path in sample_files {
             if epoch != current_live_ctx_epoch() { return; }
             let bucket = type_bucket_key_for_path_at_epoch(&path, false, epoch);
             if !bucket.is_empty() && types.insert(bucket) && !is_bucket_cached_for_path(&path, false) {
-                enqueue_selection(vec![path], vec![false], 0, None);
+                enqueue_selection(vec![path], vec![false], 0, None, false);
             }
         }
     });
@@ -2782,22 +2780,21 @@ mod win_reg {
             return Vec::new();
         }
         let paths = [target_path.to_string()];
-        if let Some(res) = query_via_persistent_helper(&paths, 2500) {
+        if let Some(res) = query_via_persistent_helper(&paths, false, 2500) {
             return res;
         }
         static_registry_fallback_entries_for_selection(&paths, &[Path::new(target_path).is_dir()])
     }
 
     pub(crate) fn query_live_context_menu_items_inproc(target_path: &str) -> Vec<ShellExtEntry> {
-        let req_epoch = LIVE_CTX_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-        query_live_context_menu_items_at_epoch(target_path, req_epoch)
+        visit_selection(&[target_path.to_owned()], None, false).0
     }
 
     /// Queries COM `IContextMenu` for 1 or more paths on the current STA thread (reusing loaded COM DLLs).
     /// Multi-select (`paths.len() > 1`) binds all children under the shared parent folder via
     /// `IShellFolder::GetUIObjectOf` so Windows Shell returns authentic multi-selection verbs.
     pub(crate) fn query_live_context_menu_items_multi_inproc(paths: &[String]) -> Vec<ShellExtEntry> {
-        visit_selection(paths, None, false, false).0
+        visit_selection(paths, None, false).0
     }
 
     unsafe fn read_menu_item(
@@ -3029,10 +3026,6 @@ mod win_reg {
         );
     }
 
-    pub(super) fn query_classic_context_menu_items(paths: &[String], extended: bool) -> Vec<ShellExtEntry> {
-        visit_selection(paths, None, true, extended).0
-    }
-
     pub(super) fn classic_menu_flags(extended: bool) -> u32 {
         use windows::Win32::UI::Shell::{CMF_CANRENAME, CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_ITEMMENU, CMF_NORMAL};
         let mut flags = CMF_NORMAL | CMF_EXPLORE | CMF_ITEMMENU | CMF_CANRENAME;
@@ -3045,14 +3038,10 @@ mod win_reg {
     pub(super) fn visit_selection(
         paths: &[String],
         command: Option<&str>,
-        classic: bool,
         extended: bool,
     ) -> (Vec<ShellExtEntry>, i32) {
         let mut status = 2;
         if !same_parent(paths) { return (Vec::new(), status); }
-        if paths.len() == 1 && command.is_none() && !classic {
-            return (query_live_context_menu_items_inproc(&paths[0]), status);
-        }
         use std::ffi::c_void;
         use windows::core::PCWSTR;
         use windows::Win32::System::Com::{
@@ -3131,6 +3120,10 @@ mod win_reg {
                 }
             }
 
+            // 打包命令的执行入口只接收单个目标，Shift 只增加经典扩展动词。
+            if command.is_none() && paths.len() == 1 && child_pidls.len() == 1 {
+                query_packaged_explorer_commands_in_com(&paths[0], &mut seen_labels, &mut out);
+            }
             for pidl in full_pidls {
                 CoTaskMemFree(Some(pidl as *const c_void));
             }
@@ -3414,6 +3407,7 @@ mod win_reg {
     /// Spawns `--shell-helper serve` on first use; returns `None` cleanly on pipe failure or timeout.
     pub(super) fn query_via_persistent_helper(
         paths: &[String],
+        extended: bool,
         timeout_ms: u64,
     ) -> Option<Vec<ShellExtEntry>> {
         if paths.is_empty() {
@@ -3421,7 +3415,7 @@ mod win_reg {
         }
         match exchange_with_persistent_helper(
             &ShellHelperRequest::Query {
-                paths: paths.to_vec(),
+                paths: paths.to_vec(), extended,
             },
             timeout_ms,
         ) {
@@ -3477,8 +3471,8 @@ mod win_reg {
                 while let Ok((req, reply)) = sta_rx.recv() {
                     let resp = match req {
                         ShellHelperRequest::Ping => ShellHelperResponse::Pong,
-                        ShellHelperRequest::Query { paths } => {
-                            let items = query_live_context_menu_items_multi_inproc(&paths);
+                        ShellHelperRequest::Query { paths, extended } => {
+                            let items = visit_selection(&paths, None, extended).0;
                             ShellHelperResponse::Items { items }
                         }
                         ShellHelperRequest::Warmup { paths } => {
@@ -3632,62 +3626,6 @@ mod win_reg {
         let _ = exchange_with_persistent_helper(&ShellHelperRequest::Ping, 2500);
     }
 
-    fn query_live_context_menu_items_at_epoch(target_path: &str, req_epoch: u64) -> Vec<ShellExtEntry> {
-        use std::ffi::c_void;
-        use windows::core::PCWSTR;
-        use windows::Win32::System::Com::{
-            CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
-        };
-        use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-        use windows::Win32::UI::Shell::{
-            IContextMenu, IShellFolder, SHBindToParent, SHParseDisplayName, CMF_CANRENAME, CMF_EXPLORE, CMF_ITEMMENU, CMF_NORMAL,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu};
-
-        let mut out = Vec::new();
-        if target_path.is_empty() || target_path.to_ascii_lowercase().starts_with("shell:") {
-            return out;
-        }
-        let wide: Vec<u16> = target_path.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut seen_labels = HashSet::new();
-        unsafe {
-            let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let com_ok = com_hr.is_ok();
-            if com_hr.is_err() && com_hr.0 != -2147417850_i32 {
-                return out;
-            }
-            let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-            let mut sfgao = 0u32;
-            if SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, Some(&mut sfgao)).is_ok()
-                && !pidl.is_null()
-            {
-                let mut child_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-                if let Ok(folder) = SHBindToParent::<IShellFolder>(pidl, Some(&mut child_pidl))
-                    && !child_pidl.is_null()
-                {
-                    let apidl = [child_pidl as *const ITEMIDLIST];
-                    let owner = windows::Win32::Foundation::HWND::default();
-                    if let Ok(ctx) = folder.GetUIObjectOf::<IContextMenu>(owner, &apidl, None)
-                        && let Ok(hmenu) = CreatePopupMenu()
-                    {
-                        if ctx.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE | CMF_ITEMMENU | CMF_CANRENAME).is_ok() {
-                            collect_classic_menu(&ctx, hmenu, &mut seen_labels, &mut out);
-                        }
-                        let _ = DestroyMenu(hmenu);
-                    }
-                }
-                CoTaskMemFree(Some(pidl as *const c_void));
-            }
-            bind_registered_sources(&mut out, &[target_path.to_owned()]);
-            query_packaged_explorer_commands_in_com(target_path, &mut seen_labels, &mut out);
-            if com_ok {
-                CoUninitialize();
-            }
-        }
-        let _ = store_live_ctx_cache_for_epoch(target_path, req_epoch, &out);
-        out
-    }
-
     pub(super) fn notify_ctx_waiters(waiters: &[(isize, u32, u64)]) {
         use std::ffi::c_void;
         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -3711,7 +3649,7 @@ mod win_reg {
         let _ = std::thread::Builder::new().name("luma-menu-probe".into()).spawn(move || {
             let dir = Path::new(&target_path).is_dir();
             let notify = (hwnd != 0).then_some((hwnd, msg, session));
-            enqueue_selection(vec![target_path], vec![dir], if notify.is_some() { 2 } else { 0 }, notify);
+            enqueue_selection(vec![target_path], vec![dir], if notify.is_some() { 2 } else { 0 }, notify, false);
         });
     }
 
@@ -5210,7 +5148,7 @@ mod win_reg {
         if command_template.starts_with("icom_sub:") || command_template.starts_with("icom:") {
             let cmd = command_template.to_owned();
             let target = target_path.to_owned();
-            run_or_spawn("luma-icom-invoke", Box::new(move || { visit_selection(&[target], Some(&cmd), false, false); }));
+            run_or_spawn("luma-icom-invoke", Box::new(move || { visit_selection(&[target], Some(&cmd), false); }));
             return;
         }
         if let Some(rest) = command_template.strip_prefix("ecmd:") {
@@ -5345,8 +5283,12 @@ mod tests {
 
     #[test]
     fn filters_noisy_builtin_verbs() {
+        assert_eq!(builtin_anchor("CopyPath", "复制文件路径"), Some("copy_path"));
+        assert!(is_duplicate_builtin_live_label("复制文件路径", "copypath"));
         assert!(is_duplicate_builtin_live_label("复制文件路径", "copyaspath"));
         assert!(!is_duplicate_builtin_live_label("复制文件路径", "custom.tool.path"));
+        assert!(is_builtin_or_noisy_verb("CopyPath"));
+        assert!(is_builtin_or_noisy_verb("CopyAsPath"));
         assert!(is_builtin_or_noisy_verb("Open"));
         assert!(is_builtin_or_noisy_verb("printto"));
         assert!(!is_builtin_or_noisy_verb("VSCode"));
@@ -5506,7 +5448,7 @@ mod tests {
         };
         let job = |key: &str, priority| SelectionJob {
             key: key.into(), epoch: 9, priority, paths: vec![key.into()], dirs: vec![false],
-            modifiers: 0, classic: false,
+            modifiers: 0,
         };
         assert!(queue.queue_selection(job("sample", 0), None));
         assert!(queue.queue_selection(job("click", 0), None));
@@ -5579,6 +5521,30 @@ mod tests {
     }
 
     #[test]
+    fn menu_cache_does_not_substitute_plain_results_for_shift() {
+        assert!(!extended_verbs(0));
+        assert!(!extended_verbs(1));
+        assert!(extended_verbs(3));
+        let _guard = LIVE_CTX_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        invalidate_live_context_menu_cache();
+        let ep = current_live_ctx_epoch();
+        let a = [r"C:\lab\sample_one.testmenu".to_string()];
+        let b = [r"C:\lab\sample_two.testmenu".to_string()];
+        let row = |name: &str| ShellExtEntry {
+            label: name.into(), command: format!("icom:0:1\u{1f}{name}"),
+            placement: MenuPlacement::default(), id: format!("icom:{name}"),
+            scope: ShellExtScope::FileExt, icon_bgra: None, sub_items: Vec::new(),
+        };
+        assert!(store_live_ctx_cache_with_modifiers(&a, &[false], ep, &[row("Normal")], 0));
+        assert!(cached_selection_for(&b, &[false], true, 0).0.is_some());
+        assert!(cached_selection_for(&a, &[false], true, 3).0.is_none());
+        assert!(store_live_ctx_cache_with_modifiers(&a, &[false], ep, &[row("Extended")], 3));
+        assert_eq!(cached_selection_for(&a, &[false], false, 3).0.unwrap()[0].label, "Extended");
+        assert_eq!(cached_selection_for(&a, &[false], false, 0).0.unwrap()[0].label, "Normal");
+        assert_eq!(cached_selection_for(&b, &[false], true, 0).0.unwrap()[0].label, "Normal");
+    }
+
+    #[test]
     fn type_bucket_cache_reuses_extensions_across_distinct_files_of_same_type() {
         let _guard = LIVE_CTX_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         invalidate_live_context_menu_cache();
@@ -5646,7 +5612,7 @@ pub fn try_run_shell_helper_cli() -> Option<i32> {
             let Some(command) = command else { return Some(2); };
             let paths = args.collect::<Vec<_>>();
             if !same_parent(&paths) { return Some(2); }
-            Some(win_reg::visit_selection(&paths, Some(&command), false, extended).1)
+            Some(win_reg::visit_selection(&paths, Some(&command), extended).1)
         }
         Some("query") => {
             let target = args.next().unwrap_or_default();
@@ -5904,6 +5870,7 @@ mod r251_shell_helper_tests {
         assert!(!should_invalidate_for_registry_signature(Some(42), 42));
 
         let req = ShellHelperRequest::Query {
+            extended: true,
             paths: vec![r"C:\a.rs".into(), r"C:\b.rs".into()],
         };
         let req_json = serde_json::to_string(&req).expect("serialize req");
