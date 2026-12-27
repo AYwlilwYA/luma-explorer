@@ -6088,6 +6088,8 @@ mod win_app {
         handled
     }
 
+    const TIMER_ADDRESS_PROBE:usize=0x6D45;
+    const ADDRESS_WAIT:&str="正在检查位置，按 Esc 取消";
     const TIMER_TEXT_STATUS:usize=0x6D44;
     const TIMER_ZIP_EDITS:usize=0x6D43;
     fn schedule_zip_check(hwnd:HWND){
@@ -6823,6 +6825,34 @@ mod win_app {
             }
             WM_TIMER => {
                 let tid = wparam.0;
+                if tid==TIMER_ADDRESS_PROBE {
+                    APP.with(|cell| {
+                        let Ok(mut guard)=cell.try_borrow_mut() else {return};
+                        let Some(ctx)=guard.as_mut() else {return};
+                        let s=&mut ctx.state;
+                        if let Some(job)=&mut s.address_pending {
+                            let elapsed=job.started.elapsed();
+                            if job.input==s.address_input.text && s.input_focus==InputFocus::AddressBar {
+                                if !job.expired() {
+                                    if !job.notified && elapsed.as_millis()>=700 {
+                                        job.notified=true;
+                                        set_toast(ctx,ADDRESS_WAIT);
+                                    }
+                                    return;
+                                }
+                                tracing::debug!(target:"luma_files::address",seq=job.seq,"位置检查超时");
+                                s.invalidate_address_submit();
+                                set_toast(ctx,"位置暂未响应，按 Enter 重试或 Esc 返回");
+                            } else { s.invalidate_address_submit(); }
+                        }
+                        unsafe {let _=KillTimer(Some(hwnd),tid);}
+                        if ctx.state.toast_message.as_deref()==Some(ADDRESS_WAIT) {
+                            ctx.state.toast_message=None;
+                            repaint(hwnd);
+                        }
+                    });
+                    return LRESULT(0);
+                }
                 if tid==TIMER_TEXT_STATUS {
                     APP.with(|cell|{
                         let Ok(mut guard)=cell.try_borrow_mut() else{return};
@@ -7950,13 +7980,29 @@ mod win_app {
                                         tab.id == tab_id
                                             && tab.active_pane == pane
                                             && tab.pane(pane).active_request_id == request_id
+                                            && ctx.state.editing_address()
+                                            && ctx.state.address_pending.as_ref().is_some_and(|job| job.input==ctx.state.address_input.text)
                                     };
-                                    ctx.state.address_pending = None;
+                                    let timed_out=ctx.state.address_pending.take().is_some_and(|job|job.expired());
+                                    unsafe {let _=KillTimer(Some(hwnd),TIMER_ADDRESS_PROBE);}
+                                    if ctx.state.toast_message.as_deref()==Some(ADDRESS_WAIT) {ctx.state.toast_message=None;}
+                                    if still_current && timed_out {
+                                        set_toast(ctx,"位置暂未响应，按 Enter 重试或 Esc 返回");
+                                        continue;
+                                    }
                                     if !still_current {
                                         if probe { tracing::info!("location_probe address_stale stage=view"); }
                                         continue;
                                     }
+                                    if matches!(outcome, AddressOutcome::Navigate(_) | AddressOutcome::Open(_)) {
+                                        ctx.state.clear_input_focus();
+                                    }
                                     match outcome {
+                                        AddressOutcome::Failed(reason) => {
+                                            ctx.state.trigger_addr_shake();
+                                            kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
+                                            set_toast(ctx,reason);
+                                        }
                                         AddressOutcome::Navigate(path) => {
                                             if probe { tracing::info!("location_probe address_apply action=navigate target={path}"); }
                                             ctx.state.current_tab_mut().pane_mut(pane).navigate_to(path.clone());
@@ -10433,10 +10479,18 @@ mod win_app {
                     .trim_matches('"')
                     .trim()
                     .to_string();
-                ctx.state.clear_input_focus();
                 if raw.is_empty() {
+                    ctx.state.clear_input_focus();
                     return;
                 }
+                if ctx.state.address_pending.as_ref().is_some_and(|job|job.input==ctx.state.address_input.text) {
+                    return;
+                }
+                if unsafe {SetTimer(Some(ctx.hwnd),TIMER_ADDRESS_PROBE,250,None)}==0 {
+                    set_toast(ctx,"暂时无法检查地址，请重试");
+                    return;
+                }
+                ctx.state.suggestions.replace(vec![]);
                 let tab = ctx.state.current_tab();
                 let tab_id = tab.id;
                 let pane = tab.active_pane;
@@ -10446,11 +10500,15 @@ mod win_app {
                 ctx.state.invalidate_address_submit();
                 let seq = ctx.state.address_submit_seq;
                 ctx.state.address_pending = Some(crate::state::AddressPending {
+                    started: std::time::Instant::now(),
+                    input: ctx.state.address_input.text.clone(),
+                    notified:false,
                     tab_id,
                     pane,
                     seq,
                     request_id,
                 });
+                mark_address(ctx);
                 ctx.engine.send(WorkerCmd::ResolveAddress {
                     tab_id,
                     pane,
@@ -11292,6 +11350,10 @@ mod win_app {
             return;
         }
         if s.suggestions.search_draft.take().is_some(){s.suggestions.replace(vec![]);}
+        if let Some(job)=&s.address_pending {
+            if s.editing_address() && job.input==s.address_input.text && !ctx.ime_composing {return}
+            s.invalidate_address_submit();
+        }
         if !s.editing_address() || ctx.ime_composing || s.active_popup!=ActivePopup::None {
             if s.suggestions.seen.take().is_some(){s.suggestions.replace(vec![]);}
             return;

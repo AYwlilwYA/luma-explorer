@@ -311,6 +311,7 @@ pub mod win {
         Navigate(String),
         Open(PathBuf),
         Missing(String),
+        Failed(&'static str),
     }
 
     #[derive(Debug, Clone)]
@@ -1335,6 +1336,74 @@ pub mod win {
             }
         }
         (secs, "—".to_string())
+    }
+
+    fn address_error(code: Option<i32>) -> Option<&'static str> {
+        match code {
+            Some(2 | 3) => None,
+            Some(5 | 65) => Some("无权访问此位置，请检查文件夹或共享权限"),
+            Some(53 | 64 | 121 | 1231 | 1232) => Some("无法连接网络位置，请检查网络和服务器地址"),
+            Some(67) => Some("找不到此网络共享，请检查共享名称"),
+            Some(86 | 1326) => Some("网络登录失败，请检查 Windows 保存的凭据"),
+            Some(21 | 1167) => Some("设备尚未就绪，请连接设备后重试"),
+            Some(123 | 161) => Some("路径格式有误，请修改地址"),
+            _ => Some("无法读取此位置，请检查地址或稍后重试"),
+        }
+    }
+
+    // 网络重定向器和映射盘都可能阻塞，限制未返回的系统调用数量。
+    fn start_address_probe(path: PathBuf, raw: String, deliver: impl FnOnce(AddressOutcome) + Send + 'static) -> bool {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static UNC: AtomicUsize = AtomicUsize::new(0);
+        static DISK: AtomicUsize = AtomicUsize::new(0);
+        let active = if raw.starts_with(r"\\") || path.to_string_lossy().starts_with(r"\\") {
+            &UNC
+        } else {
+            &DISK
+        };
+        if active.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 4).then_some(n + 1)).is_err() {
+            return false;
+        }
+        struct Slot(&'static AtomicUsize);
+        impl Drop for Slot {
+            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
+        }
+        let slot = Slot(active);
+        std::thread::Builder::new().name("files-address".into()).spawn(move || {
+            let _slot = slot;
+            let resolved = expand_short_path(&path.to_string_lossy());
+            let probe = PathBuf::from(&resolved);
+            let outcome = match std::fs::metadata(&probe) {
+                Ok(meta) if meta.is_dir() => AddressOutcome::Navigate(resolved),
+                Ok(_) if crate::state::is_supported_archive_path(&probe) =>
+                    AddressOutcome::Navigate(crate::state::format_archive_virtual_path(&resolved, "")),
+                Ok(_) => AddressOutcome::Open(probe),
+                Err(e) => {
+                    let code = e.raw_os_error();
+                    tracing::debug!(target:"luma_files::address", ?code, "位置检查失败");
+                    match address_error(code) {
+                        Some(msg) => AddressOutcome::Failed(msg),
+                        None => AddressOutcome::Missing(raw),
+                    }
+                }
+            };
+            if let Ok(ms) = std::env::var("LUMA_TEST_ADDRESS_DELAY_MS") {
+                if let Ok(ms) = ms.parse::<u64>() {
+                    std::thread::sleep(Duration::from_millis(ms.min(30_000)));
+                }
+            }
+            deliver(outcome);
+        }).is_ok()
+    }
+
+    #[test]
+    fn address_errors_distinguish_access_missing_and_disconnect() {
+        assert_eq!(address_error(Some(3)), None);
+        assert!(address_error(Some(5)).unwrap().contains("无权"));
+        assert!(address_error(Some(53)).unwrap().contains("网络"));
+        assert!(address_error(Some(67)).unwrap().contains("共享"));
+        assert!(address_error(Some(1326)).unwrap().contains("登录"));
+        assert!(address_error(None).is_some());
     }
 
     fn expand_short_path(raw: &str) -> String {
@@ -5436,36 +5505,30 @@ pub mod win {
                     raw,
                     base_dir,
                 }) => {
-                    let outcome = match crate::state::resolve_address_input(&raw, &base_dir) {
-                        crate::state::AddressTarget::Navigate(path) => AddressOutcome::Navigate(path),
-                        crate::state::AddressTarget::Invalid => AddressOutcome::Missing(raw),
+                    let target = crate::state::resolve_address_input(&raw, &base_dir);
+                    let sink = events.clone();
+                    let deliver = move |outcome| {
+                        if std::env::var_os("LUMA_LOCATION_PROBE").is_some() {
+                            let kind = match &outcome {
+                                AddressOutcome::Navigate(_) => "navigate",
+                                AddressOutcome::Open(_) => "open",
+                                AddressOutcome::Missing(_) => "missing",
+                                AddressOutcome::Failed(_) => "failed",
+                            };
+                            tracing::info!("location_probe address_resolve kind={kind} seq={seq}");
+                        }
+                        emit(&sink, hwnd_raw, WorkerEvent::AddressResolved { tab_id, pane, seq, outcome });
+                    };
+                    match target {
+                        crate::state::AddressTarget::Navigate(path) => deliver(AddressOutcome::Navigate(path)),
+                        crate::state::AddressTarget::Invalid => deliver(AddressOutcome::Missing(raw)),
                         crate::state::AddressTarget::Probe(path) => {
-                            let resolved = expand_short_path(&path.to_string_lossy());
-                            let probe = PathBuf::from(&resolved);
-                            match std::fs::metadata(&probe) {
-                                Ok(meta) if meta.is_dir() => AddressOutcome::Navigate(resolved),
-                                Ok(_) if crate::state::is_supported_archive_path(&probe) => {
-                                    AddressOutcome::Navigate(crate::state::format_archive_virtual_path(&resolved, ""))
-                                }
-                                Ok(_) => AddressOutcome::Open(probe),
-                                Err(_) => AddressOutcome::Missing(raw),
+                            let work = deliver.clone();
+                            if !start_address_probe(path, raw, work) {
+                                deliver(AddressOutcome::Failed("仍有多个位置未响应，请稍后按 Enter 重试"));
                             }
                         }
-                    };
-                    if let Ok(ms) = std::env::var("LUMA_TEST_ADDRESS_DELAY_MS") {
-                        if let Ok(ms) = ms.parse::<u64>() {
-                            std::thread::sleep(Duration::from_millis(ms.min(30_000)));
-                        }
                     }
-                    if std::env::var_os("LUMA_LOCATION_PROBE").is_some() {
-                        let (kind, target) = match &outcome {
-                            AddressOutcome::Navigate(p) => ("navigate", p.clone()),
-                            AddressOutcome::Open(p) => ("open", p.to_string_lossy().into_owned()),
-                            AddressOutcome::Missing(raw) => ("missing", raw.clone()),
-                        };
-                        tracing::info!("location_probe address_resolve kind={kind} target={target}");
-                    }
-                    emit(&events, hwnd_raw, WorkerEvent::AddressResolved { tab_id, pane, seq, outcome });
                 }
                 Ok(WorkerCmd::Navigate {
                     tab_id,

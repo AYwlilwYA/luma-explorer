@@ -920,10 +920,19 @@ pub enum AddressTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddressPending {
+    pub started: std::time::Instant,
+    pub input: String,
+    pub notified: bool,
     pub tab_id: u64,
     pub pane: PaneId,
     pub seq: u64,
     pub request_id: u64,
+}
+
+impl AddressPending {
+    pub fn expired(&self) -> bool {
+        self.started.elapsed() >= std::time::Duration::from_secs(8)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3491,6 +3500,9 @@ impl LumaFilesState {
     }
 
     pub fn clear_input_focus(&mut self) {
+        if self.address_pending.is_some() {
+            self.invalidate_address_submit();
+        }
         self.input_focus = InputFocus::None;
         self.rename_target_path = None;
     }
@@ -4847,18 +4859,37 @@ mod tests {
     }
 
     #[test]
+    fn address_timeout_and_escape_preserve_original_location() {
+        let mut st = LumaFilesState::new(r"F:\test".into());
+        let original = st.current_tab().active().current_path.clone();
+        let input = r"\\server\share\report".to_owned();
+        st.address_input.set_all(input.clone(), false);
+        st.input_focus = InputFocus::AddressBar;
+        st.address_pending = Some(AddressPending {
+            started: std::time::Instant::now() - std::time::Duration::from_secs(9),
+            input: input.clone(), notified: true, tab_id: st.current_tab().id,
+            pane: st.current_tab().active_pane, seq: 0, request_id: 0,
+        });
+        assert!(st.address_pending.as_ref().unwrap().expired());
+        st.clear_input_focus();
+        assert!(st.address_pending.is_none());
+        assert_eq!(st.address_input.text, input);
+        assert_eq!(st.current_tab().active().current_path, original);
+    }
+
+    #[test]
     fn address_submit_is_invalidated_by_tab_and_pane_switch() {
         let mut st = LumaFilesState::new(r"F:\test".into());
         let tab = st.current_tab().id;
         let pane = st.current_tab().active_pane;
-        st.address_pending = Some(AddressPending { tab_id: tab, pane, seq: 7, request_id: 3 });
+        st.address_pending = Some(AddressPending { started: std::time::Instant::now(), input: String::new(), notified: false, tab_id: tab, pane, seq: 7, request_id: 3 });
         st.address_submit_seq = 7;
         st.add_tab(r"F:\test".into());
         assert!(st.address_pending.is_none());
         assert!(st.address_submit_seq > 7);
         let tab = st.current_tab().id;
         let seq = st.address_submit_seq;
-        st.address_pending = Some(AddressPending { tab_id: tab, pane, seq, request_id: 4 });
+        st.address_pending = Some(AddressPending { started: std::time::Instant::now(), input: String::new(), notified: false, tab_id: tab, pane, seq, request_id: 4 });
         st.activate_pane(PaneId::Right);
         assert!(st.address_pending.is_none());
         assert!(st.address_submit_seq > seq);

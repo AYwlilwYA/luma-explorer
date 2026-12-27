@@ -625,3 +625,9 @@
 - 固定客机 vm-out/cloud60，文件管理器常规测试 271 项通过，17 项忽略。另跑离线 cloud_guest_roundtrip，通过 Windows 官方占位接口注册隔离目录，离线下载报告需要启动同步应用，保留状态切换后核对本地数据。未接入真实云盘账户。
 - 客机 vm-out/cloud61 使用启用 CorrelationVector 的测试构建，常规 cloud 筛选 6 项通过，隔离项另跑 1 项通过。重跑时在固定客机设置 LUMA_CLOUD_VM 为脚本 PID、LUMA_OPS_LAB 为 C:\cloud-<PID>，运行 luma_files_tests.exe --ignored --test-threads=1 --nocapture cloud_guest_roundtrip。以 Rust 日志的 test result 为准，PowerShell 限时脚本的 exit 字段为空。
 - 样本注册受控的 CfConnectSyncRoot 回调。第一笔实际 FETCH_DATA 发出后请求取消，返回 Stopped，目录枚举仍为联机。第二笔由 CfExecute 提交 8192 字节，返回 Complete，读回未固定、本机可用、同步完成，文件内容逐字节匹配。未覆盖真实提供程序长时网络、主动回收已下载数据、目录递归及 GUI 手感。
+
+#### 第五批 · 地址栏与共享路径 62
+
+- 地址栏路径展开与元数据读取转入独立线程。UNC 与盘符路径分别最多 4 笔未返回请求。编辑、取消、切换窗格或后续提交后，迟到结果无权打开文件或导航。超过 700 毫秒用既有状态栏动效提示 Esc，8 秒后允许 Enter 重试。取消只丢弃结果，正在进行的系统调用仍占名额直到返回。
+- main.rs 绑定既有地址输入框、提示与错误抖动，未新增自绘控件。按错误码区分权限、网络不可达、共享名、设备、登录和不存在，沿用 LUMA_LOCATION_PROBE 与 luma_files::address。普通调试日志只记录序号或错误码。
+- guestlab/address62.cmd → vm-out/address62，5 个地址测试通过。客机实测中文目录、真实 VMware UNC 共享、错误输入保留，2 秒延迟取消后 apply=0，连续提交仅最新一次 apply=1，9.8 秒延迟超时后旧结果 apply=0，Enter 可再提交。等待时间用 LUMA_TEST_ADDRESS_DELAY_MS 模拟。未实测断网 SMB、域登录、目录成功解析后的全部枚举耗时。
