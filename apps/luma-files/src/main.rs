@@ -9365,6 +9365,7 @@ mod win_app {
                                 kick_motion_timer(hwnd, ctx.state.motion_level);
                             }
                             Some(HitTarget::FileNameZone { pane, idx } | HitTarget::FileRow { pane, idx }) => {
+                                let same_pane = ctx.state.current_tab().active_pane == pane;
                                 ctx.state.activate_pane(pane);
                                 let info = {
                                     let p = ctx.state.current_tab_mut().pane_mut(pane);
@@ -9375,11 +9376,13 @@ mod win_app {
                                         p.selected_paths.clear();
                                         p.selected_paths.insert(full.clone());
                                     }
+                                    let changed = !same_pane || p.primary_selected.as_deref() != Some(full.as_str());
                                     p.primary_selected = Some(full);
                                     let sources = p.selected_paths.iter().map(PathBuf::from).collect::<Vec<_>>();
-                                    (is_dir, sources)
+                                    (is_dir, sources, changed)
                                 };
-                                request_primary_preview(ctx);
+                                // 右键当前项只打开菜单，不把播放器和文档重置为加载中。
+                                if info.2 { request_primary_preview(ctx); }
                                 close_popup_animated(ctx);
                                 ctx.state.clear_input_focus();
                                 ctx.right_press = Some(RightPress {
