@@ -6093,7 +6093,7 @@ pub mod win {
                 Ok(WorkerCmd::RenameMany { set, base }) => {
                     let mut count=0;
                     let mut skipped=0;
-                    let mut no_undo=0;
+                    let mut receipts=Vec::with_capacity(set.items.len());
                     let result=(||->Result<(),String>{
                         let mut actions=Vec::new();
                         for (i,(path,id)) in set.items.iter().enumerate(){
@@ -6116,9 +6116,9 @@ pub mod win {
                             match wait_result(batch.request).map_err(|e|friendly_error(&e))?.pop(){
                                 Some(ItemResult::Done{undo,recovery_id,..})=>{
                                     count+=1;
-                                    let receipt=persist_undo(&browser,undo,recovery_id).ok();
-                                    if receipt.is_none(){no_undo+=1;}
-                                    record_undo(&undo_log,receipt.map(|n|(n,format!("重命名 {}",path.file_name().unwrap_or_default().to_string_lossy()))),&events,hwnd_raw);
+                                    if let Ok(key) = persist_undo(&browser, undo, recovery_id) {
+                                        receipts.push(key);
+                                    }
                                 }
                                 Some(ItemResult::Failed(e))=>return Err(friendly_error(&e)),
                                 _=>return Err("结果未知，请核对当前目录".into()),
@@ -6126,6 +6126,12 @@ pub mod win {
                         }
                         Ok(())
                     })();
+                    let no_undo = count - receipts.len();
+                    if count > 0 {
+                        let mut stack = undo_log.lock().unwrap_or_else(|e| e.into_inner());
+                        stack.record_renames(receipts, no_undo);
+                        stack.publish(&events, hwnd_raw);
+                    }
                     tracing::debug!(target:"luma_files::daily",count,skipped,no_undo,ok=result.is_ok(),"rename_many");
                     let mut text=format!("批量重命名 · 已完成 {count} 项");
                     if skipped>0{text.push_str(&format!("，名称未变 {skipped} 项"));}

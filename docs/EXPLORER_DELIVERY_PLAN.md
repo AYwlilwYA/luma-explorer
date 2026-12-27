@@ -428,3 +428,9 @@
 
 - luma-ui 的 edge_shelf::dock_viewport 负责初次显示和收窄时的前台项保留。shell-host::render_all_docks 在合并、展开、详细三种模式下先排完整列表再截取，32 项只限制一帧绘制数量，用户滚动不追焦。dock_fallback_target 在溢出时用 viewport_slot 把整表位置换算为可见位置，屏外应用贴近对应边缘。日志沿用 dock，只有窗口数量与区间。回退点 rollback/dwell-overflow-ad6d4e7，单独撤销此提交即可保留文件管理器修复。
 - guestlab/dock17.cmd 在固定客机执行，vm-out/dock17 下 shell_tests 120 通过、2 忽略，ui_tests 274 通过。双实例夹具验证重排后两端均能访问 70 个组，另覆盖 1 到 32 项容量、收窄、手动滚离、最小化估算和转场边界。单屏客机，真实双屏动画和不同缩放仍待验。
+
+### 第一批 · 多选 F2 整组撤销与重做（2026-12-27）
+
+- apps/luma-files/src/engine_worker.rs 的 RenameMany 按一次确认收集实际改名凭据，跳过同名项。session_ops.rs 的 record_renames 沿用 Step::Saved 与 Replay，在改名中途停止时也发布已成功部分。复用现有 luma-ui 对话框与撤销菜单，无新增控件。回退点 rollback/rename-group-0456596。
+- guestlab/rename18.cmd 以隔离文件夹和文本文件运行，检查两个方向同名保护、连续往返、第二个项目占用时首项的撤销与重做。调试目标 luma_files::history 输出 rename group recorded 数量，luma_files::daily 记录 rename_many。构建 25E2630B，执行证据以 vm-out/rename18 为准。
+- 固定客机 vm-out/rename18，文件管理器 261 通过、13 忽略，文件引擎 59 通过、3 忽略。tabs/report.log 12 项全通过，promptfirst.png 预览与文件名一致，app.log 成功 2 项与占用后仅成功 1 项的凭据数分别为 2、1。

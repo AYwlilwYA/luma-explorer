@@ -247,6 +247,20 @@ impl Moves {
 }
 
 impl UndoStack {
+    pub(super) fn record_renames(&mut self, ids: Vec<i64>, missing: usize) {
+        let n = ids.len();
+        if n == 0 && missing == 0 {
+            return;
+        }
+        self.redo.clear();
+        let mut label = format!("重命名 {n} 项");
+        if missing > 0 {
+            label.push_str(&format!("（另 {missing} 项不可撤销）"));
+        }
+        self.put_group(ids.into_iter().map(Step::Saved).collect(), label);
+        tracing::debug!(target:"luma_files::history",n,missing,"rename group recorded");
+    }
+
     fn put_group(&mut self, changes: Vec<Step>, label: String) {
         if changes.is_empty() {
             self.blocked = true;
@@ -560,4 +574,21 @@ fn move_pair_retry_and_redo() {
     assert!(from.join("a.txt").exists(), "{msg}");
     assert_eq!(std::fs::read(from.join("a.txt")).unwrap(), b"first");
     assert_eq!(std::fs::read(from.join("资料/b.txt")).unwrap(), b"second");
+}
+
+#[test]
+fn rename_receipts_exclude_skips_and_preserve_partial_success() {
+    let mut stack = UndoStack::default();
+    stack.record(Some((11, "上一项".into())));
+    stack.redo.push((Redo::Local(vec![Step::Saved(12)]), "重做".into()));
+    stack.record_renames(vec![], 0);
+    assert_eq!(stack.latest().unwrap().0, 11);
+    assert_eq!(stack.redo.len(), 1);
+    stack.record_renames(vec![13, 14], 1);
+    assert!(stack.redo.is_empty());
+    let (key, label) = stack.latest().unwrap();
+    assert_eq!(label, "重命名 2 项（另 1 项不可撤销）");
+    assert!(matches!(stack.local[key].as_slice(), [Step::Saved(13), Step::Saved(14)]));
+    stack.record_renames(vec![], 2);
+    assert!(stack.latest().is_none());
 }
