@@ -68,6 +68,7 @@ pub struct Query {
     pub cursor: Option<SearchCursor>,
     pub filter: SearchFilter,
     pub(crate) session: u64,
+    pub(crate) scope_id: Option<(usize, u64)>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -97,12 +98,14 @@ impl Query {
             cursor: None,
             filter: SearchFilter::default(),
             session: 0,
+            scope_id: None,
         }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct SearchCursor {
+    scope_id: Option<(usize, u64)>,
     session: u64,
     volume: String,
     version: u64,
@@ -422,6 +425,7 @@ impl Index {
         let (last_name, last_id) = match &query.cursor {
             Some(cursor)
                 if cursor.session == query.session
+                    && cursor.scope_id == query.scope_id
                     && cursor.volume == stamp.volume
                     && cursor.version == stamp.version
                     && cursor.name == needle
@@ -486,7 +490,10 @@ impl Index {
             if filter
                 .within
                 .as_ref()
-                .is_some_and(|root| !path.starts_with(root) || path == *root)
+                .is_some_and(|root| match query.scope_id {
+                    Some((depth, id)) => identities.get(depth).map(|v| v.0) != Some(id),
+                    None => !path.starts_with(root) || path == *root,
+                })
                 || path_needle
                     .as_ref()
                     .is_some_and(|value| !path.to_string_lossy().to_lowercase().contains(value))
@@ -510,6 +517,7 @@ impl Index {
             }
             last = Some(SearchCursor {
                 session: query.session,
+                scope_id: query.scope_id,
                 volume: stamp.volume.clone(),
                 version: stamp.version,
                 name: needle.clone(),

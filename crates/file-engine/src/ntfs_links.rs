@@ -235,6 +235,21 @@ mod tests {
         let mut db = Index::open_writer(&db_file).unwrap();
         db.replace(&identity, 4, 10, &lineage).unwrap();
         assert_eq!(names(&db, &location), ["ntfs-alias-a.txt", "ntfs-alias-b.txt"]);
+        {
+            let browser = crate::Browser::start().unwrap();
+            let mut q = Query::by_name(9, "ntfs-alias-", Match::Contains, 1);
+            let relative: PathBuf = folder.components().filter_map(|part| match part {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            }).collect();
+            q.filter.within = Some(relative.join("SubFolder"));
+            let output = browser.search_committed_index(drive, db_file.clone(), q).unwrap()
+                .wait(std::time::Duration::from_secs(5)).unwrap().unwrap();
+            let page = output.page.unwrap();
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].display_name, "ntfs-alias-b.txt");
+            assert!(page.next_cursor.is_none());
+        }
         let journal = (std::env::var("LUMA_TEST_INDEX_USN").as_deref() == Ok("1")).then(|| {
             let volume = Volume::open(&location).unwrap();
             let initial = volume.journal().unwrap();

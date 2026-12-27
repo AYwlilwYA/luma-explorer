@@ -239,6 +239,30 @@ fn directory_scope_precedes_first_page_limit() {
 }
 
 #[test]
+fn scope_identity_precedes_paging_and_expires_with_replacement() {
+    let mut db = Index::in_memory().unwrap();
+    let rows = [
+        (41, ROOT, "Docs", 16), (42, ROOT, "DOCS", 16), (43, ROOT, "Docs2", 16),
+        (44, 41, "nested", 16), (45, 42, "hit-a", 32), (46, 43, "hit-b", 32),
+        (47, 41, "hit-c", 32), (48, 44, "hit-d", 32),
+    ].map(|(id, parent, name, attrs)| decode_v2(&record(id, parent, name, attrs, 0)).unwrap());
+    db.replace("volume", 1, 10, &rows).unwrap();
+    let mut q = Query::by_name(1, "hit", Match::Contains, 1);
+    q.filter.within = Some("docs".into());
+    q.scope_id = Some((0, 41));
+    let cancel = AtomicBool::new(false);
+    let page = db.search(&q, &cancel, |_, _| true).unwrap();
+    assert_eq!(page.items[0].display_name, "hit-c");
+    q.cursor = page.next_cursor;
+    assert!(q.cursor.is_some());
+    let next = db.search(&q, &cancel, |_, _| true).unwrap();
+    assert_eq!(next.items[0].display_name, "hit-d");
+    assert!(next.next_cursor.is_none());
+    q.scope_id = Some((0, 42));
+    assert!(matches!(db.search(&q, &cancel, |_, _| true), Err(super::Error::SnapshotExpired)));
+}
+
+#[test]
 fn hardlink_same_name_paginates_by_directory_entry_and_preserves_identity() {
     let mut db = Index::in_memory().unwrap();
     let a = decode_v2(&record(11, ROOT, "one", 0x10, 0)).unwrap();

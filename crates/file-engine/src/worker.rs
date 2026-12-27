@@ -573,6 +573,12 @@ fn query_index(
 ) -> Result<SearchOutput, Error> {
     let identity = Location::resolve(drive)?;
     let mut visible = identity.visibility();
+    let mut scoped;
+    let query = if let Some(root) = &query.filter.within {
+        scoped = query.clone();
+        scoped.scope_id = visible.search_scope(root)?;
+        &scoped
+    } else { query };
     let page = db.cancellable_search(query, cancel, |path, handles| {
         if !visible.allows(path, handles) {
             return false;
@@ -602,6 +608,11 @@ fn query_index(
     })?;
     if page.volume != identity.identity() || Location::resolve(drive)?.identity() != page.volume {
         return Err(Error::Offline);
+    }
+    if let Some(root) = &query.filter.within
+        && visible.search_scope(root)? != query.scope_id
+    {
+        return Err(Error::SnapshotExpired);
     }
     coverage.index_version = Some(page.snapshot_id);
     coverage.as_of_unix_ms = Some(page.as_of_unix_ms);

@@ -147,6 +147,28 @@ pub(crate) struct Visibility<'a> {
 }
 
 impl Visibility<'_> {
+    // 沿卷内相对路径打开，交给文件系统处理大小写和短文件名。
+    pub(crate) fn search_scope(&self, path: &Path) -> Result<Option<(usize, u64)>, Error> {
+        let mut current = PathBuf::from(&self.location.guid);
+        let mut scope = None;
+        for (depth, component) in path.components().enumerate() {
+            let std::path::Component::Normal(name) = component else {
+                return Err(Error::InvalidInput);
+            };
+            if name.encode_wide().any(|unit| unit == 0 || unit == 58) {
+                return Err(Error::InvalidInput);
+            }
+            current.push(name);
+            let (id, attributes) = self.check(&current, FILE_LIST_DIRECTORY.0)
+                .ok_or(Error::AccessDenied)?;
+            if attributes & (crate::record::DIRECTORY | REPARSE_POINT) != crate::record::DIRECTORY {
+                return Err(Error::Unsupported);
+            }
+            scope = Some((depth, id));
+        }
+        Ok(scope)
+    }
+
     pub(crate) fn allows(&mut self, path: &Path, identities: &[(u64, u32)]) -> bool {
         let mut current = PathBuf::from(&self.location.guid);
         if !self.checked.contains_key(&current) {
