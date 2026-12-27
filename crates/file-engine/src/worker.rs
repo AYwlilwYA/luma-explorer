@@ -186,6 +186,15 @@ fn read_status(status: &Status) -> IndexStatus {
         .clone()
 }
 
+fn disk_full(error: &Error) -> bool {
+    match error {
+        Error::Windows(112 | 39) => true,
+        Error::Io(e) => matches!(e.raw_os_error(), Some(112 | 39)),
+        Error::Database(e) => e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull),
+        _ => false,
+    }
+}
+
 fn update_status(
     status: &Status,
     state: IndexState,
@@ -194,6 +203,7 @@ fn update_status(
 ) {
     let mut current = status.write().unwrap_or_else(|error| error.into_inner());
     let native_error = match error {
+        Some(e) if disk_full(e) => Some(112),
         Some(Error::Windows(code)) => Some(*code),
         Some(Error::Io(error)) => error.raw_os_error().map(|code| code as u32),
         _ => None,
@@ -230,13 +240,20 @@ fn writer_lock(database: &Path) -> Result<File, Error> {
 }
 
 fn index_loop(drive: char, database: &Path, status: Status, stop: &AtomicBool, wake: Receiver<()>) {
-    let setup = writer_lock(database)
-        .and_then(|guard| Index::open_writer(database).map(|index| (guard, index)));
-    let (_guard, mut index) = match setup {
-        Ok(ready) => ready,
-        Err(error) => {
-            update_status(&status, IndexState::Error, None, Some(&error));
-            return;
+    let (_guard, mut index) = loop {
+        if stop.load(Relaxed) { return; }
+        let setup = writer_lock(database)
+            .and_then(|guard| Index::open_writer(database).map(|index| (guard, index)));
+        match setup {
+            Ok(ready) => break ready,
+            Err(error) => {
+                update_status(&status, IndexState::Error, None, Some(&error));
+                if !disk_full(&error)
+                    || matches!(wake.recv_timeout(Duration::from_secs(60)), Err(RecvTimeoutError::Disconnected))
+                {
+                    return;
+                }
+            }
         }
     };
     let mut buffer = vec![0; BUFFER_SIZE];
@@ -269,6 +286,9 @@ fn index_loop(drive: char, database: &Path, status: Status, stop: &AtomicBool, w
             }
             Err(Error::Closed) => break,
             Err(error) => {
+                if disk_full(&error) {
+                    delay = Duration::from_secs(60);
+                }
                 let state = match error {
                     Error::AccessDenied => IndexState::AccessDenied,
                     Error::Offline => IndexState::Offline,
@@ -596,6 +616,7 @@ fn error_kind(error: &Error) -> &'static str {
     match error {
         Error::Database(_) => "database",
         Error::Io(_) => "io",
+        Error::Windows(112) => "disk_space",
         Error::Windows(_) => "windows",
         Error::InvalidRecord => "ntfs_record",
         Error::UnexpectedDatabase => "schema",

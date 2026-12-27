@@ -471,3 +471,8 @@
 ### 正文索引订阅实况
 - fulltext::Maintenance::report 按数据库包含目录顺序提供模式、待重试数和修订号。index_daemon 的 Status 可选字段 text 不含文件名和正文，由 main 的 TIMER_TEXT_STATUS 异步读取。renderer 沿用 luma-ui 选项的 Section、ActionRow，过期或缺失报告不声明自动更新。回退点 rollback/text-health23。
 - 固定客机 text23：常规 266 项通过；36 根首次测试建立 32 个精细订阅和 4 个信号，混用路径分隔符查询超时。界面 busy.png 逐项更新、待重试数可见。客机磁盘写满，重建和索引命中数断言失败，实际搜索仍返回 3 个结果。Lookup 增加分隔符归一化，另行复测。
+
+### 全卷文件名索引低空间保护
+- file-engine/index.rs 在卷重建事务前、每 16384 条、构建名称索引前后检查数据库所在卷，低于 256 MiB 返回 Windows 112。worker.rs 将该错误与 SQLite DiskFull 映射到低空间状态，重试间隔设为 60 秒。luma-files 的 index_daemon 与 renderer 用已有卷状态行展示。检查点之间的外部写入、单条 SQL 的临时增长仍可能耗尽空间，此保护不是硬配额。回退点 rollback/text-space24。
+- 固定客机 text25 的 UI 报告 4/4。live.png 显示索引盘不足且正文逐项更新；app.log 记录重建 62，搜索 found=3、index_checks=62。客机结束剩余 161464320 字节。36 根用例已通过新增、改写、跨根移动、移出，随后因客机开机未满 901 秒导致测试中 Instant 减法溢出。改以 last=None 触发周期校对。text26 单测另验拒绝重建后仍能查询原版本。
+- text26 已编译和暂存，engine_tests E9BC98BB、files_tests 804AC45C。首次打开数据库或创建写锁遇到磁盘已满也保留重试。客机启动前再次检测到 UnrealEditor，本轮未执行 text26，待复测。text25 通过的界面结果不覆盖首次打开失败后自动恢复。

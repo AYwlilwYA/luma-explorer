@@ -1106,7 +1106,7 @@ mod tests {
         wait(Some((&b, "second")));
         fs::rename(&b, root.join("outside.txt")).unwrap();
         wait(None);
-        service.last = Some(Instant::now() - Duration::from_secs(901));
+        service.last = None;
         service.tick(&mut db, &dir).unwrap();
         let old = root.join("scope00");
         let new_file = old.join("replacement.txt");

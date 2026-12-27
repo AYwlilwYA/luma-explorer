@@ -138,6 +138,22 @@ fn no_op_journal_batch_preserves_persisted_checkpoint_and_search_snapshot() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "固定低空间客机，索引盘可用空间小于 256 MiB"]
+fn low_space_rebuild_preserves_checkpoint() {
+    let dir = std::path::PathBuf::from(std::env::var_os("LUMA_OPS_LAB").unwrap());
+    let mut index = Index::open_writer(&dir.join("reserve.sqlite")).unwrap();
+    let original = decode_v2(&record(55, ROOT, "original.txt", 0x20, 0)).unwrap();
+    let before = index.replace("volume", 7, 20, [&original]).unwrap();
+    let result = index.rebuild("volume", 8, |_| panic!("unexpected volume scan"));
+    assert!(matches!(result, Err(super::Error::Windows(112))));
+    assert_eq!(index.checkpoint().unwrap().unwrap().version, before.version);
+    let query = Query::by_name(1, "original", Match::Contains, 10);
+    let page = index.search(&query, &AtomicBool::new(false), |_, _| true).unwrap();
+    assert_eq!(page.items.len(), 1);
+}
+
 #[test]
 fn failed_rebuild_keeps_the_prior_rows_fts_and_checkpoint() {
     let mut index = Index::in_memory().unwrap();

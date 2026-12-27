@@ -163,6 +163,24 @@ pub(crate) struct Checkpoint {
     pub as_of_unix_ms: u64,
 }
 
+// 预留系统与事务收尾空间，检查的是数据库所在卷，不是被扫描卷。
+fn check_build_space(directory: Option<&Path>) -> Result<(), Error> {
+    #[cfg(windows)]
+    if let Some(dir) = directory {
+        use windows::{core::HSTRING, Win32::Storage::FileSystem::GetDiskFreeSpaceExW};
+        let mut free = 0;
+        let path = HSTRING::from(dir.as_os_str());
+        unsafe { GetDiskFreeSpaceExW(&path, Some(&mut free), None, None) }
+            .map_err(|_| std::io::Error::last_os_error())?;
+        if free < 256 * 1024 * 1024 {
+            return Err(Error::Windows(112));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = directory;
+    Ok(())
+}
+
 pub(crate) struct Index(Connection);
 
 impl Index {
@@ -251,7 +269,7 @@ impl Index {
         next_usn: i64,
         records: impl IntoIterator<Item = &'a Record>,
     ) -> Result<Checkpoint, Error> {
-        self.rebuild(volume, journal, |writer| {
+        self.rebuild_transaction(volume, journal, None, |writer| {
             for record in records {
                 writer.baseline(record)?;
             }
@@ -265,14 +283,34 @@ impl Index {
         journal: u64,
         load: impl FnOnce(&mut RecordWriter<'_>) -> Result<i64, Error>,
     ) -> Result<Checkpoint, Error> {
+        let directory = self.0.path().filter(|s| !s.is_empty())
+            .and_then(|s| Path::new(s).parent()).filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_owned);
+        check_build_space(directory.as_deref())?;
+        self.rebuild_transaction(volume, journal, directory.as_deref(), load)
+    }
+
+    fn rebuild_transaction(
+        &mut self,
+        volume: &str,
+        journal: u64,
+        directory: Option<&Path>,
+        load: impl FnOnce(&mut RecordWriter<'_>) -> Result<i64, Error>,
+    ) -> Result<Checkpoint, Error> {
         let txn = self.0.transaction()?;
         let prior = checkpoint(&txn)?;
         txn.execute_batch(
             "DROP TRIGGER entries_add; DROP TRIGGER entries_remove;
             DROP TRIGGER entries_update; DROP INDEX entries_by_name; DELETE FROM entries; DELETE FROM pending_links;",
         )?;
-        let next_usn = load(&mut RecordWriter::new(&txn)?)?;
+        let next_usn = {
+            let mut writer = RecordWriter::new(&txn)?;
+            writer.build_directory = directory;
+            load(&mut writer)?
+        };
+        check_build_space(directory)?;
         txn.execute(NAME_ORDER, [])?;
+        check_build_space(directory)?;
         txn.execute("INSERT INTO names(names) VALUES ('rebuild')", [])?;
         txn.execute_batch(TRIGGERS)?;
         let version = prior.map_or(1, |current| current.version + 1);
@@ -505,6 +543,8 @@ impl Index {
 }
 
 pub(crate) struct RecordWriter<'a> {
+    build_directory: Option<&'a Path>,
+    scanned: u64,
     store: rusqlite::CachedStatement<'a>,
     delete: rusqlite::CachedStatement<'a>,
     rename_directory: rusqlite::CachedStatement<'a>,
@@ -516,6 +556,8 @@ pub(crate) struct RecordWriter<'a> {
 impl<'a> RecordWriter<'a> {
     fn new(txn: &'a Transaction<'_>) -> Result<Self, Error> {
         Ok(Self {
+            build_directory: None,
+            scanned: 0,
             store: txn.prepare_cached(STORE_ENTRY)?,
             delete: txn.prepare_cached("DELETE FROM entries WHERE file_id=?1 AND parent=?2 AND name=?3")?,
             rename_directory: txn.prepare_cached("DELETE FROM entries WHERE file_id=?1 AND (parent!=?2 OR name!=?3)")?,
@@ -527,6 +569,10 @@ impl<'a> RecordWriter<'a> {
     }
 
     pub(crate) fn baseline(&mut self, record: &Record) -> Result<(), Error> {
+        self.scanned += 1;
+        if self.scanned.is_multiple_of(16_384) {
+            check_build_space(self.build_directory)?;
+        }
         if is_root(record.id) || !valid_component(&record.name) {
             return Ok(());
         }

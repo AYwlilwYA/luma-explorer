@@ -5429,7 +5429,7 @@ pub mod win {
                                 let name=match status{
                                     "Ready"=>"就绪","Building"=>"建立中","CatchingUp"=>"同步变更中","ReadOnly"=>"只读",
                                     "Rebuilding"=>"重建中","Unsupported"=>"不支持该文件系统","AccessDenied"=>"权限不足",
-                                    "Offline"=>"离线","JournalUnavailable"=>"变更日志不可用","Error"=>"索引异常","Pending"=>"等待扫描",_=>"状态未知"
+                                    "LowSpace"=>"索引存储盘空间不足，释放空间后自动重试","Offline"=>"离线","JournalUnavailable"=>"变更日志不可用","Error"=>"索引异常","Pending"=>"等待扫描",_=>"状态未知"
                                 };
                                 options.push(Section(Icon::Drive,format!("{drive}:"),name.into()));
                             }

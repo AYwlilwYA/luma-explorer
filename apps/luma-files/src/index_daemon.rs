@@ -510,7 +510,7 @@ mod win_impl {
                             let st = eng.index_status();
                             volumes.push(VolumeIndexInfo {
                                 drive: drv,
-                                state: index_state_label(st.state).to_string(),
+                                state: if st.native_error == Some(112) { "LowSpace" } else { index_state_label(st.state) }.to_string(),
                                 index_version: st.index_version,
                             });
                         }
