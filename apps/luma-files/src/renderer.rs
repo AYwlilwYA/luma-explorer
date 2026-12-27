@@ -5375,9 +5375,12 @@ pub mod win {
                         use HitTarget::TextAction as Text;
                         let t=&state.text_info;
                         let active=t.folders.iter().any(|(_,exclude)|!*exclude);
-                        let detail=if state.text_busy {format!("正在处理 · 已检查 {} 项 · 跳过 {} 项",t.scanned,t.skipped)}
+                        let mut detail=if state.text_busy {format!("正在处理 · 已检查 {} 项 · 跳过 {} 项",t.scanned,t.skipped)}
                             else if !active {"选择本地文件夹开始，正文保存在本机，未加入的目录按需读取".to_owned()}
-                            else{format!("{} · {} 份文档 · {:.1} MiB · 跳过 {} 项",if t.paused{"已暂停"}else if state.index_info.is_none(){"手动更新"}else{"自动更新 · 每 15 分钟核对"},t.count,t.bytes as f64/1048576.,t.skipped)};
+                            else{format!("{} · {} 份文档 · {:.1} MiB · 跳过 {} 项",if t.paused{"已暂停"}else if state.index_busy{"正在读取状态"}else if state.index_info.is_none(){"手动更新"}else if t.health.is_none(){"订阅状态待确认"}else{"后台维护"},t.count,t.bytes as f64/1048576.,t.skipped)};
+                        if !state.text_busy && let Some(h)=&t.health && h.busy>0 {
+                            detail.push_str(&format!(" · {} 个文件待重试",h.busy));
+                        }
                         options.push(Section(Icon::Search,"文档正文".into(),detail));
                         if state.text_busy{
                             options.push(ActionRow("后台更新".into(),"暂停后保留已有索引，可继续搜索".into(),"暂停",Text(Task::Pause(true))));
@@ -5392,9 +5395,14 @@ pub mod win {
                             } else {
                                 options.push(ActionRow("加入文件夹".into(),"本地文本、PDF、Office 和 ODF · 支持排除子目录".into(),"选择位置",Text(Task::Add(false))));
                             }
+                            let mut included = 0;
                             for (path,excluded) in &t.folders{
+                                let mode = if *excluded { "排除" } else {
+                                    included += 1;
+                                    t.mode_label(included - 1)
+                                };
                                 let leaf=std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy();
-                                options.push(ActionRow(format!("{} · {leaf}",if *excluded{"排除"}else{"包含"}),path.clone(),"移除",Text(Task::Remove(path.clone()))));
+                                options.push(ActionRow(format!("{mode} · {leaf}"),path.clone(),"移除",Text(Task::Remove(path.clone()))));
                             }
                             if active || !t.folders.is_empty(){
                                 if state.text_clear{

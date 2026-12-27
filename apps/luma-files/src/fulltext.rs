@@ -1,4 +1,5 @@
 //! 仅对用户指定的本地范围建立正文索引。搜索仍按当前文件权限和版本核对。
+use crate::index_daemon::{TextHealth, TextMode};
 use rusqlite::{Connection, params};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -20,6 +21,8 @@ use windows::Win32::{
 
 #[derive(Clone, Debug, Default)]
 pub struct Overview {
+    revision: i64,
+    pub health: Option<TextHealth>,
     pub folders: Vec<(String, bool)>,
     pub count: usize,
     pub bytes: u64,
@@ -92,6 +95,7 @@ pub fn snapshot() -> Option<Overview> {
 }
 fn overview(db: &Connection, _dir: &Path) -> Result<Overview> {
     Ok(Overview {
+        revision: revision(db)?,
         folders: scopes(db)?,
         count: db
             .query_row("SELECT count(*) FROM files", [], |r| r.get(0))
@@ -103,6 +107,24 @@ fn overview(db: &Connection, _dir: &Path) -> Result<Overview> {
         ..Default::default()
     })
 }
+impl Overview {
+    pub fn attach(&mut self, report: Option<TextHealth>) {
+        self.health = report.filter(|h| !self.paused && self.revision == h.revision
+            && h.roots.len() == self.folders.iter().filter(|(_, skip)| !skip).count());
+    }
+
+    pub fn mode_label(&self, index: usize) -> &'static str {
+        if self.paused { return "已暂停"; }
+        match self.health.as_ref().and_then(|h| h.roots.get(index)) {
+            Some(TextMode::Files) => "逐项更新",
+            Some(TextMode::Folder) => "变更后校对目录",
+            Some(TextMode::Waiting) => "等待重连",
+            Some(TextMode::Periodic) => "定期校对",
+            None => "包含",
+        }
+    }
+}
+
 fn under(path: &str, folder: &str) -> bool {
     path == folder
         || path
@@ -278,6 +300,12 @@ impl Lookup {
             return None;
         }
         let path_str = path.to_str()?;
+        // Windows 接受混合分隔符，数据库按枚举返回的反斜杠保存。
+        let normalized;
+        let path_str = if path_str.contains('/') {
+            normalized = path_str.replace('/', "\\");
+            normalized.as_str()
+        } else { path_str };
         if !self.scope.allowed(&key(path)) {
             return None;
         }
@@ -753,6 +781,24 @@ fn subscribe(root: &Path, dir: &Path) -> Option<TreeWatch> {
 }
 
 impl Maintenance {
+    fn report(&self) -> Option<TextHealth> {
+        let scope = self.scope.as_ref()?;
+        let watched: HashMap<_, _> = self.watches.iter().map(|(p, w)| {
+            let mode = match w.source {
+                Source::Detailed(_) => TextMode::Files,
+                Source::Root(_) => TextMode::Folder,
+            };
+            (key(p), mode)
+        }).collect();
+        let waiting: HashSet<_> = self.reconnect.0.keys().map(|p| key(p)).collect();
+        // 使用与数据库相同的包含目录顺序，不通过管道暴露路径。
+        let roots = scope.roots.iter().map(|p| {
+            Path::new(p).ancestors().find_map(|a| watched.get(a.to_str()?).copied())
+                .unwrap_or_else(|| if waiting.contains(p) { TextMode::Waiting } else { TextMode::Periodic })
+        }).collect();
+        Some(TextHealth { revision: self.rev?, roots, busy: self.busy.0.len() })
+    }
+
     fn tick(&mut self, db: &mut Connection, dir: &Path) -> Result<()> {
         use file_engine::DirectoryChange::*;
         let rev = revision(db)?;
@@ -931,6 +977,16 @@ impl Maintenance {
     }
 }
 
+static HEALTH: std::sync::Mutex<Option<TextHealth>> = std::sync::Mutex::new(None);
+
+pub fn health() -> Option<TextHealth> {
+    HEALTH.lock().ok()?.clone()
+}
+
+fn publish(report: Option<TextHealth>) {
+    if let Ok(mut current) = HEALTH.lock() { *current = report; }
+}
+
 pub fn maintain(stop: impl Fn() -> bool) {
     let Some(dir) = location() else { return };
     let mut retry_secs = 2u64;
@@ -938,8 +994,11 @@ pub fn maintain(stop: impl Fn() -> bool) {
         let exists = dir.join("text.db").exists();
         if exists && let Ok(mut db) = open(&dir) {
             let mut service = Maintenance::default();
+            let mut next_report = Instant::now();
             while !stop() {
+                let previous = service.rev;
                 if service.tick(&mut db, &dir).is_err() {
+                    publish(None);
                     // 范围调整直接换订阅，磁盘或数据库故障逐步退避。
                     if service
                         .rev
@@ -951,10 +1010,15 @@ pub fn maintain(stop: impl Fn() -> bool) {
                     }
                     break;
                 }
+                if previous != service.rev || Instant::now() >= next_report {
+                    publish(service.report());
+                    next_report = Instant::now() + Duration::from_secs(2);
+                }
                 retry_secs = 2;
                 std::thread::sleep(Duration::from_millis(250));
             }
         }
+        publish(None);
         if !exists {
             retry_secs = 2;
         }
@@ -1007,6 +1071,13 @@ mod tests {
         assert_eq!(service.watches.len(), 36);
         let signals = service.watches.iter().filter(|(_, w)| matches!(w.source, Source::Root(_))).count();
         assert!(signals >= 4);
+        let mut info = overview(&db, &dir).unwrap();
+        info.attach(service.report());
+        assert_eq!(info.mode_label(0), "逐项更新");
+        assert_eq!(info.mode_label(35), "变更后校对目录");
+        info.revision += 1;
+        info.attach(service.report());
+        assert!(info.health.is_none());
         assert!(subscribe(&root, &dir).is_none());
         eprintln!("roots=36 signals={signals}");
         assert!(service.reconnect.0.is_empty());
@@ -1022,9 +1093,10 @@ mod tests {
                     None => overview(&db, &dir).unwrap().count == 0,
                 };
                 if ready { break; }
-                assert!(start.elapsed() < Duration::from_secs(8));
+                assert!(start.elapsed() < Duration::from_secs(8), "expected={expected:?} count={} pending={}", overview(&db, &dir).unwrap().count, service.pending.len());
                 std::thread::sleep(Duration::from_millis(80));
             }
+            eprintln!("stage={expected:?} elapsed={:?}", start.elapsed());
         };
         fs::write(&a, "alpha").unwrap();
         wait(Some((&a, "alpha")));
@@ -1076,6 +1148,7 @@ mod tests {
         let mut service = Maintenance::default();
         service.tick(&mut db, &dir).unwrap();
         assert!(service.reconnect.0.contains_key(&docs));
+        assert_eq!(service.report().unwrap().roots, [TextMode::Waiting]);
         assert!(service.watches.is_empty());
         fs::write(away.join("doc.txt"), "returned").unwrap();
         fs::rename(&away, &docs).unwrap();

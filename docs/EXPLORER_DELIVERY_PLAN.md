@@ -467,3 +467,7 @@
 - apps/luma-files/src/fulltext.rs 的 TreeWatch 优先使用文件引擎精细订阅，32 个名额用完后改用 FindFirstChangeNotificationW 子树信号，先重新挂接再由原增量队列合并，校对发生变化的整棵根。超额目录没有逐目录线程，代价是变更后要重新枚举该根。包含索引库的上级目录优先分配精细订阅，不允许用粗信号监视自身写入。
 - 每轮最多比对一个卷号与目录 ID，按约十秒一圈、最短间隔 250 ms 调度，取决于后台扫描耗时。原目录移走或身份变化走重连和校对。范围更改保留仍有效的精细订阅，暂停或清空释放订阅。日志只输出数量与状态。回退点 rollback/text-many-f729ce4。
 - guestlab/text23.cmd 在固定客机分别执行默认测试和五项隔离索引测试，证据 vm-out/text23。新增 overflow_roots_follow_changes_and_pause 覆盖 36 个独立范围、跨根移动、改写、移出、同名目录替换和暂停。
+
+### 正文索引订阅实况
+- fulltext::Maintenance::report 按数据库包含目录顺序提供模式、待重试数和修订号。index_daemon 的 Status 可选字段 text 不含文件名和正文，由 main 的 TIMER_TEXT_STATUS 异步读取。renderer 沿用 luma-ui 选项的 Section、ActionRow，过期或缺失报告不声明自动更新。回退点 rollback/text-health23。
+- 固定客机 text23：常规 266 项通过；36 根首次测试建立 32 个精细订阅和 4 个信号，混用路径分隔符查询超时。界面 busy.png 逐项更新、待重试数可见。客机磁盘写满，重建和索引命中数断言失败，实际搜索仍返回 3 个结果。Lookup 增加分隔符归一化，另行复测。

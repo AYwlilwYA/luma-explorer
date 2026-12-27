@@ -51,6 +51,21 @@ pub struct DaemonSearchItem {
     pub modified_epoch: i64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TextMode {
+    Files,
+    Folder,
+    Waiting,
+    Periodic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TextHealth {
+    pub revision: i64,
+    pub roots: Vec<TextMode>,
+    pub busy: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DaemonResponse {
@@ -63,6 +78,8 @@ pub enum DaemonResponse {
         uptime_secs: u64,
         volumes: Vec<VolumeIndexInfo>,
         pending_drives: Vec<char>,
+        #[serde(default)]
+        text: Option<TextHealth>,
     },
     SearchResult {
         warming: bool,
@@ -509,6 +526,7 @@ mod win_impl {
                     uptime_secs: state.started_at.elapsed().as_secs(),
                     volumes,
                     pending_drives: pending,
+                    text: crate::fulltext::health(),
                 }
             }
             DaemonRequest::Search {
@@ -1088,6 +1106,7 @@ mod win_impl {
                 uptime_secs,
                 volumes,
                 pending_drives,
+                ..
             } => {
                 println!("luma-index-daemon pid={pid} uptime={uptime_secs}s");
                 for v in volumes {

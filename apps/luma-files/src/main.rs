@@ -6792,10 +6792,13 @@ mod win_app {
                         let serial=ctx.state.text_serial;
                         let sink=ctx.engine.event_handle();
                         if std::thread::Builder::new().name("files-text-status".into()).spawn(move||{
-                            let info=crate::fulltext::snapshot();
+                            let mut info=crate::fulltext::snapshot();
                             use crate::index_daemon::*;
                             let volumes=match send_request(&DaemonRequest::Status,600) {
-                                Ok(DaemonResponse::Status{volumes,pending_drives,..})=>Some((volumes,pending_drives)),
+                                Ok(DaemonResponse::Status{volumes,pending_drives,text,..})=>{
+                                    if let Some(t)=info.as_mut(){t.attach(text);}
+                                    Some((volumes,pending_drives))
+                                },
                                 _=>None,
                             };
                             sink.send(WorkerEvent::TextSnapshot(serial,info,volumes));
