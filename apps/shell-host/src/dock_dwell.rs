@@ -84,6 +84,25 @@ impl Dwell {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_odd_pixel_width_does_not_jump_when_primary_arrives() {
+        let center = 2560 + 1920 / 2;
+        for corridor in [(2572, 4468), (2680, 4010), (2760, 3890)] {
+            let idle = super::left(center, 239, corridor);
+            let row = luma_ui::edge_shelf::DwellRow::new(corridor, center, 16, 92, 789, 239);
+            let width = 789.min(row.primary);
+            let pushed = idle.max(corridor.0 + width + 16);
+            assert_eq!(row.positions(width, 239, 76, 0.)[1], (idle, 0));
+            assert_eq!(row.positions(width, 239, 76, 1.)[1], (pushed, 0));
+            for step in 0..=100 {
+                let [(x, dy), (local, y)] = row.positions(width, 239, 76, step as f32 / 100.);
+                assert_eq!(x, pushed - width - 16);
+                assert_eq!(y, 0);
+                assert!(dy == 76 || x + width + 16 <= local);
+                assert!((idle..=pushed).contains(&local));
+            }
+        }
+    }
     use super::*;
 
     fn monitor(id: u64, x: i32, y: i32) -> MonitorInfo {

@@ -13136,8 +13136,8 @@ fn run_windows_host() {
                         dock.host_monitor.bounds.right - 12,
                     ));
                     let cw = desired_w.min((sr - sl).max(120));
-                    let ideal = dock.host_monitor.bounds.left + (dock.host_monitor.bounds.width() - cw) / 2;
-                    let (sx,dy) = paired.unwrap_or((ideal.clamp(sl, (sr-cw).max(sl)),0));
+                    let center = dock.host_monitor.bounds.left + dock.host_monitor.bounds.width() / 2;
+                    let (sx,dy) = paired.unwrap_or((dock_dwell::left(center, cw, (sl,sr)),0));
                     let sy = dock.host_monitor.bounds.bottom - desired_h - mb + dy;
                     (sx, sy, cw, desired_h)
                 };
@@ -17548,10 +17548,17 @@ fn run_windows_host() {
             // 翻页有独立的末帧，不能让悬停节流跳过最终位置。
             let paging = self.desktop_grid.nodes.iter().any(|n| n.is_folder &&
                 n.page_slide_x.value != n.page_slide_x.target);
-            let grid_active = self.desktop_grid.step(dt);
+            let had_overlay = self.desktop_grid.open_folder_idx.is_some();
+            let (grid_active, overlay_frame) = self.desktop_grid.step_desktop_frame(dt);
+            if had_overlay && self.desktop_grid.open_folder_idx.is_none() {
+                self.desktop_prev_visuals.borrow_mut().clear();
+                log_input_event("desktop", "folder_close restore_grid");
+            }
             self.desktop_dirty |= paging;
             let hover_only_desktop = !grid_interacting && !self.desktop_drag_ghost_active;
-            let should_paint_desktop = if self.desktop_drag_ghost_active {
+            let should_paint_desktop = if overlay_frame {
+                true
+            } else if self.desktop_drag_ghost_active {
                 self.desktop_dirty
                     || (grid_active
                         && self

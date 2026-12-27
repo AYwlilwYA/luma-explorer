@@ -381,15 +381,11 @@ impl DwellRow {
         let (primary, local) = if swap {
             (width, width)
         } else {
-            // 比例只用于两侧都拥挤的情况，空闲空间让给另一侧。
-            let share = (pool * 3 / 5).clamp(minimum, pool - minimum);
-            let a = primary.max(minimum);
-            let b = local.max(minimum);
-            let split = if a + b <= pool {
-                a + (pool - a - b) / 2
-            } else {
-                share.clamp((pool - b).max(minimum), a.min(pool - minimum))
-            };
+            // 本地栏优先保留自然宽度，临时栏只借用左侧空间和一段短行程。
+            let reserve = primary.clamp(minimum, (2 * minimum).min(pool / 2));
+            let b = local.clamp(minimum, pool - reserve);
+            let room = (center - b / 2 - left - gap).max(0);
+            let split = primary.clamp(minimum, (room + minimum).min(pool - b));
             (split, pool - split)
         };
         Self {
@@ -410,7 +406,8 @@ impl DwellRow {
         counts: [usize; 2],
         capacity: impl Fn(i32) -> usize,
     ) {
-        if self.swap {
+        // 右侧留白用于维持本地栏居中，不能再借给临时栏。
+        if self.swap || capacity(self.local) >= counts[1] {
             return;
         }
         let widths = [self.primary, self.local];
@@ -460,17 +457,18 @@ impl DwellRow {
             ];
         }
         let start = center(b);
-        let end = center(a + self.gap + b) + a + self.gap;
-        // 按还差多少空间安排上升。缓动值不小于 u²，开方给出安全让位时刻。
         let missing = (self.left + a + self.gap - start).max(0);
-        let fraction = missing as f32 / (end - start).max(1) as f32;
-        let clearance = fraction.sqrt();
-        let move_end = 0.86 - 0.38 * clearance;
-        let rise_start = (move_end * clearance).max(0.08);
-        let x = start + ((end - start) as f32 * ease(t / move_end)).round() as i32;
+        // 副屏只横移缺口，主栏沿固定竖线升起。反向时先退出再归位。
+        let travel = (missing as f32 / distance.max(1) as f32).min(1.);
+        let rise_start = if missing == 0 { 0. } else { 0.12 + 0.30 * travel };
+        let x = if missing == 0 {
+            start
+        } else {
+            start + (missing as f32 * ease(t / rise_start)).round() as i32
+        };
         [
             (
-                (x - self.gap - a).max(self.left),
+                start + missing - self.gap - a,
                 dy(1. - ease((t - rise_start) / (1. - rise_start))),
             ),
             (x, 0),
@@ -553,13 +551,28 @@ mod dwell_row_tests {
     }
 
     #[test]
-    fn small_shortfall_rises_while_local_is_still_moving() {
+    fn small_shortfall_pushes_exactly_one_pixel() {
         // 初始左侧 399，主栏连同间距需要 400。
         let row = DwellRow::new((-998, 0), -499, 12, 92, 388, 200);
         let [(x, y), (u, v)] = row.positions(388, 200, 100, 0.3);
         let [_, (end, _)] = row.positions(388, 200, 100, 1.);
-        assert!(x + 400 <= u && u < end);
+        assert_eq!((x, u, end), (-998, -598, -598));
         assert!(y > 0 && y < 100 && v == 0);
+    }
+
+    #[test]
+    fn local_center_survives_asymmetric_corridor_and_long_primary() {
+        let mut row = DwellRow::new((-1820, -360), -960, 12, 92, 3200, 300);
+        row.fit_slots(92, [70, 6], |w| (w / 50) as usize);
+        assert_eq!(row.primary, 790);
+        for i in 0..=100 {
+            let t = i as f32 / 100.;
+            let [(x, y), local] = row.positions(440, 300, 80, t);
+            assert_eq!(local, (-1110, 0));
+            assert_eq!(x, -1562);
+            assert!((0..=80).contains(&y));
+        }
+        assert_eq!(row.positions(row.primary, 300, 80, 1.), [(-1820, 0), (-1018, 0)]);
     }
 
     #[test]

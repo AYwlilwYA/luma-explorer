@@ -729,3 +729,8 @@
 
 - 第 77 项补验。vm-out/menu77/wal.txt、wal.err 验证读者持有旧快照时保留 12693752 字节，读者释放后收缩为 0，新检查点和样本数据可读且 quick_check 正常。4 项索引与硬链接单测通过。阻塞预热助手管道时由另一进程 313 ms 返回 25 项且预热随后恢复。首轮脚本重复复制测试文件被拒，移除重复复制后用 menu77b.cmd 接续同一客机样本，文件管理器 26 项测试通过，实际 Shift 和 25、49 项菜单均可执行到末项。5 次首帧 12.5–34.7 ms，Shift 请求排队 6.5 ms，查询 343 ms。未验证任意第三方处理程序或同一文件慢查询的完成时间。
 - 第 78 项客机实测。vm-out/index78/ui 的界面与统计 3 项单测通过，显示总计 6.5 MiB，日志 2.0 MiB，主库 4.5 MiB，共享内存 32 KiB。首次窄窗脚本仍点原位置，落到右键菜单页，many 结果未计入。修正后 index78b.cmd 的 narrow/bottom.png 显示 778 × 665 窗口中十个离线样本可滚动到 Z 盘及底部操作，未遮挡。客机已关机、复位，未部署。
+
+### 副屏居中与桌面收起（2026-12-27）
+- DwellRow::new 优先给副屏保留自然宽度。临时栏按左侧空位加短行程分配，排不下的图标独立滚动。DwellRow::positions 只推开缺口，临时栏沿固定竖线入场。render_all_docks 和 move_dwell_pair 共用。保留极窄交替与中途反向。
+- 桌面文件夹关闭前记录动画状态，末帧跳过悬停限帧并清除旧图标缓存。LUMA_DEBUG 的 desktop 分类记录 folder_close restore_grid，dock 分类记录 dwell open、viewport。
+- 回退点 rollback/dwell-local-center-805396c。复测 dwell_row_tests、dock_dwell::、desktop_grid::、folder_click::。外部点击关闭后不动鼠标，原图标应恢复。副屏底部停留后检查本地栏始终贴底、左侧够宽时位置不变。

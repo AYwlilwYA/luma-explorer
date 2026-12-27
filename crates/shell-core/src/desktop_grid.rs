@@ -1666,6 +1666,15 @@ impl DesktopGridState {
         self.open_folder_anim.snap(0.0);
     }
 
+    /// 在推进前记录展开层，避免关闭末帧被归为可跳过的悬停帧。
+    pub fn step_desktop_frame(&mut self, dt: f32) -> (bool, bool) {
+        let overlay = self.open_folder_idx.is_some();
+        let moving = overlay && (!self.open_folder_anim.is_settled()
+            || !self.overlay_scroll_y.is_settled());
+        let active = self.step(dt);
+        (active, moving || (overlay && self.open_folder_idx.is_none()))
+    }
+
     pub fn step(&mut self, dt: f32) -> bool {
         let mut active = false;
         if self.open_folder_idx.is_some() {
@@ -1941,6 +1950,24 @@ mod tests {
             }
         }
         assert_eq!(g.open_folder_idx, None);
+        // 外部点击后没有任何悬停事件，最后一次绘制也必须恢复原图标。
+        for hz in [30., 60., 144., 180., 240.] {
+            for start in [0., 0.01, 0.45, 1.] {
+                g.open_folder_animated(fidx);
+                g.open_folder_anim.snap(start);
+                g.close_folder_animated();
+                let mut displayed = Some(fidx);
+                for _ in 0..500 {
+                    let (active, required) = g.step_desktop_frame(1. / hz);
+                    if required {
+                        displayed = g.open_folder_idx;
+                    }
+                    if !active { break; }
+                }
+                assert_eq!(displayed, None, "hz={hz} start={start}");
+                assert!(!g.step_desktop_frame(1. / hz).1);
+            }
+        }
     }
 }
 
