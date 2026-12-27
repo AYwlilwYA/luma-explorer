@@ -919,8 +919,8 @@ pub fn build_item_menu(
     }
 
     if !drives && !in_recycle && !is_archive_virtual_path(active_path) {
-        let (keep,release)=crate::cloud::options(&p.entries,&selected);
-        for (allowed,action,label) in [(release,"cloud_release","释放空间"),(keep,"cloud_keep","始终保留在此设备上")] {
+        let (keep,release,download)=crate::cloud::options(&p.entries,&selected);
+        for (allowed,action,label) in [(release,"cloud_release","释放空间"),(keep,"cloud_keep","始终保留在此设备上"),(download,"cloud_download","立即下载")] {
             if allowed {
                 let pos=1.min(core.len());
                 builtin_keys.insert(pos,(action,false));
@@ -1417,15 +1417,18 @@ mod tests {
         let targets = vec![r"C:\x.txt".into(),r"C:\y.txt".into()];
         rows[0].file_type = "文件 · 联机占位".into();
         let options = crate::cloud::options;
-        assert_eq!(options(&rows,&targets[..1]),(false,false));
+        assert_eq!(options(&rows,&targets[..1]),(false,false,false));
         rows[0].cloud=crate::cloud::classify(0x400400,0x9000001a);
-        assert_eq!(options(&rows,&targets[..1]),(true,false));
-        assert_eq!(options(&rows,&targets),(false,false));
+        assert_eq!(options(&rows,&targets[..1]),(true,false,false));
+        assert_eq!(options(&rows,&targets),(false,false,false));
         rows[1].cloud=rows[0].cloud;
-        assert_eq!(options(&rows,&targets),(true,false));
-        assert_eq!(options(&rows[..1],&targets),(false,false));
+        assert_eq!(options(&rows,&targets),(true,false,false));
+        assert_eq!(options(&rows[..1],&targets),(false,false,false));
+        rows[0].cloud=crate::cloud::classify(0x401620,0x9000401a);
+        rows[1].cloud=crate::cloud::classify(0x80420,0x9000401a);
+        assert_eq!(options(&rows,&targets),(true,true,true));
         rows[1].is_dir=true;
-        assert_eq!(options(&rows,&targets),(false,false));
+        assert_eq!(options(&rows,&targets),(false,false,false));
     }
 
     fn ext_entry(id: &str, label: &str, command: &str) -> ShellExtEntry {

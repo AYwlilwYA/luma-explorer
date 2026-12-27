@@ -1,7 +1,12 @@
+use crate::transfer_report::{Outcome, Report};
 use std::{
     fs::File,
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
 };
 use windows::Win32::{
     Foundation::HANDLE,
@@ -59,13 +64,81 @@ impl Status {
     }
 }
 
-pub fn options(rows: &[crate::state::FileRow], selected: &[String]) -> (bool, bool) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Keep,
+    Release,
+    Download,
+}
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Keep => "始终保留在此设备上",
+            Self::Release => "释放空间",
+            Self::Download => "立即下载",
+        }
+    }
+}
+#[derive(Debug)]
+pub struct Task {
+    pub action: Action,
+    total: usize,
+    finished: AtomicUsize,
+    cancelled: AtomicBool,
+    waiting: AtomicBool,
+}
+impl Task {
+    pub fn new(action: Action, total: usize) -> Arc<Self> {
+        Arc::new(Self {
+            action,
+            total,
+            finished: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
+        })
+    }
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+    pub fn progress(&self) -> String {
+        let verb = if self.cancelled() {
+            "正在取消"
+        } else {
+            "取消"
+        };
+        let hint = if self.waiting.load(Ordering::Relaxed) && !self.cancelled() {
+            " · 等待云盘响应"
+        } else {
+            ""
+        };
+        format!(
+            "{verb}{} · {}/{}{hint}",
+            self.action.label(),
+            self.finished.load(Ordering::Relaxed),
+            self.total
+        )
+    }
+}
+#[derive(Debug, Default)]
+pub struct Active(pub Weak<Task>);
+impl Drop for Active {
+    fn drop(&mut self) {
+        if let Some(t) = self.0.upgrade() {
+            t.cancel();
+        }
+    }
+}
+
+pub fn options(rows: &[crate::state::FileRow], selected: &[String]) -> (bool, bool, bool) {
     let mut targets: std::collections::HashSet<_> =
         selected.iter().map(std::ffi::OsStr::new).collect();
     if targets.is_empty() {
-        return (false, false);
+        return (false, false, false);
     }
-    let (mut keep, mut release) = (true, true);
+    let (mut keep, mut release, mut download, mut synced) = (false, false, false, true);
     for row in rows {
         if !targets.remove(row.full_path.as_os_str()) {
             continue;
@@ -74,15 +147,17 @@ pub fn options(rows: &[crate::state::FileRow], selected: &[String]) -> (bool, bo
             .cloud
             .filter(|_| !row.is_dir && row.full_path.is_absolute())
         else {
-            return (false, false);
+            return (false, false, false);
         };
-        keep &= s.allowed(true);
-        release &= s.allowed(false);
+        keep |= s.allowed(true);
+        release |= s.allowed(false);
+        download |= s.remote;
+        synced &= s.synced;
         if targets.is_empty() {
-            return (keep, release);
+            return (keep, release && synced, download && synced);
         }
     }
-    (false, false)
+    (false, false, false)
 }
 
 fn failure(stage: &str, e: windows::core::Error) -> &'static str {
@@ -90,6 +165,8 @@ fn failure(stage: &str, e: windows::core::Error) -> &'static str {
     tracing::debug!(target:"luma_files::cloud",stage,code,"云文件请求失败");
     match code {
         0x80070002 | 0x80070003 => "文件已移动，请刷新",
+        0x80070070 => "本地磁盘空间不足",
+        0x800703e3 => "下载已取消",
         0x80070005 => "没有修改云文件的权限",
         0x80070020 => "文件正在使用，请关闭后重试",
         0x8007016a => "请先启动云盘同步应用",
@@ -134,14 +211,95 @@ fn read_status(handle: HANDLE) -> Result<(Status, CF_PIN_STATE), &'static str> {
     status.pinned = basic.PinState == CF_PIN_STATE_PINNED;
     Ok((status, basic.PinState))
 }
-fn apply(path: &Path, keep: bool) -> Result<bool, &'static str> {
+// 异步下载只改变内容可用性，保留同步应用的长期固定策略。
+fn hydrate(handle: HANDLE, task: &Task) -> Result<(), &'static str> {
+    use windows::Win32::{
+        Foundation::{CloseHandle, ERROR_IO_PENDING, WAIT_TIMEOUT},
+        System::{
+            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+            Threading::{CreateEventW, WaitForSingleObject},
+        },
+    };
+    let event =
+        unsafe { CreateEventW(None, true, false, None) }.map_err(|e| failure("event", e))?;
+    let mut ov = OVERLAPPED {
+        hEvent: event,
+        ..Default::default()
+    };
+    let mut result =
+        unsafe { CfHydratePlaceholder(handle, 0, -1, CF_HYDRATE_FLAG_NONE, Some(&mut ov)) };
+    if result
+        .as_ref()
+        .is_err_and(|e| e.code() == ERROR_IO_PENDING.to_hresult())
+    {
+        let start = std::time::Instant::now();
+        while unsafe { WaitForSingleObject(event, 150) } == WAIT_TIMEOUT {
+            if start.elapsed().as_secs() >= 15 && !task.waiting.swap(true, Ordering::Relaxed) {
+                tracing::debug!(target:"luma_files::cloud","下载仍在等待同步应用");
+            }
+            if task.cancelled() {
+                unsafe {
+                    let _ = CancelIoEx(handle, Some(&ov));
+                }
+                break;
+            }
+        }
+        // 即使请求取消，也要等内核不再使用 OVERLAPPED。
+        let mut bytes = 0;
+        result = unsafe { GetOverlappedResult(handle, &ov, &mut bytes, true) };
+        task.waiting.store(false, Ordering::Relaxed);
+    }
+    unsafe {
+        let _ = CloseHandle(event);
+    }
+    result.map_err(|e| failure("hydrate", e))
+}
+
+fn released(status: Status, info: &CF_PLACEHOLDER_STANDARD_INFO) -> bool {
+    status.remote
+        && status.synced
+        && !status.pinned
+        && info.PinState == CF_PIN_STATE_UNPINNED
+        && info.InSyncState == CF_IN_SYNC_STATE_IN_SYNC
+        && info.OnDiskDataSize == 0
+        && info.ModifiedDataSize == 0
+}
+
+fn release_feedback(handle: HANDLE, status: Status) -> Outcome {
+    // 部分下载的文件也可能标记为联机可用，需要核实实际驻留数据。
+    let mut buf = [0u64; 528];
+    let result = unsafe {
+        CfGetPlaceholderInfo(
+            handle,
+            CF_PLACEHOLDER_INFO_STANDARD,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            None,
+        )
+    };
+    match result {
+        Ok(()) if released(status, unsafe { &*buf.as_ptr().cast() }) => return Outcome::Complete,
+        Err(e) => {
+            failure("release_check", e);
+        }
+        _ => {}
+    }
+    Outcome::CloudWaiting("已取消固定，等待云盘释放本地数据")
+}
+
+fn apply(path: &Path, task: &Task) -> Result<Outcome, &'static str> {
+    let keep = task.action == Action::Keep;
+    let download = task.action == Action::Download;
     if !path.is_absolute() {
         return Err("请选择实际云文件");
     }
     let _metadata = file_engine::PlaceholderMetadata::expose();
     let f = File::options()
         .access_mode(FILE_READ_ATTRIBUTES.0)
-        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0)
+        .custom_flags(
+            (FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0
+                | if download { FILE_FLAG_OVERLAPPED.0 } else { 0 },
+        )
         .open(path)
         .map_err(|e| {
             failure(
@@ -152,13 +310,39 @@ fn apply(path: &Path, keep: bool) -> Result<bool, &'static str> {
             )
         })?;
     let handle = HANDLE(f.as_raw_handle());
-    let (before, _) = read_status(handle)?;
-    if !before.allowed(keep) {
-        return Err(if !keep && !before.synced {
-            "尚未同步，不能释放空间"
+    let (before, old_pin) = read_status(handle)?;
+    if task.cancelled() {
+        return Ok(Outcome::Stopped);
+    }
+    if download {
+        if !before.synced {
+            return Err("尚未同步，无法下载");
+        }
+        if !before.remote {
+            return Ok(Outcome::Skipped);
+        }
+        if let Err(e) = hydrate(handle, task) {
+            return if task.cancelled() {
+                Ok(Outcome::Stopped)
+            } else {
+                Err(e)
+            };
+        }
+        let (after, pin) = read_status(handle).map_err(|_| "下载已返回，无法确认本地状态")?;
+        if old_pin != pin {
+            return Ok(Outcome::CloudWaiting("同步应用更改了保留策略，请刷新核对"));
+        }
+        return Ok(if !after.remote && after.synced {
+            Outcome::Complete
         } else {
-            "文件状态已改变，请刷新"
+            Outcome::CloudWaiting("下载已提交，请等待云盘更新本地状态")
         });
+    }
+    if !keep && !before.synced {
+        return Err("尚未同步，不能释放空间");
+    }
+    if !before.allowed(keep) {
+        return Ok(Outcome::Skipped);
     }
     let intent = if keep {
         CF_PIN_STATE_PINNED
@@ -171,42 +355,83 @@ fn apply(path: &Path, keep: bool) -> Result<bool, &'static str> {
     if pin != intent {
         return Err("同步应用未确认设置，请刷新");
     }
-    Ok(keep && !after.remote && after.synced)
+    Ok(if keep && !after.remote && after.synced {
+        Outcome::Complete
+    } else if keep {
+        Outcome::CloudWaiting("已设置保留，等待同步应用下载")
+    } else {
+        release_feedback(handle, after)
+    })
 }
 
-pub fn perform(paths: &[PathBuf], keep: bool) -> String {
-    let (mut done, mut pending, mut failed) = (0, 0, 0);
+pub fn perform(paths: Vec<PathBuf>, task: &Task) -> Arc<Report> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut outcomes = Vec::with_capacity(paths.len());
     let mut first = None;
-    for path in paths {
-        match apply(path, keep) {
-            Ok(true) => done += 1,
-            Ok(false) => pending += 1,
-            Err(msg) => {
-                failed += 1;
-                first.get_or_insert(msg);
-            }
+    for path in &paths {
+        if task.cancelled() {
+            break;
         }
+        let outcome = apply(path, task).unwrap_or_else(|msg| {
+            first.get_or_insert(msg);
+            Outcome::CloudError(msg)
+        });
+        outcomes.push(outcome);
+        task.finished.store(outcomes.len(), Ordering::Relaxed);
     }
-    tracing::debug!(target:"luma_files::cloud",keep,done,pending,failed,"云文件回读");
-    let mut parts = Vec::new();
-    if done > 0 {
-        parts.push(format!("{done} 项已保留在本机"));
-    }
-    if pending > 0 {
-        parts.push(format!(
-            "{pending} 项已设置，等待同步应用{}",
-            if keep { "下载" } else { "释放空间" }
-        ));
-    }
-    if let Some(msg) = first {
-        parts.push(format!("{failed} 项未确认，{msg}"));
-    }
-    parts.join(" · ")
+    let destination = match task.action {
+        Action::Keep => "云盘保留策略",
+        Action::Release => "云盘同步应用",
+        Action::Download => "当前设备（不更改保留策略）",
+    };
+    tracing::debug!(target:"luma_files::cloud",action=?task.action,processed=outcomes.len(),total=paths.len(),"云文件回读");
+    let reason = if task.cancelled() {
+        Some("已请求取消，已完成的操作仍然保留".into())
+    } else {
+        first.map(String::from)
+    };
+    Arc::new(Report::new(
+        NEXT.fetch_add(1, Ordering::Relaxed),
+        task.action.label(),
+        destination.into(),
+        Arc::new(paths),
+        outcomes,
+        reason,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn release_needs_confirmed_empty_residency() {
+        let status = Status {
+            remote: true,
+            synced: true,
+            pinned: false,
+        };
+        let mut info = CF_PLACEHOLDER_STANDARD_INFO {
+            PinState: CF_PIN_STATE_UNPINNED,
+            InSyncState: CF_IN_SYNC_STATE_IN_SYNC,
+            ..Default::default()
+        };
+        assert!(released(status, &info));
+        assert!(!released(
+            Status {
+                remote: false,
+                ..status
+            },
+            &info
+        ));
+        info.OnDiskDataSize = 1;
+        assert!(!released(status, &info));
+        info.OnDiskDataSize = 0;
+        info.ModifiedDataSize = 1;
+        assert!(!released(status, &info));
+        info.ModifiedDataSize = 0;
+        info.PinState = CF_PIN_STATE_PINNED;
+        assert!(!released(status, &info));
+    }
     #[test]
     fn reject_non_cloud() {
         for tag in [0, 0xa0000003, 0xa000000c] {
@@ -214,8 +439,24 @@ mod tests {
         }
         assert_eq!(classify(0x1000, 0x9000001a), None);
         let exe = std::env::current_exe().unwrap();
-        assert_eq!(apply(&exe, true), Err("目标不是云文件"));
-        assert_eq!(apply(&exe, false), Err("目标不是云文件"));
+        assert_eq!(
+            apply(&exe, &Task::new(Action::Keep, 1)),
+            Err("目标不是云文件")
+        );
+        assert_eq!(
+            apply(&exe, &Task::new(Action::Release, 1)),
+            Err("目标不是云文件")
+        );
+    }
+    #[test]
+    fn closing_window_cancels_remaining_items() {
+        let task = Task::new(Action::Download, 2);
+        let owner = Active(Arc::downgrade(&task));
+        drop(owner);
+        assert!(task.cancelled());
+        let report = perform(vec![PathBuf::from("first"), PathBuf::from("second")], &task);
+        assert!(report.outcomes.is_empty());
+        assert!(report.summary.contains("未开始 2"));
     }
     #[test]
     fn states() {
@@ -344,8 +585,105 @@ fn cloud_guest_roundtrip() {
         state.unwrap()
     };
     assert!(observe().allowed(true));
-    assert_eq!(apply(&path, true), Ok(false));
-    assert!(observe().allowed(false));
-    assert_eq!(apply(&path, false), Ok(false));
+    let t = Task::new(Action::Download, 1);
+    let download = apply(&path, &t);
+    println!("disconnected download={download:?}");
+    assert!(download.is_err());
     assert!(observe().allowed(true));
+    assert!(matches!(
+        apply(&path, &Task::new(Action::Keep, 1)),
+        Ok(Outcome::CloudWaiting(_))
+    ));
+    assert!(observe().allowed(false));
+    assert!(matches!(
+        apply(&path, &Task::new(Action::Release, 1)),
+        Ok(Outcome::Complete)
+    ));
+    assert!(observe().allowed(true));
+
+    // 本地受控提供程序。取消第一笔取数，第二笔交付可核对的固定内容。
+    static FETCHES: AtomicUsize = AtomicUsize::new(0);
+    static SENT: AtomicBool = AtomicBool::new(false);
+    const DATA: [u8; 8192] = [0x6d; 8192];
+    unsafe extern "system" fn fetch(cb: *const CF_CALLBACK_INFO, _: *const CF_CALLBACK_PARAMETERS) {
+        if cb.is_null() {
+            return;
+        }
+        if FETCHES.fetch_add(1, Ordering::SeqCst) == 0 {
+            return;
+        }
+        let info = CF_OPERATION_INFO {
+            StructSize: size_of::<CF_OPERATION_INFO>() as u32,
+            Type: CF_OPERATION_TYPE_TRANSFER_DATA,
+            ConnectionKey: unsafe { (*cb).ConnectionKey },
+            TransferKey: unsafe { (*cb).TransferKey },
+            ..Default::default()
+        };
+        let mut params = CF_OPERATION_PARAMETERS {
+            ParamSize: (std::mem::offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
+                + size_of::<CF_OPERATION_PARAMETERS_0_0>()) as u32,
+            Anonymous: CF_OPERATION_PARAMETERS_0 {
+                TransferData: CF_OPERATION_PARAMETERS_0_0 {
+                    Buffer: DATA.as_ptr().cast(),
+                    Length: DATA.len() as i64,
+                    ..Default::default()
+                },
+            },
+        };
+        SENT.store(
+            unsafe { CfExecute(&info, &mut params) }.is_ok(),
+            Ordering::SeqCst,
+        );
+    }
+    struct Connection(CF_CONNECTION_KEY);
+    impl Drop for Connection {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CfDisconnectSyncRoot(self.0);
+            }
+        }
+    }
+    let table = [
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_FETCH_DATA,
+            Callback: Some(fetch),
+        },
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_NONE,
+            Callback: None,
+        },
+    ];
+    let _connection = Connection(
+        unsafe { CfConnectSyncRoot(&root.0, table.as_ptr(), None, CF_CONNECT_FLAG_NONE) }.unwrap(),
+    );
+    let task = Task::new(Action::Download, 1);
+    let cancel = task.clone();
+    let watcher = std::thread::spawn(move || {
+        for _ in 0..200 {
+            if FETCHES.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        cancel.cancel();
+    });
+    let interrupted = apply(&path, &task);
+    watcher.join().unwrap();
+    println!(
+        "cancel={interrupted:?} requests={}",
+        FETCHES.load(Ordering::SeqCst)
+    );
+    assert_eq!(interrupted, Ok(Outcome::Stopped));
+    assert_eq!(FETCHES.load(Ordering::SeqCst), 1);
+    assert!(observe().remote());
+    let result = apply(&path, &Task::new(Action::Download, 1));
+    println!(
+        "retry={result:?} requests={}",
+        FETCHES.load(Ordering::SeqCst)
+    );
+    assert_eq!(result, Ok(Outcome::Complete));
+    assert!(SENT.load(Ordering::SeqCst));
+    let state = observe();
+    assert!(!state.remote() && !state.pinned && state.synced);
+    assert!(std::fs::read(&path).unwrap().as_slice() == DATA);
 }

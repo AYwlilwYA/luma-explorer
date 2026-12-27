@@ -4650,6 +4650,9 @@ pub mod win {
                         ("断开网络驱动器的连接".into(), "disconnect_drive", false, true),
                         ("属性".into(), "properties", true, true),
                     ];
+                    if let Some(task)=state.cloud_task.0.upgrade(){
+                        items.insert(0,(task.progress(),"cloud_cancel",false,!task.cancelled()));
+                    }
                     let pane=state.current_tab().active();
                     if let Some(index)=crate::state::gallery_page(&pane.current_path) {
                         let current=crate::state::gallery_month(&pane.current_path);

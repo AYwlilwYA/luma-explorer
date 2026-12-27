@@ -8,6 +8,8 @@ pub(crate) enum Outcome {
     Skipped,
     Failed,
     DeviceError(u32),
+    CloudError(&'static str),
+    CloudWaiting(&'static str),
     Unknown,
     Stopped,
     Pending,
@@ -19,7 +21,8 @@ impl Outcome {
             Self::Complete => "已完成",
             Self::Partial(_) => "部分完成",
             Self::Skipped => "已跳过",
-            Self::Failed | Self::DeviceError(_) => "失败",
+            Self::CloudWaiting(_) => "等待同步",
+            Self::Failed | Self::CloudError(_) | Self::DeviceError(_) => "失败",
             Self::Unknown => "未确认",
             Self::Stopped => "已中止",
             Self::Pending => "未开始",
@@ -47,14 +50,15 @@ impl Report {
         outcomes: Vec<Outcome>,
         reason: Option<String>,
     ) -> Self {
-        let mut counts = [0usize; 7];
+        let mut counts = [0usize; 8];
         for item in &outcomes {
             counts[match item {
                 Outcome::Complete => 0,
                 Outcome::Partial(_) => 1,
                 Outcome::Skipped => 2,
-                Outcome::Failed | Outcome::DeviceError(_) => 3,
+                Outcome::Failed | Outcome::CloudError(_) | Outcome::DeviceError(_) => 3,
                 Outcome::Unknown => 6,
+                Outcome::CloudWaiting(_) => 7,
                 Outcome::Stopped => 4,
                 Outcome::Pending => 5,
             }] += 1;
@@ -68,6 +72,7 @@ impl Report {
             "中止",
             "未开始",
             "未确认",
+            "等待同步",
         ]
         .into_iter()
         .zip(counts)
@@ -111,6 +116,7 @@ impl Report {
                 .filter(|_| self.verb.starts_with("设备"))
                 .unwrap_or_else(|| "任务已停止，未处理此项".into()),
             Outcome::Unknown => "设备未确认，请核对两端内容后再试".into(),
+            Outcome::CloudError(reason) | Outcome::CloudWaiting(reason) => reason.into(),
             Outcome::DeviceError(code) => {
                 let why = match code {
                     0x80070070 | 0x80270032 | 0x80270033 => "目标空间不足",
@@ -149,7 +155,11 @@ impl Report {
             let _ = write!(text, "{}\t{}", status.label(), path.display());
             if matches!(
                 status,
-                Outcome::Partial(_) | Outcome::Unknown | Outcome::DeviceError(_)
+                Outcome::Partial(_)
+                    | Outcome::Unknown
+                    | Outcome::DeviceError(_)
+                    | Outcome::CloudError(_)
+                    | Outcome::CloudWaiting(_)
             ) {
                 let _ = write!(text, "\t{}", self.detail(i));
             }
@@ -221,10 +231,13 @@ impl History {
             .map(|(i, path)| {
                 let outcome = r.outcome(i);
                 let tone = match outcome {
-                    Outcome::Failed | Outcome::DeviceError(_) => ReportTone::Danger,
-                    Outcome::Partial(_) | Outcome::Stopped | Outcome::Unknown => {
-                        ReportTone::Warning
+                    Outcome::Failed | Outcome::CloudError(_) | Outcome::DeviceError(_) => {
+                        ReportTone::Danger
                     }
+                    Outcome::Partial(_)
+                    | Outcome::Stopped
+                    | Outcome::Unknown
+                    | Outcome::CloudWaiting(_) => ReportTone::Warning,
                     Outcome::Complete => ReportTone::Success,
                     _ => ReportTone::Muted,
                 };

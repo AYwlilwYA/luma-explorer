@@ -12738,6 +12738,12 @@ URL=https://
                         Ok(root) if root.is_dir()=>open_files_window(ctx,root.to_string_lossy().into_owned()),
                         _=>set_toast(ctx,"还没有 ZIP 编辑副本"),
                     },
+                    "cloud_cancel" => {
+                        if let Some(task)=ctx.state.cloud_task.0.upgrade(){
+                            task.cancel();
+                            set_toast(ctx,"正在取消云文件操作…");
+                        }else{set_toast(ctx,"云文件操作已结束");}
+                    }
                     "transfer_reports" => show_transfer_reports(ctx),
                     "review_replacements" => ctx.engine.send(WorkerCmd::ReviewReplacements),
                     "cross_vol_backups" => {
@@ -13221,8 +13227,17 @@ URL=https://
                     }
                     "device_delete"=>dispatch_delete_selected(ctx,paths,true),
                     "folder_sharing" if paths.len()==1 => ctx.engine.send(WorkerCmd::ShowProperties{path:paths[0].clone(),owner_hwnd:ctx.hwnd.0 as isize,page:Some("共享".into())}),
-                    "cloud_keep"|"cloud_release" if !paths.is_empty() => {
-                        ctx.engine.send(WorkerCmd::CloudAction { keep: act=="cloud_keep", paths });
+                    "cloud_keep"|"cloud_release"|"cloud_download" if !paths.is_empty() => {
+                        use crate::cloud::{Action,Task};
+                        if ctx.state.cloud_task.0.upgrade().is_some(){
+                            set_toast(ctx,"本窗口已有云文件操作，可从「更多」取消");
+                        }else{
+                            let action=match act{"cloud_keep"=>Action::Keep,"cloud_release"=>Action::Release,_=>Action::Download};
+                            let task=Task::new(action,paths.len());
+                            ctx.state.cloud_task.0=std::sync::Arc::downgrade(&task);
+                            set_toast(ctx,format!("{} · {} 项，可从「更多」取消",action.label(),paths.len()));
+                            ctx.engine.send(WorkerCmd::CloudAction { task, paths });
+                        }
                     }
                     "image_mount"|"image_unmount"|"drive_eject"|"drive_format" if paths.len()==1 => {
                         ctx.engine.send(WorkerCmd::DeviceAction{action:act,path:paths[0].clone(),owner:ctx.hwnd.0 as isize});

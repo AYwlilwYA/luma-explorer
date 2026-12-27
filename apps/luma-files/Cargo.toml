@@ -61,3 +61,7 @@ features = [
 rusqlite = { version = "0.37", features = ["bundled"] }
 platform-win32 = { path = "../../crates/platform-win32" }
 windows-core = "0.62"
+
+[target.'cfg(windows)'.dev-dependencies.windows]
+workspace = true
+features = ["Win32_System_CorrelationVector"]

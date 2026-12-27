@@ -246,7 +246,7 @@ pub mod win {
         ShareCandidates(u64,usize),
         ReadShares { id:u64, path:PathBuf },
         EditShare { id:u64, path:PathBuf, change:crate::sharing::Change },
-        CloudAction { keep: bool, paths: Vec<PathBuf> },
+        CloudAction { task: Arc<crate::cloud::Task>, paths: Vec<PathBuf> },
         DeviceAction { action: &'static str, path: PathBuf, owner: isize },
         ShowProperties {
             path: PathBuf,
@@ -6539,10 +6539,14 @@ pub mod win {
                         for pane in [PaneId::Left,PaneId::Right]{emit(&queue,hwnd_raw,WorkerEvent::RefreshPane(pane));}
                     }).map_err(|_|emit(&events,hwnd_raw,WorkerEvent::Toast("无法启动设备操作".into())));
                 }
-                Ok(WorkerCmd::CloudAction{keep,paths})=>{
+                Ok(WorkerCmd::CloudAction{task,paths})=>{
                     let queue=events.clone();
                     if std::thread::Builder::new().name("luma-cloud".into()).spawn(move||{
-                        let msg=crate::cloud::perform(&paths,keep);
+                        let report=crate::cloud::perform(paths,&task);
+                        let msg=format!("{} · {}{} · 查看最近操作记录",report.verb,report.summary,
+                            report.reason.as_ref().map_or(String::new(),|r|format!(" · {r}")));
+                        drop(task);
+                        emit(&queue,hwnd_raw,WorkerEvent::TransferReport(report));
                         emit(&queue,hwnd_raw,WorkerEvent::Toast(msg));
                         for side in [PaneId::Left,PaneId::Right] {emit(&queue,hwnd_raw,WorkerEvent::RefreshPane(side));}
                     }).is_err(){emit(&events,hwnd_raw,WorkerEvent::Toast("无法启动云文件操作".into()));}
