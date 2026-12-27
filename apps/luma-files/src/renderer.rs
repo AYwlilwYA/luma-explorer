@@ -5267,7 +5267,7 @@ pub mod win {
                         self.quick_look_max_scroll=max;
                     } else if let PreviewContentUi::Image { width: iw, height: ih, png_bytes, .. } = state.displayed_preview() {
                         if let Some(bmp) = self.ensure_preview_bitmap(png_bytes, *iw, *ih) {
-                            let area=luma_ui::RectF::new(mx+20.,my+48.,(mw-40.).max(1.),(mh-96.).max(1.));
+                            let area=luma_ui::RectF::new(mx+20.,my+48.,(mw-40.).max(1.),(mh-104.).max(1.));
                             let mut view=state.page_view.borrow_mut();
                             let sz=unsafe{bmp.GetSize()};
                             view.configure(area,(sz.width,sz.height));

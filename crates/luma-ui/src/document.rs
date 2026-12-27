@@ -157,6 +157,8 @@ struct Pose {
 }
 #[derive(Default)]
 pub struct PageView {
+    vertical: crate::ScrollBar,
+    horizontal: crate::ScrollBar,
     viewport: RectF,
     image: (f32, f32),
     now: Pose,
@@ -169,6 +171,54 @@ pub struct PageView {
     hover: crate::motion::HoverDeck<ViewAction>,
 }
 impl PageView {
+    // 轨道放在纸面与弹窗边缘之间，避免遮字和挤占翻页按钮。
+    fn tracks(&self) -> (crate::ScrollMetrics, crate::ScrollMetrics) {
+        let v = self.viewport;
+        let (x, y) = self.limits(self.now.scale);
+        let max = |half: f32| if half > 0.25 { 2. * half } else { 0. };
+        (
+            crate::ScrollMetrics::vertical(
+                RectF::new(v.x, v.y, v.w + 19., v.h),
+                max(y),
+                y - self.now.y,
+            ),
+            crate::ScrollMetrics::horizontal(
+                RectF::new(v.x, v.y, v.w, v.h + 16.),
+                max(x),
+                x - self.now.x,
+            ),
+        )
+    }
+    fn move_track(&mut self, x: f32, y: f32, press: bool) -> bool {
+        let (v, h) = self.tracks();
+        let move_axis = |bar: &mut crate::ScrollBar, m| {
+            if press {
+                bar.press(m, x, y)
+            } else {
+                bar.move_to(m, x, y)
+            }
+        };
+        if let Some(value) = move_axis(&mut self.vertical, v) {
+            self.set(
+                Pose {
+                    y: v.max() * 0.5 - value,
+                    ..self.now
+                },
+                false,
+            );
+        } else if let Some(value) = move_axis(&mut self.horizontal, h) {
+            self.set(
+                Pose {
+                    x: h.max() * 0.5 - value,
+                    ..self.now
+                },
+                false,
+            );
+        } else {
+            return false;
+        }
+        true
+    }
     fn base(&self) -> (f32, f32) {
         let (w, h) = self.image;
         let f = (self.viewport.w / w.max(1.))
@@ -221,7 +271,10 @@ impl PageView {
         self.now = self.target;
     }
     pub fn active(&self) -> bool {
-        self.hover.is_animating() || self.moving()
+        self.hover.is_animating()
+            || self.vertical.is_animating()
+            || self.horizontal.is_animating()
+            || self.moving()
     }
     fn moving(&self) -> bool {
         (self.now.scale - self.target.scale).abs() > 0.0005
@@ -229,7 +282,8 @@ impl PageView {
             || (self.now.y - self.target.y).abs() > 0.1
     }
     pub fn tick(&mut self, dt: f32) -> bool {
-        let dirty = self.hover.tick(dt) || self.moving();
+        let dirty =
+            self.hover.tick(dt) | self.vertical.tick(dt) | self.horizontal.tick(dt) | self.moving();
         let t = 1. - (-dt * 32.).exp();
         self.now.scale += (self.target.scale - self.now.scale) * t;
         self.now.x += (self.target.x - self.now.x) * t;
@@ -303,14 +357,19 @@ impl PageView {
         shift: bool,
         animate: bool,
     ) -> bool {
-        if !self.viewport.contains(x, y) {
+        let (v, h) = self.tracks();
+        let over_h = h.is_scrollable() && h.hit_rect().contains(x, y);
+        if !self.viewport.contains(x, y)
+            && !over_h
+            && !(v.is_scrollable() && v.hit_rect().contains(x, y))
+        {
             return false;
         }
         if ctrl {
             self.zoom(1.25_f32.powf(delta / 120.), x, y, animate)
         } else {
             let mut p = self.target;
-            if shift || self.limits(p.scale).1 == 0. {
+            if shift || over_h || self.limits(p.scale).1 == 0. {
                 p.x += delta * 0.65
             } else {
                 p.y += delta * 0.65
@@ -326,6 +385,9 @@ impl PageView {
             .map(|(_, a)| *a)
     }
     pub fn down(&mut self, x: f32, y: f32, double: bool, animate: bool) -> bool {
+        if self.move_track(x, y, true) {
+            return true;
+        }
         self.pressed = self.hit(x, y);
         if self.pressed.is_some() {
             return true;
@@ -347,9 +409,16 @@ impl PageView {
         true
     }
     pub fn captured(&self) -> bool {
-        self.drag.is_some() || self.pressed.is_some() || self.double_down
+        self.vertical.dragging()
+            || self.horizontal.dragging()
+            || self.drag.is_some()
+            || self.pressed.is_some()
+            || self.double_down
     }
     pub fn pan(&mut self, x: f32, y: f32) {
+        if self.move_track(x, y, false) {
+            return;
+        }
         if let Some((px, py)) = self.drag {
             self.drag = Some((x, y));
             self.set(
@@ -363,6 +432,8 @@ impl PageView {
         }
     }
     pub fn cancel(&mut self) {
+        self.vertical.release();
+        self.horizontal.release();
         self.drag = None;
         self.pressed = None;
         self.double_down = false;
@@ -384,7 +455,12 @@ impl PageView {
         area: RectF,
         mouse: (f32, f32),
     ) -> Vec<(RectF, ViewAction)> {
-        let frame = RectF::new(area.x, area.y + 36., area.w, area.h - 36.);
+        let frame = RectF::new(
+            area.x,
+            area.y + 36.,
+            (area.w - 19.).max(1.),
+            (area.h - 52.).max(1.),
+        );
         self.configure(frame, (600., 800.));
         let page = self.rect();
         c.push_clip(frame);
@@ -418,6 +494,11 @@ impl PageView {
         mouse: (f32, f32),
     ) -> Vec<(RectF, ViewAction)> {
         use ViewAction::*;
+        let (v, h) = self.tracks();
+        for (bar, m) in [(&mut self.vertical, v), (&mut self.horizontal, h)] {
+            bar.set_hover_from_cursor(m, Some(mouse));
+            bar.draw_styled(c, m, p.text_secondary, p.accent, 1.);
+        }
         self.buttons.clear();
         let mut x = area.x + area.w;
         for (a, w) in [(Larger, 30.), (Width, 52.), (Fit, 52.), (Smaller, 30.)] {
@@ -489,4 +570,26 @@ fn reading_zoom_reverses_and_never_loses_the_page() {
     assert!(!v.active());
     v.action(ViewAction::Fit, false);
     assert_eq!(v.rect().x, 160.);
+}
+
+#[test]
+fn page_scrollbars_match_both_axes_and_release_capture() {
+    let mut v = PageView::default();
+    v.configure(RectF::new(10., 20., 600., 400.), (900., 1200.));
+    assert!(!v.down(618., 310., false, false));
+    v.action(ViewAction::Width, false);
+    assert!(v.down(618., 115., false, false));
+    assert!(v.captured());
+    v.pan(619., 510.);
+    assert_eq!(v.rect().y, -380.);
+    v.cancel();
+    assert!(!v.captured());
+    v.action(ViewAction::Larger, false);
+    assert!(v.down(270., 426., false, false));
+    v.pan(930., 425.);
+    v.up(930., 425., false);
+    assert_eq!(v.rect().x, -140.);
+    assert!(!v.captured());
+    v.action(ViewAction::Fit, false);
+    assert!(!v.down(270., 426., false, false));
 }

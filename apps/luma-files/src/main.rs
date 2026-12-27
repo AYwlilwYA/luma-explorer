@@ -10538,6 +10538,12 @@ mod win_app {
             }
         } else if handed_over || pruned || ctx.state.tabs[ti].pane(side).primary_selected.is_none() {
             sync_preview_for_active_tab(ctx);
+        } else if preview_visible(&ctx.state)
+            && ctx.state.tabs[ti].pane(side).primary_selected.as_deref().is_some_and(crate::state::is_archive_virtual_path)
+        {
+            // 同名成员写回后路径不变，旧预览与在途请求仍需失效。
+            tracing::debug!(target:"luma_files::zip","refresh_member_preview");
+            request_primary_preview(ctx);
         }
     }
 

@@ -376,3 +376,8 @@
 - 还原点 rollback/zoom-3258a4d。crates/luma-ui/src/document.rs 的 PageView 统一维护整页、适宽、加减、当前倍率、视口裁剪几何、手势及可反向动效。倍率以初始适配为 100%，最高 12 倍，不另发磁盘读取。不是原文件的实际打印比例。位图仍受当前预览解码上限约束。
 - 文件管理器 renderer.rs 注册速览视口并绘制页面及工具栏。main.rs 的 reading_input 绑定 Ctrl+滚轮、双击、Ctrl 加减与 Ctrl+0、滚轮滚动、Shift 横滚、捕获拖动和取消。state.rs 管理页面到达、动效与选择重置。UI Studio 的 DemoView 使用同一工具栏和 sample 演示。分页不重置倍率，页到达时纵向回到页顶。
 - 客机待验。运行 guestlab/zoom7.cmd，检查 vm-out/zoom7 的单测、report.log 与截图，含 reading_zoom_reverses_and_never_loses_the_page、适宽前后像素宽度、翻页保留缩放、Ctrl+滚轮、还原和按钮；对照 scroll、drag、last 的文本位置。测试样本与 dense7 一致。尚未验证触屏手势和混合 DPI。
+
+### 文档速览和 ZIP 预览刷新（2026-12-27）
+
+- luma-ui/document.rs 的 PageView 在溢出轴复用 ScrollBar 与 ScrollMetrics。文件管理器 renderer.rs 为底部滑轨预留空间。main.rs 的 finish_listing 在归档列表刷新后重新请求仍选中的成员，旧请求不得覆盖新结果。
+- 固定客机 suite8.cmd，vm-out/zoom8 为文件管理器 256、UI 271、Studio 12 通过，13 个默认忽略，另跑 ZIP 外部编辑两项通过。速览 15 项覆盖适宽、横纵拖动、轨道点击、缩放、翻页和反向。vm-out/siblings8/ui 9 项包含两个副本分别改写、取消保留、写回后直接复制预览及重新选中第一项，截图与解包内容一致。回退基线 rollback/reader-47ce425。
