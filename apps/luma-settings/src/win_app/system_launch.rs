@@ -8,12 +8,12 @@ use windows::{
     Foundation::Uri,
     System::Launcher,
     Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
+        Foundation::{HWND, LPARAM, RECT, WPARAM},
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
         UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
     },
-    core::{BOOL, HSTRING, w},
+    core::{HSTRING, w},
 };
 
 pub(super) const TIMER: usize = 11;
@@ -114,7 +114,13 @@ struct PageWindow {
 
 fn responsive(window: HWND) -> bool {
     unsafe {
+        let mut rect = RECT::default();
         IsWindowVisible(window).as_bool()
+            && GetWindowLongPtrW(window, GWL_STYLE) as u32 & WS_DISABLED.0 == 0
+            && !IsHungAppWindow(window).as_bool()
+            && GetClientRect(window, &mut rect).is_ok()
+            && rect.right > 0
+            && rect.bottom > 0
             && SendMessageTimeoutW(
                 window,
                 WM_NULL,
@@ -185,25 +191,37 @@ fn inspect_page(window: HWND) -> Option<PageWindow> {
     }
 }
 
-unsafe extern "system" fn check_frame(window: HWND, data: LPARAM) -> BOOL {
-    if let Some(page) = inspect_page(window) {
-        unsafe {
-            *(data.0 as *mut Option<PageWindow>) = Some(page);
-        }
-        return BOOL(0);
-    }
-    BOOL(1)
+// 仅确认当前可交互的内容，不能用背后的旧设置窗口替代本次启动。
+fn ready() -> Option<PageWindow> {
+    let frame = unsafe { GetForegroundWindow() };
+    let page = inspect_page(frame)?;
+    (frame == unsafe { GetForegroundWindow() }).then_some(page)
 }
 
-fn ready() -> Option<PageWindow> {
-    let mut found = None;
-    unsafe {
-        let _ = EnumWindows(
-            Some(check_frame),
-            LPARAM((&mut found as *mut Option<PageWindow>) as isize),
-        );
-    }
-    found
+const SETTINGS_APP: &str = r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+static ROOT_REQUEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn allow_root_retry(uri: &str, from: HWND, current: HWND, elapsed: Duration) -> bool {
+    uri == "ms-settings:"
+        && !from.is_invalid()
+        && from == current
+        && elapsed < Duration::from_secs(6)
+}
+
+fn launch_root(started: Instant) -> Outcome {
+    trace("root_activation");
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
+        .map_err(|_| "无法初始化 Windows 应用服务".to_string())?;
+    let result = platform_win32::apps_index::activate_packaged_until(
+        SETTINGS_APP,
+        Some(started + Duration::from_secs(7)),
+    );
+    unsafe { RoUninitialize() };
+    result.map(|_| ()).map_err(|err| {
+        let hr = err.code().0 as u32;
+        trace(&format!("root_activation_failed hr=0x{hr:08X}"));
+        format!("Windows 设置启动失败（0x{hr:08X}），可继续使用当前页面")
+    })
 }
 
 fn stable(previous: Option<PageWindow>, current: Option<PageWindow>) -> bool {
@@ -249,6 +267,25 @@ pub(super) fn open_uri(uri: &str) -> Outcome {
     if !uri.starts_with("ms-settings:") {
         return Err("无效的系统设置地址".into());
     }
+    let _root = if uri == "ms-settings:" {
+        Some(
+            ROOT_REQUEST
+                .try_lock()
+                .map_err(|_| "Windows 仍在处理上一次设置请求".to_string())?,
+        )
+    } else {
+        None
+    };
+    let from = unsafe {
+        let frame = GetForegroundWindow();
+        let mut pid = 0;
+        GetWindowThreadProcessId(frame, Some(&mut pid));
+        if pid == std::process::id() {
+            frame
+        } else {
+            HWND::default()
+        }
+    };
     let started = Instant::now();
     let runtime = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
     let accepted = if runtime.is_ok() {
@@ -275,33 +312,40 @@ pub(super) fn open_uri(uri: &str) -> Outcome {
     };
     if !accepted {
         trace("rejected");
-        // 直接接管时不要再次调用可能阻塞在系统外壳的协议处理器。
         if !explorer_owns_desktop() {
-            return Err(
-                "Windows 设置未能启动。可在 Luma 设置中继续，或在桌面接管中选择混合模式".into(),
-            );
-        }
-        if started.elapsed() >= LIMIT {
-            return Err("Windows 设置未响应".into());
-        }
-        trace("shell fallback");
-        let instance = unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                &HSTRING::from(uri),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            )
-        };
-        if instance.0 as isize <= 32 {
-            return Err("Windows 未接受设置请求".into());
+            // 只允许无参数入口回退，不能把目标子页替换为首页。
+            if !allow_root_retry(
+                uri,
+                from,
+                unsafe { GetForegroundWindow() },
+                started.elapsed(),
+            ) {
+                return Err("未能打开指定的 Windows 设置页面，可继续使用 Luma 设置".into());
+            }
+            launch_root(started)?;
+        } else {
+            if started.elapsed() >= LIMIT {
+                return Err("Windows 设置未响应".into());
+            }
+            trace("shell fallback");
+            let instance = unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    &HSTRING::from(uri),
+                    None,
+                    None,
+                    SW_SHOWNORMAL,
+                )
+            };
+            if instance.0 as isize <= 32 {
+                return Err("Windows 未接受设置请求".into());
+            }
         }
     }
     trace("accepted");
     let mut seen = None;
-    while started.elapsed() < Duration::from_secs(7) {
+    while started.elapsed() < Duration::from_secs(8) {
         std::thread::sleep(Duration::from_millis(250));
         let ok = ready();
         if stable(seen, ok) {
@@ -315,6 +359,55 @@ pub(super) fn open_uri(uri: &str) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "isolated VMware desktop only"]
+    fn guest_settings_root_activation() {
+        assert_eq!(
+            std::env::var("LUMA_ACTIVATION_LAB").as_deref(),
+            Ok("root74")
+        );
+        let pure = std::env::var("LUMA_ACTIVATION_NO_EXPLORER").as_deref() == Ok("1");
+        assert_eq!(explorer_owns_desktop(), !pure);
+        let start = Instant::now();
+        launch_root(start).unwrap();
+        let mut seen = None;
+        while start.elapsed() < Duration::from_secs(8) {
+            let now = ready();
+            if stable(seen, now) {
+                assert_eq!(explorer_owns_desktop(), !pure);
+                return;
+            }
+            seen = now;
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        panic!("no responsive foreground settings window");
+    }
+    #[test]
+    fn settings_root_retry_preserves_page_and_focus() {
+        let a = HWND(1usize as _);
+        let b = HWND(2usize as _);
+        assert!(platform_win32::apps_index::packaged_id(SETTINGS_APP).is_some());
+        assert!(allow_root_retry("ms-settings:", a, a, Duration::ZERO));
+        assert!(!allow_root_retry(
+            "ms-settings:network-wifi",
+            a,
+            a,
+            Duration::ZERO
+        ));
+        assert!(!allow_root_retry("ms-settings:", a, b, Duration::ZERO));
+        assert!(!allow_root_retry(
+            "ms-settings:",
+            a,
+            a,
+            Duration::from_secs(6)
+        ));
+        assert!(!allow_root_retry(
+            "ms-settings:",
+            HWND::default(),
+            HWND::default(),
+            Duration::ZERO
+        ));
+    }
     #[test]
     fn protocol_timeout_cancels_once_without_shell_retry() {
         let mut cancels = 0;

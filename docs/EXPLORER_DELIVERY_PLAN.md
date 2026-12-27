@@ -702,3 +702,9 @@
 - apps/luma-settings/src/win_app/targets.rs 有 55 个 ms-settings 目标映射，含重复 URI、备用和用户主动打开 Windows 的入口。不能据此认定缺 55 个功能。优先处理没有本地操作且失去 Explorer 后阻塞日常使用的入口，保留主动打开系统设置与驱动专用页。
 - 打印机卡片的队列按钮从 PrintUI /o 转到 PrintQueue 子页。win_app/navigation.rs 和 panels.rs 复用原页面导航、转场及刷新，win_app/printers.rs 使用共享设置行和按钮。platform-win32/src/printers.rs 在工作线程读取队列、核对任务身份、暂停、继续或取消。取消时原位置变为保留，避免连点误删。设备调用无强制超时，网络打印服务无响应时队列读取仍可能等待。回退点 rollback/settings73。
 - 共用组件 crates/luma-ui/src/control_panel 由 apps/luma-settings/src/win_app/view.rs 调用。release 构建和两套测试编译通过。队列交互及新增测试未跑，guestlab/queue73.cmd 启动前检测到 UnrealEditor，停止并复位客机。未部署。
+
+### 74–75. 第五批 · 设置前台校验和无桌面冷启动对照
+
+- apps/luma-settings/src/win_app/system_launch.rs 仅承认前台、可见、有客户区、可响应且内容身份连续一致的系统设置页。无 Explorer 时仅首页明确拒绝且请求窗口仍为前台才尝试应用激活，超时、切走、指定子页不重投。首页调用未返回期间避免堆积。LUMA_SETTINGS_TRACE=1 输出 root_activation 和失败 HRESULT。沿用原 luma-ui control_panel 页面和反馈。回退点 rollback/activation74。
+- 固定 Win10 17763 客机 guestlab/queue73.cmd，vm-out/queue73。设置 6 项、打印平台 1 项通过。普通桌面单独调用备用应用激活路径，2.01 秒前台可响应，root74.png。printers.png 点击 Microsoft Print to PDF 队列进入 queue.png，实测空队列。截图发现刷新重复，移除行内刷新，保留顶栏和 F5。调整后单测通过，未重拍。未实际暂停、恢复、删除打印任务。
+- 复位后 guestlab/root75.cmd，vm-out/root75。常规 6 项通过。确认无已有 SystemSettings，原生退出 Explorer 后 shell=0x0、explorer=False。直接调用同一应用激活路径失败，0.44 秒返回 0x87B20C15。只说明无桌面所有者时此路径不足，既有 pureact 的 Luma 桌面所有者场景也曾返回相同错误。未实测 Win11 受管宿主、商店、计算器，也未证明指定 URI 打开了准确子页。后续聚焦独立宿主的就绪和生命周期，勿反复改用同一应用入口。客机关机复位完成，未部署。

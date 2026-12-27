@@ -238,12 +238,7 @@ impl State {
     }
 
     pub(super) fn queue_rows(&self, name: &str) -> Vec<Row> {
-        let mut rows = vec![Row::new(
-            6,
-            "打印队列",
-            name,
-            Widget::Button("刷新", Action::Refresh),
-        )];
+        let mut rows = Vec::new();
         match self
             .queue
             .as_ref()
@@ -481,20 +476,20 @@ fn queue_confirmation_keeps_the_second_click_safe() {
     state.expanded = Some(job);
     let rows = state.queue_rows("lab");
     assert!(matches!(
-        rows[3].widget,
+        rows[2].widget,
         Widget::Button(_, Action::Queue(JobAction::Confirm(_)))
     ));
     state.confirming = true;
     let rows = state.queue_rows("lab");
     assert!(matches!(
-        rows[3].widget,
+        rows[2].widget,
         Widget::Button("保留", Action::Queue(JobAction::Confirm(_)))
     ));
     assert!(matches!(
-        rows[2].widget,
+        rows[1].widget,
         Widget::Button(_, Action::Queue(JobAction::Apply(_, QueueCommand::Cancel)))
     ));
-    assert_eq!(state.queue_rows("other").len(), 2);
+    assert_eq!(state.queue_rows("other").len(), 1);
     state.leave_queue();
     assert!(!state.confirming && state.expanded.is_none() && state.queue.is_none());
 }
