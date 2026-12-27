@@ -1,7 +1,7 @@
 //! 仅对用户指定的本地范围建立正文索引。搜索仍按当前文件权限和版本核对。
 use rusqlite::{Connection, params};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
@@ -221,12 +221,38 @@ fn stamp(f: &File) -> Option<String> {
         basic.ChangeTime
     ))
 }
-fn readable(path: &Path) -> Option<File> {
+fn open_text(path: &Path) -> std::io::Result<File> {
     File::options()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)
-        .ok()
+}
+fn readable(path: &Path) -> Option<File> {
+    open_text(path).ok()
+}
+
+// 关闭独占句柄不一定产生新通知。仅在后台维护线程保留有限的重试路径。
+#[derive(Default)]
+struct RetryPaths(HashMap<PathBuf, (Instant, usize)>);
+
+impl RetryPaths {
+    const DELAYS: [u64; 6] = [1, 3, 10, 30, 90, 300];
+    const LIMIT: usize = 512;
+
+    fn defer(&mut self, path: &Path, now: Instant) {
+        let attempt = match self.0.get(path) {
+            Some(&(due, _)) if now < due => return,
+            Some(&(_, n)) => (n + 1).min(Self::DELAYS.len() - 1),
+            None if self.0.len() >= Self::LIMIT => return,
+            None => 0,
+        };
+        let due = now + Duration::from_secs(Self::DELAYS[attempt]);
+        self.0.insert(path.to_owned(), (due, attempt));
+    }
+
+    fn due(&self, now: Instant) -> impl Iterator<Item = &PathBuf> {
+        self.0.iter().filter_map(move |(p, (due, _))| (*due <= now).then_some(p))
+    }
 }
 pub struct Lookup {
     db: Connection,
@@ -313,6 +339,7 @@ fn build(
     rev: i64,
     force: bool,
     changes: Option<&HashSet<PathBuf>>,
+    mut busy: Option<&mut RetryPaths>,
     progress: &mut impl FnMut(Overview),
 ) -> Result<Overview> {
     let mut status = overview(db, dir)?;
@@ -412,10 +439,21 @@ fn build(
             if keep.contains(name) {
                 continue;
             }
-            let Some(file) = readable(&path) else {
-                status.skipped += 1;
-                continue;
+            let file = match open_text(&path) {
+                Ok(file) => file,
+                Err(error) => {
+                    if matches!(error.raw_os_error(), Some(32 | 33))
+                        && let Some(queue) = busy.as_deref_mut()
+                    {
+                        queue.defer(&path, Instant::now());
+                    }
+                    status.skipped += 1;
+                    continue;
+                }
             };
+            if let Some(queue) = busy.as_deref_mut() {
+                queue.0.remove(&path);
+            }
             let Some(version) = stamp(&file) else {
                 status.skipped += 1;
                 continue;
@@ -437,6 +475,9 @@ fn build(
             if stamp(&file).as_ref() != Some(&version)
                 || readable(&path).and_then(|f| stamp(&f)).as_ref() != Some(&version)
             {
+                if let Some(queue) = busy.as_deref_mut() {
+                    queue.defer(&path, Instant::now());
+                }
                 status.skipped += 1;
                 continue;
             }
@@ -579,6 +620,7 @@ fn execute(
         rev,
         action == Action::Rebuild,
         None,
+        None,
         &mut progress,
     )
 }
@@ -626,6 +668,8 @@ fn pick(owner: isize) -> Result<Option<PathBuf>> {
 }
 #[derive(Default)]
 struct Maintenance {
+    busy: RetryPaths,
+    reconnect: RetryPaths,
     rev: Option<i64>,
     watches: Vec<(PathBuf, file_engine::WatchSubscription)>,
     scope: Option<Scope>,
@@ -633,6 +677,15 @@ struct Maintenance {
     dirty: Option<(Instant, Instant)>,
     last: Option<Instant>,
     reset: bool,
+}
+
+fn subscribe(root: &Path) -> Option<file_engine::WatchSubscription> {
+    if !safe_root(root) {
+        return None;
+    }
+    let w = file_engine::watch_tree(root.to_owned()).ok()?;
+    matches!(w.wait(Duration::from_millis(250)), Ok(Some(e)) if e.change == file_engine::DirectoryChange::Ready)
+        .then_some(w)
 }
 
 impl Maintenance {
@@ -664,20 +717,19 @@ impl Maintenance {
                 let root = PathBuf::from(name);
                 let k = key(&root);
                 if !scope.allowed(&k)
-                    || !safe_root(&root)
                     || self.watches.iter().any(|(p, _)| under(&k, &key(p)))
                 {
                     continue;
                 }
-                if let Ok(w) = file_engine::watch_tree(root.clone()) {
-                    if matches!(w.wait(Duration::from_millis(250)),Ok(Some(e)) if e.change==Ready) {
-                        self.watches.push((root, w));
-                    }
+                if let Some(w) = subscribe(&root) {
+                    self.watches.push((root, w));
+                } else {
+                    self.reconnect.defer(&root, Instant::now());
                 }
             }
             tracing::debug!(target:"luma_files::fulltext",watching=self.watches.len(),roots=scope.roots.len(),"watch");
             self.scope = Some(scope);
-            return build(db, dir, rev, false, None, &mut |_| {}).map(|_| ());
+            return build(db, dir, rev, false, None, Some(&mut self.busy), &mut |_| {}).map(|_| ());
         }
         let Some(scope) = &self.scope else {
             return Ok(());
@@ -688,7 +740,9 @@ impl Maintenance {
                     Ok(Some(e)) => e.change,
                     Ok(None) => break,
                     Err(_) => {
-                        self.reset = true;
+                        self.reconnect.defer(root, now);
+                        self.pending.insert(root.clone());
+                        self.dirty.get_or_insert((now, now)).1 = now;
                         return false;
                     }
                 };
@@ -730,21 +784,50 @@ impl Maintenance {
             }
             true
         });
+        // 每轮最多重连一个根。先订阅再扫描，覆盖断开期间的新增、移动和删除。
+        let retry = self.reconnect.due(now).next().cloned();
+        if let Some(root) = retry {
+            let k = key(&root);
+            if !scope.allowed(&k) || self.watches.iter().any(|(p, _)| under(&k, &key(p))) {
+                self.reconnect.0.remove(&root);
+            } else if let Some(watch) = subscribe(&root) {
+                self.reconnect.0.remove(&root);
+                self.watches.push((root.clone(), watch));
+                self.pending.insert(root);
+                self.dirty.get_or_insert((now, now)).1 = now;
+                tracing::debug!(target:"luma_files::fulltext",watching=self.watches.len(),waiting=self.reconnect.0.len(),"watch restored");
+            } else {
+                self.reconnect.defer(&root, now);
+            }
+        }
         if self.reset {
             self.dirty.get_or_insert((now, now));
         }
-        let Some((first, last)) = self.dirty else {
-            return Ok(());
+        let ready = self.dirty.is_some_and(|(first, last)| {
+            now.duration_since(last) >= Duration::from_millis(400)
+                || now.duration_since(first) >= Duration::from_secs(3)
+        });
+        let mut paths = if ready {
+            self.dirty = None;
+            std::mem::take(&mut self.pending)
+        } else {
+            HashSet::new()
         };
-        if now.duration_since(last) < Duration::from_millis(400)
-            && now.duration_since(first) < Duration::from_secs(3)
-        {
-            return Ok(());
+        let full = ready && std::mem::take(&mut self.reset);
+        let retry_count = self.busy.due(now).count();
+        if !full {
+            paths.extend(self.busy.due(now).cloned());
+            if paths.is_empty() {
+                return Ok(());
+            }
         }
-        let paths = std::mem::take(&mut self.pending);
-        self.dirty = None;
-        let full = std::mem::take(&mut self.reset);
-        build(db, dir, rev, false, (!full).then_some(&paths), &mut |_| {}).map(|_| ())
+        build(db, dir, rev, false, (!full).then_some(&paths), Some(&mut self.busy), &mut |_| {})?;
+        // 已消失、已排除或不再支持的文件不会续期。
+        self.busy.0.retain(|_, (due, _)| *due > now);
+        if retry_count != 0 || !self.busy.0.is_empty() {
+            tracing::debug!(target:"luma_files::fulltext",retry_count,waiting=self.busy.0.len(),"busy files");
+        }
+        Ok(())
     }
 }
 
@@ -789,6 +872,115 @@ pub fn maintain(stop: impl Fn() -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn busy_backoff_is_bounded_and_not_postponed_by_noise() {
+        let mut q = RetryPaths::default();
+        let p = Path::new("doc.txt");
+        let mut t = Instant::now();
+        for delay in [1, 3, 10, 30, 90, 300, 300] {
+            q.defer(p, t);
+            q.defer(p, t + Duration::from_millis(100));
+            t += Duration::from_secs(delay);
+            assert_eq!(q.due(t - Duration::from_millis(1)).count(), 0);
+            assert_eq!(q.due(t).count(), 1);
+        }
+        for i in 0..600 {
+            q.defer(Path::new(&format!("doc{i}.txt")), t);
+        }
+        assert_eq!(q.0.len(), RetryPaths::LIMIT);
+    }
+
+    #[test]
+    #[ignore = "固定 Windows 客机临时文件"]
+    fn missing_root_recovers_and_watches_again() {
+        use std::fs;
+        let root = PathBuf::from(std::env::var_os("LUMA_OPS_LAB").unwrap()).join("text-return");
+        let dir = root.join("db");
+        let docs = root.join("docs");
+        let away = root.join("away");
+        let p = docs.join("doc.txt");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(&p, "before").unwrap();
+        execute(&dir, Action::Add(false), Some(docs.clone()), |_| {}).unwrap();
+        fs::rename(&docs, &away).unwrap();
+        let mut db = open(&dir).unwrap();
+        let mut service = Maintenance::default();
+        service.tick(&mut db, &dir).unwrap();
+        assert!(service.reconnect.0.contains_key(&docs));
+        assert!(service.watches.is_empty());
+        fs::write(away.join("doc.txt"), "returned").unwrap();
+        fs::rename(&away, &docs).unwrap();
+        for expected in ["returned", "live"] {
+            if expected == "live" {
+                fs::write(&p, expected).unwrap();
+            }
+            let start = Instant::now();
+            loop {
+                service.tick(&mut db, &dir).unwrap();
+                if Lookup::at(&dir).unwrap().contains(&p, expected) == Some(true) {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(8), "{expected}");
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            assert_eq!(service.watches.len(), 1);
+            assert!(service.reconnect.0.is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore = "固定 Windows 客机临时文件"]
+    fn busy_file_returns_without_a_second_notification() {
+        use std::fs;
+        let root = PathBuf::from(std::env::var_os("LUMA_OPS_LAB").unwrap()).join("busy-text");
+        let dir = root.join("db");
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let path = docs.join("notes.txt");
+        fs::write(&path, "original").unwrap();
+        execute(&dir, Action::Add(false), Some(docs.clone()), |_| {}).unwrap();
+        let mut db = open(&dir).unwrap();
+        let mut service = Maintenance::default();
+        service.tick(&mut db, &dir).unwrap();
+        service.watches.clear();
+        fs::write(&path, "revised").unwrap();
+        let hold = || File::options().read(true).share_mode(0).open(&path).unwrap();
+        let lock = hold();
+        let simulate_change = |s: &mut Maintenance| {
+            s.pending.insert(path.clone());
+            let earlier = Instant::now() - Duration::from_secs(1);
+            s.dirty = Some((earlier, earlier));
+        };
+        simulate_change(&mut service);
+        service.tick(&mut db, &dir).unwrap();
+        assert!(service.busy.0.contains_key(&path));
+        assert_eq!(Lookup::at(&dir).unwrap().contains(&path, "original"), None);
+        drop(lock);
+        std::thread::sleep(Duration::from_millis(1100));
+        service.tick(&mut db, &dir).unwrap();
+        assert!(service.busy.0.is_empty());
+        let mut lookup = Lookup::at(&dir).unwrap();
+        assert_eq!(lookup.contains(&path, "revised"), Some(true));
+        assert_eq!(lookup.contains(&path, "original"), Some(false));
+        let lock = hold();
+        simulate_change(&mut service);
+        service.tick(&mut db, &dir).unwrap();
+        assert_eq!(service.busy.0.len(), 1);
+        execute(&dir, Action::Pause(true), None, |_| {}).unwrap();
+        service.tick(&mut db, &dir).unwrap();
+        assert!(service.busy.0.is_empty());
+        drop(lock);
+        execute(&dir, Action::Pause(false), None, |_| {}).unwrap();
+        let lock = hold();
+        service.tick(&mut db, &dir).unwrap();
+        assert_eq!(service.busy.0.len(), 1);
+        drop(lock);
+        execute(&dir, Action::Remove(docs.to_str().unwrap().into()), None, |_| {}).unwrap();
+        service.tick(&mut db, &dir).unwrap();
+        assert!(service.busy.0.is_empty());
+        assert_eq!(overview(&db, &dir).unwrap().count, 0);
+    }
+
     #[test]
     fn scopes_stop_at_component_boundaries() {
         let scope = Scope::new(

@@ -447,3 +447,10 @@
 - luma-files/src/main.rs 的 PaneSwap 和跨窗口交接共用 resume_pane。每个窗格以新代次打开自己的路径并继续分页。handoff.rs 的 for_swap 保留未完成的分页、选中和锚点；若请求已变化则不用旧状态。输入延迟搜索绑定原标签、窗格、请求号。state.rs 切换窗格同步搜索框，点击栏标题同时切换预览。
 - crates/luma-ui/src/toolbar.rs 的 pane_toolbar_layout、pane_toolbar_height、draw_pane_toolbar 复用 draw_button。renderer.rs 的 render_pane 按控件返回矩形绑定动作。应用和 UI Studio 共用组件、悬停及按压。窄窗按 42 DIP 整个槽位折行，标题过长时只留栏名，网格可视高度随之调整。UI Studio 在命令工具栏示例下方。回退点 rollback/dual-swap-34705f3。
 - guestlab/tab20.cmd 包含 tab19 的跨窗和草稿检查，新增交换后完整路径、两边继续分页、narrow.png 窄窗检查。测试包含 pane_commands_fit_each_visible_width（98–1024 DIP）、activating_other_pane_updates_its_search_without_clearing_the_first、repeated_swap_preserves_waiting_page_until_request_changes。日志 luma_files::handoff 只记录交换与条数。
+
+### 第三批 · 正文索引处理独占文件与目录重连（2026-12-27）
+
+- apps/luma-files/src/fulltext.rs 的 Maintenance 在索引线程分别保存忙文件和未连上的根目录。遇到打开错误 32、33 或提取期间版本变化后重查，延迟为 1、3、10、30、90、300 秒，之后保持 300 秒。两张等待表各限 512 条，超出仍有周期校对。范围变更与暂停清除旧等待表。继续依赖当前读取权限和版本核验，旧内容不直接用于新文件。
+- 订阅失败或关闭后每轮最多重连一个根，重新核实范围和普通本地目录条件，先订阅后补扫。保留文件引擎的 32 订阅上限。未启用常驻索引时没有后台重试。日志 luma_files::fulltext 仅记重连和等待数量。回退点 rollback/text-busy-2895a9c。
+- 固定客机 guestlab/tab21.cmd 沿用双栏回归，增加文件独占后无二次通知、暂停与移除范围、根目录离线期间改写后重连与后续写入，另跑 persistent_body_lifecycle 与 live_tree_changes。结果目录 vm-out/tab21。
+- 客机 986B95D6，常规文件管理器 266、UI 275、Studio 12 项通过，15 项默认忽略中单独执行上述 4 项全通过。live_tree_changes 记录创建、改写、改名、仅大小写、移入、移出和排除各 408–419 ms。未覆盖长时退避或超过 32 个根的实机情况。tab21/report.log 同轮双栏 GUI 失败 7 项，left.png 显示选中文件后光标仍在搜索框，另行修复。
