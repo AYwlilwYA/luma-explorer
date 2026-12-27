@@ -462,3 +462,8 @@
 - luma-ui/edge_shelf.rs 的 dock_group_bounds 只为两段及以上的常驻栏保存组边界。shell-host 的 render_all_docks 更新边界，move_dwell_pair 每帧移动副屏栏时由 dock_visual_left 用实时矩形，避免紧凑态沿用上一帧组中心。已有溢出、滚动、交替和减少动态效果策略不变。回退点 rollback/dwell-center22。
 - guestlab/tab22.cmd 的 moving_local_dock_scales_at_live_center 覆盖负坐标 338、780、1500 px 各 101 帧及三段分组。另由 bounded_and_separate_throughout_entry 覆盖恰好并排。单屏夹具不代替物理双屏验证。
 - 固定客机 vm-out/tab22：shell_tests 120、ui_tests 276、studio_tests 12、files_tests 266 通过，17 个默认忽略中 4 个全文索引用例另跑通过。双 Dock 4 项布局测试全过。结束后 Stop、Reset、Status 确认关机和 key-shell-clean。
+
+### 第三批 · 大量独立目录与同名根替换
+- apps/luma-files/src/fulltext.rs 的 TreeWatch 优先使用文件引擎精细订阅，32 个名额用完后改用 FindFirstChangeNotificationW 子树信号，先重新挂接再由原增量队列合并，校对发生变化的整棵根。超额目录没有逐目录线程，代价是变更后要重新枚举该根。包含索引库的上级目录优先分配精细订阅，不允许用粗信号监视自身写入。
+- 每轮最多比对一个卷号与目录 ID，按约十秒一圈、最短间隔 250 ms 调度，取决于后台扫描耗时。原目录移走或身份变化走重连和校对。范围更改保留仍有效的精细订阅，暂停或清空释放订阅。日志只输出数量与状态。回退点 rollback/text-many-f729ce4。
+- guestlab/text23.cmd 在固定客机分别执行默认测试和五项隔离索引测试，证据 vm-out/text23。新增 overflow_roots_follow_changes_and_pause 覆盖 36 个独立范围、跨根移动、改写、移出、同名目录替换和暂停。

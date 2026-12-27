@@ -671,7 +671,9 @@ struct Maintenance {
     busy: RetryPaths,
     reconnect: RetryPaths,
     rev: Option<i64>,
-    watches: Vec<(PathBuf, file_engine::WatchSubscription)>,
+    watches: Vec<(PathBuf, TreeWatch)>,
+    probe: usize,
+    next_probe: Option<Instant>,
     scope: Option<Scope>,
     pending: HashSet<PathBuf>,
     dirty: Option<(Instant, Instant)>,
@@ -679,13 +681,75 @@ struct Maintenance {
     reset: bool,
 }
 
-fn subscribe(root: &Path) -> Option<file_engine::WatchSubscription> {
-    if !safe_root(root) {
-        return None;
+#[derive(PartialEq, Eq)]
+struct RootId(u32, u32, u32);
+
+fn root_id(root: &Path) -> Option<RootId> {
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES};
+    if !safe_root(root) { return None; }
+    let f = File::options().access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
+        .open(root).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info).ok()?; }
+    (info.dwFileAttributes & (MASK | 16) == 16).then_some(RootId(
+        info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+    ))
+}
+
+struct TreeWatch {
+    id: RootId,
+    source: Source,
+}
+
+enum Source {
+    Detailed(file_engine::WatchSubscription),
+    Root(RootSignal),
+}
+
+// 精细订阅满时仅保留变更信号，共用维护线程和增量校对队列。
+struct RootSignal(HANDLE);
+
+impl Drop for RootSignal {
+    fn drop(&mut self) {
+        unsafe { let _ = windows::Win32::Storage::FileSystem::FindCloseChangeNotification(self.0); }
     }
-    let w = file_engine::watch_tree(root.to_owned()).ok()?;
-    matches!(w.wait(Duration::from_millis(250)), Ok(Some(e)) if e.change == file_engine::DirectoryChange::Ready)
-        .then_some(w)
+}
+
+impl RootSignal {
+    fn open(root: &Path) -> Option<Self> {
+        use windows::Win32::Storage::FileSystem::*;
+        let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE
+            | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SECURITY;
+        let path = windows::core::HSTRING::from(root.as_os_str());
+        unsafe { FindFirstChangeNotificationW(&path, true, filter).ok().map(Self) }
+    }
+
+    fn changed(&self) -> std::result::Result<bool, ()> {
+        use windows::Win32::{Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            Storage::FileSystem::FindNextChangeNotification, System::Threading::WaitForSingleObject};
+        match unsafe { WaitForSingleObject(self.0, 0) } {
+            WAIT_TIMEOUT => Ok(false),
+            // 先续订，校对期间的新写入留到下一轮。
+            WAIT_OBJECT_0 => unsafe { FindNextChangeNotification(self.0) }.map(|_| true).map_err(|_| ()),
+            _ => Err(()),
+        }
+    }
+}
+
+fn subscribe(root: &Path, dir: &Path) -> Option<TreeWatch> {
+    let id = root_id(root)?;
+    let source = match file_engine::watch_tree(root.to_owned()) {
+        Ok(w) => matches!(w.wait(Duration::from_millis(250)), Ok(Some(e)) if e.change == file_engine::DirectoryChange::Ready)
+            .then_some(Source::Detailed(w)),
+        // 根级信号不带文件名，不能用它监视索引数据库自身。
+        Err(file_engine::Error::Busy) if !under(&key(dir), &key(root)) => {
+            RootSignal::open(root).map(Source::Root)
+        }
+        Err(_) => None,
+    }?;
+    (root_id(root)? == id).then_some(TreeWatch { id, source })
 }
 
 impl Maintenance {
@@ -697,7 +761,10 @@ impl Maintenance {
             .last
             .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(900));
         if self.rev != Some(rev) || periodic {
-            let info = overview(db, dir)?;
+            let mut info = overview(db, dir)?;
+            // 保留有效精细订阅，避免刷新时旧线程尚未退出导致所有根都降级。
+            let mut existing = std::mem::take(&mut self.watches);
+            existing.retain(|(_, w)| matches!(w.source, Source::Detailed(_)));
             *self = Self {
                 rev: Some(rev),
                 last: Some(now),
@@ -710,6 +777,8 @@ impl Maintenance {
             if scope.roots.is_empty() {
                 return Ok(());
             }
+            let db_key = key(dir);
+            info.folders.sort_by_cached_key(|(p, _)| !under(&db_key, &key(Path::new(p))));
             for (name, skip) in info.folders {
                 if skip {
                     continue;
@@ -721,20 +790,51 @@ impl Maintenance {
                 {
                     continue;
                 }
-                if let Some(w) = subscribe(&root) {
+                if let Some(i) = existing.iter().position(|(p, w)| *p == root && root_id(p).as_ref() == Some(&w.id)) {
+                    self.watches.push(existing.swap_remove(i));
+                } else if let Some(w) = subscribe(&root, dir) {
                     self.watches.push((root, w));
                 } else {
                     self.reconnect.defer(&root, Instant::now());
                 }
             }
-            tracing::debug!(target:"luma_files::fulltext",watching=self.watches.len(),roots=scope.roots.len(),"watch");
+            tracing::debug!(target:"luma_files::fulltext",watching=self.watches.len(),signals=self.watches.iter().filter(|(_,w)|matches!(w.source,Source::Root(_))).count(),roots=scope.roots.len(),"watch");
+            drop(existing);
             self.scope = Some(scope);
             return build(db, dir, rev, false, None, Some(&mut self.busy), &mut |_| {}).map(|_| ());
         }
         let Some(scope) = &self.scope else {
             return Ok(());
         };
+        // 根目录移走后旧句柄仍可能正常收件，每轮至多核对一个目录。
+        if !self.watches.is_empty() && self.next_probe.is_none_or(|due| now >= due) {
+            let n = self.watches.len();
+            let i = self.probe % n;
+            self.probe = i + 1;
+            self.next_probe = Some(now + Duration::from_millis((10_000 / n as u64).max(250)));
+            let (p, w) = &self.watches[i];
+            if root_id(p).as_ref() != Some(&w.id) {
+                let (root, _) = self.watches.remove(i);
+                self.reconnect.defer(&root, now);
+                self.pending.insert(root);
+                self.dirty.get_or_insert((now, now)).1 = now;
+                tracing::debug!(target:"luma_files::fulltext","root changed");
+            }
+        }
         self.watches.retain(|(root, w)| {
+            let w = match &w.source {
+                Source::Detailed(w) => w,
+                Source::Root(signal) => {
+                    let changed = signal.changed();
+                    if changed == Ok(false) { return true; }
+                    if changed.is_err() {
+                        self.reconnect.defer(root, now);
+                    }
+                    self.pending.insert(root.clone());
+                    self.dirty.get_or_insert((now, now)).1 = now;
+                    return changed.is_ok();
+                }
+            };
             for _ in 0..256 {
                 let event = match w.try_next() {
                     Ok(Some(e)) => e.change,
@@ -790,7 +890,7 @@ impl Maintenance {
             let k = key(&root);
             if !scope.allowed(&k) || self.watches.iter().any(|(p, _)| under(&k, &key(p))) {
                 self.reconnect.0.remove(&root);
-            } else if let Some(watch) = subscribe(&root) {
+            } else if let Some(watch) = subscribe(&root, dir) {
                 self.reconnect.0.remove(&root);
                 self.watches.push((root.clone(), watch));
                 self.pending.insert(root);
@@ -888,6 +988,75 @@ mod tests {
             q.defer(Path::new(&format!("doc{i}.txt")), t);
         }
         assert_eq!(q.0.len(), RetryPaths::LIMIT);
+    }
+
+    #[test]
+    #[ignore = "固定 Windows 客机临时文件"]
+    fn overflow_roots_follow_changes_and_pause() {
+        use std::fs;
+        let root = PathBuf::from(std::env::var_os("LUMA_OPS_LAB").unwrap()).join("overflow");
+        let dir = root.join("db");
+        let mut db = open(&dir).unwrap();
+        for i in 0..36 {
+            let path = root.join(format!("scope{i:02}"));
+            fs::create_dir_all(path.join("nested")).unwrap();
+            db.execute("INSERT INTO scope VALUES(?,0)", [path.to_str().unwrap()]).unwrap();
+        }
+        let mut service = Maintenance::default();
+        service.tick(&mut db, &dir).unwrap();
+        assert_eq!(service.watches.len(), 36);
+        let signals = service.watches.iter().filter(|(_, w)| matches!(w.source, Source::Root(_))).count();
+        assert!(signals >= 4);
+        assert!(subscribe(&root, &dir).is_none());
+        eprintln!("roots=36 signals={signals}");
+        assert!(service.reconnect.0.is_empty());
+        let a = root.join("scope35/nested/a.txt");
+        let b = root.join("scope34/nested/b.txt");
+        let mut wait = |expected: Option<(&Path, &str)>| {
+            let start = Instant::now();
+            loop {
+                service.tick(&mut db, &dir).unwrap();
+                let ready = match expected {
+                    Some((p, word)) => overview(&db, &dir).unwrap().count == 1 &&
+                        Lookup::at(&dir).unwrap().contains(p, word) == Some(true),
+                    None => overview(&db, &dir).unwrap().count == 0,
+                };
+                if ready { break; }
+                assert!(start.elapsed() < Duration::from_secs(8));
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        };
+        fs::write(&a, "alpha").unwrap();
+        wait(Some((&a, "alpha")));
+        fs::write(&a, "second").unwrap();
+        wait(Some((&a, "second")));
+        fs::rename(&a, &b).unwrap();
+        wait(Some((&b, "second")));
+        fs::rename(&b, root.join("outside.txt")).unwrap();
+        wait(None);
+        service.last = Some(Instant::now() - Duration::from_secs(901));
+        service.tick(&mut db, &dir).unwrap();
+        let old = root.join("scope00");
+        let new_file = old.join("replacement.txt");
+        fs::rename(&old, root.join("moved")).unwrap();
+        fs::create_dir(&old).unwrap();
+        fs::write(&new_file, "replacement").unwrap();
+        service.probe = 0;
+        service.next_probe = None;
+        let start = Instant::now();
+        loop {
+            service.tick(&mut db, &dir).unwrap();
+            if service.watches.len() == 36 && Lookup::at(&dir).unwrap().contains(&new_file, "replacement") == Some(true) {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(8));
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert_eq!(service.watches.len(), 36);
+        execute(&dir, Action::Pause(true), None, |_| {}).unwrap();
+        service.tick(&mut db, &dir).unwrap();
+        assert!(service.watches.is_empty());
+        assert!(service.pending.is_empty());
     }
 
     #[test]
