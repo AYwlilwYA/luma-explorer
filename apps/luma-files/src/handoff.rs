@@ -47,6 +47,26 @@ impl Snapshot {
             },
         }
     }
+    /// 连续交换时沿用尚未恢复的页和选择，不能用过渡中的空列表覆盖。
+    pub fn for_swap(p: &PaneState) -> Self {
+        let mut snapshot = Self::capture(p);
+        if let Some((request, waiting)) = &p.handoff
+            && *request == p.active_request_id
+            && waiting.query == snapshot.query
+            && !p.content_pending
+        {
+            snapshot.loaded = snapshot.loaded.max(waiting.loaded);
+            if p.selected_paths.is_empty() && p.primary_selected.is_none() {
+                snapshot.selected.clone_from(&waiting.selected);
+                snapshot.primary.clone_from(&waiting.primary);
+                snapshot.anchor.clone_from(&waiting.anchor);
+                snapshot.x = waiting.x;
+                snapshot.y = waiting.y;
+            }
+        }
+        snapshot
+    }
+
     pub fn queue(mut self, p: &mut PaneState) {
         p.history_back = std::mem::take(&mut self.back);
         p.history_forward = std::mem::take(&mut self.forward);
@@ -99,6 +119,27 @@ pub const LIMIT: usize = 8 * 1024 * 1024;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_swap_preserves_waiting_page_until_request_changes() {
+        let mut p = PaneState::new("scope");
+        p.search_active = true;
+        p.structured_search = true;
+        p.search_query = "ext:txt".into();
+        p.history_back.push("prev".into());
+        let mut original = Snapshot::capture(&p);
+        original.loaded = 500;
+        original.selected.insert("target".into());
+        original.primary = Some("target".into());
+        original.anchor = Some("target".into());
+        original.y = 850.;
+        original.clone().queue(&mut p);
+        assert_eq!(Snapshot::for_swap(&p), original);
+        p.primary_selected = Some("changed".into());
+        assert_eq!(Snapshot::for_swap(&p).primary.as_deref(), Some("changed"));
+        p.active_request_id += 1;
+        assert_eq!(Snapshot::for_swap(&p).loaded, 0);
+    }
+
     #[test]
     fn content_draft_is_never_executed_by_receiver() {
         let mut a = PaneState::new(r"D:\scope");

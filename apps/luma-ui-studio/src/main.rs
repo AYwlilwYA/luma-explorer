@@ -3533,7 +3533,9 @@ mod win_app {
                 }
 
                 // ---- NEW PUBLIC CONTROLS: LumaToolbar (命令工具栏) ----
-                let tb_card = RectF::new(gx, y + dy, gw, 74.0);
+                let pane_width = (gw - 34.) * 0.5;
+                let pane_height = luma_ui::toolbar::pane_toolbar_height(pane_width, false);
+                let tb_card = RectF::new(gx, y + dy, gw, 74.0 + pane_height);
                 draw_mid_card(&canvas, &mut self.card_rects, tb_card, a, &self.ripples);
                 canvas.draw_text("命令工具栏公共控件 (LumaToolbar) · 图标按钮 / 分隔线 / 主操作胶囊 / 禁用态", RectF::new(tb_card.x + 14.0, tb_card.y + 8.0, tb_card.w - 28.0, 18.0), TextStyle::Caption, palette.text_secondary.mul_alpha(a));
                 let tb_items = [
@@ -3571,7 +3573,18 @@ mod win_app {
                     self.demo_tooltip_targets.push((format!("tb_{}", th.id), th.rect, format!("{}（悬停气泡预览）", th.id), sc));
                     self.hits.push(HitRegion { id: 720 + ti as u32, rect: th.rect, action: Action::ToolbarCmd(th.id), overlay: false });
                 }
-                y += 88.0;
+                for (side, title) in ["文档", "图片"].into_iter().enumerate() {
+                    let bar = RectF::new(tb_card.x + 14. + side as f32 * (pane_width + 6.), tb_card.y + 68., pane_width, pane_height);
+                    let first = 32700 + side as u32 * 10;
+                    let hits = canvas.draw_pane_toolbar(bar, side == 0, title, side == 0, &palette, a, |i, _| {
+                        let id = first + i as u32;
+                        (self.hover_deck.hover_amount(id), self.hover_deck.press_amount(id))
+                    });
+                    for (i, item) in hits.into_iter().enumerate() {
+                        self.hits.push(HitRegion { id: first + i as u32, rect: item.rect, action: Action::ToolbarCmd(item.id), overlay: false });
+                    }
+                }
+                y += 88.0 + pane_height;
 
                 // ---- NEW PUBLIC CONTROLS: LumaReorderBoard (可拖拽重排磁贴板) + LumaCalendar & LumaClock ----
                 let bot_h = 286.0;

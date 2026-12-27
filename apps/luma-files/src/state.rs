@@ -3829,10 +3829,12 @@ impl LumaFilesState {
         self.invalidate_address_submit();
         self.invalidate_delete_confirm();
         let tab = self.current_tab_mut();
-        if tab.dual_pane {
-            tab.active_pane = pane;
-        } else {
-            tab.active_pane = PaneId::Left;
+        let next = if tab.dual_pane { pane } else { PaneId::Left };
+        if tab.active_pane != next {
+            tab.active_pane = next;
+            let query = tab.active().search_query.clone();
+            self.search_input.set_all(query, false);
+            self.suggestions.search_draft = None;
         }
     }
 
@@ -4377,6 +4379,20 @@ mod tests {
         ];
         assert_eq!(detect_folder_template(r"D:\Audio", &songs), FolderTemplate::Music);
         assert_eq!(parse_music_artist_hint("周杰伦 - 晴天.flac"), "周杰伦");
+    }
+
+    #[test]
+    fn activating_other_pane_updates_its_search_without_clearing_the_first() {
+        let mut s = LumaFilesState::new("left".into());
+        let tab = s.current_tab_mut();
+        tab.dual_pane = true;
+        tab.left.search_query = "ext:pdf".into();
+        tab.right.search_query = "name:album".into();
+        s.activate_pane(PaneId::Right);
+        assert_eq!(s.search_input.text, "name:album");
+        s.activate_pane(PaneId::Left);
+        assert_eq!(s.search_input.text, "ext:pdf");
+        assert_eq!(s.current_tab().right.search_query, "name:album");
     }
 
     #[test]

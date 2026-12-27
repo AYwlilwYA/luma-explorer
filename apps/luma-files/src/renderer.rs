@@ -3369,91 +3369,30 @@ pub mod win {
 
             let mut cur_y = t;
             if dual {
-                let bar_bg = if is_active {
-                    file_accent(0.14)
-                } else {
-                    crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d()
-                };
-                self.fill_rr(l, cur_y, r, cur_y + 30.0, 0.0, bar_bg);
-                let label = format!(
-                    "{} · {}",
-                    if pane_id == PaneId::Left { "左栏" } else { "右栏" },
-                    pane.display_title()
-                );
-                let btns_reserved_w = if pane_id == PaneId::Left { 168.0 } else { 220.0 };
-                let title_r = (r - btns_reserved_w).max(l + 48.0);
-                self.draw_text(
-                    &label,
-                    &self.font_ui_bold,
-                    l + 10.0,
-                    cur_y,
-                    title_r,
-                    cur_y + 30.0,
-                    if is_active { accent } else { text_dim },
-                );
-                self.push_hit(l, cur_y, title_r, cur_y + 30.0, HitTarget::PaneBar(pane_id));
-
-                // Luma UI Studio standard interactive pill button helper (smooth hover fill, border highlight, pressed sink)
-                let draw_pane_btn = |renderer: &mut Self, bx: f32, bw: f32, text: &str, text_col: D2D1_COLOR_F, is_accent: bool, hit: HitTarget| {
-                    let bt = cur_y + 4.0;
-                    let bb = cur_y + 26.0;
-                    let br = bx + bw;
-                    let (ht, prs) = renderer.btn_hover_t(state, bx, bt, br, bb);
-                    let dy = if prs { 1.0 } else { -0.5 * ht };
-                    let bg = if is_accent {
-                        rgba(
-                            accent.r,
-                            accent.g,
-                            accent.b,
-                            if prs { 0.24 } else { 0.08 + 0.12 * ht },
-                        )
-                    } else {
-                        rgba(
-                            1.0,
-                            1.0,
-                            1.0,
-                            if prs { 0.14 } else { 0.065 + 0.075 * ht },
-                        )
-                    };
-                    let bd = if is_accent {
-                        rgba(
-                            accent.r,
-                            accent.g,
-                            accent.b,
-                            if prs { 0.55 } else { 0.18 + 0.30 * ht },
-                        )
-                    } else {
-                        rgba(
-                            1.0,
-                            1.0,
-                            1.0,
-                            if prs { 0.32 } else { 0.08 + 0.18 * ht },
-                        )
-                    };
-                    renderer.fill_rr(bx, bt + dy, br, bb + dy, 5.5, bg);
-                    renderer.bind_reveal(luma_ui::RectF::new(bx, bt + dy, bw, bb - bt), 5.5, ht, 1.);
-                    renderer.stroke_rr(bx, bt + dy, br, bb + dy, 5.5, bd);
-                    renderer.draw_text(text, &renderer.font_center, bx, bt + dy, br, bb + dy, text_col);
-                    renderer.push_hit(bx, bt, br, bb, hit);
-                };
-
-                let mut drx = r - 6.0;
-                let mv_lbl = if pane_id == PaneId::Left { "移动→" } else { "←移动" };
-                draw_pane_btn(self, drx - 50.0, 50.0, mv_lbl, text_main, false, HitTarget::PaneMoveToOther(pane_id));
-                drx -= 54.0;
-
-                let cp_lbl = if pane_id == PaneId::Left { "复制→" } else { "←复制" };
-                draw_pane_btn(self, drx - 50.0, 50.0, cp_lbl, text_main, false, HitTarget::PaneCopyToOther(pane_id));
-                drx -= 54.0;
-
-                if pane_id == PaneId::Left {
-                    draw_pane_btn(self, drx - 48.0, 48.0, "⇄ 交换", accent, true, HitTarget::PaneSwap);
-                } else {
-                    draw_pane_btn(self, drx - 48.0, 48.0, "≡ 同步", accent, true, HitTarget::PaneSync);
-                    drx -= 52.0;
-                    draw_pane_btn(self, drx - 50.0, 50.0, "≠ 差异", text_main, false, HitTarget::PaneSelectDiff(pane_id));
+                let left = pane_id == PaneId::Left;
+                let height = luma_ui::toolbar::pane_toolbar_height(r - l, left);
+                if let Some(canvas) = &self.menu_canvas {
+                    let hits = canvas.draw_pane_toolbar(
+                        luma_ui::RectF::new(l, cur_y, r - l, height), left,
+                        &pane.display_title(), is_active, &crate::appearance::palette(), 1.,
+                        |_, rect| {
+                            let (h, down) = self.btn_hover_t(state, rect.x, rect.y, rect.x + rect.w, rect.y + rect.h);
+                            (h, down as u8 as f32)
+                        },
+                    );
+                    for hit in hits {
+                        let target = match hit.id {
+                            "交换" => HitTarget::PaneSwap,
+                            "同步" => HitTarget::PaneSync,
+                            "差异" => HitTarget::PaneSelectDiff(pane_id),
+                            "复制" => HitTarget::PaneCopyToOther(pane_id),
+                            "移动" => HitTarget::PaneMoveToOther(pane_id),
+                            _ => HitTarget::PaneBar(pane_id),
+                        };
+                        self.hits.push(HitRegion { rect: hit.rect.to_d2d(), target });
+                    }
                 }
-                cur_y += 30.0;
+                cur_y += height;
             }
 
             // Error state (wrapped cleanly so nothing clips horizontally!)

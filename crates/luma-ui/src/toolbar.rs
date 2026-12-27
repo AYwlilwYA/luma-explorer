@@ -119,6 +119,57 @@ pub fn layout_toolbar_items(bar_rect: RectF, items: &[LumaToolbarItem]) -> Vec<R
     out
 }
 
+/// 双栏操作按完整按钮换行，标题和命中区使用同一组矩形。
+pub fn pane_toolbar_height(width: f32, left: bool) -> f32 {
+    let columns = (((width - 8.) / 42.).floor() as usize).max(1);
+    let count: usize = if left { 4 } else { 5 };
+    30. * count.div_ceil(columns) as f32
+}
+
+pub fn pane_toolbar_layout(bar: RectF, left: bool) -> Vec<ToolbarHit> {
+    let width = (bar.w - 8.).max(0.);
+    if width < 42. {
+        return Vec::new();
+    }
+    let ids: &[&'static str] = if left {
+        &["左栏", "交换", "复制", "移动"]
+    } else {
+        &["右栏", "差异", "同步", "复制", "移动"]
+    };
+    let columns = ((width / 42.).floor() as usize).min(ids.len());
+    let mut hits = Vec::with_capacity(ids.len());
+    for (row, chunk) in ids.chunks(columns).enumerate() {
+        let slot = (width / chunk.len() as f32).min(54.);
+        let mut x = bar.x + 4.;
+        for (i, &id) in chunk.iter().enumerate() {
+            let w = if i == 0 && row == 0 { width - slot * (chunk.len() - 1) as f32 } else { slot };
+            hits.push(ToolbarHit { id, rect: RectF::new(x, bar.y + 3. + 30. * row as f32, w - 2., 24.) });
+            x += w;
+        }
+    }
+    hits
+}
+
+#[test]
+fn pane_commands_fit_each_visible_width() {
+    for width in 98..=1024 {
+        for left in [false, true] {
+            let height = pane_toolbar_height(width as f32, left);
+            let hits = pane_toolbar_layout(RectF::new(10., 20., width as f32, height), left);
+            assert_eq!(hits.len(), if left { 4 } else { 5 });
+            for (i, hit) in hits.iter().enumerate() {
+                let a = hit.rect;
+                assert!(a.w >= 39.99 && a.x >= 10. && a.x + a.w <= 10. + width as f32);
+                assert!(a.y >= 20. && a.y + a.h <= 20. + height);
+                for other in &hits[i + 1..] {
+                    let b = other.rect;
+                    assert!(a.x + a.w <= b.x || a.y + a.h <= b.y);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 pub mod d2d {
     use super::{LumaToolbarItem, ToolbarHit, ToolbarIcon, layout_toolbar_items};
@@ -127,6 +178,30 @@ pub mod d2d {
     use crate::widgets::{ButtonTone, RectF, TextStyle};
 
     impl LumaCanvas {
+        pub fn draw_pane_toolbar(
+            &self, bar: RectF, left: bool, title: &str, active: bool,
+            palette: &LumaPalette, alpha: f32,
+            feedback: impl Fn(usize, RectF) -> (f32, f32),
+        ) -> Vec<ToolbarHit> {
+            let hits = super::pane_toolbar_layout(bar, left);
+            for (i, hit) in hits.iter().enumerate() {
+                let (hover, press) = feedback(i, hit.rect);
+                let full;
+                let label = match hit.id {
+                    side if i == 0 && hit.rect.w >= 88. => {
+                        full = self.breadcrumb_label(&format!("{side} · {title}"), hit.rect.w).0;
+                        &full
+                    }
+                    "复制" if hit.rect.w >= 50. => if left { "复制→" } else { "←复制" },
+                    "移动" if hit.rect.w >= 50. => if left { "移动→" } else { "←移动" },
+                    id => id,
+                };
+                let tone = if i == 0 && active { ButtonTone::Tinted } else { ButtonTone::Ghost };
+                self.draw_button(hit.rect, label, tone, palette, hover, press, alpha);
+            }
+            hits
+        }
+
         fn draw_toolbar_icon(&self, icon: ToolbarIcon, cx: f32, cy: f32, col: Rgba) {
             match icon {
                 ToolbarIcon::None => {}

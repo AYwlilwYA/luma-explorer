@@ -1077,6 +1077,7 @@ mod win_app {
         address_choices: crate::navigation::AddressCycle,
         address_jobs: crate::navigation::AddressJobs,
         search_history: crate::search_expr::History,
+        pending_search: Option<(u64, PaneId, u64)>,
         pending_menu: Option<PendingMenu>,
         tag_job: Option<std::sync::mpsc::Receiver<tags::Reply>>,
         zip_dismissed:Vec<crate::engine_worker::win::zip_external::Offer>,
@@ -2760,6 +2761,7 @@ mod win_app {
                     address_choices: Default::default(),
                     address_jobs: Default::default(),
                     search_history: Default::default(),
+                    pending_search: None,
                     hwnd,
                     state,
                     engine,
@@ -4458,6 +4460,14 @@ mod win_app {
         }
     }
 
+    fn resume_pane(ctx: &mut AppContext, side: PaneId, snapshot: crate::handoff::Snapshot) {
+        if !snapshot.query.is_empty() {
+            tracing::debug!(target:"luma_files::handoff",?side,loaded=snapshot.loaded,"resume scoped search");
+            send_search(ctx, side, snapshot.query.clone());
+        }
+        snapshot.queue(ctx.state.current_tab_mut().pane_mut(side));
+    }
+
     fn resume_tab(ctx:&mut AppContext,payload:crate::MergeTabPayload) {
         let Some(panes)=payload.panes else{return};
         unsafe { let _ = KillTimer(Some(ctx.hwnd), TIMER_SEARCH_DEBOUNCE); }
@@ -4472,11 +4482,7 @@ mod win_app {
         ctx.state.current_tab_mut().active_pane=active;
         for (side,snapshot) in [PaneId::Left,PaneId::Right].into_iter().zip(panes){
             if side==PaneId::Right && !dual{break}
-            if !snapshot.query.is_empty(){
-                tracing::debug!(target:"luma_files::handoff",?side,loaded=snapshot.loaded,"resume scoped search");
-                send_search(ctx, side, snapshot.query.clone());
-            }
-            snapshot.queue(ctx.state.current_tab_mut().pane_mut(side));
+            resume_pane(ctx, side, snapshot);
         }
         if let Some(id)=payload.receipt {
             let tab=ctx.state.current_tab();
@@ -5679,7 +5685,8 @@ mod win_app {
         };
         let dual = ctx.state.current_tab().dual_pane;
         let w = if r > l { r - l } else { (ctx.width - 220.) / if dual { 2. } else { 1. } };
-        let h = if b > t { b - t - if dual { 30. } else { 0. } } else { ctx.height - 200. };
+        let tools = if dual { luma_ui::toolbar::pane_toolbar_height(w, id == PaneId::Left) } else { 0. };
+        let h = if b > t { b - t - tools } else { ctx.height - 200. };
         (w.max(120.), h.max(40.))
     }
 
@@ -7123,10 +7130,13 @@ mod win_app {
                                 }
                             }
                             TIMER_SEARCH_DEBOUNCE => {
-                                let pane = ctx.state.current_tab().active_pane;
-                                let q = ctx.state.current_tab().pane(pane).search_query.clone();
-                                if !q.trim().is_empty() {
-                                    send_search(ctx, pane, q);
+                                let Some((id, pane, generation)) = ctx.pending_search.take() else { return };
+                                let tab = ctx.state.current_tab();
+                                let p = tab.pane(pane);
+                                if tab.id == id && p.active_request_id == generation
+                                    && !p.content_pending && !p.search_query.trim().is_empty()
+                                {
+                                    send_search(ctx, pane, p.search_query.clone());
                                 }
                             }
                             _ => {}
@@ -10660,6 +10670,8 @@ mod win_app {
                 p.search_more = false;
             } else {
                 unsafe {
+                    let tab = ctx.state.current_tab();
+                    ctx.pending_search = Some((tab.id, pane, tab.pane(pane).active_request_id));
                     let _ = SetTimer(Some(ctx.hwnd), TIMER_SEARCH_DEBOUNCE, 180, None);
                 }
             }
@@ -11939,18 +11951,23 @@ mod win_app {
                 send_navigate(ctx, pane, path, None );
             }
             HitTarget::TagAction(action) => tag_sidebar(ctx, action),
-            HitTarget::PaneBar(pid) => ctx.state.activate_pane(pid),
+            HitTarget::PaneBar(pid) => {
+                ctx.state.activate_pane(pid);
+                sync_preview_for_active_tab(ctx);
+            }
             HitTarget::PaneSwap => {
                 if ctx.state.current_tab().dual_pane {
+                    ctx.pending_search = None;
                     ctx.state.swap_panes();
+                    tracing::debug!(target:"luma_files::handoff","swap panes");
                     for side in [PaneId::Left, PaneId::Right] {
                         let p = ctx.state.current_tab().pane(side);
+                        let snapshot = crate::handoff::Snapshot::for_swap(p);
                         let (path, select) = (p.current_path.clone(), p.pending_select.clone());
                         send_navigate(ctx, side, path, select);
+                        resume_pane(ctx, side, snapshot);
                     }
-                    let query = ctx.state.current_tab().active().search_query.clone();
-                    ctx.state.search_input.set_all(query, false);
-                    sync_preview_for_active_tab(ctx);
+                    sync_tab_controls(ctx);
                 }
             }
             HitTarget::PaneSync => {

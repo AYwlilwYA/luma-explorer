@@ -441,3 +441,9 @@
 - state.rs 区分编辑中的正文草稿与已提交搜索。未提交草稿不作为文件名过滤，不在交接时启动，输入框和底部状态沿用现有控件。重用 tab_delivery.rs 的双请求回执、SharedAxisAnim 和现有 luma-ui 搜索输入。回退点 rollback/search-tab-daf9df9。
 - 固定客机 guestlab/tab19.cmd，输出 vm-out/tab19。三个路径分别准备 530 个同名样本，两窗格预期分别恢复 500 和 530 项，检查选中路径、加载下一页与未提交正文草稿。另含 content_draft_is_never_executed_by_receiver 和 pending_content_does_not_filter_filenames_or_drop_selection。
 - 构建 AB3FCE3B 和测试 3A965F6F 编译通过，脚本语法检查通过。UE 连续启动，避让后客机关机，尚无本版运行结果。
+
+### 第一批 · 双栏交换搜索状态与工具条（2026-12-27）
+
+- luma-files/src/main.rs 的 PaneSwap 和跨窗口交接共用 resume_pane。每个窗格以新代次打开自己的路径并继续分页。handoff.rs 的 for_swap 保留未完成的分页、选中和锚点；若请求已变化则不用旧状态。输入延迟搜索绑定原标签、窗格、请求号。state.rs 切换窗格同步搜索框，点击栏标题同时切换预览。
+- crates/luma-ui/src/toolbar.rs 的 pane_toolbar_layout、pane_toolbar_height、draw_pane_toolbar 复用 draw_button。renderer.rs 的 render_pane 按控件返回矩形绑定动作。应用和 UI Studio 共用组件、悬停及按压。窄窗按 42 DIP 整个槽位折行，标题过长时只留栏名，网格可视高度随之调整。UI Studio 在命令工具栏示例下方。回退点 rollback/dual-swap-34705f3。
+- guestlab/tab20.cmd 包含 tab19 的跨窗和草稿检查，新增交换后完整路径、两边继续分页、narrow.png 窄窗检查。测试包含 pane_commands_fit_each_visible_width（98–1024 DIP）、activating_other_pane_updates_its_search_without_clearing_the_first、repeated_swap_preserves_waiting_page_until_request_changes。日志 luma_files::handoff 只记录交换与条数。
