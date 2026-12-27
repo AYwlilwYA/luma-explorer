@@ -422,3 +422,9 @@
 
 - 依据 move16/redo2.png 的旧内容修复。finish_listing 更新可见选中目录的预览代次，不先清空画面。engine_worker 最多采样 5000 项，失败不显示为空，部分读取明确标识。renderer 的 folder_body 与 state 的复制文本共用 folder_summary。
 - release 编译及测试编译通过。guestlab/move17.cmd 检查两轮移动撤销、冲突、重做及大文件夹预览计数，待 UE 退出后在固定客机核对截图。
+- 固定客机 move17 实测文件管理器 260 通过、13 忽略，文件引擎 59 通过、3 忽略，14 项 GUI 检查全过。vm-out/move17/tabs/redo2.png 只显示 blocker.txt，partial.png 显示已读取 5000 项。二进制 D61A7156。
+
+### 双 Dock 滚动与最小化落点（2026-12-27）
+
+- luma-ui 的 edge_shelf::dock_viewport 负责初次显示和收窄时的前台项保留。shell-host::render_all_docks 在合并、展开、详细三种模式下先排完整列表再截取，32 项只限制一帧绘制数量，用户滚动不追焦。dock_fallback_target 在溢出时用 viewport_slot 把整表位置换算为可见位置，屏外应用贴近对应边缘。日志沿用 dock，只有窗口数量与区间。回退点 rollback/dwell-overflow-ad6d4e7，单独撤销此提交即可保留文件管理器修复。
+- guestlab/dock17.cmd 在固定客机执行，vm-out/dock17 下 shell_tests 120 通过、2 忽略，ui_tests 274 通过。双实例夹具验证重排后两端均能访问 70 个组，另覆盖 1 到 32 项容量、收窄、手动滚离、最小化估算和转场边界。单屏客机，真实双屏动画和不同缩放仍待验。

@@ -255,6 +255,39 @@ impl DwellMotion {
     }
 }
 
+/// 初次展示或收窄时让前台项留在视野内，手动滚动后不追焦。
+pub fn dock_viewport(
+    total: usize, capacity: usize, offset: usize, previous: usize, active: Option<usize>,
+) -> (usize, usize) {
+    let cap = capacity.max(1).min(total);
+    let mut start = offset.min(total - cap);
+    if let Some(index) = active.filter(|&i| i < total)
+        && (previous == 0 || (previous > cap && (offset..offset.saturating_add(previous)).contains(&index)))
+    {
+        start = start.clamp((index + 1).saturating_sub(cap), index);
+    }
+    (start, start + cap)
+}
+
+#[test]
+fn viewport_keeps_focus_on_shrink_but_allows_scrolling_away() {
+    assert_eq!(dock_viewport(70, 6, 0, 0, Some(68)), (63, 69));
+    assert_eq!(dock_viewport(70, 6, 62, 6, Some(68)), (62, 68));
+    assert_eq!(dock_viewport(70, 4, 60, 10, Some(68)), (65, 69));
+    assert_eq!(dock_viewport(70, 4, 50, 10, Some(68)), (50, 54));
+    assert_eq!(dock_viewport(3, 6, 62, 6, None), (0, 3));
+    assert_eq!(dock_viewport(0, 6, 62, 6, None), (0, 0));
+    for cap in 1..=32 {
+        let mut seen = [false; 70];
+        for offset in 0..=70 {
+            let (a, b) = dock_viewport(70, cap, offset, cap, Some(69));
+            assert_eq!(b - a, cap);
+            seen[a..b].fill(true);
+        }
+        assert!(seen.into_iter().all(|v| v));
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DwellRow {
     pub primary: i32,

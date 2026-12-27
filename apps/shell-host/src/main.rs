@@ -193,13 +193,15 @@ fn move_in_group(
     true
 }
 
-// 可见切片：按容量和滚动偏移给出起止；容量为 0 或未超出时返回全部。
+#[cfg(test)]
 fn dock_visible_slice(total: usize, cap: usize, scroll_offset: usize) -> (usize, usize) {
-    if cap == 0 || total <= cap {
-        return (0, total);
-    }
-    let start = scroll_offset.min(total - cap);
-    (start, (start + cap).min(total))
+    luma_ui::edge_shelf::dock_viewport(total, cap, scroll_offset, cap, None)
+}
+
+// 布局切换时，屏外应用以对应的可见边缘为最小化落点。
+fn viewport_slot(index: usize, total: usize, start: usize, visible: usize) -> (usize, usize) {
+    if visible == 0 { return (index, total); }
+    (index.saturating_sub(start).min(visible - 1), visible)
 }
 
 // 还原落点：本次最小化有记录时用记录；最大化窗口按原属屏工作区；其余用还原矩形。
@@ -369,6 +371,33 @@ mod dock_dual_instance_tests {
             assert!(move_in_order(&mut dock.custom_order, from_key, to_key));
             publish_dock_order(&mut self.book, &dock.custom_order, &dock.intra);
         }
+    }
+
+    #[test]
+    fn both_docks_reach_all_seventy_groups_after_reordering() {
+        let names: Vec<_> = (0..70).map(|i| format!("app{i}")).collect();
+        let mut fx = Fixture::new(single_groups(&names.iter().map(String::as_str).collect::<Vec<_>>()));
+        fx.render_all();
+        fx.drag(0, "g:app69", "g:app0");
+        let first = fx.render_all();
+        assert_eq!(first[0].0[0], "g:app69");
+        assert_eq!(first[1].0[0], "g:app69");
+        for i in 0..2 {
+            let mut seen = std::collections::HashSet::new();
+            for offset in 0..70 {
+                fx.docks[i].scroll_offset = offset;
+                let views = fx.render_all();
+                let (keys, left, right) = &views[i];
+                assert_eq!(keys.len() + *left + *right, 70);
+                assert_eq!(&fx.book.order[*left..70 - *right], keys.as_slice());
+                seen.extend(keys.iter().cloned());
+            }
+            assert_eq!(seen.len(), 70);
+        }
+        assert_eq!(crate::viewport_slot(68, 70, 65, 5), (3, 5));
+        assert_eq!(crate::viewport_slot(5, 70, 65, 5), (0, 5));
+        assert_eq!(crate::viewport_slot(69, 70, 0, 5), (4, 5));
+        assert_eq!(crate::viewport_slot(4, 70, 0, 0), (4, 70));
     }
 
     #[test]
@@ -6854,7 +6883,7 @@ fn run_windows_host() {
                 DockStyle::ExpandedCompact | DockStyle::DetailedPill => {
                     let keys: Vec<String> = wins.iter().map(|w| format!("w:{}", w.id.hwnd)).collect();
                     let perm = sort_indices_by_order(&keys, order);
-                    let total = perm.len().min(MAX_DOCK_ITEMS);
+                    let total = perm.len();
                     let pos = perm.iter().take(total).position(|&i| wins[i].id == wid)?;
                     Some((pos, total))
                 }
@@ -6878,6 +6907,9 @@ fn run_windows_host() {
                 if dock.is_dwell() { continue; }
                 if dock.owner_monitor.id.0 != entry.monitor.0 { continue; }
                 let Some((pos, count)) = self.dock_fallback_slot(dock, wid) else { continue; };
+                let (pos, count) = if dock.overflow_left + dock.overflow_right > 0 {
+                    crate::viewport_slot(pos, count, dock.overflow_left, dock.rendered_ids.len())
+                } else { (pos, count) };
                 let local = window_monitor == dock.host_monitor.id;
                 let rank = desktop_effects::dock_rank(di, preferred, local, dock.is_remote_proxy);
                 if best.is_none_or(|(best_rank, _, _, _)| rank < best_rank) {
@@ -12392,16 +12424,6 @@ fn run_windows_host() {
                                 bucket_wins.push(vec![*win]);
                             }
                         }
-                        // If total app groups ever exceed MAX_DOCK_ITEMS (32), evict the oldest inactive group
-                        // so newly launched / active apps (e.g. 11th+ app like mstsc) are NEVER dropped.
-                        while bucket_keys.len() > MAX_DOCK_ITEMS {
-                            let evict_idx = bucket_wins
-                                .iter()
-                                .position(|bw| !bw.iter().any(|w| self.state.active_focus == Some(w.id)))
-                                .unwrap_or(0);
-                            bucket_keys.remove(evict_idx);
-                            bucket_wins.remove(evict_idx);
-                        }
                         for (gkey, mut bwins) in bucket_keys.into_iter().zip(bucket_wins.into_iter()) {
                             if bwins.len() > 1
                                 && let Some(ord) = book_entry.intra.get(&gkey)
@@ -12415,9 +12437,6 @@ fn run_windows_host() {
                             if is_expanded {
                                 // Split merged app group in-place into individual window icons
                                 for win in bwins {
-                                    if items.len() >= MAX_DOCK_ITEMS + 8 {
-                                        break;
-                                    }
                                     let idx = items.len();
                                     ids.push(win.id);
                                     groups.push(vec![win.id]);
@@ -12469,7 +12488,7 @@ fn run_windows_host() {
                         }
                     }
                     DockStyle::ExpandedCompact => {
-                        for win in all_wins.iter().take(MAX_DOCK_ITEMS) {
+                        for win in &all_wins {
                             let idx = ids.len();
                             ids.push(win.id);
                             groups.push(vec![win.id]);
@@ -12491,23 +12510,12 @@ fn run_windows_host() {
                         }
                     }
                     DockStyle::DetailedPill => {
-                        let cap = max_detailed_items_for_width(max_w_dip).min(MAX_DOCK_ITEMS);
-                        let total = all_wins.len();
-                        let start = if total > cap {
-                            dock.scroll_offset.min(total - cap)
-                        } else {
-                            0
-                        };
-                        let overflow = total.saturating_sub(start + cap);
-                        for (pos, win) in all_wins.iter().skip(start).take(cap).enumerate() {
+                        for win in &all_wins {
                             let idx = ids.len();
                             ids.push(win.id);
                             groups.push(vec![win.id]);
                             gkeys.push(format!("w:{}", win.id.hwnd));
-                            let mut lbl = short_dock_label(&win.title);
-                            if overflow > 0 && pos + 1 == cap {
-                                lbl = format!("{lbl} (+{overflow})");
-                            }
+                            let lbl = short_dock_label(&win.title);
                             items.push(DockItemVisual {
                                 label: lbl,
                                 is_active: self.state.active_focus == Some(win.id),
@@ -12648,13 +12656,7 @@ fn run_windows_host() {
                         }
                     })
                     .collect();
-                // 详细模式在构建项时已按滚动截断，顺序簿仍须看到全部窗口，避免滚出视野的项被丢弃。
-                let full_keys: Vec<String> = if matches!(style, DockStyle::DetailedPill) {
-                    all_wins.iter().map(|w| format!("w:{}", w.id.hwnd)).collect()
-                } else {
-                    order_keys.clone()
-                };
-                if let Some(perm) = resolve_shared_order(book_entry, &order_keys, &full_keys) {
+                if let Some(perm) = resolve_shared_order(book_entry, &order_keys, &order_keys) {
                     let mut old_items: Vec<Option<DockItemVisual>> = items.into_iter().map(Some).collect();
                     let mut old_ids: Vec<Option<WindowId>> = ids.into_iter().map(Some).collect();
                     let mut old_groups: Vec<Option<Vec<WindowId>>> = groups.into_iter().map(Some).collect();
@@ -12693,37 +12695,30 @@ fn run_windows_host() {
                     });
                 }
 
-                let mut ov_left = 0usize;
-                let mut ov_right = 0usize;
-                if is_compact {
-                    let cap = max_compact_items_for_width(max_w_dip).min(MAX_DOCK_ITEMS);
-                    let total = items.len();
-                    let (start, end) = dock_visible_slice(total, cap, dock.scroll_offset);
-                    if start > 0 || end < total {
-                        ov_left = start;
-                        ov_right = total.saturating_sub(end);
-                        let (take, skip) = (end - start, start);
-                        items = items.into_iter().skip(skip).take(take).collect();
-                        if ids.len() >= end {
-                            ids = ids.into_iter().skip(skip).take(take).collect();
-                        }
-                        if groups.len() >= end {
-                            groups = groups.into_iter().skip(skip).take(take).collect();
-                        }
-                        if gkeys.len() >= end {
-                            gkeys = gkeys.into_iter().skip(skip).take(take).collect();
-                        }
-                    }
+                // 所有样式先排序再裁切，绘制上限不限制可访问的窗口总数。
+                let cap = if is_compact {
+                    max_compact_items_for_width(max_w_dip)
                 } else {
-                    let cap = max_detailed_items_for_width(max_w_dip).min(MAX_DOCK_ITEMS);
-                    let total = all_wins.len();
-                    let (start, end) = dock_visible_slice(total, cap, dock.scroll_offset);
-                    if start > 0 || end < total {
-                        ov_left = start;
-                        ov_right = total.saturating_sub(end);
+                    max_detailed_items_for_width(max_w_dip)
+                }.min(MAX_DOCK_ITEMS);
+                let total = items.len();
+                let (start, end) = luma_ui::edge_shelf::dock_viewport(
+                    total, cap, dock.scroll_offset, dock.rendered_ids.len(),
+                    items.iter().position(|item| item.is_active),
+                );
+                let (ov_left, ov_right) = (start, total - end);
+                if start > 0 || end < total {
+                    if (ov_left, ov_right) != (dock.overflow_left, dock.overflow_right) {
+                        log_input_event("dock", &format!("viewport total={total} cap={cap} start={start} end={end}"));
+                    }
+                    items = items.drain(start..end).collect();
+                    ids = ids.drain(start..end).collect();
+                    groups = groups.drain(start..end).collect();
+                    gkeys = gkeys.drain(start..end).collect();
+                    if !is_compact && ov_right > 0 && let Some(last) = items.last_mut() {
+                        last.label.push_str(&format!(" (+{ov_right})"));
                     }
                 }
-
                 let w_px = (compute_dock_width_dip_styled(items.len(), max_w_dip, is_compact) * h_scale)
                     .round() as i32;
                 let h_px = (dock_height_dip_for_mode(is_compact, self.config.topbar_bottom) * h_scale).round() as i32;
