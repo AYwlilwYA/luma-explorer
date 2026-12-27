@@ -1966,17 +1966,14 @@ pub struct ConflictPromptUi {
 pub enum FileCtxSubmenu {
     Pack,
     SendTo,
-    MoreExt,
     ExtSub(usize),
 }
 
 impl FileCtxSubmenu {
-    pub fn hover(action: &str, current: Option<Self>) -> Option<Self> {
+    pub fn hover(action: &str) -> Option<Self> {
         match action {
             "pack_menu" => Some(Self::Pack),
             "sendto" => Some(Self::SendTo),
-            "more_ext" => Some(Self::MoreExt),
-            "more_ext_next_page" => current,
             _ => None,
         }
     }
@@ -2340,7 +2337,6 @@ pub struct LumaFilesState {
     pub ctx_menu_locked_win_pos: Option<(u64, i32, i32, bool)>,
     pub ctx_menu_target_path: Option<String>,
     pub ctx_menu_target: Option<MenuTarget>,
-    pub ctx_more_ext_page: usize,
     pub ctx_menu_scroll_y: f32,
     pub ctx_menu_screen_pos: Option<(i32, i32)>,
     pub ctx_scope_tab: CtxScopeTab,
@@ -2559,7 +2555,6 @@ impl LumaFilesState {
             ctx_menu_locked_win_pos: None,
             ctx_menu_target_path: None,
             ctx_menu_target: None,
-            ctx_more_ext_page: 0,
             ctx_menu_scroll_y: 0.0,
             ctx_menu_screen_pos: None,
             ctx_scope_tab: CtxScopeTab::File,
@@ -4541,12 +4536,10 @@ mod tests {
     }
 
     #[test]
-    fn file_submenu_does_not_collapse_when_turning_its_page() {
+    fn only_real_file_groups_open_children() {
         use FileCtxSubmenu::*;
-        assert_eq!(FileCtxSubmenu::hover("sendto", None), Some(SendTo));
-        assert_eq!(FileCtxSubmenu::hover("copy", Some(SendTo)), None);
-        assert_eq!(FileCtxSubmenu::hover("more_ext_next_page", Some(MoreExt)), Some(MoreExt));
-        assert_eq!(FileCtxSubmenu::hover("more_ext", Some(SendTo)), Some(MoreExt));
+        assert_eq!(FileCtxSubmenu::hover("sendto"), Some(SendTo));
+        assert_eq!(FileCtxSubmenu::hover("copy"), None);
     }
 
     #[test]
@@ -5070,10 +5063,9 @@ mod tests {
         st.begin_menu_extensions("file", pair);
         let (m, actions, _) = FilesRenderer::file_menu_model(&st, PaneId::Left, None);
         let n = m.rows.len();
-        assert!(m.rows[n-3].separator);
-        assert!(matches!(&actions[n-3], HitTarget::CtxRunShellExt(cmd) if cmd == "icom:0:second"));
-        assert!(matches!(&actions[n-2], HitTarget::CtxRunShellExt(cmd) if cmd == "icom:0:first"));
-        assert!(matches!(&actions[n-1], HitTarget::CtxAction("show_more_options")));
+        assert!(m.rows[n-2].separator);
+        assert!(matches!(&actions[n-2], HitTarget::CtxRunShellExt(cmd) if cmd == "icom:0:second"));
+        assert!(matches!(&actions[n-1], HitTarget::CtxRunShellExt(cmd) if cmd == "icom:0:first"));
     }
 
     #[test]

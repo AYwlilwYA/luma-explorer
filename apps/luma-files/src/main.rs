@@ -1122,7 +1122,6 @@ mod win_app {
         submenu_esc_suppress: Option<(i32, i32)>,
         floating_main_bounds: luma_ui::RectF,
         floating_child_bounds: luma_ui::RectF,
-        floating_child_keep: luma_ui::RectF,
         floating_child_scroll: f32,
         floating_child_max_scroll: f32,
         floating_origin: Option<(i32, i32)>,
@@ -2807,7 +2806,6 @@ mod win_app {
                     submenu_esc_suppress: None,
                     floating_main_bounds: Default::default(),
                     floating_child_bounds: Default::default(),
-                    floating_child_keep: Default::default(),
                     floating_child_scroll: 0.,
                     floating_child_max_scroll: 0.,
                     floating_origin: None,
@@ -2989,7 +2987,6 @@ mod win_app {
         ctx.state.ctx_menu_session_id = session;
         ctx.state.ctx_menu_target_path = ctx.state.current_tab().pane(pane).primary_selected.clone();
         ctx.state.ctx_menu_primary_is_dir = primary_dir;
-        ctx.state.ctx_more_ext_page = 0;
         reset_overlay(ctx);
         ctx.menu_aim.reset();
         ctx.state.active_popup = ActivePopup::ContextMenu { x, y, pane, submenu: None };
@@ -3089,7 +3086,6 @@ mod win_app {
         reset_overlay(ctx);
         let session = ctx.state.ctx_menu_session_id.wrapping_add(1).max(1);
         ctx.state.ctx_menu_session_id = session;
-        ctx.state.ctx_more_ext_page = 0;
         ctx.state.begin_background_menu(pane);
         let shift = unsafe {
             (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
@@ -3116,7 +3112,6 @@ mod win_app {
     fn change_submenu(ctx: &mut AppContext, next: Option<MenuChild>) -> bool {
         if !ctx.state.request_submenu(next) { return false; }
         ctx.renderer.discard_submenu_hits();
-        ctx.floating_child_keep = Default::default();
         ctx.floating_ctx_armed = None;
         ctx.floating_ctx_pressed = None;
         if ctx.state.submenu_anim.opening && ctx.state.submenu_anim.progress.value < 0.001 {
@@ -3140,7 +3135,6 @@ mod win_app {
         ctx.floating_ctx_hits.clear();
         ctx.state.ctx_menu_scroll_y = 0.;
         ctx.floating_child_scroll = 0.;
-        ctx.floating_child_keep = Default::default();
         ctx.floating_ctx_hover = (-1., -1.);
         reset_menu_pointer(ctx);
         ctx.floating_menu_bars = Default::default();
@@ -3406,7 +3400,6 @@ mod win_app {
                 | ActivePopup::BlankContextMenu { submenu: Some(_), .. })
             && let Some((x, y)) = menu_client_point(ctx, point)
             && !ctx.floating_menu_bars.within_layer_or_gap(x, y)
-            && !(ctx.floating_child_keep.w > 0. && ctx.floating_child_keep.contains(x, y))
             && change_submenu(ctx, None)
         {
             sync_floating_ctx_menu(ctx);
@@ -3415,8 +3408,8 @@ mod win_app {
 
     fn menu_child(state: &LumaFilesState, target: &HitTarget) -> Option<MenuChild> {
         match (&state.active_popup, target) {
-            (ActivePopup::ContextMenu { submenu, .. }, HitTarget::CtxAction(action)) =>
-                FileCtxSubmenu::hover(action, *submenu).map(MenuChild::File),
+            (ActivePopup::ContextMenu { .. }, HitTarget::CtxAction(action)) =>
+                FileCtxSubmenu::hover(action).map(MenuChild::File),
             (ActivePopup::ContextMenu { .. }, HitTarget::CtxRunShellExt(cmd)) =>
                 state.active_ext_verbs.iter().position(|e| &e.command == cmd && !e.sub_items.is_empty())
                     .map(|i| MenuChild::File(FileCtxSubmenu::ExtSub(i))),
@@ -3599,7 +3592,6 @@ mod win_app {
                                 .rev()
                                 .find(|h| fx >= h.rect.left && fx <= h.rect.right && fy >= h.rect.top && fy <= h.rect.bottom);
                             let inside_child = ctx.floating_child_bounds.contains(fx,fy);
-                            if inside_child { ctx.floating_child_keep = Default::default(); }
                             let hit_t = hit_rec.map(|h| h.target.clone());
                             let next = hit_t.as_ref().and_then(|t| menu_child(&ctx.state,t));
                             let (ox,oy) = ctx.floating_origin.unwrap_or_default();
@@ -13203,23 +13195,9 @@ URL=https://
                     return;
                 }
                 if matches!(ctx.state.active_popup, ActivePopup::ContextMenu { .. })
-                    && let Some(child) = FileCtxSubmenu::hover(act, Some(FileCtxSubmenu::MoreExt))
+                    && let Some(child) = FileCtxSubmenu::hover(act)
                 {
-                    let old_child = ctx.floating_child_bounds;
-                    if act == "more_ext_next_page" {
-                        ctx.state.ctx_more_ext_page = ctx.state.ctx_more_ext_page.wrapping_add(1);
-                    }
                     change_submenu(ctx, Some(MenuChild::File(child)));
-                    if act == "more_ext_next_page" { ctx.floating_child_keep = old_child; }
-                    sync_floating_ctx_menu(ctx);
-                    return;
-                }
-                if act == "show_more_options"
-                    && let ActivePopup::ContextMenu { x, y, pane, .. } = &ctx.state.active_popup
-                {
-                    let (x, y, pane) = (*x, *y, *pane);
-                    let primary_dir = ctx.state.ctx_menu_primary_is_dir;
-                    open_file_menu(ctx, pane, x, y, primary_dir, 2);
                     sync_floating_ctx_menu(ctx);
                     return;
                 }

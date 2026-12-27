@@ -11,8 +11,6 @@ use crate::state::{
 use shell_protocol::menu_policy::MenuOption;
 use std::collections::HashSet;
 
-const EXT_PAGE_SIZE: usize = 24;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetItem {
     pub path: String,
@@ -961,10 +959,8 @@ pub fn build_item_menu(
     let builtin_rows: Vec<(&str, bool)> = builtin_keys.iter().map(|(key, sep)| (*key, *sep)).collect();
     let (order, fixed_rows) = state.arranged_menu(&builtin_rows);
     let mut ordered: Vec<MenuCommand> = Vec::with_capacity(order.len());
-    let mut all_ext: Vec<MenuCommand> = Vec::new();
     let mut ext_ids: Vec<(usize, String)> = Vec::new();
     let mut seen_ext: HashSet<usize> = HashSet::new();
-    let mut shown_ext = 0usize;
 
     for (is_ext, index, separator) in order {
         if is_ext {
@@ -980,11 +976,7 @@ pub fn build_item_menu(
             {
                 command.separator_before = separator;
                 ext_ids.push((index, id));
-                if shown_ext < EXT_PAGE_SIZE {
-                    shown_ext += 1;
-                    ordered.push(command.clone());
-                }
-                all_ext.push(command);
+                ordered.push(command);
             }
         } else if let Some(mut command) = core.get(index).cloned() {
             command.separator_before = separator;
@@ -1003,35 +995,8 @@ pub fn build_item_menu(
             {
                 command.separator_before = !ordered.is_empty();
                 ext_ids.push((index, id));
-                if shown_ext < EXT_PAGE_SIZE {
-                    shown_ext += 1;
-                    ordered.push(command.clone());
-                }
-                all_ext.push(command);
+                ordered.push(command);
             }
-        }
-    }
-
-    if cfg.load_shell_extensions && !drives && !in_recycle {
-        if all_ext.len() > EXT_PAGE_SIZE {
-            ordered.push(core_command(
-                "more_ext",
-                "显示更多扩展",
-                "▸",
-                true,
-                CommandSource::Core,
-                HitTarget::CtxAction("more_ext"),
-            ));
-        }
-        if !classic {
-            ordered.push(core_command(
-                "show_more_options",
-                "显示更多选项",
-                "",
-                true,
-                CommandSource::Core,
-                HitTarget::CtxAction("show_more_options"),
-            ));
         }
     }
 
@@ -1053,29 +1018,12 @@ pub fn build_item_menu(
                 menu.children = command.children.clone();
             }
         }
-        Some(FileCtxSubmenu::MoreExt) => {
-            let start = EXT_PAGE_SIZE.saturating_mul(state.ctx_more_ext_page.saturating_add(1));
-            if start < all_ext.len() {
-                let end = (start + EXT_PAGE_SIZE).min(all_ext.len());
-                menu.children.extend_from_slice(&all_ext[start..end]);
-                if end < all_ext.len() {
-                    menu.children.push(core_command(
-                        "more_ext_next_page",
-                        "下一页",
-                        "▸",
-                        true,
-                        CommandSource::Core,
-                        HitTarget::CtxAction("more_ext_next_page"),
-                    ));
-                }
-            }
-        }
         Some(FileCtxSubmenu::ExtSub(index)) => {
             if let Some(id) = ext_ids
                 .iter()
                 .find(|(active, _)| *active == index)
                 .map(|(_, id)| id.clone())
-                && let Some(command) = all_ext.iter().find(|command| command.id == id)
+                && let Some(command) = menu.commands.iter().find(|command| command.id == id)
             {
                 menu.children = command.children.clone();
             }
@@ -1100,6 +1048,7 @@ pub fn build_item_menu(
                 })
             })
         };
+        let all_ext: Vec<_> = menu.commands.iter().filter(|c| c.id.starts_with("ext:")).collect();
         let ext_verbs = all_ext.iter().map(|command| match &command.exec {
             HitTarget::CtxRunShellExt(raw) if raw.starts_with("icom:") => raw
                 .split_once('\u{1f}')
@@ -1117,9 +1066,6 @@ pub fn build_item_menu(
             total = menu.commands.len(),
             children = menu.children.len(),
             ext_total = all_ext.len(),
-            show_more = menu.commands.iter().any(|command| command.id == "core:show_more_options"),
-            more_ext = menu.commands.iter().any(|command| command.id == "core:more_ext"),
-            more_next = menu.children.iter().any(|command| command.id == "core:more_ext_next_page"),
             run_admin = menu.commands.iter().any(|command| command.id == "core:run_as_admin"),
             run_user = menu.commands.iter().any(|command| command.id == "core:run_as_user"),
             new_window = menu.commands.iter().any(|command| command.id == "core:new_window"),
@@ -1653,8 +1599,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {id}: {:?}", ids(&menu)))
         };
         assert_eq!(pos("ext:top"), 0);
-        assert_eq!(pos("ext:bottom"), menu.commands.len() - 2);
-        assert_eq!(menu.commands.last().map(|command| command.id.as_str()), Some("core:show_more_options"));
+        assert_eq!(pos("ext:bottom"), menu.commands.len() - 1);
         assert_eq!(pos("ext:beforecopy") + 1, pos("core:copy"));
         assert!(menu.commands[pos("ext:beforecopy")].separator_before);
         assert_eq!(pos("ext:aftercut") + 1, pos("core:cut"));
@@ -1716,7 +1661,7 @@ mod tests {
     #[test]
     fn pack_menu_resolves_format_commands() {
         let st = item_state();
-        let menu = build_item_menu(&st, PaneId::Left, FileCtxSubmenu::hover("pack_menu", None));
+        let menu = build_item_menu(&st, PaneId::Left, FileCtxSubmenu::hover("pack_menu"));
         assert_eq!(menu.children.len(), 5);
         assert_eq!(menu.children[0].exec, HitTarget::CtxAction("zip"));
         assert_eq!(menu.children[1].exec, HitTarget::CtxAction("tar_create"));
@@ -1881,53 +1826,25 @@ mod tests {
     }
 
     #[test]
-    fn show_more_options_only_in_modern_menu() {
-        let mut st = item_state();
-        let modern = build_item_menu(&st, PaneId::Left, None);
-        assert!(modern.find_by_id("core:show_more_options").is_some());
-        let target = st.capture_menu_target(PaneId::Left, false, 2).expect("classic target");
-        assert_eq!(target.modifiers, 2);
-        let classic = build_item_menu(&st, PaneId::Left, None);
-        assert!(classic.find_by_id("core:show_more_options").is_none());
-        st.ctx_menu_target.as_mut().unwrap().modifiers = 3;
-        let shift_classic = build_item_menu(&st, PaneId::Left, None);
-        assert!(shift_classic.find_by_id("core:show_more_options").is_none());
-    }
-
-    #[test]
-    fn classic_menu_still_pages_when_extensions_exceed_limit() {
-        let mut st = item_state();
-        st.ctx_menu_cfg.load_shell_extensions = true;
-        st.active_ext_verbs = (0..30)
-            .map(|i| ext_entry(&format!("c{i}"), &format!("Ext{i}"), &format!("cmdc{i}")))
-            .collect();
-        st.capture_menu_target(PaneId::Left, false, 2).expect("classic target");
-        let menu = build_item_menu(&st, PaneId::Left, None);
-        assert!(menu.find_by_id("core:more_ext").is_some());
-        assert!(menu.find_by_id("core:show_more_options").is_none());
-    }
-
-    #[test]
-    fn more_extensions_pages_and_keeps_remaining_entries_reachable() {
-        let mut st = item_state();
-        st.ctx_menu_cfg.load_shell_extensions = true;
-        st.active_ext_verbs = (0..55)
-            .map(|i| ext_entry(&format!("e{i}"), &format!("Ext{i}"), &format!("cmd{i}")))
-            .collect();
-        let main = build_item_menu(&st, PaneId::Left, None);
-        let shown = main.commands.iter().filter(|c| c.id.starts_with("ext:")).count();
-        assert_eq!(shown, EXT_PAGE_SIZE);
-        assert!(main.find_by_id("core:more_ext").is_some());
-        assert!(main.find_by_id("core:show_more_options").is_some());
-        st.ctx_more_ext_page = 0;
-        let page0 = build_item_menu(&st, PaneId::Left, Some(FileCtxSubmenu::MoreExt));
-        assert_eq!(page0.children.len(), EXT_PAGE_SIZE + 1);
-        assert_eq!(page0.children[0].id, format!("ext:e{EXT_PAGE_SIZE}"));
-        assert_eq!(page0.children.last().unwrap().id, "core:more_ext_next_page");
-        st.ctx_more_ext_page = 1;
-        let page1 = build_item_menu(&st, PaneId::Left, Some(FileCtxSubmenu::MoreExt));
-        assert_eq!(page1.children.len(), 55 - EXT_PAGE_SIZE * 2);
-        assert!(page1.children.iter().all(|c| c.id != "core:more_ext_next_page"));
+    fn win10_menu_keeps_every_extension_in_the_first_layer() {
+        for modifiers in [0, 3] {
+            for count in [0, 1, 24, 25, 55] {
+                let mut st = item_state();
+                st.ctx_menu_cfg.load_shell_extensions = true;
+                st.capture_menu_target(PaneId::Left, false, modifiers).expect("target");
+                st.active_ext_verbs = (0..count)
+                    .map(|i| ext_entry(&format!("e{i}"), &format!("Ext{i}"), &format!("cmd{i}")))
+                    .collect();
+                let menu = build_item_menu(&st, PaneId::Left, None);
+                assert!(!menu.commands.iter().any(|c| matches!(c.label.as_str(), "显示更多选项" | "显示更多扩展" | "下一页")));
+                let ext: Vec<_> = menu.commands.iter().filter(|c| c.id.starts_with("ext:")).collect();
+                assert_eq!(ext.len(), count);
+                for i in 0..count {
+                    assert!(ext.iter().any(|c| c.id == format!("ext:e{i}") &&
+                        matches!(&c.exec, HitTarget::CtxRunShellExt(cmd) if cmd == &format!("cmd{i}"))));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1946,7 +1863,6 @@ mod tests {
         let shifted = build_item_menu(&st, PaneId::Left, None);
         assert!(shifted.find_by_id("core:run_as_admin").is_some());
         assert!(shifted.find_by_id("core:run_as_user").is_some());
-        assert!(shifted.find_by_id("core:show_more_options").is_none());
     }
 
     #[test]
