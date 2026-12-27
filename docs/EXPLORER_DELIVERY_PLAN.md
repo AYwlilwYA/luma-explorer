@@ -357,3 +357,9 @@
 
 - 还原点 rollback/word-speed-9195460。vm-out/word7b 确认字体及 SVG 解析阶段耗时 1327 至 2258 ms，绘制 9 至 13 ms，PNG 编码 1 至 3 ms。按原脚本 12 项失败 8 项，engine_tests 57 通过，files_tests 256 通过，合计忽略 15。
 - resvg 使用已有 memmap-fonts 功能，fontdb 读取系统字体时按需映射，避免每次访问字形都读入整份字体文件。构建与测试二进制已离线编译。guestlab/word7c.cmd 保持同一 DOCX、相同点击位置和时限，guestlab/dense7.cmd 使用同一构建检查 12 章中文正文的首页、尾页和反向翻页。待客机运行。
+
+### 第四批 · Word 列表与正文缩进
+
+- 还原点 rollback/word-lists-4ecffad。preview_numbering.rs 解析内部 numbering 关系、模板与编号实例。独立计数，支持起始值覆盖、上级递进后重新编号、禁止重置、十进制、中文常用计数、拉丁字母、罗马数字和常见项目符号。preview_word.rs 对正文应用首行、悬挂与左右缩进，先计算前文再显示所请求页。数字仅由预览引擎生成，控件与翻页动画仍由 luma-ui 的 document::Pager 和 SharedAxisAnim 提供。
+- 边界包括表格内部列表、完整样式继承、图片项目符号、复杂节分隔、少见语言数字和自定义制表位。不能把预览页码当成 Office 打印页码。
+- guestlab/list7.cmd 样本三页，每页 7 个编号段落。检查 vm-out/list7 的 engine_tests.log 中 labels_follow_template_and_keep_instances_independent、word_numbers_draw_before_the_hanging_indent，以及 report.log 和 first、last、rapid 截图。预期第一、三、二页的首编号分别为 1、5、3，独立列表分别 7、9、8，悬挂缩进正文对齐。三个样本的 ZIP 校验、XML 解析、PowerShell 语法均已检查。客机运行尚待 UE 退出。

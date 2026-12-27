@@ -274,6 +274,22 @@ mod tests {
     }
 
     #[test]
+    fn word_numbers_draw_before_the_hanging_indent() {
+        let doc=r#"<w:document xmlns:w="w"><w:body>
+            <w:p><w:pPr><w:numPr><w:numId w:val="3"/></w:numPr></w:pPr><w:r><w:t>Heading</w:t></w:r></w:p>
+            <w:sectPr><w:pgSz w:w="8000" w:h="4000"/><w:pgMar w:left="400" w:right="400" w:top="400" w:bottom="400"/></w:sectPr>
+            </w:body></w:document>"#;
+        let list=br#"<w:numbering xmlns:w="w"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0">
+            <w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:pPr><w:ind w:left="1000" w:hanging="600"/></w:pPr></w:lvl>
+            </w:abstractNum><w:num w:numId="3"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#;
+        let data=package(&[("word/document.xml",doc.as_bytes()),("word/numbering.xml",list)]);
+        let Preview::Png{bytes,..}=preview_page(&data,"docx",800,0,&std::sync::atomic::AtomicBool::new(false)).unwrap() else{panic!()};
+        let image=image::load_from_memory(&bytes).unwrap().into_rgb8();
+        let ink=|x1,x2| (x1..x2).any(|x|(40..72).any(|y|image.get_pixel(x,y).0[0]<200));
+        assert!(ink(80,115) && !ink(115,136) && ink(140,230));
+    }
+
+    #[test]
     fn word_pages_layout_and_cancellation() {
         use std::sync::atomic::AtomicBool;
         let cancel=AtomicBool::new(false);

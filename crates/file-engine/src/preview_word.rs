@@ -6,6 +6,9 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
+#[path = "preview_numbering.rs"]
+mod numbering;
+
 fn value<'a>(n: Node<'a, '_>, key: &str) -> Option<&'a str> {
     attr(child(n, key)?, "val")
 }
@@ -136,6 +139,7 @@ impl Sheet<'_> {
 }
 #[derive(Default)]
 struct Line {
+    right: f64,
     width: f64,
     height: f64,
     svg: String,
@@ -159,7 +163,7 @@ impl Line {
         if self.height == 0. {
             return Some(());
         }
-        let gap = (s.width - indent - self.width).max(0.);
+        let gap = (s.width - indent - self.width - self.right).max(0.);
         let x = s.left
             + indent
             + match align {
@@ -172,7 +176,10 @@ impl Line {
         }
         s.painted |= !self.svg.is_empty();
         s.y += self.height;
-        *self = Self::default();
+        *self = Self {
+            right: self.right,
+            ..Default::default()
+        };
         Some(())
     }
 }
@@ -320,6 +327,13 @@ fn render(data: &[u8], edge: u32, page: u16, cancel: &AtomicBool) -> Option<Prev
         return None;
     }
     let rels = links(&mut zip, "word/document.xml").unwrap_or_default();
+    let numbering_part = rels
+        .values()
+        .find(|(kind, _)| kind == "numbering")
+        .map(|(_, path)| path.as_str())
+        .unwrap_or("word/numbering.xml");
+    let mut numbering =
+        numbering::Numbering::load(&xml(&mut zip, numbering_part).unwrap_or_default());
     let styles_xml = xml(&mut zip, "word/styles.xml").unwrap_or_default();
     let styles_doc = parse(&styles_xml);
     let mut styles = HashMap::new();
@@ -399,13 +413,48 @@ fn render(data: &[u8], edge: u32, page: u16, cancel: &AtomicBool) -> Option<Prev
             })
         };
         let align = prop("jc").and_then(|v| attr(v, "val")).unwrap_or("");
-        let indent = dimension(prop("ind"), "left", 0.).clamp(0., width * 0.75);
+        let marker = prop("numPr").and_then(|pr| {
+            let id = value(pr, "numId")?.parse().ok()?;
+            let level = value(pr, "ilvl").unwrap_or("0").parse().ok()?;
+            numbering.next(id, level)
+        });
+        let ind = prop("ind");
+        let left = dimension(
+            ind,
+            "start",
+            dimension(ind, "left", marker.as_ref().map_or(0., |m| m.left)),
+        );
+        let hanging = dimension(ind, "hanging", marker.as_ref().map_or(0., |m| m.hanging)).max(0.);
+        let right = dimension(ind, "end", dimension(ind, "right", 0.)).clamp(0., width * 0.5);
+        let mut indent = left.clamp(0., (width - right) * 0.75);
+        let first = dimension(ind, "firstLine", 0.).max(0.);
         if props.is_some_and(|v| enabled(v, "pageBreakBefore")) && s.y > top {
             s.next()?
         }
         s.y += dimension(prop("spacing"), "before", 0.).clamp(0., 80.);
-        let mut line = Line::default();
-        let mut empty = true;
+        let mut line = Line {
+            right,
+            ..Default::default()
+        };
+        // 首行偏移只参与首行布局，续行自动回到正文起点。
+        if let Some(marker) = marker {
+            let label_width = marker
+                .text
+                .chars()
+                .map(|c| if c.is_ascii() { 0.63 } else { 1. })
+                .sum::<f64>()
+                * font.size;
+            let gap = hanging.max(label_width + font.size * 0.45);
+            if gap > (width - right) * 0.75 {
+                return None;
+            }
+            indent = indent.max(gap);
+            line.width = -gap;
+            line.append(&marker.text, font, gap)?;
+        } else {
+            line.width = (first - hanging).clamp(-indent, (width - indent - right) * 0.75);
+        }
+        let mut empty = line.svg.is_empty();
         for r in n
             .descendants()
             .filter(|v| v.has_tag_name("r") && !v.ancestors().any(|a| a.has_tag_name("del")))
@@ -423,7 +472,7 @@ fn render(data: &[u8], edge: u32, page: u16, cancel: &AtomicBool) -> Option<Prev
                         } else {
                             t.text().unwrap_or_default()
                         };
-                        wrap(text, f, width - indent, &mut line, |l| {
+                        wrap(text, f, width - indent - right, &mut line, |l| {
                             l.flush(&mut s, align, indent)
                         })?
                     }
@@ -460,7 +509,7 @@ fn render(data: &[u8], edge: u32, page: u16, cancel: &AtomicBool) -> Option<Prev
     }
     let total = s.page.checked_add(1)?;
     s.svg.push_str("</svg>");
-    tracing::debug!(target:"file_engine::preview::word",page,total,images=s.images.len(),"layout");
+    tracing::debug!(target:"file_engine::preview::word",page,total,markers=numbering.emitted,images=s.images.len(),"layout");
     let mut image = super::render_svg(s.svg.as_bytes(), edge, Some(s.images)).ok()?;
     if let Preview::Png { pdf_page_count, .. } = &mut image {
         *pdf_page_count = Some(u32::from(total))
