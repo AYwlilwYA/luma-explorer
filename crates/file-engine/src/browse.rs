@@ -156,15 +156,44 @@ pub struct DirectoryPage {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+fn network_target(targets: &[u16]) -> bool {
+    // 多字符串中的第一项是当前映射，后续可能仍含旧盘符目标。
+    let current = targets.split(|c| *c == 0).next().unwrap_or_default();
+    let prefix = String::from_utf16_lossy(&current[..current.len().min(64)]);
+    let mut parts = prefix.split('\\');
+    matches!(parts.next(), Some(""))
+        && match (parts.next(), parts.next()) {
+            (Some(ns), Some(dev)) if ns.eq_ignore_ascii_case("Device") => {
+                ["Mup", "LanmanRedirector", "WebDavRedirector", "Hgfs", "VBoxMiniRdr"]
+                    .iter().any(|name| dev.eq_ignore_ascii_case(name))
+            }
+            (Some("??"), Some(dev)) => dev.eq_ignore_ascii_case("UNC"),
+            _ => false,
+        }
+}
+
 #[cfg(test)]
 mod share_queue_tests {
     use super::*;
 
     #[test]
+    fn mapped_drive_uses_only_current_redirector() {
+        let remote = |s: &str| network_target(&s.encode_utf16().collect::<Vec<_>>());
+        assert!(remote(r"\Device\Mup\;LanmanRedirector\;Z:0000\host\share"));
+        assert!(remote(r"\Device\LanmanRedirector\;X:0000\host\share"));
+        assert!(remote(r"\Device\webdavredirector\;A:0000\host\share"));
+        assert!(remote(r"\??\UNC\host\share"));
+        assert!(!remote("\\Device\\HarddiskVolume4\0\\Device\\Mup\\host\\share\0"));
+        assert!(!remote(r"\Device\Muppet"));
+        assert!(!remote(r"\??\C:\local"));
+        assert!(!remote(""));
+    }
+
+    #[test]
     fn two_stalled_shares_do_not_starve_local_browsing() {
-        assert!(Browser::is_unc(Path::new(r"\\host\share\folder")));
-        assert!(Browser::is_unc(Path::new(r"\\?\UNC\host\share\folder")));
-        assert!(!Browser::is_unc(Path::new(r"\\?\C:\folder")));
+        assert!(Browser::is_share_path(Path::new(r"\\host\share\folder")));
+        assert!(Browser::is_share_path(Path::new(r"\\?\UNC\host\share\folder")));
+        assert!(!Browser::is_share_path(Path::new(r"\\?\C:\folder")));
         let b = Browser::start().unwrap();
         let queue = b.browse_queue(true).unwrap();
         let (started, ready) = mpsc::channel();
@@ -315,9 +344,25 @@ impl Browser {
         })
     }
 
-    pub fn is_unc(path: &Path) -> bool {
-        matches!(path.components().next(), Some(Component::Prefix(p))
-            if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+    pub fn is_share_path(path: &Path) -> bool {
+        use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
+        let Some(Component::Prefix(p)) = path.components().next() else { return false };
+        match p.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                // 查询本次盘符绑定，不打开远程根目录，也不跨热插拔缓存。
+                let name = [u16::from(letter), b':' as u16, 0];
+                let mut buf = [0u16; 1024];
+                let n = unsafe { QueryDosDeviceW(windows::core::PCWSTR(name.as_ptr()), Some(&mut buf)) };
+                if n > 0 { return network_target(&buf[..n as usize]); }
+                if unsafe { windows::Win32::Foundation::GetLastError() }
+                    != windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER { return false; }
+                let mut buf = vec![0u16; 32768];
+                let n = unsafe { QueryDosDeviceW(windows::core::PCWSTR(name.as_ptr()), Some(&mut buf)) };
+                network_target(&buf[..n as usize])
+            }
+            _ => false,
+        }
     }
 
     // 系统可能在共享断线时长时间不返回。两条网络读取线程不占用本地浏览名额。
@@ -346,7 +391,7 @@ impl Browser {
             if len == 0 || len >= buf.len() { return path; }
             PathBuf::from(OsString::from_wide(&buf[..len]))
         }
-        if !Self::is_unc(&path) || !valid_location(&path) {
+        if !Self::is_share_path(&path) || !valid_location(&path) {
             return Err(Error::InvalidInput);
         }
         self.submit_inner(self.browse_queue(true)?, "resolve_share", true, move |cancel| {
@@ -366,7 +411,7 @@ impl Browser {
     }
 
     pub fn resolve_location(&self, locator: Locator) -> Result<Request<LocationRef>, Error> {
-        let remote = matches!(&locator, Locator::Path(p) if Self::is_unc(p));
+        let remote = matches!(&locator, Locator::Path(p) if Self::is_share_path(p));
         self.submit_inner(self.browse_queue(remote)?, "resolve_location", true, move |_| {
             let path = match locator {
                 Locator::Path(path) => path,
@@ -394,7 +439,7 @@ impl Browser {
         }
         let snapshots = self.snapshots.clone();
         let sizes = self.sizes.clone();
-        let queue = self.browse_queue(Self::is_unc(location.path()))?;
+        let queue = self.browse_queue(Self::is_share_path(location.path()))?;
         self.submit_inner(queue, "list_entries", true, move |cancel| {
             if let Some(cursor) = cursor {
                 reopen(&location, FILE_FLAGS_AND_ATTRIBUTES(0))?;
@@ -445,7 +490,7 @@ impl Browser {
         if !valid_location(&path) {
             return Err(Error::InvalidInput);
         }
-        self.submit_inner(self.browse_queue(Self::is_unc(&path))?, "resolve_file_target", true, move |_| {
+        self.submit_inner(self.browse_queue(Self::is_share_path(&path))?, "resolve_file_target", true, move |_| {
             let name = path.file_name().ok_or(Error::InvalidInput)?.to_owned();
             let parent = path.parent().ok_or(Error::InvalidInput)?.to_owned();
             let (_, location) = open_directory(parent, FILE_FLAGS_AND_ATTRIBUTES(0))?;

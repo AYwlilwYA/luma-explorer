@@ -5068,7 +5068,7 @@ pub mod win {
             }
 
             shares.borrow_mut().remove(&(tab_id, pane));
-            if Browser::is_unc(Path::new(path_str)) {
+            if Browser::is_share_path(Path::new(path_str)) {
                 pane_locs.remove(&(tab_id, pane));
                 let options = ListOptions { sort: DirectorySort::Name, descending: false,
                     folders_first: true, include_hidden, include_system };
@@ -5613,7 +5613,7 @@ pub mod win {
                     if let Some(prev) = active_walk_cancels.remove(&(tab_id, pane)) {
                         prev.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                    let remote = Browser::is_unc(Path::new(&path));
+                    let remote = Browser::is_share_path(Path::new(&path));
                     let resolved_path = if remote { path.clone() } else { expand_short_path(&path) };
                     let select_file = select_file.map(|file| {
                         if remote { return file; }

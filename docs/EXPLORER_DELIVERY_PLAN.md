@@ -745,3 +745,7 @@
 - luma-files 的 share_read::Load 由 engine_worker 每轮最多取一页，等待中按 16ms 唤醒或提前响应命令。共享首屏最多 40 项，后续每页 1000 项。解析、首屏、后续页分别限时 8、20、10 秒。请求丢弃会协作取消，无法打断正在内核中等待的调用。中途失败保留已收到的行，提示重试。共享不直接展示旧目录缓存。
 - 沿用原 luma-ui 列表、加载和导航动效。luma_files::network 记录阶段、代号、耗时和完成状态。固定客机脚本 guestlab/unc82.cmd 含真实 VMware UNC 65 文件、两路阻塞与本地并行、地址与激活请求回归。
 - vm-out/act81/uwp_session__.log 记录 4 项通过、1 个管道子夹具按设计由父测试单独启动。旧脚本错误读取 PowerShell 子进程退出码，第二组未运行，已将脚本更换为直接读取原生退出码。
+
+### 83. 第五批 · 映射网络盘
+- 基于 377b374。Browser::is_share_path 由 engine_worker 的 Navigate、load_pane 及 Browser 共用。用 QueryDosDeviceW 查询本次盘符绑定，仅检查多字符串当前目标，识别 MUP、LanmanRedirector、WebDAV、Hgfs、VBoxMiniRdr 和直接指向 UNC 的目标。未识别提供程序、嵌套替代盘和查询失败沿用本地队列。没有更改主机映射或登录设置。
+- 单测 share_queue_tests::mapped_drive_uses_only_current_redirector 覆盖旧映射残留与相似设备名。真实 SMB、断线重连、混合映射和域环境仍待验。回退点 rollback/mapped83。
