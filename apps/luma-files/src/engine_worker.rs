@@ -3778,6 +3778,67 @@ pub mod win {
         row
     }
 
+    // 只读已提交的卷索引，等待用户翻页时不保留数据库事务。
+    fn indexed_name_pages(
+        reader: &Browser, raw: &str, root: &Path,
+        more: &std::sync::mpsc::Receiver<()>, send: &impl Fn(crate::search_expr::Batch),
+        hidden: bool, system: bool, loaded: &mut std::collections::HashSet<PathBuf>,
+    ) -> Option<()> {
+        use crate::index_daemon::{DaemonRequest, DaemonResponse, send_request};
+        use crate::search_expr::Batch;
+        let drive = crate::engine_worker::extract_drive_letter(root)?;
+        if !is_local_fixed_non_cloud_drive(drive) { return None; }
+        let Ok(DaemonResponse::Status { volumes, .. }) = send_request(&DaemonRequest::Status, 600) else {
+            crate::index_daemon::ensure_daemon_running();
+            return None;
+        };
+        if !volumes.iter().any(|v| v.drive == drive && matches!(v.state.as_str(), "Ready" | "ReadOnly")) {
+            return None;
+        }
+        let db = mft_db_path(drive);
+        let mut query = Query::by_name(1, raw, Match::Contains, 250);
+        query.filter.within = crate::engine_worker::volume_relative_scope(Some(root));
+        let depth = query.filter.within.as_ref().map_or(0, |p| p.components().count());
+        query.filter.exclude_attributes = (if hidden { 0 } else { 2 }) | (if system { 0 } else { 4 });
+        let cancelled = || matches!(more.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+        loop {
+            if cancelled() { return Some(()); }
+            let task = reader.search_committed_index(drive, db.clone(), query.clone()).ok()?;
+            let start = std::time::Instant::now();
+            let page = loop {
+                if cancelled() { return Some(()); }
+                if let Some(output) = task.wait(Duration::from_millis(50)).ok()? { break output.page?; }
+                if start.elapsed() > Duration::from_secs(2) { return None; }
+            };
+            let mut rows = Vec::with_capacity(page.items.len());
+            for item in page.items {
+                if cancelled() { return Some(()); }
+                // 保留输入目录的原始拼写，游标失效改走枚举时沿用同一份去重键。
+                let mut parts = item.relative_path.components();
+                if depth != 0 { parts.nth(depth - 1)?; }
+                if parts.as_path().as_os_str().is_empty() { return None; }
+                let path = root.join(parts.as_path());
+                let meta = path.symlink_metadata().ok()?;
+                let row = query_row(path.parent()?, item.display_name, item.is_directory,
+                    item.attributes & (0x1000 | 0x00440000) != 0,
+                    (!item.is_directory).then(|| meta.len()), meta.modified().ok(), meta.created().ok());
+                rows.push(row);
+            }
+            loaded.extend(rows.iter().map(|r| r.full_path.clone()));
+            let count = loaded.len();
+            if !rows.is_empty() { send(Batch::Rows(rows)); }
+            tracing::debug!(target:"luma_files::query",count,more=page.next_cursor.is_some(),"index page");
+            let Some(cursor) = page.next_cursor else {
+                send(Batch::Status(format!("搜索完成 · {count} 项"), false));
+                return Some(());
+            };
+            send(Batch::Status(format!("前 {count} 项 · Ctrl+Enter 加载更多"), true));
+            if more.recv().is_err() { return Some(()); }
+            query.cursor = Some(cursor);
+            query.request_id += 1;
+        }
+    }
+
     #[test]
     fn query_pages_scope_and_body() {
         use crate::search_expr::{Batch, scan};
@@ -3792,6 +3853,7 @@ pub mod win {
         std::fs::write(nested.join("a.txt"), "离散数学").unwrap();
         std::fs::write(nested.join("b.txt"), [255, 254, b'A', 0, b'B', 0]).unwrap();
         for (q, expected, pages) in [
+            ("file", 251, 1), ("OR", 0, 0),
             ("scope:here ext:txt", 251, 1), ("ext:txt", 253, 1),
             ("scope:here content:离散", 0, 0), ("content:离散 OR content:ab", 2, 0),
             ("name:file1.txt AND NOT content:record", 0, 0),
@@ -3810,6 +3872,16 @@ pub mod win {
             }, query_row, true, true).unwrap();
             assert_eq!((count, requests), (expected, pages), "{q}");
         }
+        let (keep, rx) = std::sync::mpsc::sync_channel(1);
+        let first = (0..250).map(|i| root.join(format!("file{i}.txt"))).collect();
+        let mut rest = Vec::new();
+        crate::search_expr::scan_after("file", Some(root.clone()), rx, |batch| match batch {
+            Batch::Rows(rows) => rest.extend(rows.into_iter().map(|r| r.name)),
+            Batch::Status(_, true) => panic!("repeated first page"),
+            _ => {}
+        }, query_row, true, true, first).unwrap();
+        drop(keep);
+        assert_eq!(rest, ["file250.txt"]);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         drop(tx);
         scan("ext:txt", Some(root.clone()), rx, |_| panic!("stale result"), query_row, true, true).unwrap();
@@ -5376,8 +5448,9 @@ pub mod win {
                         }
                         continue;
                     }
-                    if crate::search_expr::advanced(&q_trimmed) {
-                        use crate::search_expr::{Batch, scan};
+                    if crate::search_expr::paged(&q_trimmed, within_dir.as_deref()) {
+                        use crate::search_expr::{Batch, scan_after};
+                        let reader = browser.clone();
                         active_searches.remove(&(tab_id, pane));
                         let (tx, rx) = std::sync::mpsc::sync_channel(1);
                         query_pages.insert((tab_id, pane), (req_gen, tx));
@@ -5394,7 +5467,16 @@ pub mod win {
                                     tab_id, req_gen, pane, message, more
                                 }),
                             };
-                            if let Err(message) = scan(&q_trimmed, within_dir, rx, send, query_row, include_hidden, include_system) {
+                            let mut loaded = std::collections::HashSet::new();
+                            if !crate::search_expr::advanced(&q_trimmed)
+                                && let Some(root) = within_dir.as_deref()
+                                && indexed_name_pages(&reader, &q_trimmed, root, &rx, &send,
+                                    include_hidden, include_system, &mut loaded).is_some()
+                            {
+                                emit(&ev,hwnd_raw,WorkerEvent::SearchFinished{tab_id,pane,req_gen});
+                                return;
+                            }
+                            if let Err(message) = scan_after(&q_trimmed, within_dir, rx, send, query_row, include_hidden, include_system, loaded) {
                                 send(Batch::Status(message.into(), false));
                             } else {
                                 emit(&ev,hwnd_raw,WorkerEvent::SearchFinished{tab_id,pane,req_gen});

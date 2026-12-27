@@ -482,3 +482,9 @@
 ### 文件名索引的范围与翻页
 - worker::query_index 在检索前后经 ntfs::Visibility::search_scope 逐段打开实际目录，拒绝重解析点和非普通路径；索引按祖先 ID 和深度筛选，再分页。目录换身份时旧游标失效，继续逐项校验权限。日志沿用 file-engine 请求耗时。回退点 rollback/text-scope-b6331b2。
 - text27 已编译，覆盖 NTFS 混合大小写硬链接目录，模拟大小写同名目录、同前缀相邻目录和分页身份变化。待客机验证。
+
+### 普通目录文件名续页
+- apps/luma-files 的 main::send_search 和 engine_worker 共用 search_expr::paged 判断。绝对路径下的单词先用 Browser::search_committed_index，卷状态非就绪、超时或游标失效则在查询线程继续枚举，已交付路径去重。每次 250 项，Ctrl+Enter 只续页；保留原词，OR 等单词按字面搜索。此电脑的跨卷简单查询仍沿用原入口。日志 luma_files::query 只记数量、时间与是否还有下一页。回退点 rollback/name-pages27。
+- 文件引擎 SearchFilter::exclude_attributes 在分页前检查选定根以下的祖先和候选项。已打开隐藏根本身不屏蔽全部结果。客机 guestlab/text28.cmd 覆盖目录身份与游标、硬链接目录、属性过滤和续扫去重，GUI 以 record 搜索并跨窗交接，低空间客机不验证完整全卷冷建。
+
+- text28 合并验证 text27 与普通目录续页，文件引擎 61、管理器 266、另跑 6 项均通过，包含真实 NTFS 混合大小写目录。GUI 直接输入 record 后 18/18 通过，运行于隔离环境，验证无常驻索引时的续页。left.png 发现 End 定位的第 500 行被底栏部分遮挡，另行修复。

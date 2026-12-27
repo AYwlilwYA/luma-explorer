@@ -685,7 +685,32 @@ mod tests {
         assert_eq!(history.recall("now", false).as_deref(), Some("draft"));
     }
 }
+pub fn paged(raw: &str, root: Option<&Path>) -> bool {
+    advanced(raw) || (!raw.trim().is_empty() && root.is_some_and(Path::is_absolute))
+}
+
+#[cfg(test)]
 pub fn scan(
+    raw: &str,
+    root: Option<std::path::PathBuf>,
+    more: std::sync::mpsc::Receiver<()>,
+    emit: impl FnMut(Batch),
+    row: impl Fn(
+        &Path,
+        String,
+        bool,
+        bool,
+        Option<u64>,
+        Option<SystemTime>,
+        Option<SystemTime>,
+    ) -> crate::state::FileRow,
+    include_hidden: bool,
+    include_system: bool,
+) -> Parse<()> {
+    scan_after(raw, root, more, emit, row, include_hidden, include_system, Default::default())
+}
+
+pub fn scan_after(
     raw: &str,
     root: Option<std::path::PathBuf>,
     more: std::sync::mpsc::Receiver<()>,
@@ -701,6 +726,7 @@ pub fn scan(
     ) -> crate::state::FileRow,
     include_hidden: bool,
     include_system: bool,
+    loaded: std::collections::HashSet<std::path::PathBuf>,
 ) -> Parse<()> {
     use std::os::windows::fs::MetadataExt;
     use std::sync::mpsc::TryRecvError;
@@ -710,12 +736,13 @@ pub fn scan(
     };
     let mut index=explicit_content(raw).then(crate::fulltext::Lookup::load).flatten();
     let (condition, recurse) = parse_scope(raw);
-    let query = Query::parse(condition)?;
+    let literal = (!advanced(raw)).then(|| raw.trim().to_lowercase());
+    let query = if literal.is_none() { Some(Query::parse(condition)?) } else { None };
     let mut dirs = std::collections::VecDeque::from(roots(root)?);
     let started = std::time::Instant::now();
     let mut last = started;
-    let mut next = 250;
-    let mut found = 0;
+    let mut found = loaded.len();
+    let mut next = found + 250;
     let mut skipped = 0u64;
     let mut rows = Vec::new();
     let cancelled = || matches!(more.try_recv(), Err(TryRecvError::Disconnected));
@@ -762,7 +789,11 @@ pub fn scan(
             }
             let size = (!is_dir).then_some(meta.len());
             let modified = meta.modified().ok();
-            if !query.matches_cached(&path, &name, size, modified, local && !is_dir,index.as_mut()) {
+            let hit = match &query {
+                Some(q) => q.matches_cached(&path, &name, size, modified, local && !is_dir, index.as_mut()),
+                None => name.to_lowercase().contains(literal.as_deref().unwrap_or_default()),
+            };
+            if !hit || (!loaded.is_empty() && loaded.contains(&path)) {
                 continue;
             }
             if found == next {

@@ -4561,7 +4561,7 @@ mod win_app {
         p.search_active = !query.trim().is_empty();
         p.search_more = false;
         p.search_status = "搜索中…".into();
-        p.structured_search = crate::search_expr::advanced(&query);
+        p.structured_search = crate::search_expr::paged(&query, within_dir.as_deref());
         if p.structured_search {
             p.reset_content();
             p.entries.clear();

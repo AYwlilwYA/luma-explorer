@@ -239,6 +239,27 @@ fn directory_scope_precedes_first_page_limit() {
 }
 
 #[test]
+fn hidden_subtrees_do_not_displace_visible_hits() {
+    let mut db = Index::in_memory().unwrap();
+    let rows = [
+        (31, ROOT, "parent", 18), (32, 31, "hidden", 18),
+        (33, 32, "hit-a", 32), (34, 31, "hit-b", 36), (35, 31, "hit-c", 32),
+    ].map(|(id, parent, name, attrs)| decode_v2(&record(id, parent, name, attrs, 0)).unwrap());
+    db.replace("volume", 1, 10, &rows).unwrap();
+    let mut q = Query::by_name(1, "hit", Match::Contains, 1);
+    q.filter.within = Some("parent".into());
+    q.scope_id = Some((0, 31));
+    q.filter.exclude_attributes = 2 | 4;
+    let page = db.search(&q, &AtomicBool::new(false), |_, _| true).unwrap();
+    assert_eq!(page.items[0].display_name, "hit-c");
+    assert!(page.next_cursor.is_none());
+    q.filter.exclude_attributes = 0;
+    let page = db.search(&q, &AtomicBool::new(false), |_, _| true).unwrap();
+    assert_eq!(page.items[0].display_name, "hit-a");
+    assert!(page.next_cursor.is_some());
+}
+
+#[test]
 fn scope_identity_precedes_paging_and_expires_with_replacement() {
     let mut db = Index::in_memory().unwrap();
     let rows = [

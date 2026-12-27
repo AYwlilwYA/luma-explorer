@@ -74,6 +74,7 @@ pub struct Query {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SearchFilter {
     pub within: Option<PathBuf>,
+    pub exclude_attributes: u32,
     pub path_contains: Option<String>,
     pub extension: Option<String>,
     pub is_directory: Option<bool>,
@@ -504,6 +505,13 @@ impl Index {
                 || filter
                     .is_directory
                     .is_some_and(|expected| (attributes & DIRECTORY != 0) != expected)
+            {
+                continue;
+            }
+            let mask = filter.exclude_attributes;
+            if mask != 0 && (attributes & mask != 0 || identities.iter()
+                .skip(query.scope_id.map_or(0, |(depth, _)| depth + 1))
+                .any(|(_, attrs)| attrs & mask != 0))
             {
                 continue;
             }
