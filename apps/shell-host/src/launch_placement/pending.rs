@@ -65,9 +65,78 @@ impl<T> Drop for Ticket<'_, T> {
     }
 }
 
+// 超时仅结束等待。Windows 调用返回前保留名额，防止连续重试堆积线程。
+static ACTIVE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+struct Lease(String);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k| k != &self.0);
+    }
+}
+
+pub(super) fn bounded<T: Send + 'static>(
+    path: &str,
+    limit: Duration,
+    run: impl FnOnce(Instant) -> T + Send + 'static,
+) -> Result<T, u32> {
+    let deadline = Instant::now() + limit;
+    let lease = {
+        let mut list = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let key = path.to_ascii_lowercase();
+        if list.contains(&key) {
+            return Err(0x800703E5);
+        }
+        if list.len() >= 8 {
+            return Err(0x800700AA);
+        }
+        list.push(key.clone());
+        Lease(key)
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("luma-activation-com".into())
+        .spawn(move || {
+            let value = run(deadline);
+            drop(lease);
+            let _ = tx.send(value);
+        })
+        .map_err(super::io_hr)?;
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(v) if Instant::now() <= deadline => Ok(v),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(0x80004005),
+        _ => Err(0x800705B4),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slow_activation_holds_slot_without_delivering_late_result() {
+        let (release, wait) = std::sync::mpsc::channel();
+        assert_eq!(
+            bounded("slow", Duration::from_millis(30), move |_| {
+                wait.recv().unwrap();
+                7
+            }),
+            Err(0x800705B4)
+        );
+        assert_eq!(
+            bounded("SLOW", Duration::from_secs(1), |_| 3),
+            Err(0x800703E5)
+        );
+        assert_eq!(bounded("another", Duration::from_secs(2), |_| 4), Ok(4));
+        release.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while ACTIVE.lock().unwrap().iter().any(|k| k == "slow") {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(bounded("slow", Duration::from_secs(2), |_| 9), Ok(9));
+    }
     #[test]
     fn same_app_tracks_last_click_and_other_apps_do_not_wait() {
         let q = Requests::default();

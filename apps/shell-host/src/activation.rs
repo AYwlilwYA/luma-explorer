@@ -73,6 +73,20 @@ pub(crate) fn actions() -> Vec<String> {
     vec!["重试".into(), "打开 Luma 设置".into()]
 }
 
+pub(crate) fn retry_path(
+    cards: &[WindowsNotificationItem],
+    id: u64,
+    version: u64,
+    source: &str,
+) -> Option<String> {
+    let card = cards.iter().find(|n| {
+        n.id == id && n.content_hash == version && n.source_id.eq_ignore_ascii_case(source)
+    })?;
+    let path = format!(r"shell:AppsFolder\{}", card.source_id);
+    platform_win32::apps_index::packaged_id(&path)?;
+    Some(path)
+}
+
 fn reason(hr: u32) -> &'static str {
     match hr {
         0x87B20C15 => "当前桌面未能激活应用",
@@ -80,6 +94,8 @@ fn reason(hr: u32) -> &'static str {
         0x80270254 | 0x80070490 | 0x80070002 | 0x80040154 => "未找到应用注册信息",
         0x80270257 => "应用管理服务尚未运行",
         0x80040904 => "应用未能恢复原窗口，请关闭旧窗口后重试",
+        0x800703E5 => "Windows 仍在处理上次请求，请稍后再试",
+        0x800700AA => "系统启动请求繁忙，请稍后重试",
         0x800705B4 => "窗口服务未及时响应，请稍后重试",
         0x8027025A => "应用启动超时，请稍后检查",
         0x8027025B => "系统未能执行应用",
@@ -130,6 +146,20 @@ mod tests {
             id: format!("Demo{n}_123!App"),
             error: hr,
         }
+    }
+    #[test]
+    fn retry_requires_current_local_card() {
+        let mut cards = Vec::new();
+        let n = apply(&mut cards, result(1, Some(0x800705B4)), None).unwrap();
+        assert_eq!(
+            retry_path(&cards, n.id, n.content_hash, &n.source_id).as_deref(),
+            Some(r"shell:AppsFolder\Demo1_123!App")
+        );
+        assert!(retry_path(&cards, n.id, n.content_hash, "other").is_none());
+        assert!(retry_path(&cards, n.id + 1, n.content_hash, &n.source_id).is_none());
+        assert!(retry_path(&cards, n.id, n.content_hash + 1, &n.source_id).is_none());
+        apply(&mut cards, result(1, None), None);
+        assert!(retry_path(&cards, n.id, n.content_hash, &n.source_id).is_none());
     }
     #[test]
     fn settings_only() {

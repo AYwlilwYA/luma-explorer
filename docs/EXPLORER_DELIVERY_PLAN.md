@@ -648,3 +648,9 @@
 - 独立实验，未部署。固定客机先用正常桌面复核 Windows 设置的内容窗口和还原，再回到干净快照。通过系统托盘菜单退出 Explorer 并确认 GetShellWindow 为空。
 - vm-out/uwp55 的首份实验程序对旧系统传入空视图句柄，在 SetShellWindowEx 返回错误 1400。仅在实验构建把视图改为本进程同一窗口，重置后再跑 guestlab/uwp65.cmd。
 - vm-out/uwp65/host.log 证实 SetShellWindowEx 成功且桌面所有者是测试进程，CreateController 返回成功。最后阶段为控制器启动，failed.png 显示 Unknown Hard Error，report.log 在 42 秒仍未收到就绪信号。未激活设置、未进行关窗重开，不能判为兼容。没有修改产品支持的系统版本。该结果不适用于 Win11 的已匹配版本。
+
+### 66. 完全接管下的应用启动等待和重试
+
+- 受管启动和设置、商店、计算器共用同应用请求合并。Windows 激活调用单独等待最多 8 秒，宿主就绪和内容窗口检测另计。超时不取消 Windows 已接收的请求。底层调用退出前保留该应用的占位，同时最多 8 个，拒绝重复派发。迟到结果不再触发 Luma 跟踪或通知，进入 WinRT 备用启动前检查期限。
+- 横幅和通知中心的本地启动失败卡片按原始 ID、版本和来源复核，重试走 launch_placement::open。打开 Luma 设置的独立入口保留。输入日志 app_activate 下可查 notification_retry、coalesced、failed 和 HRESULT。
+- cargo test --offline --locked --release -p shell-host --no-run 已编译。固定客机待跑 guestlab/act66.cmd，检查 vm-out/act66 中 activation、launch_placement 与实际设置恢复。需额外验证两处重试交互和 Win11 完全接管下的冷启、重开及超时。不可凭编译判断 Windows 设置可用。

@@ -488,7 +488,7 @@ fn elevated_host() -> Option<bool> {
 }
 
 #[cfg(windows)]
-fn launch_registered_entry(id: &str) -> windows::core::Result<()> {
+fn launch_registered_entry(id: &str, deadline: Option<std::time::Instant>) -> windows::core::Result<()> {
     use windows::{
         Management::Deployment::PackageManager,
         Win32::{
@@ -508,6 +508,7 @@ fn launch_registered_entry(id: &str) -> windows::core::Result<()> {
                 if !entry.AppUserModelId().is_ok_and(|value| value.to_string_lossy().eq_ignore_ascii_case(id)) {
                     continue;
                 }
+                check_launch_time(deadline)?;
                 return if entry.LaunchAsync()?.join()? { Ok(()) } else { Err(Error::from_hresult(E_FAIL)) };
             }
         }
@@ -587,6 +588,20 @@ fn retry_entry(hr: windows::core::HRESULT) -> bool {
 // WinRT 只返回启动结果，无进程标识时跳过窗口跟踪。
 #[cfg(windows)]
 pub fn activate_packaged_app(path: &str) -> windows::core::Result<Option<u32>> {
+    activate_packaged_until(path, None)
+}
+
+#[cfg(windows)]
+fn check_launch_time(deadline: Option<std::time::Instant>) -> windows::core::Result<()> {
+    if deadline.is_some_and(|t| std::time::Instant::now() >= t) {
+        return Err(windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(1460)));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn activate_packaged_until(path: &str, deadline: Option<std::time::Instant>) -> windows::core::Result<Option<u32>> {
+    check_launch_time(deadline)?;
     use windows::{Win32::Foundation::{E_INVALIDARG, E_UNEXPECTED}, core::Error};
     let id = packaged_id(path).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
     if crate::input_log::is_input_log_enabled() {
@@ -597,9 +612,10 @@ pub fn activate_packaged_app(path: &str) -> windows::core::Result<Option<u32>> {
     match activate_with_manager(id) {
         Ok(pid) => Ok(Some(pid)),
         Err(err) if retry_entry(err.code()) => {
+            check_launch_time(deadline)?;
             let id = id.to_owned();
             let result = std::thread::Builder::new().name("luma-app-entry".into())
-                .spawn(move || launch_registered_entry(&id))
+                .spawn(move || launch_registered_entry(&id, deadline))
                 .ok().and_then(|t| t.join().ok())
                 .unwrap_or_else(|| Err(Error::from_hresult(E_UNEXPECTED)));
             match result {

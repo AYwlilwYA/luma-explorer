@@ -9919,6 +9919,17 @@ fn run_windows_host() {
                 return;
             }
             self.notif_open = None;
+            let original = if banner { Some(id.0) } else {
+                self.notif_center.as_ref().and_then(|nc| nc.item_meta.get(&id.0)).map(|m| m.0)
+            };
+            if launch_uri.is_none() && let Some(key) = original
+                && let Some(path) = crate::activation::retry_path(&self.activation_cards, key, id.1, source)
+            {
+                log_input_event("app_activate", "stage=notification_retry");
+                crate::launch_placement::open(&path);
+                if banner { self.begin_close_toast_banner(); } else { self.begin_close_notif_center(); }
+                return;
+            }
             let pending = match notif_nav::target(source, launch_uri) {
                 notif_nav::Target::Direct(uri) => notif_nav::Pending::launch(id, banner, uri),
                 notif_nav::Target::Application(key) => {
