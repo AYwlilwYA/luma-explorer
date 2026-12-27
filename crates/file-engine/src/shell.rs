@@ -509,4 +509,4 @@ pub fn portable_root(entry: &ShellEntry) -> bool {
 
 #[path = "portable_transfer.rs"]
 mod portable_transfer;
-pub use portable_transfer::{portable_operation, portable_results, PortableOutcome};
+pub use portable_transfer::{portable_batch, portable_operation, portable_results, PortableBatch, PortableOutcome};

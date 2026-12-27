@@ -41,6 +41,24 @@ pub(crate) struct Report {
     pub summary: String,
 }
 
+pub(super) fn device_failure(code: u32) -> String {
+    let why = match code {
+        0x80070070 | 0x80270032 | 0x80270033 => "目标空间不足",
+        0x80070005 | 0x80270021 | 0x80270022 => "无权访问，请解锁设备并允许文件传输",
+        0x80070002 | 0x80070003 | 0x80270023 => "文件或目录已移除",
+        0x80070015 | 0x8007048f | 0x8007001f => "设备未就绪，请检查连接",
+        0x80070020 => "文件被占用",
+        0x80270027 => "源文件被占用，请关闭后重试",
+        0x80270028 => "目标文件被占用，请关闭后重试",
+        0x80270024 => "目标目录已移除，请重新选择",
+        0x8027000d => "文件超过目标存储支持的大小",
+        0x8027003f => "目标只读，请检查写入权限",
+        0x80070050 | 0x800700b7 => "同名项目已存在",
+        _ => "传输失败，请检查设备连接和剩余空间",
+    };
+    format!("{why} (0x{code:08X})")
+}
+
 impl Report {
     pub fn new(
         id: u64,
@@ -115,25 +133,15 @@ impl Report {
                 .clone()
                 .filter(|_| self.verb.starts_with("设备"))
                 .unwrap_or_else(|| "任务已停止，未处理此项".into()),
-            Outcome::Unknown => "设备未确认，请核对两端内容后再试".into(),
+            Outcome::Unknown => self.reason.clone().unwrap_or_else(|| {
+                if self.verb == "设备删除" {
+                    "设备未确认，请刷新目录核对删除结果".into()
+                } else {
+                    "设备未确认，请核对两端内容后再试".into()
+                }
+            }),
             Outcome::CloudError(reason) | Outcome::CloudWaiting(reason) => reason.into(),
-            Outcome::DeviceError(code) => {
-                let why = match code {
-                    0x80070070 | 0x80270032 | 0x80270033 => "目标空间不足",
-                    0x80070005 | 0x80270021 | 0x80270022 => "无权访问，请解锁设备并允许文件传输",
-                    0x80070002 | 0x80070003 | 0x80270023 => "文件或目录已移除",
-                    0x80070015 | 0x8007048f | 0x8007001f => "设备未就绪，请检查连接",
-                    0x80070020 => "文件被占用",
-                    0x80270027 => "源文件被占用，请关闭后重试",
-                    0x80270028 => "目标文件被占用，请关闭后重试",
-                    0x80270024 => "目标目录已移除，请重新选择",
-                    0x8027000d => "文件超过目标存储支持的大小",
-                    0x8027003f => "目标只读，请检查写入权限",
-                    0x80070050 | 0x800700b7 => "同名项目已存在",
-                    _ => "传输失败，请检查设备连接和剩余空间",
-                };
-                format!("{why} (0x{code:08X})")
-            }
+            Outcome::DeviceError(code) => device_failure(code),
             _ => parent(),
         }
     }
@@ -289,6 +297,9 @@ mod tests {
         assert!(text.contains("已完成 1") && text.contains("失败 1") && text.contains("未确认 1"));
         assert!(text.contains("目标空间不足 (0x80070070)"));
         assert!(text.contains("未确认\t三"));
+        r.reason = Some("连接中断，请检查目标文件".into());
+        assert!(r.detail(2).contains("连接中断"));
+        assert!(!r.detail(0).contains("连接中断"));
         r.outcomes[1] = Outcome::DeviceError(0x80270027);
         assert!(r.text().contains("源文件被占用，请关闭后重试 (0x80270027)"));
     }

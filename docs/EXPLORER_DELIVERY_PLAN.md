@@ -754,3 +754,9 @@
 - 固定客机 vm-out/unc82/run2.log，13 项通过。应用请求合并 4 项，队列与映射 2 项，VMware UNC 实际读取 65 项（取消重开、首屏 40、余页 25、无重名、定位目标与订阅）1 项，地址和发现回归 6 项。首轮 run.log 因 PowerShell 对窗口程序未捕获输出中止，复跑改为显式读取标准输出、错误和退出码。
 - 9409dab 实机界面证据 vm-out/map83。临时 Z 盘共享目标 Device/hgfs，mapped.png 中已选 item-045.txt 并显示内容，local.png 切回本地，unc.png 重新显示 65 项。fil_mapped.log 记录两次网络完成。mapped.png 目标行下半部被状态栏裁掉，不能按完整体验通过。
 - 修复由 crates/luma-ui/src/toolbar.rs 提供统一工作区边界与窗格宽高。apps/luma-files/src/renderer.rs 绘制和 main.rs 的 grid_viewport 共用，reflow_revealed_file 仅在定位后选中未变、未滚动且可见尺寸变化时校正。沿用 LUMA_LOCATION_PROBE。回退点 rollback/reveal84。guestlab/map84.cmd 备测缩放前后与切换，非真实 SMB。
+- 00bd683 客机 vm-out/map84。mapped.png、shorter.png 对比，996×705 和 888×562 的双栏均完整显示第 45 项，选中行距底栏约 8 px，预览保留。manual.png 仍为第 45 项，不能证明 Ctrl+Home 手动滚动。地址日志有本地与 UNC 两次切换。ui.log 两项目标及另外两个同名过滤命中项均通过。report.log 末尾报错源于脚本断言恰好 2 项，已改为查具体名称。客机关机复位。
+
+### 85. 第五批 · 设备传输中断回执
+- 回退点 rollback/portable85。file-engine 的 portable_batch 同时保留整批结果和逐项回调。明确取消、返回错误码和无法确认中止状态分别处理。整批有异常但全部条目都报成功时仍按未确认处理。逐项成功和失败并存时不改写原回执。
+- luma-files 的 portable::interruption_reason 与 transfer_report::device_failure 供完成提示、最近操作和复制报告使用，复用 luma-ui 的 LumaDialog::open_report。沿用 luma_files::portable 调试日志，仅记录中断类型和数量。未知落盘状态不自动清理或重试，尤其不自动重试永久删除。
+- guestlab/portable85.cmd 备测中断分类、真实 Shell 复制与文件独占、设备报告和第 84 项两条定位测试。物理 MTP 拔线、设备端残留、厂商驱动回报差异待实测。

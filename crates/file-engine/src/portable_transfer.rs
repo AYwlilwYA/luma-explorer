@@ -178,6 +178,47 @@ pub fn portable_results(
     dest: Option<&ShellLocation>,
     owner: HWND,
 ) -> Result<Vec<PortableOutcome>, Error> {
+    Ok(portable_batch(items, dest, owner)?.items)
+}
+
+#[derive(Debug)]
+pub struct PortableBatch {
+    pub items: Vec<PortableOutcome>,
+    pub interruption: Option<PortableOutcome>,
+}
+
+impl PortableBatch {
+    fn finish(
+        mut items: Vec<PortableOutcome>,
+        error: Option<HRESULT>,
+        aborted: Option<bool>,
+    ) -> Self {
+        use PortableOutcome::*;
+        // 整批中断不代表每一项都失败，也不能据此推断未回报的文件没有落盘。
+        let interruption = match error {
+            Some(COPYENGINE_E_USER_CANCELLED | COPYENGINE_E_CANCELLED | HRESULT(-2147023673)) => {
+                Some(Cancelled)
+            }
+            Some(hr) => Some(Failed(hr.0 as u32)),
+            None if items.contains(&Cancelled) => Some(Cancelled),
+            None if aborted != Some(false) => Some(Unknown),
+            None => None,
+        };
+        if interruption.is_some() && items.iter().all(|r| *r == Done) {
+            items.fill(Unknown);
+        }
+        Self {
+            items,
+            interruption,
+        }
+    }
+}
+
+pub fn portable_batch(
+    items: &[ShellLocation],
+    dest: Option<&ShellLocation>,
+    owner: HWND,
+) -> Result<PortableBatch, Error> {
     if items.is_empty()
         || items.iter().any(|src| match src {
             ShellLocation::Item(_) => false,
@@ -215,7 +256,7 @@ fn execute(
     folder: Option<&IShellItem>,
     owner: HWND,
     flags: FILEOPERATION_FLAGS,
-) -> Result<Vec<PortableOutcome>, Error> {
+) -> Result<PortableBatch, Error> {
     let op: IFileOperation =
         unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }
             .map_err(browse_error)?;
@@ -239,7 +280,7 @@ fn execute(
         // 即使整批被取消，也保留 Windows 已明确回报的逐项结果。
         let result = op.PerformOperations();
         let aborted = op.GetAnyOperationsAborted();
-        let mut outcomes = results
+        let outcomes = results
             .iter()
             .map(|(slot, _)| {
                 slot.lock()
@@ -247,12 +288,11 @@ fn execute(
                     .unwrap_or(PortableOutcome::Unknown)
             })
             .collect::<Vec<_>>();
-        if (result.is_err() || aborted.map_or(true, |v| v.as_bool()))
-            && outcomes.iter().all(|r| *r == PortableOutcome::Done)
-        {
-            outcomes.fill(PortableOutcome::Unknown);
-        }
-        Ok(outcomes)
+        Ok(PortableBatch::finish(
+            outcomes,
+            result.err().map(|e| e.code()),
+            aborted.ok().map(|v| v.as_bool()),
+        ))
     }
 }
 
@@ -261,8 +301,11 @@ pub fn portable_operation(
     dest: Option<&ShellLocation>,
     owner: HWND,
 ) -> Result<(), Error> {
-    let outcomes = portable_results(items, dest, owner)?;
-    if outcomes.contains(&PortableOutcome::Cancelled) {
+    let batch = portable_batch(items, dest, owner)?;
+    let outcomes = batch.items;
+    if batch.interruption == Some(PortableOutcome::Cancelled)
+        || outcomes.contains(&PortableOutcome::Cancelled)
+    {
         return Err(Error::Cancelled);
     }
     if outcomes.iter().any(|r| *r != PortableOutcome::Done) {
@@ -274,6 +317,23 @@ pub fn portable_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interrupted_batch_preserves_partial_evidence() {
+        use PortableOutcome::*;
+        let items = vec![Done, Unknown, Skipped];
+        let b = PortableBatch::finish(items.clone(), Some(HRESULT::from_win32(1167)), Some(true));
+        assert_eq!(b.interruption, Some(Failed(0x8007048f)));
+        assert_eq!(b.items, items);
+        let b = PortableBatch::finish(items.clone(), Some(COPYENGINE_E_USER_CANCELLED), None);
+        assert_eq!(b.interruption, Some(Cancelled));
+        assert_eq!(b.items, items);
+        for aborted in [None, Some(true)] {
+            let b = PortableBatch::finish(vec![Done], None, aborted);
+            assert_eq!(b.interruption, Some(Unknown));
+            assert_eq!(b.items, [Unknown]);
+        }
+    }
+
     #[test]
     fn receipt_preserves_skips_and_partial_failures() {
         let mut r = Receipt::default();
@@ -310,7 +370,8 @@ mod tests {
             FOF_NO_UI | FOFX_EARLYFAILURE,
         )
         .unwrap();
-        assert_eq!(results, vec![PortableOutcome::Done; 2]);
+        assert_eq!(results.interruption, None);
+        assert_eq!(results.items, vec![PortableOutcome::Done; 2]);
         for name in ["one.txt", "二 号.txt"] {
             assert_eq!(std::fs::read_to_string(dest.join(name)).unwrap(), name);
         }
@@ -337,7 +398,7 @@ mod tests {
             std::fs::read_to_string(partial.join("one.txt")).unwrap(),
             "one.txt"
         );
-        assert_eq!(results[0], PortableOutcome::Done);
-        assert_ne!(results[1], PortableOutcome::Done);
+        assert_eq!(results.items[0], PortableOutcome::Done);
+        assert_ne!(results.items[1], PortableOutcome::Done);
     }
 }

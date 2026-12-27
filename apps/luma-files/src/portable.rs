@@ -136,8 +136,10 @@ pub(super) fn run(
         "设备删除"
     };
     let (outcomes, reason) = match perform(browser, paths, dest, owner) {
-        Ok(results) => {
-            let outcomes = results
+        Ok(batch) => {
+            let reason = interruption_reason(&batch, verb);
+            let outcomes = batch
+                .items
                 .into_iter()
                 .map(|r| match r {
                     PortableOutcome::Done => Outcome::Complete,
@@ -147,9 +149,6 @@ pub(super) fn run(
                     PortableOutcome::Unknown => Outcome::Unknown,
                 })
                 .collect::<Vec<_>>();
-            let reason = outcomes
-                .contains(&Outcome::Stopped)
-                .then(|| "操作已取消，请先核对设备上的文件".to_owned());
             (outcomes, reason)
         }
         Err(msg) => (vec![Outcome::Pending; sources.len()], Some(msg)),
@@ -164,12 +163,45 @@ pub(super) fn run(
     ))
 }
 
+fn interruption_reason(batch: &file_engine::shell::PortableBatch, verb: &str) -> Option<String> {
+    use file_engine::shell::PortableOutcome::*;
+    let status = batch.interruption?;
+    tracing::debug!(target:"luma_files::portable", ?status, count=batch.items.len(), "设备批次中断");
+    let reason = match status {
+        Cancelled => "操作已取消".to_owned(),
+        Failed(code) => crate::transfer_report::device_failure(code),
+        _ => "设备未确认操作完成".to_owned(),
+    };
+    let next = if verb == "设备删除" {
+        "请刷新设备目录，核对后再删除"
+    } else {
+        "请检查目标文件是否完整，再重试未完成项"
+    };
+    Some(format!("{reason} · {next}"))
+}
+
+#[test]
+fn interrupted_device_batch_guidance() {
+    use file_engine::shell::{PortableBatch, PortableOutcome::*};
+    let mut b = PortableBatch {
+        items: vec![Done, Unknown],
+        interruption: Some(Failed(0x8007048f)),
+    };
+    let msg = interruption_reason(&b, "设备复制").unwrap();
+    assert!(msg.contains("检查连接") && msg.contains("目标文件"));
+    b.interruption = Some(Cancelled);
+    let msg = interruption_reason(&b, "设备删除").unwrap();
+    assert!(msg.contains("已取消") && !msg.contains("重试"));
+    b.interruption = None;
+    assert!(interruption_reason(&b, "设备复制").is_none());
+}
+
 fn perform(
     browser: &Browser,
     paths: Vec<PathBuf>,
     dest: Option<PathBuf>,
     owner: isize,
-) -> Result<Vec<file_engine::shell::PortableOutcome>, String> {
+) -> Result<file_engine::shell::PortableBatch, String> {
     let resolve = |path: PathBuf, is_source: bool| -> Result<ShellLocation, String> {
         if path.is_absolute() {
             return Ok(ShellLocation::Path(path));
@@ -206,7 +238,7 @@ fn perform(
         .map(|p| resolve(p, true))
         .collect::<Result<Vec<_>, _>>()?;
     let to = dest.map(|d| resolve(d, false)).transpose()?;
-    file_engine::shell::portable_results(&sources, to.as_ref(), HWND(owner as _))
+    file_engine::shell::portable_batch(&sources, to.as_ref(), HWND(owner as _))
         .map_err(|e| friendly_error(&e))
 }
 pub(super) fn open(path: &str) -> Result<(), Error> {
