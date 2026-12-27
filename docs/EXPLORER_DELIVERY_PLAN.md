@@ -352,3 +352,8 @@
 - 复用 crates/luma-ui/src/document.rs 的 Pager 和 SharedAxisAnim，apps/luma-files/src/state.rs 标识文档静态排版，renderer.rs 复用现有分页预览与速览。按估算字宽流式分页，尚不等同 Word 布局。多节尺寸、复杂编号、浮动对象、合并单元格、页眉页脚及公式可能缺失或不同。
 - 首轮 guestlab/word7.cmd 在 Win10 固定客机执行，vm-out/word7 下 engine_tests 57 通过、3 忽略，files_tests 256 通过、12 忽略。word_pages_layout_and_cancellation 覆盖表格及图片像素、显式与自动分页、越界与取消。GUI 三页图文首轮 12 项有 7 项失败。second.png 显示页码等待 1→2，app.log 显示切页请求在排版后被后续输入取消。两次未取消请求从 layout 到切页约 1386、1864 ms，不能据此推断某一具体步骤耗时。
 - 后续仅针对 Office 生成页启用双线性位图采样和不透明页快速 PNG 编码，透明页保留原去预乘处理。file_engine::preview::page 在 debug 下记录解析、绘制和编码耗时，不含路径和内容。待固定客机运行 guestlab/word7b.cmd，原样本、相同按键和检查间隔，检查 vm-out/word7b 下 report.log、app.log、首尾和速览截图。首轮失败保留，未换主机版本。
+
+### 第四批 · 中文分页解析性能对照
+
+- 还原点 rollback/word-speed-9195460。vm-out/word7b 确认字体及 SVG 解析阶段耗时 1327 至 2258 ms，绘制 9 至 13 ms，PNG 编码 1 至 3 ms。按原脚本 12 项失败 8 项，engine_tests 57 通过，files_tests 256 通过，合计忽略 15。
+- resvg 使用已有 memmap-fonts 功能，fontdb 读取系统字体时按需映射，避免每次访问字形都读入整份字体文件。构建与测试二进制已离线编译。guestlab/word7c.cmd 保持同一 DOCX、相同点击位置和时限，guestlab/dense7.cmd 使用同一构建检查 12 章中文正文的首页、尾页和反向翻页。待客机运行。

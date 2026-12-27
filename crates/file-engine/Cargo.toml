@@ -21,7 +21,7 @@ calamine = "0.32"
 image = { version = "=0.25.9", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125", "thread_safe"] }
 quick-xml = "0.38"
-resvg = { version = "=0.47.0", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+resvg = { version = "=0.47.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 windows-core = "0.62"
 windows = { version = "0.62", default-features = false, features = [
     "std",
