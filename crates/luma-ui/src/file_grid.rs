@@ -225,7 +225,7 @@ pub struct FileTile<'a> {
     pub selected: bool,
     pub primary: bool,
     pub hover: f32,
-    pub pressed: bool,
+    pub press: f32,
 }
 
 #[cfg(windows)]
@@ -242,14 +242,14 @@ impl FileGrid {
             Direct2D::{D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE},
             DirectWrite::{DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_WRAP},
         };
-        let pressed = f32::from(u8::from(tile.pressed));
+        let pressed = tile.press.clamp(0., 1.);
         let a = if tile.selected {
             0.21 + 0.07 * tile.hover
         } else {
             0.10 * tile.hover
         };
-        if a > 0. || tile.primary {
-            c.fill_rounded(cell, 7., p.accent.with_alpha(a + 0.04 * pressed));
+        if a > 0. || tile.primary || pressed > 0. {
+            c.fill_rounded(cell, 7., p.accent.with_alpha(a + 0.08 * pressed));
             c.stroke_rounded(
                 cell,
                 7.,
@@ -260,8 +260,10 @@ impl FileGrid {
         }
         c.draw_file_reveal(cell, 7., p, tile.hover, 1.);
         let mut picture = self.image_rect(cell);
-        if crate::current_motion_budget().allows_physics_transform {
-            picture.y += if tile.pressed { 1. } else { -tile.hover * 1.5 };
+        // 照片和视频保持构图及命中区稳定，按压反馈由卡片底色、边框与微光承担。
+        let thumbnail = tile.bitmap.is_some() && tile.icon_scale.is_none();
+        if !thumbnail && crate::current_motion_budget().allows_physics_transform {
+            picture.y += pressed - tile.hover * 1.5 * (1. - pressed);
         }
         let mut image_hit = picture;
         if let Some((bmp, alpha)) = tile.bitmap {

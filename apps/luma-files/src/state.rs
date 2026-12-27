@@ -2398,6 +2398,7 @@ pub struct LumaFilesState {
     /// r131 P1: 140ms smooth micro-interaction hover interpolation map (keyed by control rect hash; 0% idle CPU when settled).
     pub hover_blend: HashMap<u64, f32>,
     pub active_hover_key: Option<u64>,
+    pub tile_motion: luma_ui::HoverDeck<(PaneId, usize)>,
     /// Q16-P3: Edge overscroll rubber-band damping (`+-28 DIP` max) for left/right panes and secondary scrollables.
     pub overscroll_left: shell_core::anim::OverscrollRubberBand,
     pub overscroll_right: shell_core::anim::OverscrollRubberBand,
@@ -2602,6 +2603,7 @@ impl LumaFilesState {
             modal_anim: shell_core::anim::PopupOriginAnim::closed(),
             hover_blend: HashMap::new(),
             active_hover_key: None,
+            tile_motion: Default::default(),
             overscroll_left: shell_core::anim::OverscrollRubberBand::rest(),
             overscroll_right: shell_core::anim::OverscrollRubberBand::rest(),
             overscroll_sidebar: shell_core::anim::OverscrollRubberBand::rest(),
@@ -3201,6 +3203,7 @@ impl LumaFilesState {
     pub fn step_ui_anims(&mut self, dt_secs: f32) -> bool {
         let mut active = false;
         active |= self.header.tick(dt_secs);
+        active |= self.tile_motion.tick(dt_secs);
         if let Some(pm) = &mut self.properties_modal {
             active |= pm.template_indicator.tick(dt_secs);
             active |= pm.tab_indicator.tick(dt_secs);

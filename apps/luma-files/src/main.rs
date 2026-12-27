@@ -844,6 +844,7 @@ mod win_app {
         ctx.extra_col_resize_drag = None;
         ctx.tab_drag = None;
         ctx.state.pressed_pos = None;
+        ctx.state.tile_motion.set_pressed(None);
         ctx.state.drag_tab_idx = None;
         ctx.state.drag_tab_offset_x = 0.0;
         ctx.drag_start = None;
@@ -8377,6 +8378,14 @@ mod win_app {
                         }
                         let ink_pressed = trigger_click_ripple(ctx, x, y, pre_hit_rect.as_ref());
                         ctx.state.pressed_pos = Some((x, y));
+                        let tile = match &pre_hit {
+                            Some(HitTarget::FileRow { pane, idx } | HitTarget::FileNameZone { pane, idx }
+                                | HitTarget::FileCheckbox { pane, idx }) => Some((*pane, *idx)),
+                            _ => None,
+                        };
+                        if ctx.state.tile_motion.set_pressed(tile) {
+                            kick_motion_timer(hwnd, ctx.state.motion_level);
+                        }
                         // 行选择可能延迟到抬起，按下时先把键盘交还列表。
                         if matches!(pre_hit, Some(HitTarget::FileRow { .. } | HitTarget::FileNameZone { .. }
                             | HitTarget::FileCheckbox { .. } | HitTarget::PaneBlank(_)))
@@ -8674,6 +8683,9 @@ mod win_app {
                             }
                         } else {
                             let _ = ctx.state.pressed_pos.take();
+                            if ctx.state.tile_motion.set_pressed(None) {
+                                kick_motion_timer(hwnd, ctx.state.motion_level);
+                            }
                             ctx.pressed_button = None;
                         }
                         if rbtn_down
@@ -9222,6 +9234,9 @@ mod win_app {
                         if ctx.state.ripples.is_animating() {
                             kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
                             need_paint = true;
+                        }
+                        if ctx.state.tile_motion.set_pressed(None) {
+                            kick_motion_timer(hwnd, ctx.state.motion_level);
                         }
                         if ctx.state.pressed_pos.take().is_some() {
                             need_paint = true;

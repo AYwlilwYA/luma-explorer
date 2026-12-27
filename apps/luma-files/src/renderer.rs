@@ -3873,7 +3873,8 @@ pub mod win {
                                 let img = grid.image_rect(cell);
                                 self.primary_icon_center = Some((img.x + img.w * 0.5, img.y + img.h * 0.5));
                             }
-                            let (hover, pressed) = self.btn_hover_t(state, x, y.max(list_top), cell.right(), cell.bottom().min(b));
+                            let (hover, _) = self.btn_hover_t(state, x, y.max(list_top), cell.right(), cell.bottom().min(b));
+                            let press = state.tile_motion.press_amount((pane_id, orig_idx));
                             let large = grid.image > 0. || render_vs == ViewStyle::Tiles;
                             let image = self.load_grid_bitmap(row, large, requested);
                             let zones = if let Some(canvas) = &self.menu_canvas {
@@ -3889,7 +3890,7 @@ pub mod win {
                                     },
                                     icon_scale: image.as_ref().and_then(|(_, _, thumbnail)| (!*thumbnail).then_some(scale)),
                                     bitmap: image.as_ref().map(|(bmp, alpha, _)| (bmp, *alpha)),
-                                    selected: sel, primary, hover, pressed,
+                                    selected: sel, primary, hover, press,
                                 }))
                             } else { None };
                             if let Some(tg) = state.tag_for_row(row) {
