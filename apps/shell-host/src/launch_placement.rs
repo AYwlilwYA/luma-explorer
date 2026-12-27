@@ -27,6 +27,7 @@ use windows::{
 };
 
 mod pending;
+mod presentation;
 static REQUESTS:std::sync::LazyLock<pending::Requests<(Option<Origin>,u64,u32)>>=std::sync::LazyLock::new(pending::Requests::default);
 
 static LATEST: AtomicU64 = AtomicU64::new(0);
@@ -372,7 +373,7 @@ fn resume_package(path: &str, origin: Option<&Origin>, current: impl Fn() -> boo
         for _ in 0..20 {
             if !current() || read_window_pid_tid(hwnd) != owner { return false; }
             if unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() } {
-                if !matches_package_window(hwnd, owner.0, path) { return false; }
+                if !matches_package_window(hwnd, owner.0, path) || !presentation::ready_now(hwnd,path) { return false; }
                 if let Some(origin) = origin.filter(|o| o.valid() && o.monitor().is_some()) {
                     let _ = move_to_monitor(hwnd, origin.monitor);
                 }
@@ -426,6 +427,10 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
             unsafe { CoUninitialize(); }
             result
         };
+        let mut confirmed = true;
+        if host != 0 && presentation::needs_check(&target) && let Ok(pid) = &result {
+            confirmed = presentation::wait(&target, *pid, Duration::from_secs(6));
+        }
         let (origin, generation, click) = if let Some(ticket) = request {
             let Some((mut last, generation, click)) = ticket.finish() else { return };
             if let (Some(first), Some(latest)) = (origin, last.as_mut()) {
@@ -433,6 +438,16 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
             }
             (last, generation, click)
         } else { (origin, generation, click) };
+        if !confirmed {
+            // 用户切走时不抢焦点，也不弹误导性的启动失败通知。
+            if generation == LATEST.load(Ordering::Relaxed) && click == platform_win32::last_lbutton_down_ms() {
+                log_input_event("app_activate", "stage=window_unconfirmed");
+                crate::activation::report(&target, Some(0x800705B4));
+            } else {
+                log_input_event("app_activate", "stage=window_superseded");
+            }
+            return;
+        }
         let hr = result.as_ref().err().map(|e| e.code().0 as u32);
         if let Some(code) = hr {
             let current = || can_resume(code, start.elapsed(), generation, click);
@@ -462,12 +477,16 @@ fn resume_guest_settings() {
     assert!(!resume_package(r"shell:AppsFolder\Luma.None_abcdefghijklm!Missing", None, || true));
     assert!(resume_package(settings, None, || true));
     let hwnd = unsafe { GetForegroundWindow() };
+    assert!(presentation::wait(settings,None,Duration::from_secs(2)));
+    assert!(!presentation::wait(settings,Some(u32::MAX),Duration::from_millis(200)));
+    assert!(!presentation::ready_now(hwnd,CALCULATOR));
     unsafe { let _ = ShowWindowAsync(hwnd, SW_MINIMIZE); }
     for _ in 0..40 {
         if unsafe { IsIconic(hwnd).as_bool() } { break; }
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(unsafe { IsIconic(hwnd).as_bool() });
+    assert!(!presentation::ready_now(hwnd, settings));
     assert!(!resume_package(settings, None, || false));
     assert!(resume_package(settings, None, || true));
     assert_eq!(unsafe { GetForegroundWindow() }, hwnd);
