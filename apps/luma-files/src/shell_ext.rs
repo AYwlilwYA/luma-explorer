@@ -161,7 +161,7 @@ fn builtin_anchor(verb: &str, label: &str) -> Option<&'static str> {
         "open" | "打开" => "open",
         "openas" | "openwith" | "open with" | "打开方式" => "open_with",
         "sendto" | "send to" | "发送到" => "sendto",
-        "copyaspath" | "copy as path" | "复制文件地址" | "复制路径" | "复制为路径" => "copy_path",
+        "copyaspath" | "copy as path" | "复制文件地址" | "复制文件路径" | "复制路径" | "复制为路径" => "copy_path",
         "cut" | "剪切" => "cut",
         "copy" | "复制" => "copy",
         "paste" | "粘贴" => "paste",
@@ -427,7 +427,7 @@ fn builtin_label_verbs(label: &str) -> Option<&'static [&'static str]> {
         "属性" | "properties" => &["properties"],
         "发送到" | "send to" => &["sendto"],
         "在终端中打开" | "open in terminal" => &["openinterminal"],
-        "复制文件地址" | "复制路径" | "copy as path" => &["copyaspath"],
+        "复制文件地址" | "复制文件路径" | "复制路径" | "copy as path" => &["copyaspath"],
         "以管理员身份运行" | "run as administrator" => &["runas", "runasuser"],
         "打开方式" | "open with" | "openas" => &["openas", "openwith"],
         "压缩为 zip 文件" | "compress to zip file" => &["compresstozip"],
@@ -5345,6 +5345,8 @@ mod tests {
 
     #[test]
     fn filters_noisy_builtin_verbs() {
+        assert!(is_duplicate_builtin_live_label("复制文件路径", "copyaspath"));
+        assert!(!is_duplicate_builtin_live_label("复制文件路径", "custom.tool.path"));
         assert!(is_builtin_or_noisy_verb("Open"));
         assert!(is_builtin_or_noisy_verb("printto"));
         assert!(!is_builtin_or_noisy_verb("VSCode"));

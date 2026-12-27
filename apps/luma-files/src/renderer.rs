@@ -1717,6 +1717,47 @@ pub mod win {
             }
         }
 
+        pub(super) fn file_commands(state: &LumaFilesState, width: f32)
+            -> Vec<(HitTarget, &'static str, luma_ui::toolbar::CommandSlot<'static>, Option<luma_ui::RectF>)> {
+            use luma_ui::{toolbar::{CommandSlot, command_slots}, icons::LumaIcon as I};
+            use HitTarget::*;
+            let pane = state.current_tab().active();
+            let selected = !pane.selected_paths.is_empty();
+            let mut targets = Vec::new();
+            let mut commands = Vec::new();
+            let mut add = |target, title, icon, label, priority, right, enabled, active| {
+                targets.push((target, title));
+                commands.push(CommandSlot { icon, label, priority, right, enabled, selected:active });
+            };
+            if pane.current_path.eq_ignore_ascii_case("shell:ThisPc") {
+                add(MoreAction("map_drive"), "映射网络驱动器", Some(I::Network), "映射驱动器", 2, false, true, false);
+                add(MoreAction("add_network"), "添加网络位置", Some(I::Plus), "网络位置", 4, false, true, false);
+                add(MoreAction("disconnect_drive"), "断开网络驱动器", None, "断开驱动器", 6, false, true, false);
+            } else {
+                add(CmdNewFolder, "新建文件夹", Some(I::Plus), "新建", 2, false, true, false);
+                for (target, title, icon, rank, enabled) in [
+                    (CmdCut,"剪切",I::Cut,6,selected), (CmdCopy,"复制",I::Copy,5,selected),
+                    (CmdPaste,"粘贴",I::Paste,5,state.system_clipboard_has_files || !state.clipboard_paths.is_empty()),
+                    (CmdRename,"重命名",I::Rename,7,selected),(CmdZip,"压缩为 ZIP",I::Zip,9,selected),
+                    (CmdDelete,"删除",I::Delete,7,selected)
+                ] { add(target,title,Some(icon),"",rank,false,enabled,false); }
+            }
+            add(MoreAction("undo"),"撤销",None,"撤销",3,false,state.last_undo_label.is_some(),false);
+            add(MoreAction("redo"),"重做",None,"重做",3,false,state.last_redo_label.is_some(),false);
+            add(CmdSelectAll,"全选",Some(I::SelectAll),"全选",10,false,true,false);
+            add(CmdInvertSel,"反选",Some(I::InvertSel),"反选",11,false,true,false);
+            add(CmdClearSel,"取消选择",Some(I::ClearSel),"取消",12,false,selected,false);
+            add(BtnSortMenu,"排序与分组",Some(I::Sort),if state.sort_asc {"排序 ↑"} else {"排序 ↓"},1,false,true,matches!(state.active_popup, ActivePopup::SortMenu));
+            add(BtnViewMenu,"查看",Some(I::ViewGrid),state.active_view().label(),1,true,true,matches!(state.active_popup, ActivePopup::ViewMenu));
+            add(BtnToggleDual,"双栏",Some(I::DualPane),"双栏",8,true,true,state.current_tab().dual_pane);
+            add(BtnTogglePreview,"预览窗格",Some(I::PreviewPane),"预览",4,true,true,state.preview_open && !state.details_mode);
+            add(BtnToggleDetails,"详细信息窗格",Some(I::File),"详情",4,true,true,state.preview_open && state.details_mode);
+            add(MoreAction("luma_settings"),"文件夹选项",Some(I::Settings),"文件夹选项",2,true,true,false);
+            add(BtnMoreMenu,"更多操作",Some(I::MoreDots),"",0,true,true,matches!(state.active_popup,ActivePopup::MoreMenu));
+            let slots=command_slots(luma_ui::RectF::new(10.,86.,(width-20.).max(0.),25.),&commands);
+            targets.into_iter().zip(commands).zip(slots).map(|(((t,name),cmd),r)|(t,name,cmd,r)).collect()
+        }
+
         pub fn render(&mut self, state: &LumaFilesState, width: f32, height: f32) {
             self.transport_layout=None;
             self.drain_ready_images();
@@ -1745,7 +1786,6 @@ pub mod win {
             let text_main = pal.text_primary.to_d2d();
             let text_dim = pal.text_secondary.to_d2d();
             let accent = pal.accent.to_d2d();
-            let accent_bg = pal.accent_soft.to_d2d();
 
             unsafe {
                 self.target.BeginDraw();
@@ -2236,238 +2276,28 @@ pub mod win {
             self.fill_rr(0.0, 80.0, width, 118.0, 0.0, surface);
             self.draw_card_ink(state, luma_ui::RectF::new(0., 80., width, 38.), 0.);
             self.draw_line(0.0, 117.5, width, 117.5, border);
-            let has_sel = !active_pane.selected_paths.is_empty();
-            let has_clip = !state.clipboard_paths.is_empty();
-            let mut cx = 10.0;
-            let left_cmds: [(luma_ui::icons::LumaIcon, &str, f32, HitTarget, bool, bool); 10] = [
-                (luma_ui::icons::LumaIcon::Plus, "新建", 68.0, HitTarget::CmdNewFolder, true, true),
-                (luma_ui::icons::LumaIcon::Cut, "", 30.0, HitTarget::CmdCut, false, has_sel),
-                (luma_ui::icons::LumaIcon::Copy, "", 30.0, HitTarget::CmdCopy, false, has_sel),
-                (luma_ui::icons::LumaIcon::Paste, "", 30.0, HitTarget::CmdPaste, false, has_clip),
-                (luma_ui::icons::LumaIcon::Rename, "", 30.0, HitTarget::CmdRename, false, has_sel),
-                (luma_ui::icons::LumaIcon::Zip, "", 30.0, HitTarget::CmdZip, false, has_sel),
-                (luma_ui::icons::LumaIcon::Delete, "", 30.0, HitTarget::CmdDelete, false, has_sel),
-                (luma_ui::icons::LumaIcon::SelectAll, "全选", 58.0, HitTarget::CmdSelectAll, false, true),
-                (luma_ui::icons::LumaIcon::InvertSel, "反选", 58.0, HitTarget::CmdInvertSel, false, true),
-                (luma_ui::icons::LumaIcon::ClearSel, "取消", 58.0, HitTarget::CmdClearSel, false, has_sel),
-            ];
-            for (icon, lbl, bw, tgt, primary, enabled) in left_cmds {
-                if cx + bw > width - 350.0 {
-                    break;
+            let pal = crate::appearance::palette();
+            for (target, _, slot, bounds) in Self::file_commands(state, width) {
+                let Some(r) = bounds else { continue };
+                let (hover, down) = self.btn_hover_t(state, r.x, r.y, r.right(), r.bottom());
+                let focused = slot.enabled && state.kb_focus_idx == Some(self.focusable_hits.len());
+                if let Some(canvas) = &self.menu_canvas {
+                    canvas.draw_command_slot(&slot, r, &pal, hover, down, focused);
                 }
-                let (ht, prs) = if enabled {
-                    self.btn_hover_t(state, cx, 86.0, cx + bw, 111.0)
-                } else {
-                    (0.0, false)
-                };
-                let dy = if prs { 1.0 } else { 0.0 };
-                let bg_c = if !enabled {
-                    crate::appearance::palette().text_primary.with_alpha(0.015).to_d2d()
-                } else if primary {
-                    if prs {
-                        file_accent(0.42)
-                    } else {
-                        file_accent(accent_bg.a + (0.30 - accent_bg.a) * ht)
-                    }
-                } else if prs {
-                    crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d()
-                } else {
-                    crate::appearance::palette().text_primary.with_alpha(0.045 + 0.085 * ht).to_d2d()
-                };
-                self.fill_rr(cx, 86.0 + dy, cx + bw, 111.0 + dy, 6.0, bg_c);
-                if enabled { self.bind_reveal(luma_ui::RectF::new(cx, 86. + dy, bw, 25.), 6., ht, 1.); }
-                if enabled && (ht > 0.02 || prs) {
-                    let sa = ht.max(if prs { 1.0 } else { 0.0 });
-                    self.stroke_rr(
-                        cx,
-                        86.0 + dy,
-                        cx + bw,
-                        111.0 + dy,
-                        6.0,
-                        if primary { file_accent(sa) } else { crate::appearance::palette().text_primary.with_alpha(0.20 * sa).to_d2d() },
-                    );
+                if slot.enabled {
+                    self.ink.borrow_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(r, 6.));
+                    self.focusable_hits.push(target.clone());
+                    self.push_hit(r.x, r.y, r.right(), r.bottom(), target);
                 }
-                if enabled {
-                    let slot = self.focusable_hits.len();
-                    if state.kb_focus_idx == Some(slot) {
-                        self.draw_focus_ring(cx, 86.0, cx + bw, 111.0, 6.0);
-                    }
-                    self.focusable_hits.push(tgt.clone());
-                    self.push_hit(cx, 86.0, cx + bw, 111.0, tgt);
-                }
-                let txt_c = if !enabled {
-                    rgba(0.45, 0.50, 0.58, 0.42)
-                } else if primary {
-                    accent
-                } else {
-                    text_main
-                };
-                if lbl.is_empty() {
-                    self.draw_ui_icon(icon, cx + bw * 0.5, 98.5 + dy, 14.0, txt_c);
-                } else {
-                    self.draw_ui_icon(icon, cx + 14.0, 98.5 + dy, 13.5, txt_c);
-                    self.draw_text(lbl, &self.font_center, cx + 22.0, 86.0 + dy, cx + bw - 3.0, 111.0 + dy, txt_c);
-                }
-                cx += bw + 5.0;
             }
-
-            // Sort dropdown button
-            let sort_lbl = format!(
-                "{}{}",
-                state.sort_field.label(),
-                if state.sort_asc { "↑" } else { "↓" }
-            );
-            if cx + 78.0 < width - 260.0 {
-                let (sht, sp) = self.btn_hover_t(state, cx, 86.0, cx + 78.0, 111.0);
-                let dy = if sp { 1.0 } else { 0.0 };
-                let sbg = if sp { crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d() } else { crate::appearance::palette().text_primary.with_alpha(0.045 + 0.085 * sht).to_d2d() };
-                self.fill_rr(cx, 86.0 + dy, cx + 78.0, 111.0 + dy, 6.0, sbg);
-                if sht > 0.01 || sp {
-                    self.stroke_rr(cx, 86.0 + dy, cx + 78.0, 111.0 + dy, 6.0, crate::appearance::palette().text_primary.with_alpha(if sp { 0.20 } else { 0.20 * sht }).to_d2d());
-                }
-                self.bind_reveal(luma_ui::RectF::new(cx, 86. + dy, 78., 25.), 6., sht, 1.);
-                self.draw_ui_icon(luma_ui::icons::LumaIcon::Sort, cx + 14.0, 98.5 + dy, 13.5, text_main);
-                self.draw_text(&sort_lbl, &self.font_center, cx + 22.0, 86.0 + dy, cx + 76.0, 111.0 + dy, text_main);
-                let s_slot = self.focusable_hits.len();
-                if state.kb_focus_idx == Some(s_slot) {
-                    self.draw_focus_ring(cx, 86.0, cx + 78.0, 111.0, 6.0);
-                }
-                self.focusable_hits.push(HitTarget::BtnSortMenu);
-                self.push_hit(cx, 86.0, cx + 78.0, 111.0, HitTarget::BtnSortMenu);
-            }
-
-            // Right command bar controls: View, Dual, Preview, More (...)
-            let mut rx = width - 10.0;
-            let more_w = 34.0;
-            let (mht, mp) = self.btn_hover_t(state, rx - more_w, 86.0, rx, 111.0);
-            let mdy = if mp { 1.0 } else { 0.0 };
-            let mbg = if matches!(state.active_popup, ActivePopup::MoreMenu) {
-                accent_bg
-            } else if mp {
-                crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d()
-            } else {
-                crate::appearance::palette().text_primary.with_alpha(0.045 + 0.085 * mht).to_d2d()
-            };
-            self.fill_rr(rx - more_w, 86.0 + mdy, rx, 111.0 + mdy, 6.0, mbg);
-            self.bind_reveal(luma_ui::RectF::new(rx - more_w, 86. + mdy, more_w, 25.), 6., mht, 1.);
-            if mht > 0.01 || mp {
-                self.stroke_rr(rx - more_w, 86.0 + mdy, rx, 111.0 + mdy, 6.0, crate::appearance::palette().text_primary.with_alpha(if mp { 0.20 } else { 0.20 * mht }).to_d2d());
-            }
-            self.draw_ui_icon(luma_ui::icons::LumaIcon::MoreDots, rx - more_w * 0.5, 98.5 + mdy, 15.0, text_main);
-            let m_slot = self.focusable_hits.len();
-            if state.kb_focus_idx == Some(m_slot) {
-                self.draw_focus_ring(rx - more_w, 86.0, rx, 111.0, 6.0);
-            }
-            self.focusable_hits.push(HitTarget::BtnMoreMenu);
-            self.push_hit(rx - more_w, 86.0, rx, 111.0, HitTarget::BtnMoreMenu);
-            rx -= more_w + 6.0;
-
-            let prev_w = 62.0;
-            let (pht, pp) = self.btn_hover_t(state, rx - prev_w, 86.0, rx, 111.0);
-            let pdy = if pp { 1.0 } else { 0.0 };
-            let pbg = if state.preview_open {
-                if pp { file_accent(0.40) } else { file_accent(0.18 + 0.12 * pht) }
-            } else if pp {
-                crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d()
-            } else {
-                crate::appearance::palette().text_primary.with_alpha(0.045 + 0.085 * pht).to_d2d()
-            };
-            self.fill_rr(rx - prev_w, 86.0 + pdy, rx, 111.0 + pdy, 6.0, pbg);
-            self.bind_reveal(luma_ui::RectF::new(rx - prev_w, 86. + pdy, prev_w, 25.), 6., pht, 1.);
-            if pht > 0.01 || pp {
-                let pa = if pp { 1.0 } else { pht };
-                self.stroke_rr(rx - prev_w, 86.0 + pdy, rx, 111.0 + pdy, 6.0, if state.preview_open { rgba(accent.r, accent.g, accent.b, pa) } else { crate::appearance::palette().text_primary.with_alpha(0.20 * pa).to_d2d() });
-            }
-            let prev_c = if state.preview_open { accent } else { text_main };
-            self.draw_ui_icon(luma_ui::icons::LumaIcon::PreviewPane, rx - prev_w + 14.0, 98.5 + pdy, 13.5, prev_c);
-            self.draw_text(
-                if state.details_mode { "详情" } else { "预览" },
-                &self.font_center,
-                rx - prev_w + 22.0,
-                86.0 + pdy,
-                rx - 3.0,
-                111.0 + pdy,
-                prev_c,
-            );
-            let p_slot = self.focusable_hits.len();
-            if state.kb_focus_idx == Some(p_slot) {
-                self.draw_focus_ring(rx - prev_w, 86.0, rx, 111.0, 6.0);
-            }
-            let pane_button = if state.details_mode { HitTarget::BtnToggleDetails } else { HitTarget::BtnTogglePreview };
-            self.focusable_hits.push(pane_button.clone());
-            self.push_hit(rx - prev_w, 86.0, rx, 111.0, pane_button);
-            rx -= prev_w + 6.0;
-
-            let dual_w = 62.0;
-            let dual_on = state.current_tab().dual_pane;
-            let (dht, dp) = self.btn_hover_t(state, rx - dual_w, 86.0, rx, 111.0);
-            let ddy = if dp { 1.0 } else { 0.0 };
-            let dbg = if dual_on {
-                if dp { file_accent(0.40) } else { file_accent(0.18 + 0.12 * dht) }
-            } else if dp {
-                crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d()
-            } else {
-                crate::appearance::palette().text_primary.with_alpha(0.045 + 0.085 * dht).to_d2d()
-            };
-            self.fill_rr(rx - dual_w, 86.0 + ddy, rx, 111.0 + ddy, 6.0, dbg);
-            self.bind_reveal(luma_ui::RectF::new(rx - dual_w, 86. + ddy, dual_w, 25.), 6., dht, 1.);
-            if dht > 0.01 || dp {
-                let da = if dp { 1.0 } else { dht };
-                self.stroke_rr(rx - dual_w, 86.0 + ddy, rx, 111.0 + ddy, 6.0, if dual_on { rgba(accent.r, accent.g, accent.b, da) } else { crate::appearance::palette().text_primary.with_alpha(0.20 * da).to_d2d() });
-            }
-            let dual_c = if dual_on { accent } else { text_main };
-            self.draw_ui_icon(luma_ui::icons::LumaIcon::DualPane, rx - dual_w + 14.0, 98.5 + ddy, 13.5, dual_c);
-            self.draw_text(
-                "双栏",
-                &self.font_center,
-                rx - dual_w + 22.0,
-                86.0 + ddy,
-                rx - 3.0,
-                111.0 + ddy,
-                dual_c,
-            );
-            let d_slot = self.focusable_hits.len();
-            if state.kb_focus_idx == Some(d_slot) {
-                self.draw_focus_ring(rx - dual_w, 86.0, rx, 111.0, 6.0);
-            }
-            self.focusable_hits.push(HitTarget::BtnToggleDual);
-            self.push_hit(rx - dual_w, 86.0, rx, 111.0, HitTarget::BtnToggleDual);
-            rx -= dual_w + 6.0;
-
-            let view_w = 96.0;
-            let view_lbl = format!("{} ▾", state.active_view().label());
-            let (vht, vp) = self.btn_hover_t(state, rx - view_w, 86.0, rx, 111.0);
-            let vdy = if vp { 1.0 } else { 0.0 };
-            let vbg = if matches!(state.active_popup, ActivePopup::ViewMenu) {
-                accent_bg
-            } else if vp {
-                crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d()
-            } else {
-                crate::appearance::palette().text_primary.with_alpha(0.045 + 0.085 * vht).to_d2d()
-            };
-            self.fill_rr(rx - view_w, 86.0 + vdy, rx, 111.0 + vdy, 6.0, vbg);
-            self.bind_reveal(luma_ui::RectF::new(rx - view_w, 86. + vdy, view_w, 25.), 6., vht, 1.);
-            if vht > 0.01 || vp {
-                self.stroke_rr(rx - view_w, 86.0 + vdy, rx, 111.0 + vdy, 6.0, crate::appearance::palette().text_primary.with_alpha(if vp { 0.20 } else { 0.20 * vht }).to_d2d());
-            }
-            let v_slot = self.focusable_hits.len();
-            if state.kb_focus_idx == Some(v_slot) {
-                self.draw_focus_ring(rx - view_w, 86.0, rx, 111.0, 6.0);
-            }
-            self.focusable_hits.push(HitTarget::BtnViewMenu);
-            self.draw_ui_icon(luma_ui::icons::LumaIcon::ViewGrid, rx - view_w + 14.0, 98.5 + vdy, 13.5, text_main);
-            self.draw_text(&view_lbl, &self.font_center, rx - view_w + 22.0, 86.0 + vdy, rx - 3.0, 111.0 + vdy, text_main);
-            self.push_hit(rx - view_w, 86.0, rx, 111.0, HitTarget::BtnViewMenu);
 
             // 4. Main Workspace Body (118 .. height - 46) — Q16-P2 smooth animated sidebar & preview widths
             let body_top = 118.0;
             let body_bottom = (height - 46.0).max(body_top + 80.0);
-            let sidebar_w = state.sidebar_width_anim.value.clamp(0.0, 196.0);
-            let preview_w = if width > 820.0 {
-                state.preview_width_anim.value.clamp(0.0, 268.0)
-            } else {
-                0.0
-            };
+            let (sidebar_w, preview_w) = luma_ui::toolbar::workspace_widths(
+                width, state.sidebar_width_anim.value, state.preview_width_anim.value,
+                state.dual_split_anim.value,
+            );
 
             // 4a. Sidebar with strict clipping, independent vertical scroll & Windows-style collapsible groups
             self.sidebar_rect = if sidebar_w > 1.0 {
@@ -2892,7 +2722,7 @@ pub mod win {
                 }).collect();
                 let clip = luma_ui::RectF::new(8., body_top, sidebar_w - 20., body_bottom - body_top);
                 let hits = luma_ui::file_tags::draw(canvas, &pal, clip, sy, &items, !state.tags_collapsed,
-                    state.tag_filter, has_sel, |r| self.btn_hover_t(state, r.x, r.y, r.right(), r.bottom()));
+                    state.tag_filter, !active_pane.selected_paths.is_empty(), |r| self.btn_hover_t(state, r.x, r.y, r.right(), r.bottom()));
                 for (r, action) in hits {
                     let hit = HitTarget::TagAction(action);
                     if state.kb_focus_idx == Some(self.focusable_hits.len()) {
@@ -4671,7 +4501,21 @@ pub mod win {
                     if pane.current_path.eq_ignore_ascii_case("shell:Home") && !state.quick.config.hidden_recent.is_empty() {
                         items.insert(0,("恢复隐藏的最近记录".into(),"recent_reset",false,true));
                     }
-                    let items = items.into_iter().map(|(label, action, sep, enabled)| {
+                    let commands=Self::file_commands(state,state.toolbar_width);
+                    items.retain(|(_,action,_,_)| !commands.iter().any(|(target,_,_,r)|r.is_some() && match target {
+                        HitTarget::MoreAction(id) => id==action,
+                        HitTarget::BtnTogglePreview => *action=="preview_pane",
+                        HitTarget::BtnToggleDetails => *action=="details_pane",
+                        _ => false,
+                    }));
+                    let mut overflow=Vec::new();
+                    for (target,title,slot,rect) in commands {
+                        if rect.is_none() && !matches!(target, HitTarget::MoreAction(_) | HitTarget::BtnTogglePreview |
+                            HitTarget::BtnToggleDetails | HitTarget::BtnMoreMenu) {
+                            overflow.push((title.to_string(),"",false,slot.enabled,slot.selected,target));
+                        }
+                    }
+                    let mut items: Vec<_> = items.into_iter().map(|(label, action, sep, enabled)| {
                         let (hint, checked) = match action {
                             "transfer_reports" => ("Ctrl+Shift+J", false),
                             "preview_pane" => ("Alt+P", state.preview_open && !state.details_mode),
@@ -4683,6 +4527,12 @@ pub mod win {
                         (label, hint, sep, enabled, checked, HitTarget::MoreAction(action))
                     }).collect();
                     menu.dropdown_right = Some(true);
+                    if !overflow.is_empty() {
+                        if let Some(first)=items.first_mut() {first.2=true;}
+                        overflow.append(&mut items);
+                        items=overflow;
+                    }
+                    if let Some(first)=items.first_mut() {first.2=false;}
                     (264., items)
                 }
                 ActivePopup::ContextMenu { pane, submenu, .. } => return Self::file_menu_model(state, *pane, *submenu),
@@ -6411,6 +6261,38 @@ mod d2d_recovery_tests {
         assert_eq!(wt, def.file_type);
         assert_eq!(we, def.extension);
         assert!(nw + wm + wc + wt + we + ws + wtg + 26.0 <= 1080.01);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn toolbar_direct_and_overflow_commands_are_exclusive() {
+        use super::win::{FilesRenderer, HitTarget};
+        use crate::state::{ActivePopup, LumaFilesState};
+        for path in ["shell:ThisPc",r"C:\Users\Demo"] {
+            let mut st=LumaFilesState::new(path.into());
+            st.open_animated_popup(ActivePopup::MoreMenu,944.,114.);
+            for width in [360.,540.,780.,996.,1440.] {
+                st.toolbar_width=width;
+                let buttons=FilesRenderer::file_commands(&st,width);
+                let (_,overflow,_)=FilesRenderer::floating_model(&st);
+                if width==780. && path!="shell:ThisPc" {
+                    for action in [HitTarget::CmdCopy, HitTarget::CmdPaste] {
+                        assert!(buttons.iter().any(|(t,_,_,r)|*t==action && r.is_some()));
+                    }
+                }
+                for key in ["luma_settings","undo","redo","map_drive","add_network","disconnect_drive","preview_pane","details_pane"] {
+                    let direct=buttons.iter().any(|(t,_,_,rect)|rect.is_some() && match t {
+                        HitTarget::BtnTogglePreview=>key=="preview_pane",
+                        HitTarget::BtnToggleDetails=>key=="details_pane",
+                        _=>*t==HitTarget::MoreAction(key),
+                    });
+                    assert_eq!(direct as usize + overflow.iter().filter(|t|**t==HitTarget::MoreAction(key)).count(),1,"{key} {width}");
+                    if width>=996. && (path=="shell:ThisPc" || !matches!(key,"map_drive"|"add_network"|"disconnect_drive")) {
+                        assert!(direct,"{path} {width} {key}");
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(windows)]

@@ -170,6 +170,55 @@ fn pane_commands_fit_each_visible_width() {
     }
 }
 
+/// 窗格展开时预留列表最小宽度，不修改用户保存的侧栏状态。
+pub fn workspace_widths(width:f32, sidebar:f32, preview:f32, split:f32) -> (f32,f32) {
+    let available=(width-220.-80.*split.clamp(0.,1.)).max(0.);
+    let preview=preview.clamp(0.,268.).min(available);
+    let sidebar=sidebar.clamp(0.,196.);
+    let show=if available-preview>=sidebar {sidebar} else {0.};
+    (show,preview)
+}
+
+/// 同一优先级的命令一起折叠，保留原有阅读顺序。
+pub struct CommandSlot<'a> {
+    pub icon: Option<crate::icons::LumaIcon>,
+    pub label: &'a str,
+    pub priority: u8,
+    pub right: bool,
+    pub enabled: bool,
+    pub selected: bool,
+}
+
+impl CommandSlot<'_> {
+    fn width(&self) -> f32 {
+        if self.label.is_empty() { return 30.; }
+        let base = if self.icon.is_some() { 34. } else { 20. };
+        base + self.label.chars().count() as f32 * 14.
+    }
+}
+
+pub fn command_slots(bar: RectF, items: &[CommandSlot<'_>]) -> Vec<Option<RectF>> {
+    let mut left = bar.x;
+    let mut right = bar.right();
+    let mut budget = bar.w + 5.;
+    let mut result = vec![None; items.len()];
+    for rank in 0..=items.iter().map(|i|i.priority).max().unwrap_or(0) {
+        let cost: f32 = items.iter().filter(|i|i.priority==rank).map(|i|i.width()+5.).sum();
+        if cost > budget { continue; }
+        budget -= cost;
+        for (index,item) in items.iter().enumerate().filter(|(_,i)|i.priority==rank) {
+            result[index]=Some(RectF::new(0.,bar.y,item.width(),bar.h));
+        }
+    }
+    for (item,rect) in items.iter().zip(result.iter_mut()) {
+        if !item.right && let Some(r)=rect { r.x=left; left+=r.w+5.; }
+    }
+    for (item,rect) in items.iter().zip(result.iter_mut()).rev() {
+        if item.right && let Some(r)=rect { r.x=right-r.w; right=r.x-5.; }
+    }
+    result
+}
+
 #[cfg(windows)]
 pub mod d2d {
     use super::{LumaToolbarItem, ToolbarHit, ToolbarIcon, layout_toolbar_items};
@@ -178,6 +227,34 @@ pub mod d2d {
     use crate::widgets::{ButtonTone, RectF, TextStyle};
 
     impl LumaCanvas {
+        pub fn draw_command_slot(&self, item: &super::CommandSlot<'_>, rect: RectF,
+            palette: &LumaPalette, hover: f32, pressed: bool, focused: bool) {
+            let hot = if item.enabled { hover.clamp(0., 1.) } else { 0. };
+            let down = item.enabled && pressed;
+            let r = RectF::new(rect.x,rect.y + if down {1.} else {0.},rect.w,rect.h);
+            let mut bg = if item.selected { palette.accent_soft } else { palette.text_primary.with_alpha(0.045) };
+            if down { bg=bg.lerp(palette.accent,0.19); }
+            let fg = if !item.enabled {palette.text_muted.mul_alpha(0.48)}
+                else if item.selected {palette.accent} else {palette.text_primary};
+            self.fill_rounded(r,6.,bg.lerp(palette.card_hover,hot*0.6));
+            if item.enabled {
+                self.draw_file_reveal(r,6.,palette,hot,1.);
+                if focused || hot>0.01 {
+                    self.stroke_rounded(r,6.,1.,if focused {palette.accent} else {palette.text_primary.with_alpha(0.2*hot)});
+                }
+            }
+            let mut label=r;
+            if let Some(icon)=item.icon {
+                let x=if item.label.is_empty(){r.w*0.5}else{14.};
+                crate::icons::d2d::draw_icon(&self.target,&self.brush,icon,r.x+x,r.y+r.h*0.5,14.,fg);
+                label.x+=20.;
+                label.w-=20.;
+            }
+            if !item.label.is_empty() {
+                self.draw_text_centered(item.label,label,TextStyle::Body,fg);
+            }
+        }
+
         pub fn draw_pane_toolbar(
             &self, bar: RectF, left: bool, title: &str, active: bool,
             palette: &LumaPalette, alpha: f32,
@@ -363,6 +440,30 @@ pub mod d2d {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_remains_available_at_800_and_restores_sidebar_on_close() {
+        assert_eq!(workspace_widths(800.,196.,268.,0.),(196.,268.));
+        assert_eq!(workspace_widths(640.,196.,268.,1.),(0.,268.));
+        assert_eq!(workspace_widths(640.,196.,0.,1.),(196.,0.));
+    }
+
+    #[test]
+    fn command_groups_stay_paired_and_inside_the_bar() {
+        let items=[(1,false),(2,false),(2,false),(3,true),(3,true),(0,true)].map(|(priority,right)|
+            CommandSlot {priority,right,icon:None,label:"工具",enabled:true,selected:false});
+        for width in 48..600 {
+            let slots=command_slots(RectF::new(10.,86.,width as f32,25.),&items);
+            assert!(slots[5].is_some());
+            assert_eq!(slots[1].is_some(),slots[2].is_some());
+            assert_eq!(slots[3].is_some(),slots[4].is_some());
+            let mut end=10.;
+            for r in slots.into_iter().flatten() {
+                assert!(r.x>=end && r.right()<=width as f32+10.);
+                end=r.right()+5.;
+            }
+        }
+    }
 
     #[test]
     fn toolbar_layouts_icon_and_pill_buttons_cleanly() {

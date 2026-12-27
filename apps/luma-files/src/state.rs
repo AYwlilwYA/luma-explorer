@@ -2372,6 +2372,7 @@ pub struct LumaFilesState {
     pub hint_anim: shell_core::anim::SpringValue,
     /// Q16-P2: Smooth panel width transitions (220-240ms cubic-bezier(0.2,0,0,1), instant snap when OS animations off).
     pub sidebar_width_anim: shell_core::anim::TimedAnim,
+    pub toolbar_width: f32,
     pub preview_width_anim: shell_core::anim::TimedAnim,
     /// Q16-P2: Smooth dual-pane split transition (0.0 = single pane, 1.0 = 50/50 dual pane, 240ms).
     pub dual_split_anim: shell_core::anim::TimedAnim,
@@ -2585,6 +2586,7 @@ impl LumaFilesState {
             hint_text: String::new(),
             hint_anim: shell_core::anim::SpringValue::snappy(1.0),
             sidebar_width_anim: shell_core::anim::TimedAnim::new(196.0),
+            toolbar_width: 0.,
             preview_width_anim: shell_core::anim::TimedAnim::new(268.0),
             dual_split_anim: shell_core::anim::TimedAnim::new(0.0),
             nav_axis_anim: shell_core::anim::SharedAxisAnim::settled(),

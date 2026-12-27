@@ -1357,6 +1357,16 @@ mod win_app {
 
     static NEXT_OLE_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+    // 绘制只查格式，不读取第三方应用的延迟数据。
+    fn advertises_files() -> bool {
+        use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+        static FORMATS: std::sync::LazyLock<[u32; 3]> = std::sync::LazyLock::new(|| unsafe {
+            [CF_HDROP_ID, RegisterClipboardFormatW(w!("FileGroupDescriptorW")),
+                RegisterClipboardFormatW(w!("Shell IDList Array"))]
+        });
+        FORMATS.iter().any(|&format| format!=0 && unsafe { IsClipboardFormatAvailable(format).is_ok() })
+    }
+
     fn system_clipboard_has_files(hwnd: HWND) -> bool {
         if read_files_from_system_clipboard(hwnd).is_some() {
             return true;
@@ -4165,12 +4175,18 @@ mod win_app {
             HitTarget::CmdSelectAll => Some("全选 (Ctrl+A)".to_string()),
             HitTarget::CmdInvertSel => Some("反向选择".to_string()),
             HitTarget::CmdClearSel => Some("取消选择".to_string()),
-            HitTarget::BtnSortMenu => Some("排序与分组".to_string()),
+            HitTarget::BtnSortMenu => Some(format!("按{}{} · 排序与分组",ctx.state.sort_field.label(),if ctx.state.sort_asc {"升序"}else{"降序"})),
             HitTarget::BtnViewMenu => Some("查看样式与显示项".to_string()),
             HitTarget::BtnToggleDual => Some("切换 MT 双栏模式".to_string()),
             HitTarget::BtnToggleDetails => Some("详细信息窗格 (Alt+Shift+P)".into()),
             HitTarget::BtnTogglePreview => Some("切换右侧预览窗格".to_string()),
-            HitTarget::BtnMoreMenu => Some("更多选项（撤销、网络驱动器、属性、选项）".to_string()),
+            HitTarget::MoreAction("undo") => Some(format!("撤销{} (Ctrl+Z)",ctx.state.last_undo_label.as_deref().unwrap_or(""))),
+            HitTarget::MoreAction("redo") => Some(format!("重做{} (Ctrl+Y)",ctx.state.last_redo_label.as_deref().unwrap_or(""))),
+            HitTarget::MoreAction("map_drive") => Some("映射网络驱动器".into()),
+            HitTarget::MoreAction("add_network") => Some("添加网络位置".into()),
+            HitTarget::MoreAction("disconnect_drive") => Some("断开网络驱动器".into()),
+            HitTarget::MoreAction("luma_settings") => Some("文件夹选项".into()),
+            HitTarget::BtnMoreMenu => Some("更多文件操作".into()),
             HitTarget::PaneSwap => Some("交换左右两栏目录".to_string()),
             HitTarget::PaneSync => Some("同步另一栏到当前目录".to_string()),
             HitTarget::PaneSelectDiff(_) => Some("选中与另一栏有差异的项目".to_string()),
@@ -6758,6 +6774,10 @@ mod win_app {
                             release_media=ctx.state.media.captured();
                             ctx.state.media=Default::default();
                         }
+                        if ctx.state.active_popup == ActivePopup::None {
+                            ctx.state.system_clipboard_has_files = advertises_files();
+                        }
+                        ctx.state.toolbar_width = ctx.width;
                         ctx.renderer.render(&ctx.state, ctx.width, ctx.height);
                         if let Some(player)=&ctx.player {
                             // 独立菜单由系统叠放，保持视频表面不变。窗口内弹层才需要让出画面。
@@ -11825,6 +11845,13 @@ mod win_app {
     }
 
     fn dispatch_hit_target(ctx: &mut AppContext, hit: HitTarget, _x: f32, _y: f32) {
+        if matches!(ctx.state.active_popup, ActivePopup::MoreMenu)
+            && matches!(hit, HitTarget::CmdCut | HitTarget::CmdCopy | HitTarget::CmdPaste |
+                HitTarget::CmdRename | HitTarget::CmdZip | HitTarget::CmdDelete | HitTarget::CmdSelectAll |
+                HitTarget::CmdInvertSel | HitTarget::CmdClearSel | HitTarget::BtnToggleDual)
+        {
+            close_popup_animated(ctx);
+        }
         match hit {
             HitTarget::WinMinimize => unsafe {
                 use windows::Win32::UI::WindowsAndMessaging::{SC_MINIMIZE, WM_SYSCOMMAND};
