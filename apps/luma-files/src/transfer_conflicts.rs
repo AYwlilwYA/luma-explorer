@@ -461,7 +461,7 @@ impl CopyTree<'_> {
     // 合并保留原目录身份，子项逐笔入账，取消不回滚已完成的移动。
     pub(super) fn move_item(
         &mut self, browser: &Browser, src: &Path, parent: &Path, collision: Collision,
-        depth: usize, record: &mut dyn FnMut(Option<i64>, &Path),
+        depth: usize, record: &mut dyn FnMut(Option<i64>, &Path, bool),
     ) -> Result<bool, String> {
         if depth > 128 { return Err("目录层级过深，已停止合并".into()); }
         wait_transfer(&self.flags.cancel, &self.flags.pause)?;
@@ -531,15 +531,15 @@ impl CopyTree<'_> {
                 (backup, Ok(id))
             };
             self.saved.lock().unwrap_or_else(|e| e.into_inner()).push(backup);
-            Some((dst, receipt))
+            Some((dst, receipt, false))
         } else {
             journaled_move(browser, src, parent, collision, self.flags, self.base, self.bytes)?
         };
-        let Some((output, receipt)) = result else {
+        let Some((output, receipt, ordinary)) = result else {
             self.skipped.fetch_add(1, Relaxed);
             return Ok(false);
         };
-        record(receipt.as_ref().ok().copied(), &output);
+        record(receipt.as_ref().ok().copied(), &output, ordinary && depth==0);
         receipt.map_err(|e| format!("已移动，但撤销记录未确认：{}", friendly_error(&e)))?;
         Ok(true)
     }
@@ -1063,7 +1063,7 @@ mod tests {
         };
         let browser = Browser::start().unwrap();
         assert!(job.move_item(&browser, &src.join("tree"), &dst, Collision::KeepBoth, 0,
-            &mut |id, _| ids.push(id.unwrap())).unwrap());
+            &mut |id, _, _| ids.push(id.unwrap())).unwrap());
         assert_eq!(merges, 2);
         assert_eq!(ids.len(), 3);
         assert_eq!(skipped.load(Relaxed), 1);
@@ -1111,7 +1111,7 @@ mod tests {
             stopped: &Flag::default(), journal: &src.join("log"),
         };
         assert!(job.move_item(&browser, &src.join("folder"), &local, Collision::KeepBoth, 0,
-            &mut |id, _| ids.push(id.unwrap())).is_err());
+            &mut |id, _, _| ids.push(id.unwrap())).is_err());
         assert!(job.stopped.load(Acquire));
         assert_eq!(ids.len(), 1);
         assert_eq!(fs::read(local.join("folder/a")).unwrap(), b"first");

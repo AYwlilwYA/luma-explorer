@@ -3,7 +3,7 @@ use super::*;
 #[derive(Clone)]
 pub(super) enum Redo {
     Move(FileAction),
-    Local(Vec<Change>),
+    Local(Vec<Step>),
 }
 #[derive(Clone)]
 pub(super) struct Change {
@@ -148,8 +148,106 @@ impl Change {
     }
 }
 
+#[derive(Clone)]
+pub(super) enum Step {
+    Recycle(Change),
+    Saved(i64),
+    Replay(FileAction),
+}
+
+impl Step {
+    fn reverse(&self, browser: &Browser) -> Result<Option<Self>, String> {
+        match self {
+            Self::Recycle(c) => c.reverse(browser).map(|x| x.map(Self::Recycle)),
+            Self::Saved(id) => {
+                match browser
+                    .apply_saved_undo(undo_journal_path(), *id)
+                    .and_then(wait_result)
+                    .map_err(|e| friendly_error(&e))?
+                {
+                    ItemResult::Done { undo, .. } => {
+                        Ok(undo.map(|u| Self::Replay(u.into_action())))
+                    }
+                    ItemResult::Failed(e) => Err(friendly_error(&e)),
+                    _ => Err("移动未执行".into()),
+                }
+            }
+            Self::Replay(action) => {
+                match replay_move(browser, action.clone()).map_err(|e| friendly_error(&e))? {
+                    ItemResult::Done {
+                        undo, recovery_id, ..
+                    } => Ok(persist_undo(browser, undo, recovery_id)
+                        .ok()
+                        .map(Self::Saved)),
+                    _ => Err("移动未执行".into()),
+                }
+            }
+        }
+    }
+}
+
+fn preflight(browser: &Browser, steps: &[Step]) -> Result<(), String> {
+    let mut ids = Vec::new();
+    for step in steps {
+        match step {
+            Step::Recycle(c) => c.preflight()?,
+            Step::Saved(id) => ids.push(*id),
+            Step::Replay(action) => action.preflight_move().map_err(|e| friendly_error(&e))?,
+        }
+    }
+    if !ids.is_empty() {
+        browser
+            .preflight_saved_moves(undo_journal_path(), ids)
+            .and_then(wait_result)
+            .map_err(|e| friendly_error(&e))?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct Moves(Vec<(i64, String)>);
+impl Moves {
+    pub(super) fn record(
+        &mut self,
+        entry: Option<(i64, String)>,
+        ordinary: bool,
+        log: &UndoLog,
+        events: &Arc<Mutex<Vec<WorkerEvent>>>,
+        hwnd: isize,
+    ) {
+        if ordinary && let Some((id, label)) = &entry {
+            self.0.push((*id, label.clone()));
+            return;
+        }
+        self.flush(log, events, hwnd);
+        record_undo(log, entry, events, hwnd);
+    }
+    pub(super) fn flush(
+        &mut self,
+        log: &UndoLog,
+        events: &Arc<Mutex<Vec<WorkerEvent>>>,
+        hwnd: isize,
+    ) {
+        let n = self.0.len();
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            return record_undo(log, self.0.pop(), events, hwnd);
+        }
+        let mut stack = log.lock().unwrap_or_else(|e| e.into_inner());
+        stack.redo.clear();
+        stack.put_group(
+            self.0.drain(..).map(|(id, _)| Step::Saved(id)).collect(),
+            format!("移动 {n} 项"),
+        );
+        stack.publish(events, hwnd);
+        tracing::debug!(target:"luma_files::history",n,"move group recorded");
+    }
+}
+
 impl UndoStack {
-    fn put_group(&mut self, changes: Vec<Change>, label: String) {
+    fn put_group(&mut self, changes: Vec<Step>, label: String) {
         if changes.is_empty() {
             self.blocked = true;
             return;
@@ -172,12 +270,10 @@ impl UndoStack {
         let verb = if redo { "重做" } else { "撤销" };
         let total = group.len();
         // 批次先整体核对，执行时逐项再次校验身份。
-        if total > 1 {
-            for change in &group {
-                if let Err(e) = change.preflight() {
-                    return Some(format!("{verb}失败 · {e}，未改动任何项目"));
-                }
-            }
+        if (total > 1 || !matches!(group.first(), Some(Step::Recycle(_))))
+            && let Err(e) = preflight(browser, &group)
+        {
+            return Some(format!("{verb}失败 · {e}，未改动任何项目"));
         }
         let mut inverse = Vec::with_capacity(total);
         let mut error = None;
@@ -193,6 +289,11 @@ impl UndoStack {
                 }
             }
         }
+        // 只对执行后仍能通过核验的凭据提示可重试。
+        let retryable = error.is_some()
+            && group
+                .last()
+                .is_some_and(|step| preflight(browser, std::slice::from_ref(step)).is_ok());
         let done = total - group.len();
         let missing = done - inverse.len();
         tracing::debug!(target:"luma_files::history",redo,total,done,missing,"session group");
@@ -229,7 +330,12 @@ impl UndoStack {
             }
         }
         let mut text = if let Some(e) = error {
-            format!("{verb} {done}/{total} 项 · {e}，剩余可重试")
+            let hint = if retryable {
+                "剩余项目可重试"
+            } else {
+                "请先核对未完成的项目"
+            };
+            format!("{verb} {done}/{total} 项 · {e}，{hint}")
         } else {
             format!("已{verb} · {label}")
         };
@@ -279,7 +385,7 @@ impl Group {
             format!("{verb} {n} 项")
         };
         stack.put_group(
-            self.changes,
+            self.changes.into_iter().map(Step::Recycle).collect(),
             if self.missing > 0 {
                 format!("{label}（另 {} 项不可撤销）", self.missing)
             } else {
@@ -306,7 +412,7 @@ pub(super) fn record(
 ) {
     let mut stack = log.lock().unwrap_or_else(|e| e.into_inner());
     stack.redo.clear();
-    stack.put_group(c.into_iter().collect(), label);
+    stack.put_group(c.into_iter().map(Step::Recycle).collect(), label);
     stack.publish(events, hwnd);
 }
 
@@ -346,7 +452,12 @@ fn batch_roundtrip_and_preflight() {
     for path in &paths {
         std::fs::write(path, b"abc").unwrap();
     }
-    let changes = || paths.iter().map(|p| Change::created(p).unwrap()).collect();
+    let changes = || {
+        paths
+            .iter()
+            .map(|p| Step::Recycle(Change::created(p).unwrap()))
+            .collect()
+    };
     stack.put_group(changes(), "pair".into());
     let b = Browser::start().unwrap();
     std::fs::write(&paths[0], b"changed").unwrap();
@@ -380,4 +491,73 @@ fn large_tree_protects_last_item() {
     snapshot.preflight().unwrap();
     std::fs::write(dir.join("10001"), b"changed").unwrap();
     assert!(snapshot.preflight().is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn move_pair_retry_and_redo() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let Some(root) = std::env::var_os("LUMA_OPS_LAB") else {
+        return;
+    };
+    let root = PathBuf::from(root).join(format!("move-pair-{}", std::process::id()));
+    let from = root.join("from");
+    let to = root.join("to");
+    std::fs::create_dir_all(from.join("资料")).unwrap();
+    std::fs::create_dir(&to).unwrap();
+    std::fs::write(from.join("a.txt"), b"first").unwrap();
+    std::fs::write(from.join("资料/b.txt"), b"second").unwrap();
+    let b = Browser::start().unwrap();
+    let mut stack = UndoStack::default();
+    let mut steps = vec![];
+    for name in ["a.txt", "资料"] {
+        let (_, id, ordinary) = journaled_move(
+            &b,
+            &from.join(name),
+            &to,
+            Collision::Fail,
+            &TransferFlags::default(),
+            &mut 0,
+            &std::sync::atomic::AtomicU64::new(0),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(ordinary);
+        steps.push(Step::Saved(id.unwrap()));
+    }
+    stack.put_group(steps, "移动 2 项".into());
+    std::fs::write(from.join("a.txt"), b"blocker").unwrap();
+    assert!(stack.local_action(&b, false).unwrap().contains("未改动"));
+    assert_eq!(std::fs::read(from.join("a.txt")).unwrap(), b"blocker");
+    assert!(to.join("资料/b.txt").exists());
+    std::fs::rename(from.join("a.txt"), root.join("blocker")).unwrap();
+    for _ in 0..2 {
+        let msg = stack.local_action(&b, false).unwrap();
+        assert!(
+            from.join("资料/b.txt").exists() && from.join("a.txt").exists(),
+            "{msg}"
+        );
+        std::fs::rename(root.join("blocker"), to.join("资料")).unwrap();
+        assert!(stack.local_action(&b, true).unwrap().contains("未改动"));
+        assert!(from.join("a.txt").exists());
+        std::fs::rename(to.join("资料"), root.join("blocker")).unwrap();
+        let msg = stack.local_action(&b, true).unwrap();
+        assert!(
+            to.join("资料/b.txt").exists() && to.join("a.txt").exists(),
+            "{msg}"
+        );
+    }
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(to.join("a.txt"))
+        .unwrap();
+    let msg = stack.local_action(&b, false).unwrap();
+    assert!(msg.contains("1/2") && msg.contains("可重试"), "{msg}");
+    assert!(from.join("资料/b.txt").exists() && to.join("a.txt").exists());
+    drop(held);
+    let msg = stack.local_action(&b, false).unwrap();
+    assert!(from.join("a.txt").exists(), "{msg}");
+    assert_eq!(std::fs::read(from.join("a.txt")).unwrap(), b"first");
+    assert_eq!(std::fs::read(from.join("资料/b.txt")).unwrap(), b"second");
 }

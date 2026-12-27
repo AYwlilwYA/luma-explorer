@@ -410,3 +410,10 @@
 
 - apps/luma-files/src/playback.rs 在播放线程向 MCI 读取源矩形。窗口变更后按 crates/luma-ui/src/media_transport.rs 的 Layout::video_fit 将源画面等比居中到扣除进度条的区域，renderer.rs 在播放、暂停时不再垫一张静态缩略图。无源尺寸的驱动沿用原有窗口尺寸。沿用 luma_files::media 与 LUMA_MEDIA_PROBE 记录尺寸，回退点 rollback/media-aspect-b7d8ec8。
 - 固定 Win10 客机 guestlab/aspect15.cmd，3E245001，vm-out/aspect15。文件管理器 258 通过、13 忽略，UI 273、Studio 12 通过。横向和纵向无压缩 AVI 各 14 项、WAV 10 项通过。media/video 与 media/portrait 的 02-play.png 分别测到 224×140 和 129×206；横向缩小后 200×125。覆盖暂停定位、方向键、继续、菜单遮挡、调整窗口、停止再播与切文件。未覆盖像素非方形、旋转标记、硬件解码和所有编码。
+
+### 第一批 · 普通多项移动的整组撤销与重做
+
+- 入口为多选后剪切粘贴或移动，再按 Ctrl+Z / Ctrl+Y。engine_worker.rs 按一次传输收集普通顶层移动的连续凭据，transfer_conflicts.rs 将覆盖、递归合并与跨卷恢复记录隔开。遇到上述边界会先提交此前的普通组，保留独立恢复顺序。未改变重启后界面不加载旧历史的行为。
+- session_ops.rs 的 Moves、Step 复用当前窗口的分组重放。crates/file-engine/src/operations.rs 在工作线程检查所有源身份、父目录和目标空闲状态。执行中仍逐项复核；部分完成时单独保留已完成项的逆操作和未完成的余项。占用、锁定、访问拒绝后仅当原件与目标再次核验通过才开放记录重试。日志 luma_files::history 记录批次数量与成功数量。回退点 rollback/move-group-40ecc68。
+- 客机脚本 guestlab/move16.cmd，隔离 APPDATA、LOCALAPPDATA、LUMA_OPS_LAB。move_pair_retry_and_redo 覆盖文件与目录混选、撤销和重做前的同名冲突、两轮往返、中途文件占用及解锁重试；界面脚本检查剪切和粘贴、冲突预检和两轮快捷键。
+- Win10 固定客机 vm-out/move16，8F03E1FA，文件管理器 259 通过、13 忽略，文件引擎 59 通过、3 忽略，move_pair_retry_and_redo 通过。GUI 七项通过，包括两轮各一次快捷键处理两项。截图另发现目录预览未刷新，单独跟进。

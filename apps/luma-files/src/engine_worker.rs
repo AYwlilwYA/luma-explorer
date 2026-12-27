@@ -473,7 +473,7 @@ pub mod win {
     struct UndoStack {
         entries: Vec<(i64, String)>,
         redo: Vec<(session::Redo, String)>,
-        local:HashMap<i64,Vec<session::Change>>,
+        local:HashMap<i64,Vec<session::Step>>,
         serial:i64,
         blocked: bool,
     }
@@ -1602,7 +1602,7 @@ pub mod win {
         control: &TransferFlags,
         base: &mut u64,
         bytes_done: &std::sync::atomic::AtomicU64,
-    ) -> Result<Option<(PathBuf, Result<i64, Error>)>, String> {
+    ) -> Result<Option<(PathBuf, Result<i64, Error>, bool)>, String> {
         use std::sync::atomic::Ordering::{Acquire, Relaxed};
         let friendly = |e| friendly_error(&e);
         let source = browser.resolve_file_target(src.to_owned()).and_then(wait_result).map_err(friendly)?;
@@ -1626,7 +1626,7 @@ pub mod win {
         bytes_done.store(*base, Relaxed);
         match result {
             ItemResult::Done { output: Some(path), undo, recovery_id, .. } => {
-                Ok(Some((path, persist_undo(browser, undo, recovery_id))))
+                Ok(Some((path, persist_undo(browser, undo, recovery_id), recovery_id.is_none())))
             }
             ItemResult::Skipped => Ok(None),
             ItemResult::Failed(e) => Err(friendly_error(&e)),
@@ -2350,7 +2350,7 @@ pub mod win {
                 if directory { std::fs::create_dir(&item).unwrap(); }
                 let file = |p: &Path| if directory { p.join("a.txt") } else { p.to_owned() };
                 std::fs::write(file(&item), b"original").unwrap();
-                let (out, ack) = journaled_move(&browser, &item, &to, Collision::KeepBoth,
+                let (out, ack, _) = journaled_move(&browser, &item, &to, Collision::KeepBoth,
                     &TransferFlags::default(), &mut 0, &std::sync::atomic::AtomicU64::new(0)).unwrap().unwrap();
                 let receipt = ack.unwrap();
                 assert!(!item.exists());
@@ -3306,6 +3306,7 @@ pub mod win {
                 let io_handle = std::thread::Builder::new()
                     .name("luma-transfer-io".to_string())
                     .spawn(move || {
+                        let mut moves=session::Moves::default();
                         let mut group=session::Group::default();
                         let mut outcomes = Vec::with_capacity(sources.len());
                         let mut base_bytes = 0u64;
@@ -3336,9 +3337,9 @@ pub mod win {
                                             base: &mut base_bytes, bytes: &bd_w, flags: &control, skipped: &sc_w, saved: &saved,
                                             prompt: &mut prompt, stopped: &stopped, journal: &journal,
                                         };
-                                        let mut record = |id: Option<i64>, output: &Path| {
+                                        let mut record = |id: Option<i64>, output: &Path, ordinary:bool| {
                                             let entry = id.map(|id| (id, format!("移动 {}", output.file_name().unwrap_or(fname).to_string_lossy())));
-                                            record_undo(&undo_log, entry, &ev_w, hwnd_raw);
+                                            moves.record(entry,ordinary,&undo_log,&ev_w,hwnd_raw);
                                         };
                                         return tree.move_item(browser, src, &dest_w, collision, 0, &mut record);
                                     }
@@ -3375,6 +3376,7 @@ pub mod win {
                             }
                             Ok(())
                         })();
+                        moves.flush(&undo_log,&ev_w,hwnd_raw);
                         group.publish("复制",&undo_log,&ev_w,hwnd_raw);
                         if let Err(e) = transfer && !stopped.load(std::sync::atomic::Ordering::Acquire) {
                             if !cf_w.load(std::sync::atomic::Ordering::Acquire) {

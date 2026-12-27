@@ -217,6 +217,27 @@ impl Browser {
         })
     }
 
+    /// 只读检查同卷移动的整批凭据。执行时仍由 apply_saved_undo 单独认领与复核。
+    pub fn preflight_saved_moves(&self, journal: PathBuf, ids: Vec<i64>) -> Result<Request<()>, Error> {
+        self.submit_operation("preflight_saved_moves", move |cancel| {
+            let db = open_undo(&journal)?;
+            let mut query = db.prepare("SELECT payload FROM undo_history WHERE id=?1 AND state=0")?;
+            for id in ids {
+                if cancel.load(Relaxed) {
+                    return Err(Error::Cancelled);
+                }
+                let data: Vec<u8> = query.query_row([id], |row| row.get(0))
+                    .map_err(|e| match e {
+                        rusqlite::Error::QueryReturnedNoRows => Error::Conflict,
+                        other => other.into(),
+                    })?;
+                let entry: PersistedMove = serde_json::from_slice(&data).map_err(|_| Error::InvalidRecord)?;
+                check_move_target(&entry.source, &entry.folder, &entry.name)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn apply_saved_undo(
         &self,
         journal: PathBuf,
@@ -263,9 +284,9 @@ impl Browser {
             }
             let result = run(
                 FileAction::Move {
-                    source: entry.source,
-                    folder: entry.folder,
-                    name: entry.name,
+                    source: entry.source.clone(),
+                    folder: entry.folder.clone(),
+                    name: entry.name.clone(),
                 },
                 Collision::Fail,
                 cancel,
@@ -276,6 +297,13 @@ impl Browser {
             let state = match &result {
                 Ok(_) => 2,
                 Err(Error::Conflict) => 0,
+                // 被占用时只有原件仍在且目标仍空才允许重新认领。
+                Err(Error::Windows(code))
+                    if [windows::Win32::Foundation::ERROR_SHARING_VIOLATION,
+                        windows::Win32::Foundation::ERROR_LOCK_VIOLATION,
+                        windows::Win32::Foundation::ERROR_ACCESS_DENIED]
+                        .iter().any(|e| e.to_hresult().0 as u32 == *code)
+                        && check_move_target(&entry.source, &entry.folder, &entry.name).is_ok() => 0,
                 Err(_) => 1,
             };
             db.execute(
@@ -285,6 +313,28 @@ impl Browser {
             .map_err(|_| Error::OutcomeUnknown)?;
             result
         })
+    }
+}
+
+fn check_move_target(source: &Target, folder: &LocationRef, name: &OsStr) -> Result<(), Error> {
+    if !crate::browse::valid_location(source.folder.path()) || !crate::browse::valid_location(folder.path()) {
+        return Err(Error::InvalidRecord);
+    }
+    validate_name(name)?;
+    source.check()?;
+    reopen(folder, FILE_FLAGS_AND_ATTRIBUTES(0))?;
+    match fs::symlink_metadata(extended_path(&folder.path().join(name))) {
+        Ok(_) => Err(Error::Conflict),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_error(e)),
+    }
+}
+
+impl FileAction {
+    /// 在工作线程上预检重做；不创建目标、不占用撤销凭据。
+    pub fn preflight_move(&self) -> Result<(), Error> {
+        let Self::Move { source, folder, name } = self else { return Err(Error::Unsupported); };
+        check_move_target(source, folder, name)
     }
 }
 
