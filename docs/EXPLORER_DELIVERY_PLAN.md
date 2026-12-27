@@ -760,3 +760,8 @@
 - 回退点 rollback/portable85。file-engine 的 portable_batch 同时保留整批结果和逐项回调。明确取消、返回错误码和无法确认中止状态分别处理。整批有异常但全部条目都报成功时仍按未确认处理。逐项成功和失败并存时不改写原回执。
 - luma-files 的 portable::interruption_reason 与 transfer_report::device_failure 供完成提示、最近操作和复制报告使用，复用 luma-ui 的 LumaDialog::open_report。沿用 luma_files::portable 调试日志，仅记录中断类型和数量。未知落盘状态不自动清理或重试，尤其不自动重试永久删除。
 - guestlab/portable85.cmd 备测中断分类、真实 Shell 复制与文件独占、设备报告和第 84 项两条定位测试。物理 MTP 拔线、设备端残留、厂商驱动回报差异待实测。
+
+### 86. 第五批 · 便携设备读取隔离
+- 回退点 rollback/portable86。设备枚举、设备目录行转换及传输前校验使用独立的两线程读池，最多再排 8 个请求。设备页不再占用图库工作线程。每个窗格保留当前请求，切换、搜索或关标签时释放，超时后可刷新。取消无法强制终止驱动正在执行的 COM 调用。沿用 luma_files::portable 日志记录数量、耗时与失败状态。
+- 固定 Win10 客机 guestlab/portable85.cmd，vm-out/portable85 的 run.log 完成。5 项队列和回执，1 项真实 Shell 本地样本复制，6 项设备与报告，2 项定位，1 项此电脑入口重开，共 15 项通过。两条模拟阻塞任务同时运行时本地读取及共享队列探针成功；真实样本第二项独占，第一项成功，第二项及整批同时记录 0x80270027。入口四次取消后第 5 次重新读取，设备数为零。未接入真实 MTP，不证明实际拔线、重连或驱动阻塞恢复。
+- 补录第 81 项 vm-out/act81/uwp_session__.log 中 4 项通过，模拟注册与桌面归属。未验证真实 Win11 商店、计算器和设置持续可交互。

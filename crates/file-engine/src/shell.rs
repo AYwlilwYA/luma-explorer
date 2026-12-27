@@ -237,6 +237,28 @@ impl Browser {
         })
     }
 
+    pub fn portable_entry(&self, location: ShellLocation) -> Result<Request<ShellEntry>, Error> {
+        self.submit_device("portable_entry", move |_| {
+            let _sta = Sta::enter()?;
+            describe(&item_at(&location)?)
+        })
+    }
+
+    pub fn portable_children_with<T: Send + 'static>(
+        &self,
+        location: ShellLocation,
+        build: impl FnOnce(Vec<ShellEntry>, &std::sync::atomic::AtomicBool) -> T + Send + 'static,
+    ) -> Result<Request<T>, Error> {
+        self.submit_device("portable_children", move |cancel| {
+            let _sta = Sta::enter()?;
+            let entries = children(&item_at(&location)?, cancel)?;
+            if cancel.load(Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            Ok(build(entries, cancel))
+        })
+    }
+
     pub fn shell_children(
         &self,
         location: ShellLocation,

@@ -190,6 +190,42 @@ mod share_queue_tests {
     }
 
     #[test]
+    fn stalled_devices_leave_local_and_network_queues_free() {
+        let b = Browser::start().unwrap();
+        assert!(b.devices.get().is_none());
+        let (started, ready) = mpsc::channel();
+        let mut locks = Vec::new();
+        for _ in 0..2 {
+            let (tx, rx) = mpsc::channel::<()>();
+            let signal = started.clone();
+            let task = b.submit_device("slow", move |_| {
+                signal.send(()).unwrap();
+                let _ = rx.recv_timeout(Duration::from_secs(15));
+                Ok(())
+            }).unwrap();
+            locks.push((tx, task));
+        }
+        for _ in 0..2 { ready.recv_timeout(Duration::from_secs(3)).unwrap(); }
+        let mut queued = Vec::new();
+        for _ in 0..8 {
+            let task = b.clone().submit_device("queued", |_| Ok(())).unwrap();
+            task.cancel();
+            queued.push(task);
+        }
+        assert!(matches!(b.submit_device("full", |_| Ok(())), Err(Error::Busy)));
+        let local = b.resolve_location(Locator::Path(std::env::temp_dir())).unwrap();
+        let network = b.submit_inner(b.browse_queue(true).unwrap(), "ping", true, |_| Ok(())).unwrap();
+        assert!(local.wait(Duration::from_secs(3)).unwrap().is_some());
+        assert!(network.wait(Duration::from_secs(3)).unwrap().is_some());
+        drop(locks);
+        for task in queued {
+            assert!(matches!(task.wait(Duration::from_secs(3)), Err(Error::Cancelled)));
+        }
+        let again = b.submit_device("retry", |_| Ok(())).unwrap();
+        assert!(again.wait(Duration::from_secs(3)).unwrap().is_some());
+    }
+
+    #[test]
     fn two_stalled_shares_do_not_starve_local_browsing() {
         assert!(Browser::is_share_path(Path::new(r"\\host\share\folder")));
         assert!(Browser::is_share_path(Path::new(r"\\?\UNC\host\share\folder")));
@@ -227,6 +263,7 @@ pub struct Browser {
     pub(crate) session: u64,
     jobs: SyncSender<Job>,
     shares: Arc<std::sync::OnceLock<SyncSender<Job>>>,
+    devices: Arc<std::sync::OnceLock<SyncSender<Job>>>,
     searches: Arc<std::sync::OnceLock<Option<SyncSender<Job>>>>,
     mutations: SyncSender<Job>,
     previews: SyncSender<Job>,
@@ -312,6 +349,7 @@ impl Browser {
             session: crate::request::next_session(),
             jobs,
             shares: Arc::default(),
+            devices: Arc::default(),
             searches: Arc::default(),
             mutations,
             previews,
@@ -512,6 +550,19 @@ impl Browser {
         run: impl FnOnce(&AtomicBool) -> Result<T, Error> + Send + 'static,
     ) -> Result<Request<T>, Error> {
         self.submit_inner(&self.jobs, operation, true, move |cancel| run(cancel))
+    }
+
+    // WPD 驱动调用期间可能不响应取消，避免占满本地和共享目录的读线程。
+    pub(crate) fn submit_device<T: Send + 'static>(
+        &self,
+        operation: &'static str,
+        run: impl FnOnce(&AtomicBool) -> Result<T, Error> + Send + 'static,
+    ) -> Result<Request<T>, Error> {
+        if self.devices.get().is_none() {
+            let _ = self.devices.set(Self::read_pool("device", 8)?);
+        }
+        let queue = self.devices.get().ok_or(Error::Busy)?;
+        self.submit_inner(queue, operation, true, move |cancel| run(cancel))
     }
 
     pub(crate) fn submit_operation<T: Send + 'static>(

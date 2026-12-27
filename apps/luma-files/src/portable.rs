@@ -32,28 +32,87 @@ fn trail(path: &str, item: Option<&DeviceItem>) -> Vec<(String, String)> {
 pub(crate) fn breadcrumbs(path: &str) -> Vec<(String, String)> {
     trail(path, lookup(path).as_ref())
 }
-pub(super) fn rows(browser: &Browser, path: &str) -> Result<Vec<FileRow>, String> {
-    let (parent, level, ancestors) = if path == ROOT {
-        (ShellLocation::Root(ShellRoot::ThisPc), 0, trail(ROOT, None))
-    } else {
-        let item = lookup(path).ok_or("设备会话已过期，请从便携设备重新打开")?;
-        let chain = trail(path, Some(&item));
-        (ShellLocation::Item(item.entry.item), item.level + 1, chain)
-    };
-    let task = browser
-        .shell_children(parent)
-        .map_err(|e| friendly_error(&e))?;
-    let entries = task
-        .wait(Duration::from_secs(12))
-        .map_err(|e| friendly_error(&e))?;
-    let Some(entries) = entries else {
-        task.cancel();
-        return Err("连接超时，请解锁设备并允许文件传输".into());
-    };
+pub(super) struct Load {
+    pub generation: u64,
+    started: std::time::Instant,
+    path: String,
+    selected: Option<String>,
+    task: file_engine::Request<Result<Vec<FileRow>, String>>,
+}
+
+impl Load {
+    pub(super) fn start(
+        browser: &Browser,
+        path: &str,
+        generation: u64,
+        selected: Option<String>,
+    ) -> Result<Self, String> {
+        let (parent, level, ancestors) = if path == ROOT {
+            (ShellLocation::Root(ShellRoot::ThisPc), 0, trail(ROOT, None))
+        } else {
+            let item = lookup(path).ok_or("设备会话已过期，请从便携设备重新打开")?;
+            let chain = trail(path, Some(&item));
+            (ShellLocation::Item(item.entry.item), item.level + 1, chain)
+        };
+        let task = browser
+            .portable_children_with(parent, move |entries, cancel| {
+                build_rows(entries, level, ancestors, cancel)
+            })
+            .map_err(|e| match e {
+                Error::Busy => "设备正忙，请稍后刷新".into(),
+                _ => friendly_error(&e),
+            })?;
+        Ok(Self {
+            generation,
+            started: std::time::Instant::now(),
+            path: path.into(),
+            selected,
+            task,
+        })
+    }
+
+    pub(super) fn poll(&mut self, tab_id: u64, pane: PaneId) -> Option<WorkerEvent> {
+        let elapsed = self.started.elapsed();
+        let result = match self.task.try_result() {
+            Ok(Some(result)) => result,
+            Ok(None) if elapsed < Duration::from_secs(12) => return None,
+            Ok(None) => {
+                self.task.cancel();
+                Err("连接超时，请解锁设备并允许文件传输".into())
+            }
+            Err(e) => Err(friendly_error(&e)),
+        };
+        let (entries, error) = match result {
+            Ok(rows) => (rows, None),
+            Err(e) => (vec![], Some(e)),
+        };
+        tracing::debug!(target:"luma_files::portable",count=entries.len(),failed=error.is_some(),elapsed_ms=elapsed.as_millis() as u64,"设备枚举");
+        Some(WorkerEvent::PaneLoaded {
+            done: true,
+            tab_id,
+            req_gen: self.generation,
+            pane,
+            path: std::mem::take(&mut self.path),
+            entries,
+            select_file: self.selected.take(),
+            error,
+        })
+    }
+}
+
+fn build_rows(
+    entries: Vec<ShellEntry>,
+    level: u32,
+    ancestors: Vec<(String, String)>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<FileRow>, String> {
     let parents = Arc::new(ancestors);
     let mut out = Vec::new();
     let mut batch = Vec::new();
     for entry in entries {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("已取消".into());
+        }
         if entry.file_system_path.is_some()
             || level == 0 && !file_engine::shell::portable_root(&entry)
         {
@@ -87,9 +146,14 @@ pub(super) fn rows(browser: &Browser, path: &str) -> Result<Vec<FileRow>, String
     tracing::debug!(target:"luma_files::portable",level,items=batch.len(),"enumerated");
     let mut index = INDEX.lock().map_err(|_| "设备索引不可用")?;
     for (n, (id, item)) in batch.into_iter().enumerate() {
-        if n > 0 && n % 128 == 0 {
-            drop(index);
-            index = INDEX.lock().map_err(|_| "设备索引不可用")?;
+        if n % 128 == 0 {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("已取消".into());
+            }
+            if n > 0 {
+                drop(index);
+                index = INDEX.lock().map_err(|_| "设备索引不可用")?;
+            }
         }
         if let Some(old) = index.get(&id) {
             if old.entry.item != item.entry.item || old.level != item.level {
@@ -215,7 +279,7 @@ fn perform(
         }
         let loc = ShellLocation::Item(item.entry.item.clone());
         let request = browser
-            .shell_entry(loc.clone())
+            .portable_entry(loc.clone())
             .map_err(|_| "无法查询设备项目")?;
         let Some(fresh) = request
             .wait(Duration::from_secs(12))
@@ -245,6 +309,39 @@ pub(super) fn open(path: &str) -> Result<(), Error> {
     let dev = lookup(path).ok_or(Error::NotFound)?;
     file_engine::shell::invoke_native(&ShellLocation::Item(dev.entry.item), NativeVerb::Open, None)
 }
+#[test]
+#[ignore = "隔离客机枚举此电脑便携设备入口"]
+fn guest_device_root_reopens_after_navigation() {
+    let browser = Browser::start().unwrap();
+    for n in 1..=4 {
+        drop(Load::start(&browser, ROOT, n, None).unwrap());
+    }
+    let mut load = Load::start(&browser, ROOT, 5, None).unwrap();
+    let event = loop {
+        if let Some(e) = load.poll(42, PaneId::Right) {
+            break e;
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    };
+    match event {
+        WorkerEvent::PaneLoaded {
+            tab_id: 42,
+            req_gen: 5,
+            pane: PaneId::Right,
+            path,
+            entries,
+            error: None,
+            done: true,
+            ..
+        } => {
+            assert_eq!(path, ROOT);
+            assert!(entries.iter().all(|row| lookup(&row.id).is_some()));
+            println!("portable root count={}", entries.len());
+        }
+        other => panic!("unexpected device response: {other:?}"),
+    }
+}
+
 #[test]
 fn expired_device_batch_never_reaches_shell() {
     let browser = Browser::start().unwrap();

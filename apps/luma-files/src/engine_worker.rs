@@ -5043,6 +5043,7 @@ pub mod win {
                 }
             }
         });
+        let devices = std::cell::RefCell::new(HashMap::<(u64, PaneId), portable::Load>::new());
         let shares = std::cell::RefCell::new(HashMap::<(u64, PaneId), share_read::Load>::new());
         let load_pane = |tab_id: u64,
                          req_gen: u64,
@@ -5067,6 +5068,7 @@ pub mod win {
                 old_w.cancel();
             }
 
+            devices.borrow_mut().remove(&(tab_id, pane));
             shares.borrow_mut().remove(&(tab_id, pane));
             if Browser::is_share_path(Path::new(path_str)) {
                 pane_locs.remove(&(tab_id, pane));
@@ -5081,16 +5083,15 @@ pub mod win {
                 }
                 return;
             }
-            if crate::state::portable_path(path_str){
-                let (reader,path,queue,gens)=(browser.clone(),path_str.to_owned(),events.clone(),latest_gens.clone());
-                let job=move||{
-                    let result=portable::rows(&reader,&path);
-                    if req_gen!=0&&gens.lock().is_ok_and(|g|g.get(&(tab_id,pane)).is_some_and(|v|*v!=req_gen)){return;}
-                    let (entries,error)=match result{Ok(rows)=>(rows,None),Err(e)=>(vec![],Some(e))};
-                    tracing::debug!(target:"luma_files::portable",count=entries.len(),failed=error.is_some(),"设备枚举");
-                    emit(&queue,hwnd_raw,WorkerEvent::PaneLoaded{done:true,tab_id,req_gen,pane,path,entries,select_file,error});
-                };
-                if workspace_tx.try_send(Box::new(job)).is_err(){emit(events,hwnd_raw,WorkerEvent::PaneLoaded{done:true,tab_id,req_gen,pane,path:path_str.into(),entries:vec![],select_file:None,error:Some("设备正忙，请稍后刷新".into())});}
+            if crate::state::portable_path(path_str) {
+                pane_locs.remove(&(tab_id, pane));
+                match portable::Load::start(browser, path_str, req_gen, select_file.clone()) {
+                    Ok(load) => { devices.borrow_mut().insert((tab_id, pane), load); }
+                    Err(error) => emit(events, hwnd_raw, WorkerEvent::PaneLoaded {
+                        done: true, tab_id, req_gen, pane, path: path_str.into(),
+                        entries: vec![], select_file, error: Some(error),
+                    }),
+                }
                 return;
             }
             if crate::state::workspace_label(path_str).is_some() {
@@ -5510,7 +5511,17 @@ pub mod win {
                     && load.poll((tab, pane), &browser, &mut next_req_id,
                         &mut pane_locs, &mut pane_watches, |event| emit(&events, hwnd_raw, event))
             });
-            let poll_ms = if !shares.borrow().is_empty() {
+            devices.borrow_mut().retain(|&(tab, pane), load| {
+                if is_pane_gen_stale(tab, pane, load.generation) {
+                    return false;
+                }
+                if let Some(event) = load.poll(tab, pane) {
+                    emit(&events, hwnd_raw, event);
+                    return false;
+                }
+                true
+            });
+            let poll_ms = if !shares.borrow().is_empty() || !devices.borrow().is_empty() {
                 16
             } else if !active_searches.is_empty() || !building_drives.is_empty() {
                 60
@@ -5683,6 +5694,7 @@ pub mod win {
                     if is_pane_gen_stale(tab_id, pane, req_gen) {
                         continue;
                     }
+                    devices.borrow_mut().remove(&(tab_id, pane));
                     shares.borrow_mut().remove(&(tab_id, pane));
                     let q_trimmed = query.trim().to_string();
                     query_pages.remove(&(tab_id, pane));
@@ -7128,6 +7140,7 @@ pub mod win {
                     }
                 }
                 Ok(WorkerCmd::CloseTab { tab_id }) => {
+                    devices.borrow_mut().retain(|(id, _), _| *id != tab_id);
                     shares.borrow_mut().retain(|(id, _), _| *id != tab_id);
                     query_pages.retain(|(id, _), _| *id != tab_id);
                     for p in [PaneId::Left, PaneId::Right] {
