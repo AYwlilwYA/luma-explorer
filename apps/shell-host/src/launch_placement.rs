@@ -26,6 +26,9 @@ use windows::{
     core::{BOOL, HSTRING, Interface, PCWSTR, w},
 };
 
+mod pending;
+static REQUESTS:std::sync::LazyLock<pending::Requests<(Option<Origin>,u64,u32)>>=std::sync::LazyLock::new(pending::Requests::default);
+
 static LATEST: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
@@ -113,6 +116,7 @@ pub(crate) fn move_to_monitor(hwnd: HWND, monitor: isize) -> bool {
     }
 }
 
+#[derive(Clone)]
 struct Origin {
     monitor: isize,
     device: [u16; 32],
@@ -386,6 +390,14 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
     let generation = LATEST.load(Ordering::Relaxed);
     let click = platform_win32::last_lbutton_down_ms();
     let start = Instant::now();
+    let host = crate::uwp_session::managed_pid();
+    let request = if host != 0 {
+        let Some(ticket) = REQUESTS.begin(path, (origin.clone(), generation, click)) else {
+            log_input_event("app_activate", "stage=coalesced");
+            return;
+        };
+        Some(ticket)
+    } else { None };
     let job = std::thread::Builder::new().name("luma-app-activate".into()).spawn(move || {
         if let Some(exe) = legacy {
             // LTSC 等没有计算器包的环境保留系统桌面程序，只派发一次。
@@ -401,6 +413,11 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
                 return;
             }
         }
+        if host != 0 && !crate::uwp_session::await_ready(host) {
+            log_input_event("app_activate", "stage=host_unavailable");
+            crate::activation::report(&target, Some(0x800705B4));
+            return;
+        }
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let result = if com.is_err() {
             Err(windows::core::Error::from_hresult(com))
@@ -409,6 +426,13 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
             unsafe { CoUninitialize(); }
             result
         };
+        let (origin, generation, click) = if let Some(ticket) = request {
+            let Some((mut last, generation, click)) = ticket.finish() else { return };
+            if let (Some(first), Some(latest)) = (origin, last.as_mut()) {
+                latest.created_after = first.created_after;
+            }
+            (last, generation, click)
+        } else { (origin, generation, click) };
         let hr = result.as_ref().err().map(|e| e.code().0 as u32);
         if let Some(code) = hr {
             let current = || can_resume(code, start.elapsed(), generation, click);

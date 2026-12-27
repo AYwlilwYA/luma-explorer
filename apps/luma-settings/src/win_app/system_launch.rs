@@ -105,76 +105,109 @@ impl AppState {
     }
 }
 
-fn settings_window(window: HWND) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PageWindow {
+    frame: isize,
+    body: isize,
+    pid: u32,
+}
+
+fn responsive(window: HWND) -> bool {
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(window, Some(&mut pid));
-        if pid == 0
-            || !platform_win32::process_exe_path_for_pid(pid).is_some_and(|p| {
-                p.to_ascii_lowercase()
-                    .ends_with(r"\immersivecontrolpanel\systemsettings.exe")
-            })
-        {
-            return false;
-        }
-        SendMessageTimeoutW(
-            window,
-            WM_NULL,
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            120,
-            None,
-        )
-        .0 != 0
+        IsWindowVisible(window).as_bool()
+            && SendMessageTimeoutW(
+                window,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                150,
+                None,
+            )
+            .0 != 0
     }
 }
 
-unsafe extern "system" fn check_frame(window: HWND, data: LPARAM) -> BOOL {
+fn usable_class(class: &[u16]) -> bool {
+    [
+        "ApplicationFrameWindow",
+        "Windows.UI.Core.CoreWindow",
+        "WinUIDesktopWin32WindowClass",
+    ]
+    .iter()
+    .any(|name| class.iter().copied().eq(name.encode_utf16()))
+}
+
+fn inspect_page(window: HWND) -> Option<PageWindow> {
     unsafe {
         if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
-            return BOOL(1);
+            return None;
         }
         let mut class = [0u16; 64];
         let n = GetClassNameW(window, &mut class) as usize;
+        if !usable_class(&class[..n]) {
+            return None;
+        }
         let framed = class[..n]
             .iter()
             .copied()
             .eq("ApplicationFrameWindow".encode_utf16());
         let target = if framed {
-            let Ok(child) =
-                FindWindowExW(Some(window), None, w!("Windows.UI.Core.CoreWindow"), None)
-            else {
-                return BOOL(1);
-            };
-            child
+            FindWindowExW(Some(window), None, w!("Windows.UI.Core.CoreWindow"), None).ok()?
         } else {
             window
         };
-        if settings_window(target) {
-            let mut cloaked = 0u32;
-            if DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4)
-                .is_ok()
-                && cloaked != 0
-            {
-                return BOOL(1);
-            }
-            *(data.0 as *mut bool) = true;
-            return BOOL(0);
+        let mut pid = 0;
+        GetWindowThreadProcessId(target, Some(&mut pid));
+        let path = platform_win32::process_exe_path_for_pid(pid)?;
+        if pid == 0
+            || !path
+                .to_ascii_lowercase()
+                .ends_with(r"\immersivecontrolpanel\systemsettings.exe")
+        {
+            return None;
         }
-        BOOL(1)
+        let mut cloaked = 0u32;
+        DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4).ok()?;
+        if cloaked != 0 || !responsive(window) || (framed && !responsive(target)) {
+            return None;
+        }
+        let mut after = 0;
+        GetWindowThreadProcessId(target, Some(&mut after));
+        if pid != after || (framed && !IsChild(window, target).as_bool()) {
+            return None;
+        }
+        Some(PageWindow {
+            frame: window.0 as isize,
+            body: target.0 as isize,
+            pid,
+        })
     }
 }
 
-fn ready() -> bool {
-    let mut found = false;
+unsafe extern "system" fn check_frame(window: HWND, data: LPARAM) -> BOOL {
+    if let Some(page) = inspect_page(window) {
+        unsafe {
+            *(data.0 as *mut Option<PageWindow>) = Some(page);
+        }
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+fn ready() -> Option<PageWindow> {
+    let mut found = None;
     unsafe {
         let _ = EnumWindows(
             Some(check_frame),
-            LPARAM((&mut found as *mut bool) as isize),
+            LPARAM((&mut found as *mut Option<PageWindow>) as isize),
         );
     }
     found
+}
+
+fn stable(previous: Option<PageWindow>, current: Option<PageWindow>) -> bool {
+    current.is_some() && previous == current
 }
 
 fn explorer_owns_desktop() -> bool {
@@ -235,11 +268,11 @@ pub(super) fn open_uri(uri: &str) -> Outcome {
         }
     }
     trace("accepted");
-    let mut seen = false;
+    let mut seen = None;
     while started.elapsed() < Duration::from_secs(7) {
         std::thread::sleep(Duration::from_millis(250));
         let ok = ready();
-        if ok && seen {
+        if stable(seen, ok) {
             return Ok(());
         }
         seen = ok;
@@ -250,6 +283,25 @@ pub(super) fn open_uri(uri: &str) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn popup_and_changing_content_do_not_confirm_settings() {
+        assert!(!usable_class(
+            &"Xaml_WindowedPopupClass".encode_utf16().collect::<Vec<_>>()
+        ));
+        assert!(usable_class(
+            &"ApplicationFrameWindow".encode_utf16().collect::<Vec<_>>()
+        ));
+        let page = PageWindow {
+            frame: 1,
+            body: 2,
+            pid: 3,
+        };
+        assert!(!stable(None, None));
+        assert!(!stable(None, Some(page)));
+        assert!(!stable(Some(page), Some(PageWindow { body: 4, ..page })));
+        assert!(!stable(Some(page), Some(PageWindow { pid: 5, ..page })));
+        assert!(stable(Some(page), Some(page)));
+    }
     #[test]
     fn launch_late_reply_is_isolated() {
         let (tx, rx) = mpsc::channel();

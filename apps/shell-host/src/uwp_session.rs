@@ -9,7 +9,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -27,6 +27,27 @@ use windows::{
 
 pub const FLAG: &str = "--uwp-session";
 const START: &[u8; 8] = b"LUMA-U01";
+
+static ACTIVE: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn managed_pid() -> u32 {
+    ACTIVE.load(Ordering::Acquire)
+}
+
+// 仅从激活工作线程调用。就绪后无额外休眠。
+pub(crate) fn await_ready(pid: u32) -> bool {
+    let start = Instant::now();
+    while managed_pid() == pid {
+        if ready_for(pid) {
+            return true;
+        }
+        if start.elapsed() >= Duration::from_secs(8) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    false
+}
 
 fn log(stage: &str) {
     platform_win32::log_input_event("uwp_session", stage);
@@ -153,6 +174,7 @@ impl Session {
             .ok_or("pipe")?
             .write_all(START)
             .map_err(|_| "start")?;
+        ACTIVE.store(child.id(), Ordering::Release);
         log("starting");
         Ok(Self {
             child,
@@ -192,6 +214,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        ACTIVE.store(0, Ordering::Release);
         drop(self.child.stdin.take());
         if self.job.is_none() {
             return;
