@@ -1,0 +1,11 @@
+??_7UwpWindowEventDispatcher@@6B@	750f40
+??_7UwpWindowEventDispatcher@@6BINtUserViewWrapperCollection@@@	7520b8
+??_7UwpWindowEventDispatcher@@6BIWeakReferenceSource@@@	750fb0
+??_7UwpWindowWrapper@@6B?$ChainInterfaces@UIUwpWindowWrapperInternal@@UIWindowWrapper@ViewManagerInterop@Shell@Internal@Windows@@VNil@Details@WRL@Microsoft@@V789Microsoft@@V789Microsoft@@V789Microsoft@@V789Microsoft@@V789Microsoft@@V789Microsoft@@V789Microsoft@@@WRL@Microsoft@@@	74dc08
+?CreateImmersiveShellController@CImmersiveShellBuilder@@UEAAJPEAPEAUIImmersiveShellController@@@Z	238af0
+?HandlePresentationReadinessChange@UwpWindowWrapperBase@@UEAAX_K@Z	1a2e00
+?ShouldCreateComponent@CImmersiveShellCreationBehavior@@UEAAJIPEAHPEAU_GUID@@@Z	17e490
+?VisibilityChanged@UwpWindowWrapperBase@@UEAAXW4EventPhase@@W4Visibility@@@Z	1a9230
+?WindowDiscoveredFromShellHook@UwpWindowWrapperBase@@UEAAXPEAUHWND__@@@Z	81dc0
+__imp_CreateWindowInBand	98a9c0
+__imp_load_CreateWindowInBand	2d0496

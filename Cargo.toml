@@ -2,6 +2,7 @@
 resolver = "2"
 exclude = ["vendor/vt100"]
 members = [
+    "vendor/nickel-uwu",
     "crates/shell-protocol",
     "crates/shell-core",
     "crates/luma-ui",

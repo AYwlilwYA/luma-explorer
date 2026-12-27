@@ -13,6 +13,8 @@ mod file_manager;
 #[cfg(windows)]
 mod login;
 #[cfg(windows)]
+mod uwp_session;
+#[cfg(windows)]
 mod shelf_drag;
 #[cfg(windows)]
 mod pure_commands;
@@ -18740,6 +18742,7 @@ fn run_windows_host() {
             }
         }));
     }
+    let mut uwp = uwp_session::Session::start(pure && !test_allow_second);
     let mut bars = if config.takeover_taskbar { build_monitor_bars(&gpu, &monitors, false) } else { Vec::new() };
     if config.takeover_taskbar && bars.is_empty() {
         tracing::error!("顶栏创建失败，停止接管");
@@ -19254,6 +19257,7 @@ fn run_windows_host() {
             if login.as_ref().is_some_and(login::Login::stopping) {break;}
             if t0.duration_since(checked_watchdog).as_secs() >= 1 {
                 checked_watchdog = t0;
+                uwp_session::Session::check(&mut uwp);
                 if pure && platform_win32::win32_impl::explorer_ready() {break;}
                 if watchdog_ok && UI_APP.with(|cell| cell.borrow().as_ref().is_some_and(|app|
                     app.config.takeover_taskbar && app.tray_bridge.as_ref().is_none_or(|b|
@@ -19342,6 +19346,7 @@ fn run_windows_host() {
             .map(|app| (app.desktops, app.bars, app.docks, app.emerged_primary, app.context_menu, app.submenu, app.tray_overflow, app.clock_popup, app.control_center, app.volume_popup, app.monitor_popup, app.privacy_popup, app.dock_preview, app.monitor_picker, app.drag_icon, app.radial, app.alttab, app.launcher, Some(app.animator), Some(app.icon_worker), app.tray_bridge))
             .unwrap_or((Vec::new(), Vec::new(), Vec::new(), None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None))
     });
+    drop(uwp);
     if let Some(mut tb) = remaining_tb { tb.stop(); }
     destroy_drag_icon(remaining_di);
     destroy_monitor_picker(remaining_mp);
@@ -32164,6 +32169,10 @@ static FORCE_ONBOARDING_SETUP: std::sync::atomic::AtomicBool = std::sync::atomic
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if args.len()==2 && args[1]==uwp_session::FLAG {
+        std::process::exit(uwp_session::child_main());
+    }
     #[cfg(windows)]
     if args.iter().any(|a| a == "--after-explorer") &&
         (args.len()!=3 || args[1]!="--desktop-session" || args[2]!="--after-explorer" || !login::wait_for_explorer()) {
