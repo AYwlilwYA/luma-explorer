@@ -5,15 +5,40 @@ use std::{
     time::Duration,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
-#[link(name = "winmm")]
-unsafe extern "system" {
-    fn mciSendStringW(cmd: *const u16, output: *mut u16, len: u32, callback: isize) -> u32;
+use windows::Win32::{
+    Foundation::HWND,
+    Media::Multimedia::{
+        MCI_DGV_STATUS_HWND, MCI_DGV_STATUS_PARMSW, MCI_STATUS, MCI_STATUS_ITEM, MCI_WAIT,
+        mciGetDeviceIDW, mciSendCommandW, mciSendStringW,
+    },
+    UI::WindowsAndMessaging::{GetParent, GetWindowThreadProcessId, SW_HIDE, SW_SHOWNA, ShowWindow},
+};
+use windows::core::PCWSTR;
+
+// 仅操作当前解码器返回且直接属于本窗口的子窗，不枚举或猜测视频窗口。
+fn video_child(alias: &str, owner: isize) -> Option<HWND> {
+    let wide: Vec<_> = alias.encode_utf16().chain([0]).collect();
+    let device = unsafe { mciGetDeviceIDW(PCWSTR(wide.as_ptr())) };
+    if device == 0 || owner == 0 { return None; }
+    let mut status = MCI_DGV_STATUS_PARMSW {
+        dwItem: MCI_DGV_STATUS_HWND as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let code = mciSendCommandW(device, MCI_STATUS, Some((MCI_STATUS_ITEM | MCI_WAIT) as usize),
+            Some(std::ptr::addr_of_mut!(status) as usize));
+        if code != 0 || status.dwReturn == 0 { return None; }
+        let child = HWND(status.dwReturn as _);
+        let mut pid = 0;
+        GetWindowThreadProcessId(child, Some(&mut pid));
+        (pid == std::process::id() && GetParent(child).ok()?.0 as isize == owner).then_some(child)
+    }
 }
 
 fn command(text: &str) -> Result<String, u32> {
     let mut out = [0u16; 96];
     let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    let err = unsafe { mciSendStringW(wide.as_ptr(), out.as_mut_ptr(), 96, 0) };
+    let err = unsafe { mciSendStringW(PCWSTR(wide.as_ptr()), Some(&mut out), None) };
     if err != 0 {
         return Err(err);
     }
@@ -102,6 +127,8 @@ impl Session {
             };
             let mut paused = false;
             let mut last_frame = None;
+            let mut placed = None;
+            let mut hidden_child = None;
             let mut last_time = None;
             let mut started = false;
             let mut poll = std::time::Instant::now();
@@ -120,12 +147,30 @@ impl Session {
                             tracing::debug!(target:"luma_files::media",id,visible=next.is_some(),frame=?next,source=?source,"media_frame");
                         }
                         if let Some((x, y, w, h)) = next {
-                            command(&format!("put {alias} window at {x} {y} {w} {h}"))?;
+                            // 暂停期间向隐藏的窗口重复发送定位命令会清空已解码帧。
                             if last_frame == Some(None) {
-                                command(&format!("window {alias} state show"))?;
+                                if let Some(child) = hidden_child.take()
+                                    && video_child(&alias, owner) == Some(child)
+                                {
+                                    unsafe { let _ = ShowWindow(child, SW_SHOWNA); }
+                                } else {
+                                    command(&format!("window {alias} state show"))?;
+                                }
+                            }
+                            if placed != next {
+                                command(&format!("put {alias} window at {x} {y} {w} {h}"))?;
+                                placed = next;
                             }
                         } else {
-                            command(&format!("window {alias} state hide"))?;
+                            hidden_child = video_child(&alias, owner);
+                            if let Some(child) = hidden_child {
+                                unsafe { let _ = ShowWindow(child, SW_HIDE); }
+                            } else {
+                                command(&format!("window {alias} state hide"))?;
+                            }
+                            if probe {
+                                tracing::debug!(target:"luma_files::media",id,paused,direct=hidden_child.is_some(),"media_cover");
+                            }
                         }
                         last_frame = Some(next);
                         tracing::debug!(target:"luma_files::media",id,visible=next.is_some(),"视频布局更新");

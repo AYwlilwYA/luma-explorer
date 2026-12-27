@@ -536,3 +536,10 @@
 ### 菜单键盘滚动末行
 - read44 的 last_more.png 显示末行已获焦，向下箭头仍在。FileMenuLayout::push 计算键盘滚动时计入 2 DIP 行间空白，主菜单与子菜单一致。只改变导航偏移，鼠标命中仍排除行间隙。回退点 rollback/menu-end45。
 - guestlab/read45.cmd 已备好，增加更多菜单首屏/End 后箭头蓝色像素对比、主菜单首尾偏移及子菜单末项断言。release 编译通过，UnrealEditor 运行中，客机待复测。沿用 luma_files::menu。
+- 固定客机 vm-out/read45：files 271、ui 281、studio 12 通过，16 忽略。主菜单与子菜单末项偏移断言均通过。首屏箭头 27 个蓝色采样点，End 后 0，菜单屏幕坐标不变。扩展此轮的媒体对照后总计 47 PASS、2 FAIL，两个失败都是暂停帧在文件夹选项关闭后消失。
+
+### 内嵌弹层与视频子窗口
+- 复现基线 7e4e42a。guestlab/read45.cmd 在 970×650 窗口播放 128×80 AVI，暂停后采样 858 点。客机直接对子窗设空区域再恢复、ShowWindow 隐藏再恢复均保留 858 点。进入更多→文件夹选项后按 Esc 连续两次均为 0 点，位置一直是 3381ms，继续播放至 4305ms 恢复。见 vm-out/read45 的 raw_hide、raw_show、folder1、modal_return1 和 report.log。
+- 回退点 rollback/paused-surface46。播放线程用 MCI_DGV_STATUS_HWND 查询解码器窗口并校验本进程与直接父窗口。遮挡期间隐藏子窗口，恢复时再次核对身份并无激活显示，位置未变化不重发 put。无有效窗口时保留 MCI 驱动路径。沿用 luma_ui::media_transport::Layout::video_fit，日志 LUMA_MEDIA_PROBE / luma_files::media 仅记录遮挡模式与位置，不存帧。
+- 版本 F862F381，固定客机 guestlab/read46.cmd。vm-out/read46 的 files 271、ui 281、studio 12 通过，16 忽略。GUI 51/51。打开文件夹选项两次，第二次在弹层内缩到 900×600，关闭后恢复至 970×650。两次暂停位置均保持 3275ms，逐次比对 2340 点 diff=0、bleed=0。modal_narrow.png 核实中间尺寸正常。日志两次 paused=true direct=true。
+- 同一版本 guestlab/read47.cmd 在 vm-out/read47 扩展到 56/56。暂停保持 3800ms，恢复播放 4841ms，播放中打开选项 7056ms，关闭后 8111ms，点击进度条定位至 22013ms，画面采样仍 858 点，切换到文本后结束。客机已 Stop→Reset→Status，Running False / key-shell-clean。只覆盖 Win10 虚拟机本地 AVI 和文件夹选项，未验证第三方解码器、拒绝窗口查询的 MCI 设备、硬件解码和所有模态框。
