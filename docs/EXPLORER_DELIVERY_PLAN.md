@@ -772,3 +772,4 @@
 - launch_placement 在启动、窗口确认及接收结果时核对宿主。platform-win32 的 activate_packaged_guarded 在创建激活管理器后、备用应用入口查询与真正派发前再次核对。沿用 app_activate 日志，过期记录 host_changed_during_activation。未修改登录、自启或现有通知外观。
 - guestlab/act87.cmd。初轮客机启动后 UE 重新运行，为避让已关机复位，未取得结果。真实 Win11 宿主异常恢复、商店和计算器多次启动未验。
 - 两个 release 测试程序已编译，放在 guestlab/act87。主机没有执行用例，未部署。
+- 00893bb 复跑。UE 退出后固定 Win10 客机 vm-out/act87/run.log 完成。启动与通知 14 项，平台检查 2 项，真实设置窗口还原 1 项通过。旧 COM 占位由通道阻塞模拟。真实设置在原生桌面下最小化后约 58 ms 恢复，前台句柄一致、可响应。客机无计算器包。未实测无 Explorer 的 Win11 环境。已关机复位。
