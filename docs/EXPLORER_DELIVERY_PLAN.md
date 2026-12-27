@@ -454,3 +454,6 @@
 - 订阅失败或关闭后每轮最多重连一个根，重新核实范围和普通本地目录条件，先订阅后补扫。保留文件引擎的 32 订阅上限。未启用常驻索引时没有后台重试。日志 luma_files::fulltext 仅记重连和等待数量。回退点 rollback/text-busy-2895a9c。
 - 固定客机 guestlab/tab21.cmd 沿用双栏回归，增加文件独占后无二次通知、暂停与移除范围、根目录离线期间改写后重连与后续写入，另跑 persistent_body_lifecycle 与 live_tree_changes。结果目录 vm-out/tab21。
 - 客机 986B95D6，常规文件管理器 266、UI 275、Studio 12 项通过，15 项默认忽略中单独执行上述 4 项全通过。live_tree_changes 记录创建、改写、改名、仅大小写、移入、移出和排除各 408–419 ms。未覆盖长时退避或超过 32 个根的实机情况。tab21/report.log 同轮双栏 GUI 失败 7 项，left.png 显示选中文件后光标仍在搜索框，另行修复。
+
+### 双栏搜索焦点交接
+- apps/luma-files/src/main.rs 鼠标按下文件行、名称、复选框或列表空白时结束地址栏或搜索框编辑，保留查询与松开时选中规则。由 guestlab/tab22.cmd 重跑 tab21 双栏交接、End、复制、交换和未提交草稿。编译通过，UE 避让，待客机回归。

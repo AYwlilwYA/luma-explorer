@@ -8275,6 +8275,14 @@ mod win_app {
                         }
                         let ink_pressed = trigger_click_ripple(ctx, x, y, pre_hit_rect.as_ref());
                         ctx.state.pressed_pos = Some((x, y));
+                        // 行选择可能延迟到抬起，按下时先把键盘交还列表。
+                        if matches!(pre_hit, Some(HitTarget::FileRow { .. } | HitTarget::FileNameZone { .. }
+                            | HitTarget::FileCheckbox { .. } | HitTarget::PaneBlank(_)))
+                            && (ctx.state.search_focused() || ctx.state.editing_address())
+                        {
+                            tracing::debug!(target: "luma_files::handoff", "input focus to list");
+                            ctx.state.clear_input_focus();
+                        }
                         ctx.state.kb_focus_idx = None;
                         ctx.pressed_button = None;
                         ctx.pending_tab_click = None;
