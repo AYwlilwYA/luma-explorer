@@ -522,3 +522,8 @@
 - 现对拥有独立 HWND 的浮动菜单由系统负责叠放，不再隐藏视频子窗口。冲突框及窗口内弹层仍需隐藏。guestlab/read41.cmd 已编译备测，检查两次弹出、实际重叠、暂停帧、零时间偏移、缩放恢复、续播和切换文件。引擎重启后固定客机已关机复位。read36 的 15 项结果仅覆盖窗口裁剪改动，独立菜单策略尚待客机复测。真正隐藏子窗口再显示的暂停帧仍有风险。
 - read41 实测右键按下即重复发起同一项预览，在独立菜单出现前触发 17ms 的隐藏再显示，仍丢暂停帧。独立窗口策略单独不足以解决问题。对同一窗格同一主选项保留已有预览，其他目标继续更新。read42.cmd 加入 PDF 第二页右键、视频两处右键（含覆盖视频位置）、时间和帧对比。待引擎释放后复测。未覆盖内嵌弹层。
 - 最终复测 c342b00 在 vm-out/read42 共 24/24 通过。PDF 第二页右键关闭及 500/521 续页均保留同一页。视频播放中由 1584ms 到 3187ms，暂停续页、两次右键（overlap.png 确认菜单覆盖视频，after_overlap.png 核实复原）均为 3467ms，858 个画面采样点完整。缩放还原、恢复播放至 4394ms、换文件停播均通过。客机已 Stop→Reset→Status 确认为关机基线。专项只覆盖 PDFium 和本地 AVI，内嵌弹层另验。
+
+### 双 Dock 滚动与让位边界
+- 沿用 DwellRow 布局。先比较两栏自然宽度与状态区之间的可用宽度，挤满时按整项容量让位并独立滚动。放不下两个最小栏和间距时同排交替，连一栏也放不下时保留副屏原状。紧凑栏最少 92 DIP，详细栏 160 DIP。
+- crates/luma-ui/src/edge_shelf.rs 的 DockWheel 由 apps/shell-host/src/main.rs 的 dock_wnd_proc 调用。每 120 单位移动一项，按实际输入累计，反向清余量。跨栏或溢出状态改变后吞掉惯性，连续 220ms 无输入再开始新手势。滚动后重置旧悬浮轨迹与轮换下标。沿用 LUMA_DEBUG=dock，wheel viewport 仅含位置和步数。回退点 rollback/dwell-wheel43。
+- cargo test --offline --locked --release -p luma-ui -p shell-host --bins --lib --no-run 编译通过。guestlab/wheel43.cmd 备测 dock_wheel 两项、dwell_row_tests、壳层回归。UnrealEditor 在启动检查中出现，客机未启动，实测与双屏混合 DPI 画面待验。

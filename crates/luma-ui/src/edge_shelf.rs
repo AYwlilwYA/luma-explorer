@@ -263,6 +263,64 @@ impl DwellMotion {
     }
 }
 
+/// 同一段滚动只能操作起始栏。让位、换栏或溢出消失后吞掉惯性尾段。
+#[derive(Default)]
+pub struct DockWheel {
+    last: Option<std::time::Instant>,
+    source: usize,
+    overflow: bool,
+    blocked: bool,
+    remainder: i32,
+}
+
+impl DockWheel {
+    pub fn steps(&mut self, now: std::time::Instant, source: usize, overflow: bool, delta: i16) -> isize {
+        if delta == 0 { return 0; }
+        if self.last.is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(220)) {
+            self.source = source;
+            self.overflow = overflow;
+            self.blocked = false;
+            self.remainder = 0;
+        }
+        self.last = Some(now);
+        self.blocked |= source != self.source || overflow != self.overflow;
+        if self.blocked { return 0; }
+        if self.remainder.signum() != i32::from(delta).signum() {
+            self.remainder = 0;
+        }
+        self.remainder += i32::from(delta);
+        let steps = -(self.remainder / 120);
+        self.remainder %= 120;
+        steps as isize
+    }
+}
+
+#[test]
+fn dock_wheel_precision_and_reverse() {
+    let mut w = DockWheel::default();
+    let t = std::time::Instant::now();
+    for delta in [-30, -30, -30, 0] { assert_eq!(w.steps(t, 1, true, delta), 0); }
+    assert_eq!(w.steps(t, 1, true, -30), 1);
+    assert_eq!(w.steps(t, 1, true, -295), 2);
+    assert_eq!(w.steps(t, 1, true, 120), -1);
+    assert_eq!(w.steps(t, 1, true, 90), 0);
+    assert_eq!(w.steps(t + std::time::Duration::from_secs(1), 1, true, 30), 0);
+}
+
+#[test]
+fn dock_wheel_inertia_cannot_switch_apps_or_cross_shelves() {
+    let mut w = DockWheel::default();
+    let start = std::time::Instant::now();
+    let mut step = |ms, id, overflow| w.steps(start + std::time::Duration::from_millis(ms), id, overflow, -120);
+    assert_eq!(step(0, 1, true), 1);
+    assert_eq!(step(60, 1, false), 0);
+    assert_eq!(step(150, 1, true), 0);
+    assert_eq!(step(300, 2, false), 0);
+    assert_eq!(step(600, 2, false), 1);
+    assert_eq!(step(610, 1, false), 0);
+    assert_eq!(step(900, 1, true), 1);
+}
+
 /// 初次展示或收窄时让前台项留在视野内，手动滚动后不追焦。
 pub fn dock_viewport(
     total: usize, capacity: usize, offset: usize, previous: usize, active: Option<usize>,

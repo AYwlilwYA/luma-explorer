@@ -4077,6 +4077,7 @@ fn run_windows_host() {
         snap_hook: Option<zones::win::SnapHook>,
         corner_dwell: zones::Dwell,
         secondary_dwell: dock_dwell::Dwell,
+        dock_wheel: luma_ui::edge_shelf::DockWheel,
         dwell_anchor: i32,
         dwell_motion: luma_ui::edge_shelf::DwellMotion,
         dwell_pair: Option<(usize, usize, luma_ui::edge_shelf::DwellRow)>,
@@ -19051,6 +19052,7 @@ fn run_windows_host() {
             snap_hook: None,
             corner_dwell: Default::default(),
             secondary_dwell: Default::default(),
+            dock_wheel: Default::default(),
             dwell_anchor: 0,
             dwell_motion: Default::default(),
             dwell_pair: None,
@@ -23343,20 +23345,26 @@ fn run_windows_host() {
                     LRESULT(0)
                 }
                 WM_MOUSEWHEEL => {
-                    // Hover mouse wheel over any Dock cycles focus smoothly through that monitor's windows.
+                    // 先滚动溢出项，只有完整可见的栏接受焦点轮换。
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-                    let dir: isize = if delta > 0 { -1 } else { 1 };
                     let target = UI_APP.with(|cell| {
                         cell.try_borrow_mut().ok().and_then(|mut g| {
                             let app = g.as_mut()?;
                             let active = app.state.active_focus;
                             let dock_idx = app.docks.iter().position(|d| d.hwnd == hwnd)?;
-                            if app.docks[dock_idx].overflow_left > 0 || app.docks[dock_idx].overflow_right > 0 {
+                            let overflow = app.docks[dock_idx].overflow_left > 0 || app.docks[dock_idx].overflow_right > 0;
+                            let dir = app.dock_wheel.steps(std::time::Instant::now(), hwnd.0 as usize, overflow, delta);
+                            if dir == 0 { return None; }
+                            if overflow {
                                 let d = &mut app.docks[dock_idx];
                                 let max_scroll = d.overflow_left + d.overflow_right;
                                 let next_off = (d.scroll_offset as isize + dir).clamp(0, max_scroll as isize) as usize;
                                 if next_off != d.scroll_offset {
                                     d.scroll_offset = next_off;
+                                    d.wheel_idx = None;
+                                    d.last_wheel_at = None;
+                                    d.hover_motion.break_path();
+                                    log_input_event("dock", &format!("wheel viewport={next_off}/{max_scroll} steps={dir}"));
                                     app.min_target_pending = true;
                                     let _ = app.render_all_docks();
                                 }
