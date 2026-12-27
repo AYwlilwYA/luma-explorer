@@ -194,6 +194,10 @@ pub mod win {
         ShareRefresh,
         ShareNext(bool),
         ShareDraft(u32),
+        SharePicker(usize),
+        ShareAdd(usize),
+        ShareRemove,
+        ShareMemberApply(u64,usize,usize,u32),
         ShareList(Option<usize>),
         ShareChoose(usize),
         ShareApply(u64,usize,usize,u32),
@@ -5926,7 +5930,7 @@ pub mod win {
                                             if let Some(rule)=entry.rules.get(page.rule){
                                                 let n=entry.rules.len();
                                                 rows.push(ActionRow(format!("共享权限  ·  {} / {}",page.rule+1,n),rule.clone(),
-                                                    if n>1{"查看账户"}else{"复制权限"},if n>1{HitTarget::ShareList(Some(page.rule/4))}else{HitTarget::ShareCopy(true)}));
+                                                    if n>1 || entry.local_acl(){"查看账户"}else{"复制权限"},if n>1 || entry.local_acl(){HitTarget::ShareList(Some(page.rule/4))}else{HitTarget::ShareCopy(true)}));
                                                 if let Some(mask)=entry.editable(page.rule){
                                                     rows.push(ActionRow("调整此账户的权限".into(),"仅影响当前网络共享，不更改文件系统权限".into(),"编辑权限",HitTarget::ShareDraft(mask)));
                                                 }else if n>1{
@@ -5966,7 +5970,11 @@ pub mod win {
                                         0x1301bf=>"可以读取、新建、修改和删除共享中的文件",
                                         _=>"可以浏览和读取文件，不能写入或删除",
                                     };
-                                    rows.push(Section(LumaIcon::Network,"此共享下的所有文件夹和文件".into(),detail.into()));
+                                    if entry.local_acl(){
+                                        rows.push(ActionRow("此共享下的所有文件夹和文件".into(),detail.into(),"移除规则",HitTarget::ShareRemove));
+                                    }else{
+                                        rows.push(Section(LumaIcon::Network,"此共享下的所有文件夹和文件".into(),detail.into()));
+                                    }
                                     rows.push(ActionRow("保留原权限".into(),"返回共享详情，不保存修改".into(),"取消",HitTarget::ShareDraft(0)));
                                     if draft!=old {
                                         rows.push(ActionRow(format!("{} → {}",crate::sharing::rights(old),crate::sharing::rights(draft)),
@@ -5994,9 +6002,56 @@ pub mod win {
                                         rows.push(ActionRow(title,if account.is_empty(){String::new()}else{right.into()},
                                             "选择",HitTarget::ShareChoose(i)));
                                     }
+                                    if entry.local_acl(){
+                                        rows.push(ActionRow("允许其他账户访问".into(),"选择本机用户或组，默认只读".into(),"添加账户",HitTarget::SharePicker(0)));
+                                    }
                                     if pages==1 {
                                         rows.push(ActionRow("返回共享详情".into(),"保持当前账户选择".into(),"返回",HitTarget::ShareList(None)));
                                     }
+                                }
+                                if let Some(entry)=page.current() && let Some(start)=page.picker {
+                                    rows.clear();
+                                    if let Some(index)=page.adding && let Some(member)=page.member(index) && let Some(draft)=page.draft {
+                                        rows.push(Section(LumaIcon::Network,"添加共享访问规则".into(),entry.unc.clone()));
+                                        rows.push(Section(LumaIcon::Network,member.name.clone(),if member.group{"本地组 · 权限适用于组内所有成员"}else{"本机用户"}.into()));
+                                        rows.push(Choices("允许通过网络访问",crate::sharing::LEVELS.iter()
+                                            .map(|&(m,label)|(label,draft==m,HitTarget::ShareDraft(m))).collect()));
+                                        let detail=match draft{0x1f01ff=>"允许读写、删除并修改权限",0x1301bf=>"允许读取、创建、修改及删除文件",_=>"只允许浏览和读取文件"};
+                                        rows.push(Section(LumaIcon::Network,format!("授予{}",crate::sharing::rights(draft)),detail.into()));
+                                        rows.push(Choices("仅对此共享生效",vec![
+                                            ("确认添加",false,HitTarget::ShareMemberApply(page.request,page.index,index,draft)),
+                                            ("取消",false,HitTarget::SharePicker(start)),
+                                        ]));
+                                    }else{
+                                        rows.push(ActionRow("添加本机用户或组".into(),"已过滤停用用户和已有规则的账户".into(),"返回",HitTarget::ShareList(page.list)));
+                                        match &page.candidates {
+                                            None=>rows.push(Section(LumaIcon::Network,"正在读取本机账户…".into(),entry.unc.clone())),
+                                            Some(Err(code))=>rows.push(Section(LumaIcon::Network,format!("读取账户失败（错误 {code}）"),"请刷新共享或使用系统属性".into())),
+                                            Some(Ok(all)) if all.is_empty()=>rows.push(Section(LumaIcon::Network,"没有可添加的本机账户".into(),"其他账户可在系统共享属性中添加".into())),
+                                            Some(Ok(all))=>{
+                                                let pages=all.len().div_ceil(4);
+                                                let n=start.min(pages-1);
+                                                if pages>1{
+                                                    rows.push(Choices("浏览本机账户",vec![
+                                                        ("上一页",false,HitTarget::SharePicker((n+pages-1)%pages)),
+                                                        ("下一页",false,HitTarget::SharePicker((n+1)%pages)),
+                                                    ]));
+                                                }
+                                                for (i,m) in all.iter().enumerate().skip(n*4).take(4){
+                                                    rows.push(ActionRow(m.name.clone(),format!("{}  ·  {} / {}",if m.group{"本地组"}else{"本机用户"},i+1,all.len()),"选择",HitTarget::ShareAdd(i)));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(entry)=page.current() && page.removing && let Some(rule)=entry.rules.get(page.rule){
+                                    rows.clear();
+                                    rows.push(Section(LumaIcon::Network,"移除此共享的允许规则？".into(),entry.unc.clone()));
+                                    rows.push(Section(LumaIcon::Network,rule.clone(),"不删除账户或文件，也不会更改其他共享".into()));
+                                    rows.push(Choices(if entry.rules.len()==1{"移除后权限列表为空，所有网络访问都将被拒绝"}else{"其他组规则仍可能授予访问权限"},vec![
+                                        ("确认移除",false,HitTarget::ShareMemberApply(page.request,page.index,page.rule,0)),
+                                        ("取消",false,HitTarget::ShareList(None)),
+                                    ]));
                                 }
                                 let viewport=luma_ui::RectF::new(mx+20.,cy,mw-40.,mh-140.);
                                 state.share_controls.borrow_mut().draw(canvas,&crate::appearance::palette(),viewport,cy,

@@ -243,6 +243,7 @@ pub mod win {
             pane: PaneId,
         },
         Portable { paths:Vec<PathBuf>,dest:Option<PathBuf>,owner:isize },
+        ShareCandidates(u64,usize),
         ReadShares { id:u64, path:PathBuf },
         EditShare { id:u64, path:PathBuf, change:crate::sharing::Change },
         CloudAction { keep: bool, paths: Vec<PathBuf> },
@@ -314,6 +315,7 @@ pub mod win {
 
     #[derive(Debug, Clone)]
     pub enum WorkerEvent {
+        Candidates(u64,usize,Result<Vec<crate::sharing::Member>,u32>),
         Shares(u64,Result<Vec<crate::sharing::Entry>,u32>),
         TextSnapshot(u64,Option<crate::fulltext::Overview>,Option<(Vec<crate::index_daemon::VolumeIndexInfo>,Vec<char>)>),
         TextOverview{serial:u64,done:bool,result:Result<crate::fulltext::Overview,String>},
@@ -6291,6 +6293,14 @@ pub mod win {
                         }
                         for side in [PaneId::Left,PaneId::Right] {emit(&queue,hwnd_raw,WorkerEvent::RefreshPane(side));}
                     }).is_err(){emit(&events,hwnd_raw,WorkerEvent::Toast("设备操作线程不可用".into()));}
+                }
+                Ok(WorkerCmd::ShareCandidates(id,index))=>{
+                    let queue=events.clone();
+                    if std::thread::Builder::new().name("luma-share-members".into()).spawn(move||{
+                        let result=crate::sharing::members();
+                        tracing::debug!(target:"luma_files::sharing",id,count=result.as_ref().map_or(0,Vec::len),error=result.as_ref().err().copied().unwrap_or(0),"可选账户");
+                        emit(&queue,hwnd_raw,WorkerEvent::Candidates(id,index,result));
+                    }).is_err(){emit(&events,hwnd_raw,WorkerEvent::Candidates(id,index,Err(8)));}
                 }
                 Ok(WorkerCmd::EditShare{id,path,change})=>{
                     let queue=events.clone();

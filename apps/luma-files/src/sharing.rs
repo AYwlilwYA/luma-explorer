@@ -27,6 +27,10 @@ pub struct Page {
     pub rule: usize,
     pub draft: Option<u32>,
     pub list: Option<usize>,
+    pub picker: Option<usize>,
+    pub candidates: Option<Result<Vec<Member>, u32>>,
+    pub adding: Option<usize>,
+    pub removing: bool,
     selected: Option<String>,
     selected_ace: Option<Vec<u8>>,
 }
@@ -43,6 +47,10 @@ impl Page {
             self.selected_ace = entry.key(self.rule);
             self.selected = Some(selected);
         }
+        self.picker = None;
+        self.candidates = None;
+        self.adding = None;
+        self.removing = false;
         self.list = None;
         self.draft = None;
         self.result = None;
@@ -80,10 +88,18 @@ impl Page {
         {
             self.rule = index;
             self.draft = None;
+            self.picker = None;
+            self.candidates = None;
+            self.adding = None;
+            self.removing = false;
             self.list = None;
         }
     }
     pub fn advance(&mut self, rule: bool) {
+        self.picker = None;
+        self.candidates = None;
+        self.adding = None;
+        self.removing = false;
         self.list = None;
         self.draft = None;
         if rule {
@@ -190,6 +206,14 @@ impl Entry {
         }
         Some([&ace[..2], &ace[8..]].concat())
     }
+    pub fn local_acl(&self) -> bool {
+        !self.inherited
+            && self.access.as_ref().is_some_and(|a| {
+                a.entries
+                    .iter()
+                    .all(|v| v.len() >= 16 && v[0] <= 1 && v[1] == 0)
+            })
+    }
     pub fn editable(&self, index: usize) -> Option<u32> {
         if self.inherited || self.root.as_os_str().is_empty() {
             return None;
@@ -209,11 +233,210 @@ pub struct Change {
     root: PathBuf,
     index: usize,
     mask: u32,
+    op: Operation,
+}
+
+#[derive(Debug, Clone)]
+enum Operation {
+    Edit,
+    Add(Member),
+    Remove,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Member {
+    pub name: String,
+    pub group: bool,
+    sid: Vec<u8>,
+}
+
+fn resolve(name: &str, group: bool) -> Option<Member> {
+    let mut data = [0u32; 17];
+    let mut domain = [0u16; 256];
+    let (mut len, mut size, mut kind) = (68, 256, SID_NAME_USE::default());
+    let sid = PSID(data.as_mut_ptr().cast());
+    unsafe {
+        LookupAccountNameW(
+            PCWSTR::null(),
+            &HSTRING::from(name),
+            Some(sid),
+            &mut len,
+            Some(PWSTR(domain.as_mut_ptr())),
+            &mut size,
+            &mut kind,
+        )
+        .ok()?;
+        if !IsValidSid(sid).as_bool()
+            || (if group {
+                kind != SidTypeAlias && kind != SidTypeGroup
+            } else {
+                kind != SidTypeUser
+            })
+        {
+            return None;
+        }
+        Some(Member {
+            name: name.into(),
+            group,
+            sid: std::slice::from_raw_parts(sid.0.cast::<u8>(), GetLengthSid(sid) as usize)
+                .to_vec(),
+        })
+    }
+}
+
+pub fn members() -> Result<Vec<Member>, u32> {
+    use windows::Win32::NetworkManagement::NetManagement::*;
+    let mut host = [0u16; 256];
+    let mut len = 256;
+    unsafe { GetComputerNameW(Some(PWSTR(host.as_mut_ptr())), &mut len) }.map_err(|_| 13u32)?;
+    let host = String::from_utf16_lossy(&host[..len as usize]);
+    let mut all = Vec::new();
+    for group in [false, true] {
+        let mut buf = Buffer(std::ptr::null_mut());
+        let (mut n, mut total) = (0, 0);
+        let code = unsafe {
+            if group {
+                NetLocalGroupEnum(
+                    PCWSTR::null(),
+                    0,
+                    &mut buf.0,
+                    u32::MAX,
+                    &mut n,
+                    &mut total,
+                    None,
+                )
+            } else {
+                NetUserEnum(
+                    PCWSTR::null(),
+                    1,
+                    FILTER_NORMAL_ACCOUNT,
+                    &mut buf.0,
+                    u32::MAX,
+                    &mut n,
+                    &mut total,
+                    None,
+                )
+            }
+        };
+        if code != 0 {
+            return Err(code);
+        }
+        if n != 0 && buf.0.is_null() {
+            return Err(13);
+        }
+        for i in 0..n as usize {
+            let ptr = unsafe {
+                if group {
+                    (*buf.0.cast::<LOCALGROUP_INFO_0>().add(i)).lgrpi0_name
+                } else {
+                    let user = &*buf.0.cast::<USER_INFO_1>().add(i);
+                    if user.usri1_flags.0 & UF_ACCOUNTDISABLE.0 != 0 {
+                        continue;
+                    }
+                    user.usri1_name
+                }
+            };
+            if ptr.is_null() {
+                continue;
+            }
+            let name = unsafe { ptr.to_string() }.map_err(|_| 13u32)?;
+            if let Some(member) = resolve(&format!(r"{host}\{name}"), group).or_else(|| {
+                group
+                    .then(|| resolve(&format!(r"BUILTIN\{name}"), true))
+                    .flatten()
+            }) {
+                all.push(member);
+            }
+        }
+    }
+    all.sort_by_key(|a| {
+        (
+            a.group,
+            a.name
+                .rsplit('\\')
+                .next()
+                .unwrap_or_default()
+                .to_lowercase(),
+        )
+    });
+    Ok(all)
 }
 
 impl Page {
+    pub fn accept_members(
+        &mut self,
+        request: u64,
+        share: usize,
+        mut result: Result<Vec<Member>, u32>,
+    ) {
+        if self.request != request
+            || self.index != share
+            || self.picker.is_none()
+            || self.candidates.is_some()
+        {
+            return;
+        }
+        let Some(access) = self.current().and_then(|e| e.access.as_ref()) else {
+            return;
+        };
+        if let Ok(all) = &mut result {
+            all.retain(|m| {
+                !access
+                    .entries
+                    .iter()
+                    .any(|v| v.get(8..) == Some(m.sid.as_slice()))
+            });
+        }
+        self.candidates = Some(result);
+    }
+    pub fn member(&self, index: usize) -> Option<&Member> {
+        self.candidates.as_ref()?.as_ref().ok()?.get(index)
+    }
+    pub fn membership(
+        &self,
+        request: u64,
+        share: usize,
+        index: usize,
+        mask: u32,
+    ) -> Option<Change> {
+        let entry = self.current()?;
+        if self.request != request || self.index != share || !entry.local_acl() {
+            return None;
+        }
+        let op = if self.removing
+            && self.rule == index
+            && mask == 0
+            && entry.editable(index).is_some()
+        {
+            Operation::Remove
+        } else if self.adding == Some(index)
+            && self.draft == Some(mask)
+            && LEVELS.iter().any(|x| x.0 == mask)
+        {
+            Operation::Add(self.member(index)?.clone())
+        } else {
+            return None;
+        };
+        Some(Change {
+            before: entry.access.clone()?,
+            root: entry.root.clone(),
+            index,
+            mask,
+            op,
+        })
+    }
+    pub fn begin_edit(&mut self, change: &Change) -> u64 {
+        let id = self.begin();
+        if let Operation::Add(m) = &change.op {
+            self.selected_ace = Some([&[0, 0][..], m.sid.as_slice()].concat());
+        }
+        id
+    }
     pub fn confirmed(&self, request: u64, share: usize, rule: usize, mask: u32) -> Option<Change> {
         if self.list.is_some()
+            || self.removing
+            || self.adding.is_some()
+            || self.picker.is_some()
             || (self.request, self.index, self.rule, self.draft)
                 != (request, share, rule, Some(mask))
         {
@@ -232,6 +455,7 @@ impl Page {
             root: e.root.clone(),
             index: self.rule,
             mask,
+            op: Operation::Edit,
         })
     }
 }
@@ -263,28 +487,52 @@ impl Change {
     }
 
     pub fn apply(&self) -> Result<(), u32> {
-        // 仅修改刚回读的允许项掩码，保留 SID、拒绝项和原有顺序。
+        // 在最新共享快照上修改允许项，保留拒绝项和原有顺序。
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = LOCK.lock().map_err(|_| 13u32)?;
         let mut expected = self.before.clone();
-        let entry = expected.entries.get_mut(self.index).ok_or(87u32)?;
-        if !entry.starts_with(&[0, 0]) || !LEVELS.iter().any(|&(m, _)| m == self.mask) {
-            return Err(87);
+        match &self.op {
+            Operation::Add(m) => {
+                if resolve(&m.name, m.group).as_ref() != Some(m)
+                    || expected
+                        .entries
+                        .iter()
+                        .any(|v| v.get(8..) == Some(m.sid.as_slice()))
+                {
+                    return Err(1306);
+                }
+                let mut ace = vec![0, 0];
+                ace.extend_from_slice(&((8 + m.sid.len()) as u16).to_le_bytes());
+                ace.extend_from_slice(&self.mask.to_le_bytes());
+                ace.extend_from_slice(&m.sid);
+                expected.entries.push(ace);
+            }
+            Operation::Remove => {
+                if !expected
+                    .entries
+                    .get(self.index)
+                    .is_some_and(|v| v.starts_with(&[0, 0]))
+                {
+                    return Err(87);
+                }
+                expected.entries.remove(self.index);
+            }
+            Operation::Edit => {
+                let entry = expected.entries.get_mut(self.index).ok_or(87u32)?;
+                if !entry.starts_with(&[0, 0]) || !LEVELS.iter().any(|&(m, _)| m == self.mask) {
+                    return Err(87);
+                }
+                entry
+                    .get_mut(4..8)
+                    .ok_or(87u32)?
+                    .copy_from_slice(&self.mask.to_le_bytes());
+            }
         }
-        entry
-            .get_mut(4..8)
-            .ok_or(87u32)?
-            .copy_from_slice(&self.mask.to_le_bytes());
         let buffer = self.load(&self.before)?;
         unsafe {
-            let sd = (*buffer.0.cast::<SHARE_INFO_502>()).shi502_security_descriptor;
-            let (mut present, mut defaulted, mut acl) =
-                (BOOL::default(), BOOL::default(), std::ptr::null_mut());
-            GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted)
-                .map_err(|_| 13u32)?;
-            let mut ptr = std::ptr::null_mut();
-            GetAce(acl, self.index as u32, &mut ptr).map_err(|_| 13u32)?;
-            (*ptr.cast::<ACCESS_ALLOWED_ACE>()).Mask = self.mask;
+            let original = (*buffer.0.cast::<SHARE_INFO_502>()).shi502_security_descriptor;
+            let mut storage = replace_acl(original, &expected.entries)?;
+            let sd = PSECURITY_DESCRIPTOR(storage.as_mut_ptr().cast());
             let info = SHARE_INFO_1501 {
                 shi1501_reserved: 0,
                 shi1501_security_descriptor: sd,
@@ -301,6 +549,64 @@ impl Change {
             }
         }
         self.load(&expected).map(|_| ()).map_err(|_| 299u32)
+    }
+}
+
+// 保留所有者、组、审核与控制位，仅替换访问列表。空列表不等同于空指针。
+fn replace_acl(sd: PSECURITY_DESCRIPTOR, entries: &[Vec<u8>]) -> Result<Vec<u32>, u32> {
+    unsafe {
+        let (mut control, mut revision) = (0, 0);
+        GetSecurityDescriptorControl(sd, &mut control, &mut revision).map_err(|_| 13u32)?;
+        let mut abs = SECURITY_DESCRIPTOR {
+            Revision: revision as u8,
+            Control: SECURITY_DESCRIPTOR_CONTROL(control & !SE_SELF_RELATIVE.0),
+            ..Default::default()
+        };
+        let (mut present, mut defaulted, mut old) =
+            (BOOL::default(), BOOL::default(), std::ptr::null_mut());
+        GetSecurityDescriptorOwner(sd, &mut abs.Owner, &mut defaulted).map_err(|_| 13u32)?;
+        GetSecurityDescriptorGroup(sd, &mut abs.Group, &mut defaulted).map_err(|_| 13u32)?;
+        GetSecurityDescriptorSacl(sd, &mut present, &mut abs.Sacl, &mut defaulted)
+            .map_err(|_| 13u32)?;
+        GetSecurityDescriptorDacl(sd, &mut present, &mut old, &mut defaulted).map_err(|_| 13u32)?;
+        if old.is_null() || !present.as_bool() {
+            return Err(13);
+        }
+        let size = std::mem::size_of::<ACL>() + entries.iter().map(Vec::len).sum::<usize>();
+        if size > u16::MAX as usize {
+            return Err(87);
+        }
+        let mut acl = vec![0u32; size.div_ceil(4)];
+        abs.Dacl = acl.as_mut_ptr().cast();
+        let version = ACE_REVISION((*old).AclRevision as u32);
+        InitializeAcl(abs.Dacl, size as u32, version).map_err(|_| 13u32)?;
+        for v in entries {
+            AddAce(
+                abs.Dacl,
+                version,
+                u32::MAX,
+                v.as_ptr().cast(),
+                v.len() as u32,
+            )
+            .map_err(|_| 13u32)?;
+        }
+        let source = PSECURITY_DESCRIPTOR(std::ptr::from_mut(&mut abs).cast());
+        if !IsValidSecurityDescriptor(source).as_bool() {
+            return Err(13);
+        }
+        let mut size = 0;
+        let _ = MakeSelfRelativeSD(source, None, &mut size);
+        if size == 0 {
+            return Err(13);
+        }
+        let mut bytes = vec![0u32; (size as usize).div_ceil(4)];
+        MakeSelfRelativeSD(
+            source,
+            Some(PSECURITY_DESCRIPTOR(bytes.as_mut_ptr().cast())),
+            &mut size,
+        )
+        .map_err(|_| 13u32)?;
+        Ok(bytes)
     }
 }
 
@@ -625,6 +931,77 @@ mod tests {
             assert_eq!(page.current().unwrap().editable(0), Some(LEVELS[1].0));
             page.draft = Some(LEVELS[0].0);
             page.change().unwrap().apply().unwrap();
+        }
+        if std::env::var_os("LUMA_SHARE_MEMBER_LAB").is_some() {
+            let reload = || inspect(&root.join("Folder")).unwrap();
+            let initial = reload();
+            let mut page = Page::default();
+            page.accept(0, Ok(initial.clone()));
+            page.picker = Some(0);
+            page.accept_members(1, 0, members());
+            assert!(page.candidates.is_none());
+            page.accept_members(0, 0, members());
+            let all = page.candidates.as_ref().unwrap().as_ref().unwrap();
+            let i = all
+                .iter()
+                .position(|m| m.group && m.name.ends_with(r"\00LumaTest"))
+                .unwrap();
+            page.adding = Some(i);
+            page.draft = Some(LEVELS[0].0);
+            assert!(page.membership(0, 0, i, LEVELS[1].0).is_none());
+            let add = page.membership(0, 0, i, LEVELS[0].0).unwrap();
+            let id = page.begin_edit(&add);
+            add.apply().unwrap();
+            assert_eq!(add.apply(), Err(1306));
+            page.accept(id, Ok(reload()));
+            assert_eq!(page.rule, 1);
+            assert!(page.current().unwrap().rules[1].contains("00LumaTest"));
+            page.picker = Some(0);
+            page.accept_members(id, 0, members());
+            assert!(
+                !page
+                    .candidates
+                    .as_ref()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.name.ends_with(r"\00LumaTest"))
+            );
+            page.choose(1);
+            page.removing = true;
+            let remove = page.membership(id, 0, 1, 0).unwrap();
+            remove.apply().unwrap();
+            assert_eq!(remove.apply(), Err(1306));
+            assert_eq!(reload()[0].access, initial[0].access);
+            let mut only = Page::default();
+            only.accept(0, Ok(reload()));
+            only.removing = true;
+            only.membership(0, 0, 0, 0).unwrap().apply().unwrap();
+            let empty = reload();
+            assert!(empty[0].access.as_ref().unwrap().entries.is_empty());
+            assert_eq!(empty[0].rules, ["空权限列表 · 拒绝访问"]);
+            let original = &initial[0].access.as_ref().unwrap().entries[0][8..];
+            only.accept(0, Ok(empty));
+            only.picker = Some(0);
+            only.accept_members(0, 0, members());
+            let i = only
+                .candidates
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .iter()
+                .position(|m| m.sid == original)
+                .unwrap();
+            only.adding = Some(i);
+            only.removing = false;
+            only.draft = Some(LEVELS[0].0);
+            only.membership(0, 0, i, LEVELS[0].0)
+                .unwrap()
+                .apply()
+                .unwrap();
+            assert_eq!(reload()[0].access, initial[0].access);
         }
         assert!(inspect(&root.with_file_name("other")).unwrap().is_empty());
     }

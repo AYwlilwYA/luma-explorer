@@ -7200,6 +7200,9 @@ mod win_app {
                                         *current = summary;
                                     }
                                 }
+                                WorkerEvent::Candidates(id,index,result)=>{
+                                    if let Some(pm)=ctx.state.properties_modal.as_mut(){pm.sharing.accept_members(id,index,result);}
+                                }
                                 WorkerEvent::Shares(id,result)=>{
                                     if let Some(pm)=ctx.state.properties_modal.as_mut(){pm.sharing.accept(id,result);}
                                 }
@@ -12262,8 +12265,41 @@ mod win_app {
                     ctx.state.share_controls=Default::default();
                 }
             }
+            HitTarget::SharePicker(index)=>{
+                if let Some(pm)=ctx.state.properties_modal.as_mut(){
+                    let page=&mut pm.sharing;
+                    page.picker=Some(index);
+                    page.adding=None;
+                    page.draft=None;
+                    if page.candidates.is_none(){ctx.engine.send(WorkerCmd::ShareCandidates(page.request,page.index));}
+                    ctx.state.share_controls=Default::default();
+                }
+            }
+            HitTarget::ShareAdd(index)=>{
+                if let Some(pm)=ctx.state.properties_modal.as_mut() && pm.sharing.member(index).is_some(){
+                    pm.sharing.adding=Some(index);
+                    pm.sharing.draft=Some(crate::sharing::LEVELS[0].0);
+                    ctx.state.share_controls=Default::default();
+                }
+            }
+            HitTarget::ShareRemove=>{
+                if let Some(pm)=ctx.state.properties_modal.as_mut(){
+                    pm.sharing.removing=true;
+                    pm.sharing.draft=None;
+                    ctx.state.share_controls=Default::default();
+                }
+            }
+            HitTarget::ShareMemberApply(request,share,index,mask)=>{
+                if let Some(pm)=ctx.state.properties_modal.as_mut()
+                    && let Some(change)=pm.sharing.membership(request,share,index,mask){
+                    ctx.engine.send(WorkerCmd::EditShare{id:pm.sharing.begin_edit(&change),path:pm.path.clone(),change});
+                }
+            }
             HitTarget::ShareList(list)=>{
                 if let Some(pm)=ctx.state.properties_modal.as_mut(){
+                    pm.sharing.picker=None;
+                    pm.sharing.adding=None;
+                    pm.sharing.removing=false;
                     pm.sharing.list=list;
                     pm.sharing.draft=None;
                     ctx.state.share_controls=Default::default();
