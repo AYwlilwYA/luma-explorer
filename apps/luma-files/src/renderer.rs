@@ -101,6 +101,30 @@ pub mod win {
     };
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 
+    fn folder_body(dirs:usize,files:usize,partial:bool,entries:&[(String,bool)],limit:usize)->String {
+        if dirs+files==0 {
+            return if partial {"文件夹内容未能完整读取"}else{"📁 空文件夹（0 项）"}.into();
+        }
+        let mut lines=vec![format!("📁 文件夹 · {}",crate::state::folder_summary(dirs,files,partial))];
+        for (name,is_dir) in entries.iter().take(limit){
+            lines.push(format!("{} {name}",if *is_dir{"📁"}else{"📄"}));
+        }
+        let hidden=(dirs+files).saturating_sub(entries.len().min(limit));
+        if partial {lines.push("… 仅显示部分内容".into());}
+        else if hidden>0 {lines.push(format!("… 还有 {hidden} 项"));}
+        lines.join("\n")
+    }
+
+    #[test]
+    fn folder_preview_distinguishes_partial_and_hidden_items() {
+        let rows = vec![("A".to_owned(), true), ("B".to_owned(), false)];
+        assert!(folder_body(1, 4, false, &rows, 1).contains("还有 4 项"));
+        assert!(folder_body(1, 4, false, &rows, 18).contains("还有 3 项"));
+        assert!(folder_body(0, 0, false, &[], 18).contains("空文件夹"));
+        assert!(!folder_body(0, 0, true, &[], 18).contains("空文件夹"));
+        assert!(folder_body(1, 4999, true, &rows, 18).contains("已读取 5000 项"));
+    }
+
     #[allow(dead_code)]
     #[derive(Debug, Clone, PartialEq)]
     pub enum HitTarget {
@@ -4300,26 +4324,8 @@ pub mod win {
             let body = match state.displayed_preview() {
                 PreviewContentUi::Empty => "选择一个文件即可预览\n（短按空格切换预览，长按空格即时窥视）".to_string(),
                 PreviewContentUi::Loading => "正在加载预览…".to_string(),
-                PreviewContentUi::Folder { folder_count, file_count, preview_entries } => {
-                    if *folder_count == 0 && *file_count == 0 {
-                        "📁 空文件夹（0 项）".to_string()
-                    } else {
-                        let mut lines = vec![format!(
-                            "📁 文件夹 · 共 {} 项（{} 文件夹 / {} 文件）",
-                            folder_count + file_count,
-                            folder_count,
-                            file_count
-                        )];
-                        for (ename, is_d) in preview_entries.iter().take(18) {
-                            let icon = if *is_d { "📁" } else { "📄" };
-                            lines.push(format!("{icon} {ename}"));
-                        }
-                        if folder_count + file_count > preview_entries.len() {
-                            lines.push(format!("… 还有 {} 项", (folder_count + file_count) - preview_entries.len()));
-                        }
-                        lines.join("\n")
-                    }
-                }
+                PreviewContentUi::Folder { folder_count, file_count, partial, preview_entries } =>
+                    folder_body(*folder_count,*file_count,*partial,preview_entries,18),
                 PreviewContentUi::Text { text, .. } => text.chars().take(12000).collect(),
                 PreviewContentUi::Table { sheet, rows, .. } => {
                     format!("工作表: {sheet}\n行数: {}", rows.len())
@@ -5244,19 +5250,9 @@ pub mod win {
                     }
 
                     let ql_body = match state.displayed_preview() {
-                        PreviewContentUi::Folder { folder_count, file_count, preview_entries } => {
-                            let mut lines = vec![format!(
-                                "📁 文件夹 · 共 {} 项（{} 个文件夹，{} 个文件）",
-                                folder_count + file_count,
-                                folder_count,
-                                file_count
-                            )];
-                            for (ename, is_d) in preview_entries.iter().take(22) {
-                                lines.push(format!("{} {ename}", if *is_d { "📁" } else { "📄" }));
-                            }
-                            lines.join("\n")
-                        }
-                        PreviewContentUi::Text { text, .. } => {
+                        PreviewContentUi::Folder { folder_count, file_count, partial, preview_entries } =>
+                    folder_body(*folder_count,*file_count,*partial,preview_entries,22),
+                PreviewContentUi::Text { text, .. } => {
                             let text: String = text.chars().take(2400).collect();
                             if let Some(source) = state.document_source() { format!("{source}\n{text}") } else { text }
                         }

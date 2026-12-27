@@ -7666,6 +7666,9 @@ mod win_app {
                                 }
                                 WorkerEvent::PreviewReady { req_gen, preview } => {
                                     if req_gen == ctx.state.preview_gen {
+                                        if let PreviewContentUi::Folder{folder_count,file_count,partial,..}=&preview {
+                                            tracing::debug!(target:"luma_files::history",req_gen,folder_count,file_count,partial,"folder preview");
+                                        }
                                         if let PreviewContentUi::Image { pdf_page, pdf_page_count: Some(_), .. } = &ctx.state.preview
                                             && !matches!(preview, PreviewContentUi::Image { pdf_page_count: Some(_), .. })
                                         {
@@ -10547,6 +10550,17 @@ mod win_app {
             // 同名成员写回后路径不变，旧预览与在途请求仍需失效。
             tracing::debug!(target:"luma_files::zip","refresh_member_preview");
             request_primary_preview(ctx);
+        } else if preview_visible(&ctx.state)
+            && matches!(ctx.state.preview,PreviewContentUi::Folder{..} | PreviewContentUi::Loading | PreviewContentUi::Unavailable(_))
+            && let Some(sel)=ctx.state.current_tab().active().primary_selected.clone()
+            && ctx.state.current_tab().active().entries.iter().any(|row|row.is_dir && row.full_path==std::path::Path::new(&sel))
+        {
+            // 同一路径的目录内容可能因移动或撤销改变，保留当前画面到新结果抵达。
+            ctx.state.advance_preview();
+            ctx.engine.send(WorkerCmd::PreviewFile{
+                epoch:ctx.state.preview_epoch.clone(),archive_folder:false,req_gen:ctx.state.preview_gen,
+                path:PathBuf::from(sel),max_edge:1440,pdf_page:0,
+            });
         }
     }
 

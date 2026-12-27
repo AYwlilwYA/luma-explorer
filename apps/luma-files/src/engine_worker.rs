@@ -5634,6 +5634,7 @@ pub mod win {
                                     PreviewContentUi::Folder {
                                         folder_count,
                                         file_count: rows.len() - folder_count,
+                                        partial:false,
                                         preview_entries: rows.into_iter().take(22).map(|row| (row.name, row.is_dir)).collect(),
                                     }
                                 }
@@ -5659,9 +5660,19 @@ pub mod win {
                         let mut folder_count = 0usize;
                         let mut file_count = 0usize;
                         let mut preview_entries: Vec<(String, bool)> = Vec::new();
-                        if let Ok(rd) = std::fs::read_dir(&path) {
-                            for entry in rd.take(5000).flatten() {
-                                let is_d = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                        let mut partial=false;
+                        match std::fs::read_dir(&path) {
+                            Err(e)=>{
+                                emit(&events,hwnd_raw,WorkerEvent::PreviewReady{req_gen,
+                                    preview:PreviewContentUi::Unavailable(format!("无法读取文件夹 · {e}"))});
+                                continue;
+                            }
+                            Ok(rd)=>for (index,item) in rd.take(5001).enumerate() {
+                                if stale() { break; }
+                                if index==5000 { partial=true; break; }
+                                let Ok(entry)=item else{partial=true;continue};
+                                let Ok(kind)=entry.file_type() else{partial=true;continue};
+                                let is_d = kind.is_dir();
                                 if is_d {
                                     folder_count += 1;
                                 } else {
@@ -5675,6 +5686,7 @@ pub mod win {
                                 }
                             }
                         }
+                        if stale() {continue;}
                         preview_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
                         preview_entries.truncate(22);
                         emit(
@@ -5683,6 +5695,7 @@ pub mod win {
                             WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Folder {
                                 folder_count,
                                 file_count,
+                                partial,
                                 preview_entries,
                             } },
                         );

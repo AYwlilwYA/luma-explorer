@@ -1873,13 +1873,18 @@ impl OpenWithModalState {
 pub enum PreviewContentUi {
     Empty,
     Loading,
-    Folder { folder_count: usize, file_count: usize, preview_entries: Vec<(String, bool)> },
+    Folder { folder_count: usize, file_count: usize, partial: bool, preview_entries: Vec<(String, bool)> },
     Text { text: String, truncated: bool },
     Table { sheet: String, sheet_index:u16, sheet_count:u32, rows: Vec<Vec<String>>, truncated: bool },
     Archive { entries: Vec<String>, total_entries: usize },
     Media { mime_type: String, size_bytes: u64 },
     Image { width: u32, height: u32, png_bytes: Vec<u8>, embedded_thumbnail: bool, pdf_page: u16, pdf_page_count: Option<u32> },
     Unavailable(String),
+}
+
+pub fn folder_summary(dirs:usize,files:usize,partial:bool)->String {
+    let label=if partial {"已读取"}else{"共"};
+    format!("{label} {} 项（{dirs} 个文件夹，{files} 个文件）",dirs+files)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3999,8 +4004,8 @@ impl LumaFilesState {
                 Some(out)
             }
             PreviewContentUi::Archive { entries, .. } => Some(entries.join("\n")),
-            PreviewContentUi::Folder { folder_count, file_count, .. } => {
-                Some(format!("共 {} 项（{} 个文件夹，{} 个文件）", folder_count + file_count, folder_count, file_count))
+            PreviewContentUi::Folder { folder_count, file_count, partial, .. } => {
+                Some(folder_summary(*folder_count,*file_count,*partial))
             }
             _ => None,
         }

@@ -417,3 +417,8 @@
 - session_ops.rs 的 Moves、Step 复用当前窗口的分组重放。crates/file-engine/src/operations.rs 在工作线程检查所有源身份、父目录和目标空闲状态。执行中仍逐项复核；部分完成时单独保留已完成项的逆操作和未完成的余项。占用、锁定、访问拒绝后仅当原件与目标再次核验通过才开放记录重试。日志 luma_files::history 记录批次数量与成功数量。回退点 rollback/move-group-40ecc68。
 - 客机脚本 guestlab/move16.cmd，隔离 APPDATA、LOCALAPPDATA、LUMA_OPS_LAB。move_pair_retry_and_redo 覆盖文件与目录混选、撤销和重做前的同名冲突、两轮往返、中途文件占用及解锁重试；界面脚本检查剪切和粘贴、冲突预检和两轮快捷键。
 - Win10 固定客机 vm-out/move16，8F03E1FA，文件管理器 259 通过、13 忽略，文件引擎 59 通过、3 忽略，move_pair_retry_and_redo 通过。GUI 七项通过，包括两轮各一次快捷键处理两项。截图另发现目录预览未刷新，单独跟进。
+
+### 移动后目录预览（2026-12-27）
+
+- 依据 move16/redo2.png 的旧内容修复。finish_listing 更新可见选中目录的预览代次，不先清空画面。engine_worker 最多采样 5000 项，失败不显示为空，部分读取明确标识。renderer 的 folder_body 与 state 的复制文本共用 folder_summary。
+- release 编译及测试编译通过。guestlab/move17.cmd 检查两轮移动撤销、冲突、重做及大文件夹预览计数，待 UE 退出后在固定客机核对截图。
