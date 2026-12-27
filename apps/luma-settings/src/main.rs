@@ -239,6 +239,7 @@ mod win_app {
         Workspace(crate::workspace::Command),
         Wireless(wireless::Event),
         Printer(String, u8),
+        Queue(printers::JobAction),
         External(usize),
         Terminal(String),
         Defaults(defaults::Event),

@@ -62,6 +62,7 @@ pub(super) enum Page {
     Wifi,
     SavedWifi,
     Printers,
+    PrintQueue(String),
     Terminal,
     SystemCatalog(usize),
     Bluetooth,
@@ -129,6 +130,7 @@ impl Page {
     }
     pub(super) fn live_source(&self) -> Option<(usize, u32)> {
         match self {
+            Self::PrintQueue(_) => Some((6, 3000)),
             Self::Sound | Self::Output | Self::Input | Self::Mixer => Some((1, 1400)),
             Self::Integration | Self::DesktopMode => Some((5, 5_000)),
             Self::Bluetooth | Self::Wifi | Self::SavedWifi => Some((7, 4000)),
@@ -153,7 +155,7 @@ impl Page {
             Theme | Bar | Stats | Terminal | Personalize(_) => 3,
             Visibility | Layout => 4,
             Integration | DesktopMode | Menu | ExtensionOrder(..) | ShellTools => 5,
-            Pointer | Keyboard | Effects | Printers => 6,
+            Pointer | Keyboard | Effects | Printers | PrintQueue(_) => 6,
             Wifi | SavedWifi | Bluetooth | Proxy | Connections | Storage | Disk(_) | Adapter(_) => 7,
         }
     }
@@ -213,6 +215,7 @@ impl Page {
             Wifi => "Wi-Fi",
             SavedWifi => "已保存的网络",
             Printers => "打印机和扫描仪",
+            PrintQueue(name) => name,
             Terminal => "终端字体",
             SystemCatalog(n) => directory::category(*n),
             Bluetooth => "蓝牙",
@@ -248,6 +251,7 @@ impl Page {
             Display(..) => Displays,
             App(..) => Installed,
             Disk(_) => Storage,
+            PrintQueue(_) => Printers,
             Adapter(_) => Connections,
             _ => Category(self.tab()),
         })
@@ -776,6 +780,7 @@ impl AppState {
                 ),
                 Page::Defaults => self.defaults.rows(),
                 Page::Printers => self.printers.rows(),
+                Page::PrintQueue(ref name) => self.printers.queue_rows(name),
                 Page::Wifi | Page::SavedWifi => self.wireless.rows(&self.page),
                 _ => links(&self.page, &self.data),
             };
@@ -936,6 +941,7 @@ impl AppState {
         self.ripples.page_changed();
         self.wireless.collapse();
         self.defaults.field.set_focused(false);
+        self.printers.leave_queue();
         self.page = page;
         if self.page == Page::Defaults { self.refresh_defaults(); }
         if self.page == Page::Terminal { self.request_fonts(None); }

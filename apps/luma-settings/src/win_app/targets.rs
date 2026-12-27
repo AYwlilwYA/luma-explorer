@@ -161,7 +161,7 @@ impl Page {
             Integration | DesktopMode | Defaults => N::DefaultApps,
             ShellTools => N::Panel,
             About => N::System,
-            Printers => N::Printers,
+            Printers | PrintQueue(_) => N::Printers,
             Multitasking => N::Windows,
             Clipboard => N::Clipboard,
             Profile => N::User,

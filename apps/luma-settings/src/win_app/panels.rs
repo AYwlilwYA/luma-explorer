@@ -1312,6 +1312,7 @@ impl AppState {
             if matches!(self.page, Page::Wifi | Page::SavedWifi) {
                 self.wifi_snapshot();
             }
+            if matches!(self.page,Page::PrintQueue(_)) { self.request_queue(None); return; }
             if self.page.is_takeover() {
                 self.refresh_takeover();
             } else {
@@ -1698,7 +1699,10 @@ impl AppState {
             }
             Action::Visit(page) => self.follow(page),
             Action::Wireless(event) => self.wifi_event(event),
+            Action::Queue(action) => self.queue_action(action),
+            Action::Printer(name, 0) => self.follow(Page::PrintQueue(name)),
             Action::Printer(name, op) => self.printer_action(name, op),
+            Action::Refresh if matches!(self.page,Page::PrintQueue(_)) => self.request_queue(None),
             Action::Refresh if self.page == Page::Printers => self.refresh_printers(),
             Action::Defaults(event) if !event.writes() || confirmed => self.default_action(event),
             Action::Refresh if self.page == Page::Defaults => self.refresh_defaults(),
