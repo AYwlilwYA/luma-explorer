@@ -16,6 +16,7 @@ pub struct Entry {
     pub rules: Vec<String>,
     pub root: PathBuf,
     access: Option<Access>,
+    resolved: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -25,7 +26,9 @@ pub struct Page {
     pub index: usize,
     pub rule: usize,
     pub draft: Option<u32>,
+    pub list: Option<usize>,
     selected: Option<String>,
+    selected_ace: Option<Vec<u8>>,
 }
 
 impl Page {
@@ -35,7 +38,12 @@ impl Page {
     pub fn begin(&mut self) -> u64 {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.request = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.selected = self.current().map(|e| e.unc.clone());
+        if let Some(entry) = self.current() {
+            let selected = entry.unc.clone();
+            self.selected_ace = entry.key(self.rule);
+            self.selected = Some(selected);
+        }
+        self.list = None;
         self.draft = None;
         self.result = None;
         self.request
@@ -45,21 +53,38 @@ impl Page {
             return;
         }
         self.result = Some(result);
-        self.index = self
-            .selected
-            .take()
-            .and_then(|key| {
-                self.result
-                    .as_ref()?
-                    .as_ref()
-                    .ok()?
-                    .iter()
-                    .position(|e| e.unc == key)
+        let matched = self.selected.take().and_then(|key| {
+            self.result
+                .as_ref()?
+                .as_ref()
+                .ok()?
+                .iter()
+                .position(|e| e.unc == key)
+        });
+        self.index = matched.unwrap_or(0);
+        let key = self.selected_ace.take();
+        self.rule = matched
+            .and_then(|_| {
+                let e = self.current()?;
+                let key = key?;
+                let mut matching = (0..e.rules.len()).filter(|&i| e.key(i).as_ref() == Some(&key));
+                let found = matching.next()?;
+                matching.next().is_none().then_some(found)
             })
             .unwrap_or(0);
-        self.rule = 0;
+    }
+    pub fn choose(&mut self, index: usize) {
+        if self
+            .current()
+            .is_some_and(|entry| index < entry.rules.len())
+        {
+            self.rule = index;
+            self.draft = None;
+            self.list = None;
+        }
     }
     pub fn advance(&mut self, rule: bool) {
+        self.list = None;
         self.draft = None;
         if rule {
             let n = self.current().map_or(0, |e| e.rules.len());
@@ -157,15 +182,20 @@ fn snapshot(item: &SHARE_INFO_502, name: String) -> Option<Access> {
 }
 
 impl Entry {
+    // 不按行号或显示名称恢复。允许与拒绝即使 SID 相同也要区分。
+    fn key(&self, index: usize) -> Option<Vec<u8>> {
+        let ace = self.access.as_ref()?.entries.get(index)?;
+        if ace.len() < 16 || ace[0] > 1 {
+            return None;
+        }
+        Some([&ace[..2], &ace[8..]].concat())
+    }
     pub fn editable(&self, index: usize) -> Option<u32> {
         if self.inherited || self.root.as_os_str().is_empty() {
             return None;
         }
         let ace = self.access.as_ref()?.entries.get(index)?;
-        if !ace.starts_with(&[0, 0])
-            || !self.rules.get(index)?.starts_with("允许")
-            || self.rules[index].ends_with("· 未知账户")
-        {
+        if !ace.starts_with(&[0, 0]) || !*self.resolved.get(index)? {
             return None;
         }
         let mask = u32::from_le_bytes(ace.get(4..8)?.try_into().ok()?);
@@ -182,7 +212,16 @@ pub struct Change {
 }
 
 impl Page {
-    pub fn change(&self) -> Option<Change> {
+    pub fn confirmed(&self, request: u64, share: usize, rule: usize, mask: u32) -> Option<Change> {
+        if self.list.is_some()
+            || (self.request, self.index, self.rule, self.draft)
+                != (request, share, rule, Some(mask))
+        {
+            return None;
+        }
+        self.change()
+    }
+    fn change(&self) -> Option<Change> {
         let e = self.current()?;
         let mask = self.draft?;
         if e.editable(self.rule)? == mask || !LEVELS.iter().any(|&(m, _)| m == mask) {
@@ -265,7 +304,7 @@ impl Change {
     }
 }
 
-fn rules(sd: PSECURITY_DESCRIPTOR) -> Vec<String> {
+fn rules(sd: PSECURITY_DESCRIPTOR, resolved: &mut Vec<bool>) -> Vec<String> {
     let mut result = vec![];
     unsafe {
         if sd.0.is_null() || !IsValidSecurityDescriptor(sd).as_bool() {
@@ -282,6 +321,7 @@ fn rules(sd: PSECURITY_DESCRIPTOR) -> Vec<String> {
         if (*acl).AceCount == 0 {
             return vec!["空权限列表 · 拒绝访问".into()];
         }
+        resolved.resize((*acl).AceCount as usize, false);
         for index in 0..(*acl).AceCount {
             let mut raw = std::ptr::null_mut();
             if GetAce(acl, index.into(), &mut raw).is_err() || raw.is_null() {
@@ -308,6 +348,7 @@ fn rules(sd: PSECURITY_DESCRIPTOR) -> Vec<String> {
             )
             .is_ok()
             {
+                resolved[index as usize] = true;
                 let user = String::from_utf16_lossy(&name[..n as usize]);
                 if m > 0 {
                     format!(
@@ -348,6 +389,7 @@ fn remote(unc: String) -> Vec<Entry> {
         rules: vec![],
         root: PathBuf::new(),
         access: None,
+        resolved: vec![],
     }]
 }
 
@@ -431,10 +473,12 @@ pub fn inspect(path: &Path) -> Result<Vec<Entry>, u32> {
             let base = PathBuf::from(unsafe { item.shi502_path.to_string() }.map_err(|_| 13u32)?);
             let share = unsafe { item.shi502_netname.to_string() }.map_err(|_| 13u32)?;
             if let Some(unc) = path_under(path, &base, &host, &share) {
+                let mut resolved = vec![];
                 rows.push(Entry {
                     unc,
                     inherited: path.components().count() != base.components().count(),
-                    rules: rules(item.shi502_security_descriptor),
+                    rules: rules(item.shi502_security_descriptor, &mut resolved),
+                    resolved,
                     access: snapshot(item, share),
                     root: base,
                 });
@@ -458,6 +502,50 @@ pub fn inspect(path: &Path) -> Result<Vec<Entry>, u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selection_follows_sid_and_kind_and_rejects_stale_confirmation() {
+        let mut e = remote("test".into()).remove(0);
+        e.root = PathBuf::from(r"C:\sample");
+        e.rules = vec!["A".into(), "B".into(), "B denied".into()];
+        e.resolved = vec![true, true, true];
+        let ace = |ty, id| {
+            let mut v = vec![0; 16];
+            v[0] = ty;
+            v[4..8].copy_from_slice(&LEVELS[0].0.to_le_bytes());
+            v[15] = id;
+            v
+        };
+        e.access = Some(Access {
+            name: "test".into(),
+            entries: vec![ace(0, 1), ace(0, 2), ace(1, 2)],
+        });
+        let mut page = Page::default();
+        page.accept(0, Ok(vec![e.clone()]));
+        page.list = Some(0);
+        page.choose(1);
+        page.draft = Some(LEVELS[1].0);
+        assert!(page.confirmed(0, 0, 1, LEVELS[1].0).is_some());
+        assert!(page.confirmed(0, 0, 1, LEVELS[2].0).is_none());
+        assert!(page.confirmed(0, 0, 0, LEVELS[1].0).is_none());
+        let id = page.begin();
+        let entries = &mut e.access.as_mut().unwrap().entries;
+        entries.swap(1, 2);
+        entries[2][4..8].copy_from_slice(&LEVELS[1].0.to_le_bytes());
+        e.rules.swap(1, 2);
+        page.accept(id, Ok(vec![e.clone()]));
+        assert_eq!(page.rule, 2);
+        assert!(page.draft.is_none());
+        page.draft = Some(LEVELS[0].0);
+        assert!(page.confirmed(0, 0, 2, LEVELS[0].0).is_none());
+        assert_eq!(e.editable(1), None);
+        e.resolved[2] = false;
+        assert_eq!(e.editable(2), None);
+        let id = page.begin();
+        e.access.as_mut().unwrap().entries[0] = ace(0, 2);
+        page.accept(id, Ok(vec![e]));
+        assert_eq!(page.rule, 0);
+    }
+
     #[test]
     fn refresh_follows_the_selected_share_not_its_index() {
         let mut p = Page::default();

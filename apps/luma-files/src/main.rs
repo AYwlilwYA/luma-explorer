@@ -12262,9 +12262,22 @@ mod win_app {
                     ctx.state.share_controls=Default::default();
                 }
             }
-            HitTarget::ShareApply=>{
+            HitTarget::ShareList(list)=>{
+                if let Some(pm)=ctx.state.properties_modal.as_mut(){
+                    pm.sharing.list=list;
+                    pm.sharing.draft=None;
+                    ctx.state.share_controls=Default::default();
+                }
+            }
+            HitTarget::ShareChoose(index)=>{
+                if let Some(pm)=ctx.state.properties_modal.as_mut(){
+                    pm.sharing.choose(index);
+                    ctx.state.share_controls=Default::default();
+                }
+            }
+            HitTarget::ShareApply(request,share,rule,mask)=>{
                 if let Some(pm)=ctx.state.properties_modal.as_mut()
-                    && let Some(change)=pm.sharing.change(){
+                    && let Some(change)=pm.sharing.confirmed(request,share,rule,mask){
                     ctx.engine.send(WorkerCmd::EditShare{id:pm.sharing.begin(),path:pm.path.clone(),change});
                 }
             }

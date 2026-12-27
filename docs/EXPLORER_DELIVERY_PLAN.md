@@ -392,4 +392,10 @@
 
 - 文件夹属性 → 共享 → 编辑权限。renderer.rs 用 luma-ui 的 PreferenceGroup、Choices、ActionRow 和 HoverDeck 呈现原规则、范围、三级选项、取消与独立确认。main.rs 在明确确认后才提交；同值不提供写入。仅本机直接共享且能识别账户的标准允许项可改。拒绝、自定义、上级目录、远程共享保留原有处理方式。添加、删除账户和创建共享仍经系统属性页。
 - sharing.rs 的 Change 记录选中规则和完整 ACE 序列，engine_worker.rs 后台按名称、目录、共享类型和规则重读复核，仅更新选中掩码，提交后再次读取并核对。进程内写入串行，外部管理员在最后核对与提交之间的并发写入不具备原子保护。NTFS 权限不变。日志 luma_files::sharing 不输出账户与路径。回退点 rollback/share-edit-2e6198a。
-- 专用客机 guestlab/share10.cmd 在临时目录验证同值不提交、过期规则拒绝、读取与更改往返，并用 Get-SmbShareAccess 核对 GUI 取消和保存。已编译，待客机执行。未验证域账户、实际双机访问和 Win11。
+- 专用客机 guestlab/share11.cmd 在临时目录验证同值不提交、过期规则拒绝、读取与更改往返，并用 Get-SmbShareAccess 核对 GUI 取消和保存。vm-out/share11 中单账户和第二账户改写及恢复均通过。未验证域账户、实际双机访问和 Win11。
+
+### 第五批 · 多账户共享访问规则
+
+- 文件夹属性 → 共享 → 查看账户，支持直接选择和复制完整共享权限列表。renderer.rs 复用 luma-ui 的 PreferenceGroup、ActionRow 和 Choices，每页四条，首尾循环，切页按钮与返回按钮位置固定。main.rs 绑定确认时的请求号、共享、规则和目标级别。sharing.rs 按同一共享内的 SID、类型和标记恢复唯一匹配，无法唯一定位时清空草稿并返回首项。账户可编辑性取决于系统解析结果，不依赖界面文案。回退点 rollback/share-list-28a0b0b。
+- vm-out/share12 最初两项失败。最后一页只有一条规则时翻页按钮上移，固定坐标点空了。后续将导航放在列表上方，guestlab/share13.cmd 用一致的坐标往返第一页和末页，并读取系统共享权限核对。
+- 固定 Win10 客机 vm-out/share13，EB8AE37A。19 项检查全过，包括常规 257 通过、13 忽略和单独执行 sharing_guest。page1.png、page2.png 复核导航固定，Get-SmbShareAccess 确认五条规则中只修改末页第五条，三条拒绝项保留，刷新与返回上级共享正确。未用真实域、双机网络或 Win11。

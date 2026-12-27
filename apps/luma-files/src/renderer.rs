@@ -194,7 +194,9 @@ pub mod win {
         ShareRefresh,
         ShareNext(bool),
         ShareDraft(u32),
-        ShareApply,
+        ShareList(Option<usize>),
+        ShareChoose(usize),
+        ShareApply(u64,usize,usize,u32),
         ShareCopy(bool),
         ShareManage,
         PropertiesToggleReadonly,
@@ -5924,7 +5926,7 @@ pub mod win {
                                             if let Some(rule)=entry.rules.get(page.rule){
                                                 let n=entry.rules.len();
                                                 rows.push(ActionRow(format!("共享权限  ·  {} / {}",page.rule+1,n),rule.clone(),
-                                                    if n>1{"下一条"}else{"复制权限"},if n>1{HitTarget::ShareNext(true)}else{HitTarget::ShareCopy(true)}));
+                                                    if n>1{"查看账户"}else{"复制权限"},if n>1{HitTarget::ShareList(Some(page.rule/4))}else{HitTarget::ShareCopy(true)}));
                                                 if let Some(mask)=entry.editable(page.rule){
                                                     rows.push(ActionRow("调整此账户的权限".into(),"仅影响当前网络共享，不更改文件系统权限".into(),"编辑权限",HitTarget::ShareDraft(mask)));
                                                 }else if n>1{
@@ -5968,7 +5970,32 @@ pub mod win {
                                     rows.push(ActionRow("保留原权限".into(),"返回共享详情，不保存修改".into(),"取消",HitTarget::ShareDraft(0)));
                                     if draft!=old {
                                         rows.push(ActionRow(format!("{} → {}",crate::sharing::rights(old),crate::sharing::rights(draft)),
-                                            rule.clone(),"确认更改",HitTarget::ShareApply));
+                                            rule.clone(),"确认更改",HitTarget::ShareApply(page.request,page.index,page.rule,draft)));
+                                    }
+                                }
+                                if let Some(entry)=page.current()
+                                    && let Some(list)=page.list {
+                                    let pages=entry.rules.len().div_ceil(4).max(1);
+                                    let list=list.min(pages-1);
+                                    rows.clear();
+                                    rows.push(ActionRow(format!("共享访问规则  ·  第 {} / {} 页",list+1,pages),
+                                        entry.unc.clone(),"复制全部",HitTarget::ShareCopy(true)));
+                                    if pages>1 {
+                                        rows.push(Choices("浏览账户",vec![
+                                            ("上一页",false,HitTarget::ShareList(Some((list+pages-1)%pages))),
+                                            ("返回共享",false,HitTarget::ShareList(None)),
+                                            ("下一页",false,HitTarget::ShareList(Some((list+1)%pages))),
+                                        ]));
+                                    }
+                                    for (i,rule) in entry.rules.iter().enumerate().skip(list*4).take(4) {
+                                        let (right,account)=rule.split_once(" · ").unwrap_or((rule,""));
+                                        let label=if account.is_empty(){right}else{account};
+                                        let title=if page.rule==i{format!("当前  ·  {label}")}else{label.to_owned()};
+                                        rows.push(ActionRow(title,if account.is_empty(){String::new()}else{right.into()},
+                                            "选择",HitTarget::ShareChoose(i)));
+                                    }
+                                    if pages==1 {
+                                        rows.push(ActionRow("返回共享详情".into(),"保持当前账户选择".into(),"返回",HitTarget::ShareList(None)));
                                     }
                                 }
                                 let viewport=luma_ui::RectF::new(mx+20.,cy,mw-40.,mh-140.);
