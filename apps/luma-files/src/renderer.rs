@@ -5211,7 +5211,7 @@ pub mod win {
                         self.push_hit(mx, my, mx + mw, my + mh, HitTarget::ModalBody);
                     }
                     self.stroke_rr(mx, my, mx + mw, my + mh, 14.0, border);
-                    let title = if state.quick_look_hold_mode {
+                    let title = if mw < 470. { "速览" } else if state.quick_look_hold_mode {
                         "快速预览（松开空格键自动关闭）"
                     } else {
                         "快速预览（按空格或 Esc 关闭）"
@@ -5267,7 +5267,21 @@ pub mod win {
                         self.quick_look_max_scroll=max;
                     } else if let PreviewContentUi::Image { width: iw, height: ih, png_bytes, .. } = state.displayed_preview() {
                         if let Some(bmp) = self.ensure_preview_bitmap(png_bytes, *iw, *ih) {
-                            self.draw_page_bitmap(&bmp, mx + 20.0, my + 48.0, mx + mw - 20.0, my + mh - 48.0,state.document_pagers[1].borrow().frame());
+                            let area=luma_ui::RectF::new(mx+20.,my+48.,(mw-40.).max(1.),(mh-96.).max(1.));
+                            let mut view=state.page_view.borrow_mut();
+                            let sz=unsafe{bmp.GetSize()};
+                            view.configure(area,(sz.width,sz.height));
+                            let page=view.rect();
+                            let (dx,opacity)=state.document_pagers[1].borrow().frame();
+                            let dst=rect_f(page.x+dx,page.y,page.x+page.w+dx,page.y+page.h);
+                            self.push_clip(area.x,area.y,area.x+area.w,area.y+area.h);
+                            unsafe{self.target.DrawBitmap(&bmp,Some(&dst),opacity,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,None);}
+                            self.pop_clip();
+                            if let Some(c)=self.menu_canvas.as_ref(){
+                                let left=mx+if mw<470.{60.}else{206.};
+                                let mouse=if ql_animating{(-1.,-1.)}else{state.hover_pos};
+                                view.toolbar(c,&crate::appearance::palette(),luma_ui::RectF::new(left,my+9.,mx+mw-54.-left,28.),mouse);
+                            }
                             if !matches!(state.preview, PreviewContentUi::Image {pdf_page_count:Some(_),..}) {
                                 self.draw_text(&ql_body, &self.font_center, mx + 100.0, my + mh - 36.0, mx + mw - 100.0, my + mh - 10.0, text_dim);
                             }

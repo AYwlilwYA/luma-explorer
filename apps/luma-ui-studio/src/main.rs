@@ -416,6 +416,7 @@ mod win_app {
         ContextMenuCmd(String),
         SelectSideNav(usize),
         DemoSheet(luma_ui::sheet_grid::Action),
+        DemoView(luma_ui::document::ViewAction),
     }
 
     #[derive(Debug, Clone)]
@@ -858,6 +859,7 @@ mod win_app {
         demo_h_scroll_metrics: ScrollMetrics,
         demo_side_nav_rows: [luma_ui::SideNavRow; 5],
         demo_pager: luma_ui::document::Pager,
+        demo_view: luma_ui::document::PageView,
         demo_grid:luma_ui::sheet_grid::Grid,
         demo_sheet_cursor:luma_ui::sheet_grid::Cursor,
         demo_sheet_page:u16,
@@ -1130,6 +1132,7 @@ mod win_app {
                 demo_h_scroll_metrics: ScrollMetrics::default(),
                 demo_side_nav_rows: std::array::from_fn(|_| luma_ui::SideNavRow::new()),
                 demo_pager: Default::default(),
+                demo_view: Default::default(),
                 demo_grid:Default::default(),
                 demo_sheet_cursor:Default::default(),
                 demo_sheet_page:0,
@@ -1263,7 +1266,7 @@ mod win_app {
                 || self.demo_v_scrollbar.is_animating()
                 || self.demo_h_scrollbar.is_animating()
                 || self.picker.as_ref().is_some_and(|p|p.active())
-                || self.demo_pager.active() || self.demo_grid.active() || self.demo_preferences.active() || self.demo_suggest.is_animating() || self.demo_suggest_rows.iter().any(|r| r.borrow().is_animating())
+                || self.demo_view.active() || self.demo_pager.active() || self.demo_grid.active() || self.demo_preferences.active() || self.demo_suggest.is_animating() || self.demo_suggest_rows.iter().any(|r| r.borrow().is_animating())
                 || self.demo_side_nav_rows.iter().any(|r| r.is_animating())
                 || !self.dock_group_presence.is_settled()
                 || self.slider_springs.iter().any(|s| !s.is_settled())
@@ -1370,6 +1373,7 @@ mod win_app {
             if let Some(p)=self.picker.as_mut(){p.tick(dt);if p.done(){self.picker=None;}}
             self.demo_preferences.tick(dt);
             self.demo_pager.tick(dt);
+            self.demo_view.tick(dt);
             self.demo_grid.tick(dt);
             self.demo_suggest.tick(dt);
             for row in &mut self.demo_suggest_rows {row.get_mut().tick(dt);}
@@ -1588,6 +1592,7 @@ mod win_app {
                     }
                 }
                 Action::DemoButtonClick(name) => self.toast = format!("按钮触发：{name}"),
+                Action::DemoView(action)=>self.demo_view.action(action,self.tokens.motion_level>0),
                 Action::DemoSheet(action)=>{
                     match action {
                         luma_ui::sheet_grid::Action::Sheet(page)=>{self.demo_pager.arrive(self.demo_sheet_page,page,2);self.demo_sheet_page=page;self.demo_sheet_cursor=Default::default();}
@@ -3884,6 +3889,12 @@ mod win_app {
                     }
                     y+=44.;
                 }
+                let mut id=28600;
+                for (rect,action) in self.demo_view.sample(&canvas,&palette,RectF::new(gx,y+dy,gw.min(420.),204.),self.cursor_pos.unwrap_or((-1.,-1.))){
+                    self.hits.push(HitRegion{id,rect,action:Action::DemoView(action),overlay:false});
+                    id+=1;
+                }
+                y+=220.;
                 let inspector = luma_ui::file_inspector::Inspector {
                     name: "旅行计划.pdf", kind: "PDF 文档", icon: luma_ui::LumaIcon::File,
                     stats: [("大小", "2.4 MiB"), ("扩展名", "PDF")],

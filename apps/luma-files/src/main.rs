@@ -5950,6 +5950,50 @@ mod win_app {
         if check_saved(ctx,saved){ctx.state.quick.config.order=order;ctx.state.rebuild_quick();}
     }
 
+    fn reading_input(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->bool{
+        use windows::Win32::UI::WindowsAndMessaging::WM_KILLFOCUS;
+        use luma_ui::document::ViewAction;
+        if !matches!(msg,WM_LBUTTONDOWN|WM_LBUTTONDBLCLK|WM_MOUSEMOVE|WM_LBUTTONUP|WM_MOUSEWHEEL|WM_KEYDOWN|WM_CAPTURECHANGED|WM_CANCELMODE|WM_KILLFOCUS){return false}
+        let mut capture=false;
+        let mut release=false;
+        let handled=APP.with(|cell|{
+            let Ok(mut app)=cell.try_borrow_mut() else{return false};
+            let Some(ctx)=app.as_mut() else{return false};
+            let ready=ctx.state.active_popup==ActivePopup::QuickLookModal && !ctx.state.closing_quicklook
+                && matches!(ctx.state.displayed_preview(),PreviewContentUi::Image{..});
+            let animate=shell_core::anim::effective_motion_level().min(ctx.state.motion_level as u8)>0;
+            let view=ctx.state.page_view.get_mut();
+            if view.captured() && (!ready || matches!(msg,WM_CAPTURECHANGED|WM_CANCELMODE|WM_KILLFOCUS|WM_KEYDOWN)){
+                view.cancel();release=msg!=WM_CAPTURECHANGED;
+            }
+            if !ready || ctx.state.modal_anim.active{return false}
+            let mut pt=POINT{x:lp.0 as i16 as i32,y:(lp.0>>16) as i16 as i32};
+            if msg==WM_MOUSEWHEEL{unsafe{let _=ScreenToClient(hwnd,&mut pt);}}
+            let (x,y)=(pt.x as f32,pt.y as f32);
+            let old=view.scale();
+            match msg{
+                WM_MOUSEWHEEL=>{view.wheel(x,y,(wp.0>>16) as i16 as f32,is_ctrl_down(),is_shift_down(),animate);}
+                WM_LBUTTONDOWN|WM_LBUTTONDBLCLK=>{
+                    if !view.down(x,y,msg==WM_LBUTTONDBLCLK,animate){return false}
+                    capture=view.captured();
+                }
+                WM_MOUSEMOVE if view.captured()=>{ctx.state.hover_pos=(x,y);view.pan(x,y);}
+                WM_LBUTTONUP if view.captured()=>{view.up(x,y,animate);release=true;}
+                WM_KEYDOWN if is_ctrl_down() && !ctx.ime_composing=>{
+                    let a=match wp.0{0xBB|0x6B=>ViewAction::Larger,0xBD|0x6D=>ViewAction::Smaller,0x30|0x60=>ViewAction::Fit,_=>return false};
+                    view.action(a,animate);
+                }
+                _=>return false,
+            }
+            if old!=view.scale(){tracing::debug!(target:"luma_files::pages",zoom=view.scale(),"reading");}
+            kick_motion_timer(hwnd,ctx.state.motion_level);
+            true
+        });
+        unsafe{if capture{let _=SetCapture(hwnd);}if release{let _=ReleaseCapture();}}
+        if handled||release{repaint(hwnd);}
+        handled
+    }
+
     fn pin_input(hwnd:HWND,msg:u32,lp:LPARAM)->bool{
         use windows::Win32::UI::WindowsAndMessaging::WM_KILLFOCUS;
         if !matches!(msg,WM_LBUTTONDOWN|WM_MOUSEMOVE|WM_LBUTTONUP|WM_CANCELMODE|WM_CAPTURECHANGED|WM_KILLFOCUS){return false}
@@ -6506,7 +6550,7 @@ mod win_app {
             unsafe { let _ = KillTimer(Some(hwnd), TIMER_HOVER_PREWARM); }
             repaint(hwnd);
         }
-        if media_input(hwnd,msg,wparam,lparam) || address_popup_input(hwnd,msg,wparam,lparam) || pin_input(hwnd,msg,lparam) || conflict_input(hwnd, msg, wparam, lparam) {
+        if reading_input(hwnd,msg,wparam,lparam) || media_input(hwnd,msg,wparam,lparam) || address_popup_input(hwnd,msg,wparam,lparam) || pin_input(hwnd,msg,lparam) || conflict_input(hwnd, msg, wparam, lparam) {
             return LRESULT(0);
         }
         match msg {
@@ -7639,6 +7683,7 @@ mod win_app {
                                         if let (PreviewContentUi::Image {pdf_page:from,pdf_page_count:Some(_),..},
                                                 PreviewContentUi::Image {pdf_page:to,pdf_page_count:Some(_),..}) = (&ctx.state.preview,&preview) {
                                             tracing::debug!(target:"luma_files::pages",req_gen,from=*from,to=*to,"切换预览页");
+                                            if from!=to {ctx.state.page_view.get_mut().page_changed();}
                                             for pager in &mut ctx.state.document_pagers[..2] {
                                                 pager.get_mut().arrive(*from,*to,ctx.state.motion_level as u8);
                                             }

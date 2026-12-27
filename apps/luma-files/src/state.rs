@@ -2275,6 +2275,7 @@ pub struct LumaFilesState {
     pub delete_report: Option<DeleteReport>,
     pub sheet_cursor: luma_ui::sheet_grid::Cursor,
     pub sheet_grids: [std::cell::RefCell<luma_ui::sheet_grid::Grid>;2],
+    pub page_view:std::cell::RefCell<luma_ui::document::PageView>,
     pub document_pagers: [std::cell::RefCell<luma_ui::document::Pager>; 3],
     pub preview_pdf_page: u16,
     pub preview_scroll_y: f32,
@@ -2496,6 +2497,7 @@ impl LumaFilesState {
             delete_report: None,
             sheet_cursor: Default::default(),
             sheet_grids: Default::default(),
+            page_view: Default::default(),
             document_pagers: Default::default(),
             preview_pdf_page: 0,
             preview_scroll_y: 0.0,
@@ -2980,6 +2982,7 @@ impl LumaFilesState {
     }
 
     pub fn open_popup(&mut self, popup: ActivePopup) {
+        if popup==ActivePopup::QuickLookModal && self.active_popup!=popup {self.page_view=Default::default();}
         if popup.uses_panel_motion() {
             if self.active_popup != popup { self.ctx_menu_anim.active = false; }
             self.ctx_menu_anim.open_from(0.,0.);
@@ -3163,6 +3166,7 @@ impl LumaFilesState {
         active |= self.media.tick(dt_secs);
         active |= self.preferences.get_mut().tick(dt_secs);
         active |= self.share_controls.get_mut().tick(dt_secs);
+        active |= self.page_view.get_mut().tick(dt_secs);
         for pager in &mut self.document_pagers { active |= pager.get_mut().tick(dt_secs); }
         for grid in &mut self.sheet_grids{active |= grid.get_mut().tick(dt_secs); }
         active |= self.settings_indicator.tick(dt_secs);
@@ -3424,6 +3428,7 @@ impl LumaFilesState {
             || self.settings_scrollbar.borrow().is_animating()
             || self.preferences.borrow().active()
             || self.share_controls.borrow().active()
+            || self.page_view.borrow().active()
             || self.document_pagers.iter().any(|pager| pager.borrow().active())
             || self.sheet_grids.iter().any(|grid|grid.borrow().active())
             || self.settings_indicator.is_animating()
@@ -4022,6 +4027,7 @@ impl LumaFilesState {
     pub fn reset_preview_view(&mut self) {
         self.sheet_cursor=Default::default();
         self.sheet_grids=Default::default();
+        self.page_view = Default::default();
         self.document_pagers = Default::default();
         self.preview_scroll_target_y=0.;
         self.preview_scroll_y = 0.0;

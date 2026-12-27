@@ -370,3 +370,9 @@
 - vm-out/dense7 12 章 192 段落样本。脚本未清除 ANSI，原 report.log 4 项误报保留。对原 app.log 去掉颜色控制码后四个原断言均满足，页索引 0 → 11 → 0 → 3。rapid.png 为第 4/12 页。解析 43 至 67 ms，整页缩放下正文仍小。脚本已修正，尚未重跑。
 - ZIP 还原点 rollback/zip-siblings-d8d2eba。编辑写回后仅用已核验的替换回执更新同路径、同旧身份、不同成员的编辑记录。保留其他副本的内容基线和时间。相同成员、外部替换、过期确认仍拒绝。取消后副本版本相同不重复提示，手动检查取最新回执。应用 main.rs 仍复用 luma-ui/dialog.rs 的 open_guarded。仅限本功能内部的连续单项写回，不对任意外部改包做合并。
 - 已编译，待固定客机 guestlab/siblings7.cmd，检查 vm-out/siblings7 里的 zip_external_roundtrip、zip_external_siblings、ui/report.log 和 peer-result.png。独立样本覆盖三目录同名、同一成员双副本、此前确认已过期，界面验证记事本打开两份后分别写回。每次均保留替换备份。
+
+### 第四批 · 文档与图片速览阅读
+
+- 还原点 rollback/zoom-3258a4d。crates/luma-ui/src/document.rs 的 PageView 统一维护整页、适宽、加减、当前倍率、视口裁剪几何、手势及可反向动效。倍率以初始适配为 100%，最高 12 倍，不另发磁盘读取。不是原文件的实际打印比例。位图仍受当前预览解码上限约束。
+- 文件管理器 renderer.rs 注册速览视口并绘制页面及工具栏。main.rs 的 reading_input 绑定 Ctrl+滚轮、双击、Ctrl 加减与 Ctrl+0、滚轮滚动、Shift 横滚、捕获拖动和取消。state.rs 管理页面到达、动效与选择重置。UI Studio 的 DemoView 使用同一工具栏和 sample 演示。分页不重置倍率，页到达时纵向回到页顶。
+- 客机待验。运行 guestlab/zoom7.cmd，检查 vm-out/zoom7 的单测、report.log 与截图，含 reading_zoom_reverses_and_never_loses_the_page、适宽前后像素宽度、翻页保留缩放、Ctrl+滚轮、还原和按钮；对照 scroll、drag、last 的文本位置。测试样本与 dense7 一致。尚未验证触屏手势和混合 DPI。
