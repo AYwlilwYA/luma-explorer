@@ -4551,7 +4551,7 @@ pub mod win {
             let sel_cnt = p.selected_paths.len().max(p.primary_selected.is_some() as usize);
             let drives = sel_cnt > 0 && p.selected_paths.iter().all(|s| crate::shell_ext::is_drive_root(s));
             let show_tags = state.ctx_menu_cfg.show_tags_row && !drives;
-            Self::command_menu_model(state, &cm, drives.then_some(256.), sel_cnt > 1, show_tags)
+            Self::command_menu_model(state, &cm, Some(if drives { 256. } else { 282. }), sel_cnt > 1, show_tags)
         }
 
         pub fn menu_target(slot: luma_ui::file_menu::FileSlot, actions: &[HitTarget], children: &[HitTarget]) -> HitTarget {

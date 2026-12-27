@@ -527,7 +527,7 @@ impl FileMenu<'_> {
             main_bounds: RectF::new(x, y, w, h),
             main,
             body,
-            tag_top: if self.tags_above_items { y + 48. } else { body.bottom() + 8. },
+            tag_top: if self.tags_above_items { y + self.header() + 2. } else { body.bottom() + 8. },
             alpha: a,
             max_scroll,
             scroll: scroll.clamp(0., max_scroll),
@@ -1367,6 +1367,19 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn text_commands_keep_tags_clear_of_the_first_row() {
+        let mut menu = appending_menu();
+        menu.plain_width = Some(WIDTH);
+        let anim = opened();
+        let frame = menu.layout(menu.measure(600.), (10., 24.), false, 0., 0., &anim, &anim, 2);
+        assert!(!frame.hits().any(|(id, _)| matches!(id, FileSlot::Quick(_))));
+        let tag = frame.hits().find(|(id, _)| *id == FileSlot::Tag(0)).unwrap().1;
+        let first = frame.hits().find(|(id, _)| *id == FileSlot::Row(0)).unwrap().1;
+        assert!(tag.bottom() <= first.y);
+        assert!(tag.y >= 24. && first.y <= 24. + 8. + 36. + 1.);
     }
 
     #[test]
