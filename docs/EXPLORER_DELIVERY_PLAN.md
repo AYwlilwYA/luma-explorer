@@ -734,3 +734,8 @@
 - DwellRow::new 优先给副屏保留自然宽度。临时栏按左侧空位加短行程分配，排不下的图标独立滚动。DwellRow::positions 只推开缺口，临时栏沿固定竖线入场。render_all_docks 和 move_dwell_pair 共用。保留极窄交替与中途反向。
 - 桌面文件夹关闭前记录动画状态，末帧跳过悬停限帧并清除旧图标缓存。LUMA_DEBUG 的 desktop 分类记录 folder_close restore_grid，dock 分类记录 dwell open、viewport。
 - 回退点 rollback/dwell-local-center-805396c。复测 dwell_row_tests、dock_dwell::、desktop_grid::、folder_click::。外部点击关闭后不动鼠标，原图标应恢复。副屏底部停留后检查本地栏始终贴底、左侧够宽时位置不变。
+
+### 81. 第五批 · 纯壳应用宿主恢复
+- shell-host 的 Supervisor 在独立线程监视随桌面启动的 UWP 宿主。仅已就绪后失效且没有其他桌面所有者时可恢复，两次等待为 500 和 2000 毫秒。连续稳定运行五分钟后重置次数。启动未就绪、其他桌面接手、退出时停止。沿用 uwp_session 事件 recovery_wait、recovery_stopped，不记录应用名或启动参数。
+- launch_placement 按宿主启动时间区分激活请求。等待恢复时新点击可等候，仍共用 25 秒启动期限。旧请求不在新宿主上重放，旧结果不能移除新的同名请求。未修改登录策略或兼容的 Windows 版本。
+- 回退点 rollback/uwp-recovery81。release 构建和测试程序编译通过。guestlab/act81.cmd 已备，测试通过启动管道与作业对象运行隔离子进程，模拟注册状态及桌面归属，另覆盖请求合并与超时。UnrealEditor 运行中，未启动客机，未实测 Win11 商店、设置和计算器，未部署。

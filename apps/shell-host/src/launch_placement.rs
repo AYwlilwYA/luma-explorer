@@ -408,10 +408,10 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
     let generation = LATEST.load(Ordering::Relaxed);
     let click = platform_win32::last_lbutton_down_ms();
     let start = Instant::now();
-    let host = crate::uwp_session::managed_pid();
-    let guarded = host != 0 || presentation::needs_check(&target);
+    let host = crate::uwp_session::generation();
+    let guarded = host.is_some() || presentation::needs_check(&target);
     let request = if guarded {
-        let Some(ticket) = REQUESTS.begin(path, (origin.clone(), generation, click)) else {
+        let Some(ticket) = REQUESTS.begin(path, (origin.clone(), generation, click), host) else {
             log_input_event("app_activate", "stage=coalesced");
             return;
         };
@@ -437,7 +437,11 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
             crate::activation::report(&target, None);
             return;
         }
-        if host != 0 && !crate::uwp_session::await_ready(host) {
+        if host.is_some_and(|generation| !crate::uwp_session::await_ready(generation)) {
+            if request.is_some_and(|ticket| ticket.finish().is_none()) {
+                log_input_event("app_activate", "stage=host_superseded");
+                return;
+            }
             log_input_event("app_activate", "stage=host_unavailable");
             crate::activation::report(&target, Some(0x800705B4));
             return;
@@ -455,7 +459,7 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
                 .unwrap_or_else(|hr| Err(windows::core::Error::from_hresult(windows::core::HRESULT(hr as i32))))
         } else { activate(None) };
         let mut confirmed = true;
-        if host != 0 && presentation::needs_check(&target) && let Ok(pid) = &result {
+        if host.is_some() && presentation::needs_check(&target) && let Ok(pid) = &result {
             confirmed = presentation::wait(&target, *pid, Duration::from_secs(6));
         }
         let (origin, generation, click) = if let Some(ticket) = request {

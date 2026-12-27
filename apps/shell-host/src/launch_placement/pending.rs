@@ -7,6 +7,7 @@ use std::{
 
 struct Entry<T> {
     started: Instant,
+    epoch: Option<Instant>,
     latest: T,
 }
 pub(super) struct Requests<T>(Mutex<HashMap<String, Entry<T>>>);
@@ -19,15 +20,28 @@ pub(super) struct Ticket<'a, T> {
     requests: &'a Requests<T>,
     key: String,
     started: Instant,
+    epoch: Option<Instant>,
 }
 impl<T> Requests<T> {
-    pub(super) fn begin(&self, path: &str, latest: T) -> Option<Ticket<'_, T>> {
-        self.at(path, latest, Instant::now())
+    pub(super) fn begin(
+        &self,
+        path: &str,
+        latest: T,
+        epoch: Option<Instant>,
+    ) -> Option<Ticket<'_, T>> {
+        self.at(path, latest, Instant::now(), epoch)
     }
-    fn at(&self, path: &str, latest: T, now: Instant) -> Option<Ticket<'_, T>> {
+    fn at(
+        &self,
+        path: &str,
+        latest: T,
+        now: Instant,
+        epoch: Option<Instant>,
+    ) -> Option<Ticket<'_, T>> {
         let key = path.to_ascii_lowercase();
         let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = entries.get_mut(&key)
+            && e.epoch == epoch
             && now.saturating_duration_since(e.started) < Duration::from_secs(50)
         {
             e.latest = latest;
@@ -37,6 +51,7 @@ impl<T> Requests<T> {
             key.clone(),
             Entry {
                 started: now,
+                epoch,
                 latest,
             },
         );
@@ -44,6 +59,7 @@ impl<T> Requests<T> {
             requests: self,
             key,
             started: now,
+            epoch,
         })
     }
 }
@@ -53,7 +69,8 @@ impl<T> Ticket<'_, T> {
     }
     fn take(&self) -> Option<T> {
         let mut map = self.requests.0.lock().unwrap_or_else(|e| e.into_inner());
-        if map.get(&self.key)?.started != self.started {
+        let entry = map.get(&self.key)?;
+        if entry.started != self.started || entry.epoch != self.epoch {
             return None;
         }
         map.remove(&self.key).map(|e| e.latest)
@@ -138,23 +155,34 @@ mod tests {
         assert_eq!(bounded("slow", Duration::from_secs(2), |_| 9), Ok(9));
     }
     #[test]
+    fn new_host_does_not_coalesce_with_failed_host() {
+        let now = Instant::now();
+        let q = Requests::default();
+        let old = q.at("a", 1, now, Some(now)).unwrap();
+        let next = Some(now + Duration::from_millis(1));
+        let new = q.at("A", 2, now, next).unwrap();
+        assert_eq!(old.finish(), None);
+        assert!(q.begin("a", 3, next).is_none());
+        assert_eq!(new.finish(), Some(3));
+    }
+    #[test]
     fn same_app_tracks_last_click_and_other_apps_do_not_wait() {
         let q = Requests::default();
-        let a = q.begin("A!main", 1).unwrap();
-        assert!(q.begin("a!Main", 2).is_none());
-        assert_eq!(q.begin("A!second", 4).unwrap().finish(), Some(4));
+        let a = q.begin("A!main", 1, None).unwrap();
+        assert!(q.begin("a!Main", 2, None).is_none());
+        assert_eq!(q.begin("A!second", 4, None).unwrap().finish(), Some(4));
         assert_eq!(a.finish(), Some(2));
-        assert!(q.begin("A!main", 5).is_some());
+        assert!(q.begin("A!main", 5, None).is_some());
     }
     #[test]
     fn dropped_worker_releases_ticket_but_old_result_cannot_clear_retry() {
         let now = Instant::now();
         let q = Requests::default();
-        drop(q.begin("a", 1));
-        let a = q.at("a", 2, now).unwrap();
-        let b = q.at("a", 3, now + Duration::from_secs(51)).unwrap();
+        drop(q.begin("a", 1, None));
+        let a = q.at("a", 2, now, None).unwrap();
+        let b = q.at("a", 3, now + Duration::from_secs(51), None).unwrap();
         assert_eq!(a.finish(), None);
-        assert!(q.at("a", 4, now + Duration::from_secs(52)).is_none());
+        assert!(q.at("a", 4, now + Duration::from_secs(52), None).is_none());
         assert_eq!(b.finish(), Some(4));
     }
 }

@@ -18760,7 +18760,7 @@ fn run_windows_host() {
             }
         }));
     }
-    let mut uwp = uwp_session::Session::start(pure && !test_allow_second);
+    let uwp = uwp_session::Supervisor::start(pure && !test_allow_second);
     let mut bars = if config.takeover_taskbar { build_monitor_bars(&gpu, &monitors, false) } else { Vec::new() };
     if config.takeover_taskbar && bars.is_empty() {
         tracing::error!("顶栏创建失败，停止接管");
@@ -19275,7 +19275,6 @@ fn run_windows_host() {
             if login.as_ref().is_some_and(login::Login::stopping) {break;}
             if t0.duration_since(checked_watchdog).as_secs() >= 1 {
                 checked_watchdog = t0;
-                uwp_session::Session::check(&mut uwp);
                 if pure && platform_win32::win32_impl::explorer_ready() {break;}
                 if watchdog_ok && UI_APP.with(|cell| cell.borrow().as_ref().is_some_and(|app|
                     app.config.takeover_taskbar && app.tray_bridge.as_ref().is_none_or(|b|

@@ -10,6 +10,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -34,24 +35,24 @@ fn active() -> Option<(u32, Instant)> {
     *ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(crate) fn managed_pid() -> u32 {
-    active().map_or(0, |(pid, _)| pid)
+pub(crate) fn generation() -> Option<Instant> {
+    active().map(|(_, start)| start)
 }
 
 // 所有请求共享宿主的启动期限。已运行的宿主无需再等一个启动周期。
-pub(crate) fn await_ready(pid: u32) -> bool {
-    let Some(session @ (id, start)) = active() else {
-        return false;
-    };
-    if id != pid {
-        return false;
-    }
+pub(crate) fn await_ready(start: Instant) -> bool {
     loop {
-        if ready_for(pid) {
-            return active() == Some(session);
+        let Some((pid, epoch)) = active() else {
+            return false;
+        };
+        if epoch != start {
+            return false;
+        }
+        if pid != 0 && ready_for(pid) {
+            return active() == Some((pid, start));
         }
         let left = lifecycle::remaining(start.elapsed());
-        if left.is_zero() || active() != Some(session) {
+        if left.is_zero() {
             log("activation_wait_ended");
             return false;
         }
@@ -134,7 +135,101 @@ pub fn child_main() -> i32 {
     }
 }
 
-pub struct Session {
+pub struct Supervisor {
+    stop: mpsc::Sender<()>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Supervisor {
+    pub fn start(pure: bool) -> Option<Self> {
+        if !pure || owner() != 0 || platform_win32::shell_launcher::active() {
+            return None;
+        }
+        let (stop, quit) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let epoch = Instant::now();
+        publish(Some((0, epoch)));
+        let worker = std::thread::Builder::new()
+            .name("luma-uwp-monitor".into())
+            .spawn(move || {
+                supervise(
+                    quit,
+                    epoch,
+                    || {
+                        owner() == 0
+                            && !platform_win32::shell_launcher::active()
+                            && !platform_win32::win32_impl::explorer_ready()
+                    },
+                    Session::spawn,
+                );
+                publish(None);
+                let _ = finished.send(());
+            });
+        if worker.is_err() {
+            publish(None);
+            log("monitor_unavailable");
+            return None;
+        }
+        Some(Self { stop, done })
+    }
+}
+
+fn publish(value: Option<(u32, Instant)>) {
+    *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = value;
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        publish(None);
+        let _ = self.done.recv_timeout(Duration::from_millis(1500));
+    }
+}
+
+fn supervise(
+    quit: mpsc::Receiver<()>,
+    mut epoch: Instant,
+    vacant: impl Fn() -> bool,
+    mut spawn: impl FnMut(Instant) -> Result<Session, &'static str>,
+) {
+    let mut recovery = lifecycle::Recovery::default();
+    loop {
+        if !vacant() || quit.try_recv() != Err(mpsc::TryRecvError::Empty) {
+            return;
+        }
+        let mut host = match spawn(epoch) {
+            Ok(host) => host,
+            Err(stage) => {
+                log(stage);
+                return;
+            }
+        };
+        if quit.try_recv() != Err(mpsc::TryRecvError::Empty) {
+            return;
+        }
+        publish(Some((host.child.id(), epoch)));
+        while host.check() {
+            if quit.recv_timeout(Duration::from_millis(500)) != Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                return;
+            }
+        }
+        let Some(delay) = recovery.next(host.registered, epoch.elapsed(), vacant()) else {
+            log("recovery_stopped");
+            return;
+        };
+        // 等待期间点击的应用共用下一代宿主，旧请求不能跨代重放。
+        epoch = Instant::now();
+        publish(Some((0, epoch)));
+        drop(host);
+        log(&format!("recovery_wait ms={}", delay.as_millis()));
+        if quit.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) {
+            return;
+        }
+    }
+}
+
+struct Session {
     child: Child,
     job: Option<OwnedHandle>,
     start: Instant,
@@ -142,20 +237,13 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn start(pure: bool) -> Option<Self> {
-        if !pure || owner() != 0 || platform_win32::shell_launcher::active() {
-            return None;
-        }
-        match Self::spawn() {
-            Ok(s) => Some(s),
-            Err(stage) => {
-                log(stage);
-                None
-            }
-        }
+    fn spawn(start: Instant) -> Result<Self, &'static str> {
+        let mut command = Command::new(std::env::current_exe().map_err(|_| "exe")?);
+        command.arg(FLAG);
+        Self::spawn_command(start, command)
     }
 
-    fn spawn() -> Result<Self, &'static str> {
+    fn spawn_command(start: Instant, mut command: Command) -> Result<Self, &'static str> {
         let raw = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(|_| "job_create")?;
         let job = unsafe { OwnedHandle::from_raw_handle(raw.0) };
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -169,8 +257,7 @@ impl Session {
             )
         }
         .map_err(|_| "job_limit")?;
-        let mut child = Command::new(std::env::current_exe().map_err(|_| "exe")?)
-            .arg(FLAG)
+        let mut child = command
             .creation_flags(CREATE_NO_WINDOW.0)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -188,8 +275,6 @@ impl Session {
             .ok_or("pipe")?
             .write_all(START)
             .map_err(|_| "start")?;
-        let start = Instant::now();
-        *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((child.id(), start));
         log("starting");
         Ok(Self {
             child,
@@ -199,37 +284,32 @@ impl Session {
         })
     }
 
-    pub fn check(slot: &mut Option<Self>) {
-        let Some(session) = slot else { return };
-        if let Ok(Some(status)) = session.child.try_wait() {
+    fn check(&mut self) -> bool {
+        if let Ok(Some(status)) = self.child.try_wait() {
             log(&format!("exit status={:?}", status.code()));
-            *slot = None;
-            return;
+            return false;
         }
         let current = owner();
-        let ready = ready_for(session.child.id());
-        if current == session.child.id() && ready {
-            session.registered = true;
-            return;
+        let ready = ready_for(self.child.id());
+        if current == self.child.id() && ready {
+            self.registered = true;
+            return true;
         }
         if lifecycle::expired(
-            session.registered,
+            self.registered,
             current,
-            session.child.id(),
+            self.child.id(),
             ready,
-            session.start.elapsed(),
+            self.start.elapsed(),
         ) {
             log("owner_missing");
-            if let Some(mut session) = slot.take() {
-                // 消息循环不等待失效的辅助进程。
-                session.job.take();
-            }
+            return false;
         }
+        true
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         drop(self.child.stdin.take());
         if self.job.is_none() {
             return;
@@ -242,6 +322,67 @@ impl Drop for Session {
                 break;
             }
             std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn pipe_fixture() {
+        if std::env::var_os("LUMA_UWP_PIPE_FIXTURE").is_none() {
+            return;
+        }
+        let mut start = [0; 8];
+        std::io::stdin().read_exact(&mut start).unwrap();
+        assert_eq!(&start, START);
+        std::process::exit(17);
+    }
+
+    #[test]
+    fn monitor_recovers_only_while_desktop_is_vacant() {
+        for (mode, expected) in [
+            ("startup", 1),
+            ("conflict", 1),
+            ("quit", 1),
+            ("repeated", 3),
+        ] {
+            let (stop, quit) = mpsc::channel();
+            let mut epochs = vec![];
+            let vacant = std::cell::Cell::new(true);
+            let initial = Instant::now();
+            publish(Some((0, initial)));
+            supervise(
+                quit,
+                initial,
+                || vacant.get(),
+                |epoch| {
+                    assert_eq!(active(), Some((0, epoch)));
+                    if !epochs.is_empty() {
+                        assert!(!await_ready(initial));
+                    }
+                    epochs.push(epoch);
+                    let mut cmd = Command::new(std::env::current_exe().unwrap());
+                    cmd.env("LUMA_UWP_PIPE_FIXTURE", "1");
+                    cmd.args(["--ignored", "--exact", "uwp_session::tests::pipe_fixture"]);
+                    let mut host = Session::spawn_command(epoch, cmd).unwrap();
+                    assert_eq!(host.child.wait().unwrap().code(), Some(17));
+                    host.registered = mode != "startup";
+                    if mode == "conflict" {
+                        vacant.set(false);
+                    }
+                    if mode == "quit" {
+                        stop.send(()).unwrap();
+                    }
+                    Ok(host)
+                },
+            );
+            publish(None);
+            assert_eq!(epochs.len(), expected, "{mode}");
+            assert!(epochs.windows(2).all(|pair| pair[0] < pair[1]));
         }
     }
 }
