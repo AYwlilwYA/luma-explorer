@@ -156,11 +156,48 @@ pub struct DirectoryPage {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+#[cfg(test)]
+mod share_queue_tests {
+    use super::*;
+
+    #[test]
+    fn two_stalled_shares_do_not_starve_local_browsing() {
+        assert!(Browser::is_unc(Path::new(r"\\host\share\folder")));
+        assert!(Browser::is_unc(Path::new(r"\\?\UNC\host\share\folder")));
+        assert!(!Browser::is_unc(Path::new(r"\\?\C:\folder")));
+        let b = Browser::start().unwrap();
+        let queue = b.browse_queue(true).unwrap();
+        let (started, ready) = mpsc::channel();
+        let mut release = Vec::new();
+        for _ in 0..2 {
+            let (tx, rx) = mpsc::channel::<()>();
+            release.push(tx);
+            let signal = started.clone();
+            queue.try_send(Box::new(move || {
+                signal.send(()).unwrap();
+                let _ = rx.recv_timeout(Duration::from_secs(15));
+            })).unwrap();
+        }
+        for _ in 0..2 { ready.recv_timeout(Duration::from_secs(3)).unwrap(); }
+        let share = b.resolve_location(Locator::Path(r"\\host\share".into())).unwrap();
+        assert!(share.try_result().unwrap().is_none());
+        share.cancel();
+        let local = b.resolve_location(Locator::Path(std::env::temp_dir())).unwrap()
+            .wait(Duration::from_secs(3)).unwrap().unwrap();
+        let page = b.list_entries(1, local, ListOptions::default(), None, 40).unwrap()
+            .wait(Duration::from_secs(3)).unwrap();
+        assert!(page.is_some());
+        drop(release);
+        assert!(matches!(share.wait(Duration::from_secs(2)), Err(Error::Cancelled)));
+    }
+}
+
 #[derive(Clone)]
 pub struct Browser {
     sizes: Option<folder_sizes::FolderSizes>,
     pub(crate) session: u64,
     jobs: SyncSender<Job>,
+    shares: Arc<std::sync::OnceLock<SyncSender<Job>>>,
     searches: Arc<std::sync::OnceLock<Option<SyncSender<Job>>>>,
     mutations: SyncSender<Job>,
     previews: SyncSender<Job>,
@@ -245,6 +282,7 @@ impl Browser {
         Ok(Self {
             session: crate::request::next_session(),
             jobs,
+            shares: Arc::default(),
             searches: Arc::default(),
             mutations,
             previews,
@@ -277,8 +315,59 @@ impl Browser {
         })
     }
 
+    pub fn is_unc(path: &Path) -> bool {
+        matches!(path.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+    }
+
+    // 系统可能在共享断线时长时间不返回。两条网络读取线程不占用本地浏览名额。
+    fn browse_queue(&self, remote: bool) -> Result<&SyncSender<Job>, Error> {
+        if !remote { return Ok(&self.jobs); }
+        if self.shares.get().is_none() {
+            let _ = self.shares.set(Self::read_pool("share", 8)?);
+        }
+        self.shares.get().ok_or(Error::Busy)
+    }
+
+    /// 共享上的短名展开也会访问网络，和目录打开一起排队。
+    pub fn resolve_share(
+        &self,
+        path: PathBuf,
+        selected: Option<PathBuf>,
+    ) -> Result<Request<(LocationRef, Option<PathBuf>)>, Error> {
+        fn expand(path: PathBuf) -> PathBuf {
+            use windows::Win32::Storage::FileSystem::GetLongPathNameW;
+            if !path.as_os_str().encode_wide().any(|c| c == b'~' as u16) {
+                return path;
+            }
+            let src = windows::core::HSTRING::from(path.as_os_str());
+            let mut buf = vec![0; 32768];
+            let len = unsafe { GetLongPathNameW(&src, Some(&mut buf)) } as usize;
+            if len == 0 || len >= buf.len() { return path; }
+            PathBuf::from(OsString::from_wide(&buf[..len]))
+        }
+        if !Self::is_unc(&path) || !valid_location(&path) {
+            return Err(Error::InvalidInput);
+        }
+        self.submit_inner(self.browse_queue(true)?, "resolve_share", true, move |cancel| {
+            let absolute = std::path::absolute(expand(path.clone()))?;
+            if cancel.load(Relaxed) { return Err(Error::Cancelled); }
+            let (_, loc) = open_directory(absolute, FILE_FLAGS_AND_ATTRIBUTES(0))?;
+            if cancel.load(Relaxed) { return Err(Error::Cancelled); }
+            let file = selected.map(|file| {
+                if file.parent() == Some(&path) && let Some(name) = file.file_name() {
+                    expand(loc.path().join(name))
+                } else {
+                    file
+                }
+            });
+            Ok((loc, file))
+        })
+    }
+
     pub fn resolve_location(&self, locator: Locator) -> Result<Request<LocationRef>, Error> {
-        self.submit("resolve_location", move |_| {
+        let remote = matches!(&locator, Locator::Path(p) if Self::is_unc(p));
+        self.submit_inner(self.browse_queue(remote)?, "resolve_location", true, move |_| {
             let path = match locator {
                 Locator::Path(path) => path,
                 Locator::KnownFolder(folder) => known_path(folder)?,
@@ -305,7 +394,8 @@ impl Browser {
         }
         let snapshots = self.snapshots.clone();
         let sizes = self.sizes.clone();
-        self.submit("list_entries", move |cancel| {
+        let queue = self.browse_queue(Self::is_unc(location.path()))?;
+        self.submit_inner(queue, "list_entries", true, move |cancel| {
             if let Some(cursor) = cursor {
                 reopen(&location, FILE_FLAGS_AND_ATTRIBUTES(0))?;
                 let mut saved = snapshots.lock().unwrap_or_else(|error| error.into_inner());
@@ -355,7 +445,7 @@ impl Browser {
         if !valid_location(&path) {
             return Err(Error::InvalidInput);
         }
-        self.submit("resolve_file_target", move |_| {
+        self.submit_inner(self.browse_queue(Self::is_unc(&path))?, "resolve_file_target", true, move |_| {
             let name = path.file_name().ok_or(Error::InvalidInput)?.to_owned();
             let parent = path.parent().ok_or(Error::InvalidInput)?.to_owned();
             let (_, location) = open_directory(parent, FILE_FLAGS_AND_ATTRIBUTES(0))?;

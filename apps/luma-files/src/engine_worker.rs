@@ -4845,6 +4845,36 @@ pub mod win {
         tx
     }
 
+    fn directory_rows(loc: &LocationRef, raw: Vec<file_engine::DirectoryEntry>) -> Vec<FileRow> {
+        raw.into_iter()
+            .map(|e| {
+                let full_path = loc.path().join(&e.name);
+                let created_disp = format_sys_time(e.created).1;
+                let (mod_ep, mod_disp) = format_sys_time(e.modified);
+                let ftype = file_type_label(&e.display_name, e.is_directory);
+                let cloud = crate::cloud::classify(e.attributes, e.reparse_tag);
+                FileRow {
+                    id: full_path.to_string_lossy().into_owned(),
+                    name: e.display_name,
+                    full_path,
+                    is_dir: e.is_directory,
+                    file_type: ftype,
+                    size_bytes: e.size,
+                    size_display: format_size(e.size, e.is_directory),
+                    modified_epoch: mod_ep,
+                    modified_display: mod_disp,
+                    created_display: created_disp,
+                    cloud,
+                    cloud_placeholder: cloud.is_some_and(crate::cloud::Status::remote) || e.attributes & (SIZE_SKIP & !0x400) != 0,
+                    tag: None,
+                    drive_used_ratio: None,
+                }
+            })
+            .collect()
+    }
+
+    mod share_read { include!("share_read.rs"); }
+
     fn wait_navigation<T>(req: file_engine::Request<T>, seconds: u64, stale: impl Fn() -> bool) -> Result<Option<T>, Error> {
         let end = std::time::Instant::now() + Duration::from_secs(seconds);
         loop {
@@ -5013,6 +5043,7 @@ pub mod win {
                 }
             }
         });
+        let shares = std::cell::RefCell::new(HashMap::<(u64, PaneId), share_read::Load>::new());
         let load_pane = |tab_id: u64,
                          req_gen: u64,
                          pane: PaneId,
@@ -5036,6 +5067,20 @@ pub mod win {
                 old_w.cancel();
             }
 
+            shares.borrow_mut().remove(&(tab_id, pane));
+            if Browser::is_unc(Path::new(path_str)) {
+                pane_locs.remove(&(tab_id, pane));
+                let options = ListOptions { sort: DirectorySort::Name, descending: false,
+                    folders_first: true, include_hidden, include_system };
+                match share_read::Load::start(browser, req_gen, path_str, select_file, options) {
+                    Ok(load) => { shares.borrow_mut().insert((tab_id, pane), load); }
+                    Err(e) => emit(events, hwnd_raw, WorkerEvent::PaneLoaded {
+                        tab_id, pane, req_gen, path: path_str.into(), entries: vec![],
+                        select_file: None, done: true, error: Some(friendly_error(&e)),
+                    }),
+                }
+                return;
+            }
             if crate::state::portable_path(path_str){
                 let (reader,path,queue,gens)=(browser.clone(),path_str.to_owned(),events.clone(),latest_gens.clone());
                 let job=move||{
@@ -5347,33 +5392,6 @@ pub mod win {
                     },
                 );
             }
-            let map_entries = |raw: Vec<file_engine::DirectoryEntry>| -> Vec<FileRow> {
-                raw.into_iter()
-                    .map(|e| {
-                        let full_path = loc.path().join(&e.name);
-                        let created_disp = format_sys_time(e.created).1;
-                        let (mod_ep, mod_disp) = format_sys_time(e.modified);
-                        let ftype = file_type_label(&e.display_name, e.is_directory);
-                        let cloud = crate::cloud::classify(e.attributes, e.reparse_tag);
-                        FileRow {
-                            id: full_path.to_string_lossy().into_owned(),
-                            name: e.display_name,
-                            full_path,
-                            is_dir: e.is_directory,
-                            file_type: ftype,
-                            size_bytes: e.size,
-                            size_display: format_size(e.size, e.is_directory),
-                            modified_epoch: mod_ep,
-                            modified_display: mod_disp,
-                            created_display: created_disp,
-                            cloud,
-                            cloud_placeholder: cloud.is_some_and(crate::cloud::Status::remote) || e.attributes & (SIZE_SKIP & !0x400) != 0,
-                            tag: None,
-                            drive_used_ratio: None,
-                        }
-                    })
-                    .collect()
-            };
             match browser
                 .list_entries(rid, loc.clone(), opts.clone(), None, first_limit)
                 .and_then(|r| wait_navigation(r, 20, stale))
@@ -5383,7 +5401,7 @@ pub mod win {
                         return;
                     }
                     let next_cur = page.next_cursor;
-                    let rows = map_entries(page.entries);
+                    let rows = directory_rows(&loc, page.entries);
                     if std::env::var_os("LUMA_LOCATION_PROBE").is_some() {
                         tracing::info!(rows = rows.len(), ms = started.elapsed().as_millis() as u64, "directory_first_page");
                     }
@@ -5423,7 +5441,7 @@ pub mod win {
                                     break;
                                 }
                                 cur = next_page.next_cursor;
-                                let more_rows = map_entries(next_page.entries);
+                                let more_rows = directory_rows(&loc, next_page.entries);
                                 emit(
                                     events,
                                     hwnd_raw,
@@ -5487,7 +5505,14 @@ pub mod win {
 
         loop {
             // r137 P1: Adaptive idle sleep (60ms only while searching/indexing; 1000ms idle) for ~0% idle CPU
-            let poll_ms = if !active_searches.is_empty() || !building_drives.is_empty() {
+            shares.borrow_mut().retain(|&(tab, pane), load| {
+                !is_pane_gen_stale(tab, pane, load.generation())
+                    && load.poll((tab, pane), &browser, &mut next_req_id,
+                        &mut pane_locs, &mut pane_watches, |event| emit(&events, hwnd_raw, event))
+            });
+            let poll_ms = if !shares.borrow().is_empty() {
+                16
+            } else if !active_searches.is_empty() || !building_drives.is_empty() {
                 60
             } else {
                 1000
@@ -5588,8 +5613,10 @@ pub mod win {
                     if let Some(prev) = active_walk_cancels.remove(&(tab_id, pane)) {
                         prev.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                    let resolved_path = expand_short_path(&path);
+                    let remote = Browser::is_unc(Path::new(&path));
+                    let resolved_path = if remote { path.clone() } else { expand_short_path(&path) };
                     let select_file = select_file.map(|file| {
+                        if remote { return file; }
                         let resolved = expand_short_path(&file);
                         if std::env::var_os("LUMA_LOCATION_PROBE").is_some() {
                             tracing::info!("location_probe folder_expanded={} file_expanded={}",
@@ -5656,6 +5683,7 @@ pub mod win {
                     if is_pane_gen_stale(tab_id, pane, req_gen) {
                         continue;
                     }
+                    shares.borrow_mut().remove(&(tab_id, pane));
                     let q_trimmed = query.trim().to_string();
                     query_pages.remove(&(tab_id, pane));
                     if let Some(prev_cancel) = active_walk_cancels.remove(&(tab_id, pane)) {
@@ -7100,6 +7128,7 @@ pub mod win {
                     }
                 }
                 Ok(WorkerCmd::CloseTab { tab_id }) => {
+                    shares.borrow_mut().retain(|(id, _), _| *id != tab_id);
                     query_pages.retain(|(id, _), _| *id != tab_id);
                     for p in [PaneId::Left, PaneId::Right] {
                         if let Some(w) = pane_watches.remove(&(tab_id, p)) {
