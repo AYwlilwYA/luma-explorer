@@ -1350,7 +1350,7 @@ pub struct RowLayout {
     query: String,
     tag: Option<FileTag>,
     group: GroupByField,
-    row_height: f32,
+    pub(crate) row_height: f32,
     minute: i64,
     filtered: Option<Vec<usize>>,
     grouped: Vec<(f32, DisplayItem)>,

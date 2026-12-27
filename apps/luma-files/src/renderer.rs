@@ -3470,7 +3470,7 @@ pub mod win {
 
 
             if pane_view == ViewStyle::Details {
-                let hdr_h = 28.0;
+                let hdr_h = luma_ui::file_grid::DETAILS_HEADER;
                 self.fill_rr(l, cur_y, r, cur_y + hdr_h, 0.0, crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d());
                 self.draw_line(l, cur_y + hdr_h - 0.5, r, cur_y + hdr_h - 0.5, border);
                 let arrow = |f: SortField| -> &'static str {
@@ -3789,7 +3789,7 @@ pub mod win {
                             34.0
                         };
                         let (hx, hy) = if matches!(state.active_popup, ActivePopup::None) { state.hover_pos } else { (-9999.0, -9999.0) };
-                        let origin = list_top + 2.0 - scroll + overscroll_y;
+                        let origin = list_top + luma_ui::file_grid::ROW_INSET - scroll + overscroll_y;
                         let details_items = if state.reorder_anim.active && total_items <= 80 {
                             visible.window(0.0, visible.height)
                         } else {
@@ -3858,7 +3858,7 @@ pub mod win {
                                 let prev_rel = state
                                     .row_prev_y
                                     .get(path_str.as_ref())
-                                    .map(|&py| list_top + 2.0 - scroll + py)
+                                    .map(|&py| list_top + luma_ui::file_grid::ROW_INSET - scroll + py)
                                     .unwrap_or(target_y + 14.0);
                                 prev_rel + (target_y - prev_rel) * p_re
                             } else {

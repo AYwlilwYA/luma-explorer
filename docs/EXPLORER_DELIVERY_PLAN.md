@@ -488,3 +488,8 @@
 - 文件引擎 SearchFilter::exclude_attributes 在分页前检查选定根以下的祖先和候选项。已打开隐藏根本身不屏蔽全部结果。客机 guestlab/text28.cmd 覆盖目录身份与游标、硬链接目录、属性过滤和续扫去重，GUI 以 record 搜索并跨窗交接，低空间客机不验证完整全卷冷建。
 
 - text28 合并验证 text27 与普通目录续页，文件引擎 61、管理器 266、另跑 6 项均通过，包含真实 NTFS 混合大小写目录。GUI 直接输入 record 后 18/18 通过，运行于隔离环境，验证无常驻索引时的续页。left.png 发现 End 定位的第 500 行被底栏部分遮挡，另行修复。
+
+### 列表键盘定位与末行遮挡
+- text28/left.png 中 End 选择第 500 项但名称被状态栏遮挡。crates/luma-ui/src/file_grid.rs 的 FileRows 按窗格可见高度、列头、行高及内边距计算滚动范围和翻页步长，renderer 复用列头及行起点。main::move_keyboard_selection 和 ensure_path_visible_in_pane 共用定位；翻页留一行上下文，远跳只对尾段做惯性过渡，关闭动效直接落位。沿用原键盘日志。回退点 rollback/reveal28。
+- guestlab/text29.cmd 增加详情双栏 970×500、紧凑行模式的 PageUp 500→492、PageDown 492→500、Home、End 与跨窗恢复。对照 vm-out/text28/left.png 和 text29 的 left、end、home、pageup 截图。
+- text29 脚本误写只读 HOME，修正后以 guestlab/text30.cmd 完整重跑。vm-out/text30/report.log 22/22，home、end、left 截图可见首尾文件。管理器 266、UI 278、Studio 12 通过，管理器默认忽略 16 项中另跑 4 项通过。

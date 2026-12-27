@@ -5732,6 +5732,8 @@ mod win_app {
         let (grid_w, grid_h) = grid_viewport(ctx, pane_id);
         let grid = style.grid(grid_w);
         let devices = ctx.state.device_grid(&layout, grid_w);
+        let rows = luma_ui::file_grid::FileRows::new(grid_h, style == ViewStyle::Details, layout.row_height, layout.height);
+        let motion = shell_core::anim::effective_motion_level().min(ctx.state.motion_level as u8) != 0;
         let next_pos = match jump_end {
             Some(false) => 0,
             Some(true) => count - 1,
@@ -5748,13 +5750,12 @@ mod win_app {
                 devices.as_ref().and_then(|g| g.next(current, grid_h, key))
                     .or_else(|| grid.and_then(|g| g.next(current, count, grid_h, key))).unwrap_or(cur_pos)
             }
-            None => (cur_pos as isize + delta).clamp(0, (count - 1) as isize) as usize,
+            None => {
+                let step = if delta.abs() == 10 { delta.signum() * rows.page_rows() } else { delta };
+                (cur_pos as isize + step).clamp(0, (count - 1) as isize) as usize
+            }
         };
         let target_path = pane.entries[layout.original(next_pos)].full_path.to_string_lossy().into_owned();
-        let row_h = if style == ViewStyle::Content { 44.0 } else if ctx.state.compact_rows { 28.0 } else { 34.0 };
-        let max_s = ctx.renderer.max_scroll_for(pane_id);
-        let view_h = (ctx.height - 200.0).max(120.0);
-
         let p = ctx.state.current_tab_mut().pane_mut(pane_id);
         if extend {
             let anchor = p.selection_anchor.unwrap_or(cur_pos).min(count - 1);
@@ -5780,15 +5781,11 @@ mod win_app {
             trigger_preview_for_primary(ctx);
             return;
         }
-        let row_top = layout.row_top(layout.original(next_pos)).unwrap_or(next_pos as f32 * row_h);
-        let row_bot = row_top + row_h;
-        if row_top < p.scroll_y {
-            p.scroll_y = row_top.clamp(0.0, max_s);
-            p.scroll_target_y = p.scroll_y;
-        } else if row_bot > p.scroll_y + view_h {
-            p.scroll_y = (row_bot - view_h).clamp(0.0, max_s);
-            p.scroll_target_y = p.scroll_y;
-        }
+        let row_top = layout.row_top(layout.original(next_pos)).unwrap_or(next_pos as f32 * layout.row_height);
+        let target = rows.reveal(row_top, p.scroll_target_y);
+        p.scroll_y = rows.start(p.scroll_y, target, motion);
+        p.scroll_target_y = target;
+        if p.scroll_y != target { kick_motion_timer(ctx.hwnd, ctx.state.motion_level); }
         trigger_preview_for_primary(ctx);
     }
 
@@ -10974,7 +10971,7 @@ mod win_app {
         target_path: &str,
     ) {
         let norm_target = normalize_path_key(target_path);
-        let (vis_pos_opt, layout, render_vs, compact_rows) = {
+        let (vis_pos_opt, layout, render_vs) = {
             let Some(tab) = ctx.state.tabs.get(tab_idx) else {
                 return;
             };
@@ -10983,7 +10980,7 @@ mod win_app {
             let pos = p.entries.iter()
                 .position(|e| normalize_path_key(&e.full_path.to_string_lossy()) == norm_target)
                 .and_then(|i| layout.position(i));
-            (pos, layout, ctx.state.pane_view(p), ctx.state.compact_rows)
+            (pos, layout, ctx.state.pane_view(p))
         };
         let Some(vis_pos) = vis_pos_opt else {
             return;
@@ -10997,33 +10994,11 @@ mod win_app {
             p.scroll_target_y = p.scroll_y;
             return;
         }
-        let view_h = (ctx.height - 200.0).max(120.0);
-
-        let (item_top, item_h, content_h) = match render_vs {
-            ViewStyle::Details | ViewStyle::List | ViewStyle::Content => {
-                let row_h = if render_vs == ViewStyle::Content {
-                    44.0
-                } else if compact_rows {
-                    28.0
-                } else {
-                    34.0
-                };
-                let Some(y) = layout.row_top(layout.original(vis_pos)) else { return };
-                (y, row_h, layout.height + 12.0)
-            }
-            _ => return,
-        };
-        let max_s = (content_h - view_h).max(0.0);
+        let rows = luma_ui::file_grid::FileRows::new(grid_h, render_vs == ViewStyle::Details, layout.row_height, layout.height);
+        let Some(y) = layout.row_top(layout.original(vis_pos)) else { return };
         let p = ctx.state.tabs[tab_idx].pane_mut(pane_id);
-        let item_bot = item_top + item_h;
-        let cur_s = p.scroll_y.clamp(0.0, max_s);
-        let target_s = if item_top < cur_s + item_h * 0.5 || item_bot > cur_s + view_h - item_h * 0.5 {
-            (item_top - (view_h - item_h) * 0.35).clamp(0.0, max_s)
-        } else {
-            cur_s
-        };
-        p.scroll_y = target_s;
-        p.scroll_target_y = target_s;
+        p.scroll_y = rows.reveal(y, p.scroll_y);
+        p.scroll_target_y = p.scroll_y;
     }
 
     fn start_inline_alias(ctx: &mut AppContext) {

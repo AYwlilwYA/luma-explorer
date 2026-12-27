@@ -1,6 +1,59 @@
 //! 文件图标网格的布局、可见区域、键盘步进和缩略图。
 use crate::RectF;
 
+/// 文件行与列头共用同一份可见高度，窗格工具条已由调用方扣除。
+pub const DETAILS_HEADER: f32 = 28.;
+pub const ROW_INSET: f32 = 2.;
+
+#[derive(Clone, Copy)]
+pub struct FileRows {
+    height: f32,
+    row: f32,
+    limit: f32,
+}
+
+impl FileRows {
+    pub fn new(pane: f32, header: bool, row: f32, content: f32) -> Self {
+        let height = (pane - if header { DETAILS_HEADER } else { 0. }).max(40.);
+        Self { height, row, limit: (content + 12. - height).max(0.) }
+    }
+
+    pub fn page_rows(self) -> isize {
+        (((self.height - ROW_INSET) / self.row).floor() as isize - 1).max(1)
+    }
+
+    pub fn reveal(self, y: f32, scroll: f32) -> f32 {
+        let pad = ((self.height - self.row) * 0.5).clamp(0., 8.);
+        let top = y + ROW_INSET;
+        let lower = (top + self.row + pad - self.height).min(top);
+        scroll.clamp(lower, (top - pad).max(lower)).clamp(0., self.limit)
+    }
+
+    /// 长距离跳转只动画最后两行，短距离从当前位置反向。
+    pub fn start(self, current: f32, target: f32, motion: bool) -> f32 {
+        if !motion { return target; }
+        let span = (self.row * 2.).min(self.height * 0.35);
+        current.clamp(target - span, target + span).clamp(0., self.limit)
+    }
+}
+
+#[test]
+fn keyboard_reveal_clears_footer_and_header() {
+    for row in [28., 34., 44.] {
+        for height in [90., 306., 771.] {
+            for header in [false, true] {
+                let view = FileRows::new(height, header, row, row * 500.);
+                let end = view.reveal(row * 499., 0.);
+                assert!(row * 500. + ROW_INSET - end <= view.height);
+                assert_eq!(view.reveal(0., end), 0.);
+                assert!(view.page_rows() >= 1);
+                assert_eq!(view.start(0., end, false), end);
+                assert!(end - view.start(0., end, true) <= row * 2.);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GridKind {
     ExtraLarge,
