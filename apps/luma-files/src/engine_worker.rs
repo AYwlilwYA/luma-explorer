@@ -244,6 +244,7 @@ pub mod win {
         },
         Portable { paths:Vec<PathBuf>,dest:Option<PathBuf>,owner:isize },
         ReadShares { id:u64, path:PathBuf },
+        EditShare { id:u64, path:PathBuf, change:crate::sharing::Change },
         CloudAction { keep: bool, paths: Vec<PathBuf> },
         DeviceAction { action: &'static str, path: PathBuf, owner: isize },
         ShowProperties {
@@ -6290,6 +6291,22 @@ pub mod win {
                         }
                         for side in [PaneId::Left,PaneId::Right] {emit(&queue,hwnd_raw,WorkerEvent::RefreshPane(side));}
                     }).is_err(){emit(&events,hwnd_raw,WorkerEvent::Toast("设备操作线程不可用".into()));}
+                }
+                Ok(WorkerCmd::EditShare{id,path,change})=>{
+                    let queue=events.clone();
+                    if std::thread::Builder::new().name("luma-share-edit".into()).spawn(move||{
+                        let result=change.apply();
+                        tracing::debug!(target:"luma_files::sharing",id,error=result.err().unwrap_or(0),"共享权限更新");
+                        let text=match result {
+                            Ok(())=>"共享权限已保存并核对".into(),
+                            Err(5)=>"没有更改共享权限的权限".into(),
+                            Err(1306)=>"共享已变化，未覆盖。请核对最新权限".into(),
+                            Err(299)=>"已提交，但无法确认结果。请检查共享权限".into(),
+                            Err(code)=>format!("更改共享权限失败（错误 {code}）"),
+                        };
+                        emit(&queue,hwnd_raw,WorkerEvent::Toast(text));
+                        emit(&queue,hwnd_raw,WorkerEvent::Shares(id,crate::sharing::inspect(&path)));
+                    }).is_err(){emit(&events,hwnd_raw,WorkerEvent::Shares(id,Err(8)));}
                 }
                 Ok(WorkerCmd::ReadShares{id,path})=>{
                     let queue=events.clone();

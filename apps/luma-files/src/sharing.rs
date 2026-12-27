@@ -15,6 +15,7 @@ pub struct Entry {
     pub inherited: bool,
     pub rules: Vec<String>,
     pub root: PathBuf,
+    access: Option<Access>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -23,6 +24,7 @@ pub struct Page {
     pub result: Option<Result<Vec<Entry>, u32>>,
     pub index: usize,
     pub rule: usize,
+    pub draft: Option<u32>,
     selected: Option<String>,
 }
 
@@ -34,6 +36,7 @@ impl Page {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.request = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.selected = self.current().map(|e| e.unc.clone());
+        self.draft = None;
         self.result = None;
         self.request
     }
@@ -57,6 +60,7 @@ impl Page {
         self.rule = 0;
     }
     pub fn advance(&mut self, rule: bool) {
+        self.draft = None;
         if rule {
             let n = self.current().map_or(0, |e| e.rules.len());
             self.rule = (self.rule + 1) % n.max(1);
@@ -105,12 +109,159 @@ fn path_under(path: &Path, base: &Path, host: &str, name: &str) -> Option<String
     unc.into_os_string().into_string().ok()
 }
 
-fn rights(mask: u32) -> String {
+pub fn rights(mask: u32) -> String {
     match mask {
         0x1f01ff | 0x10000000 => "完全控制".into(),
         0x1301bf => "更改".into(),
         0x1200a9 | 0x120089 | 0x80000000 => "读取".into(),
         _ => format!("自定义 0x{mask:08X}"),
+    }
+}
+
+pub const LEVELS: [(u32, &str); 3] = [
+    (0x1200a9, "读取"),
+    (0x1301bf, "更改"),
+    (0x1f01ff, "完全控制"),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+struct Access {
+    name: String,
+    entries: Vec<Vec<u8>>,
+}
+
+fn snapshot(item: &SHARE_INFO_502, name: String) -> Option<Access> {
+    let sd = item.shi502_security_descriptor;
+    unsafe {
+        if sd.0.is_null() || !IsValidSecurityDescriptor(sd).as_bool() {
+            return None;
+        }
+        let (mut present, mut defaulted, mut acl) =
+            (BOOL::default(), BOOL::default(), std::ptr::null_mut());
+        GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted).ok()?;
+        if !present.as_bool() || acl.is_null() || !IsValidAcl(acl).as_bool() {
+            return None;
+        }
+        let mut entries = Vec::new();
+        for index in 0..(*acl).AceCount {
+            let mut ptr = std::ptr::null_mut();
+            GetAce(acl, index.into(), &mut ptr).ok()?;
+            if ptr.is_null() {
+                return None;
+            }
+            let size = (*ptr.cast::<ACE_HEADER>()).AceSize as usize;
+            entries.push(std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec());
+        }
+        Some(Access { name, entries })
+    }
+}
+
+impl Entry {
+    pub fn editable(&self, index: usize) -> Option<u32> {
+        if self.inherited || self.root.as_os_str().is_empty() {
+            return None;
+        }
+        let ace = self.access.as_ref()?.entries.get(index)?;
+        if !ace.starts_with(&[0, 0])
+            || !self.rules.get(index)?.starts_with("允许")
+            || self.rules[index].ends_with("· 未知账户")
+        {
+            return None;
+        }
+        let mask = u32::from_le_bytes(ace.get(4..8)?.try_into().ok()?);
+        LEVELS.iter().any(|&(m, _)| m == mask).then_some(mask)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Change {
+    before: Access,
+    root: PathBuf,
+    index: usize,
+    mask: u32,
+}
+
+impl Page {
+    pub fn change(&self) -> Option<Change> {
+        let e = self.current()?;
+        let mask = self.draft?;
+        if e.editable(self.rule)? == mask || !LEVELS.iter().any(|&(m, _)| m == mask) {
+            return None;
+        }
+        Some(Change {
+            before: e.access.clone()?,
+            root: e.root.clone(),
+            index: self.rule,
+            mask,
+        })
+    }
+}
+
+impl Change {
+    fn load(&self, expected: &Access) -> Result<Buffer, u32> {
+        let name = HSTRING::from(&self.before.name);
+        let mut buffer = Buffer(std::ptr::null_mut());
+        unsafe {
+            let code = NetShareGetInfo(PCWSTR::null(), &name, 502, &mut buffer.0);
+            if code != 0 {
+                return Err(code);
+            }
+            if buffer.0.is_null() {
+                return Err(13);
+            }
+            let item = &*buffer.0.cast::<SHARE_INFO_502>();
+            if item.shi502_type.0 & (STYPE_MASK.0 | STYPE_SPECIAL.0) != 0
+                || item.shi502_path.is_null()
+                || item.shi502_netname.is_null()
+                || PathBuf::from(item.shi502_path.to_string().map_err(|_| 13u32)?) != self.root
+                || snapshot(item, item.shi502_netname.to_string().map_err(|_| 13u32)?).as_ref()
+                    != Some(expected)
+            {
+                return Err(1306);
+            }
+        }
+        Ok(buffer)
+    }
+
+    pub fn apply(&self) -> Result<(), u32> {
+        // 仅修改刚回读的允许项掩码，保留 SID、拒绝项和原有顺序。
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().map_err(|_| 13u32)?;
+        let mut expected = self.before.clone();
+        let entry = expected.entries.get_mut(self.index).ok_or(87u32)?;
+        if !entry.starts_with(&[0, 0]) || !LEVELS.iter().any(|&(m, _)| m == self.mask) {
+            return Err(87);
+        }
+        entry
+            .get_mut(4..8)
+            .ok_or(87u32)?
+            .copy_from_slice(&self.mask.to_le_bytes());
+        let buffer = self.load(&self.before)?;
+        unsafe {
+            let sd = (*buffer.0.cast::<SHARE_INFO_502>()).shi502_security_descriptor;
+            let (mut present, mut defaulted, mut acl) =
+                (BOOL::default(), BOOL::default(), std::ptr::null_mut());
+            GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted)
+                .map_err(|_| 13u32)?;
+            let mut ptr = std::ptr::null_mut();
+            GetAce(acl, self.index as u32, &mut ptr).map_err(|_| 13u32)?;
+            (*ptr.cast::<ACCESS_ALLOWED_ACE>()).Mask = self.mask;
+            let info = SHARE_INFO_1501 {
+                shi1501_reserved: 0,
+                shi1501_security_descriptor: sd,
+            };
+            let code = NetShareSetInfo(
+                PCWSTR::null(),
+                &HSTRING::from(&self.before.name),
+                1501,
+                std::ptr::from_ref(&info).cast(),
+                None,
+            );
+            if code != 0 {
+                return Err(code);
+            }
+        }
+        self.load(&expected).map(|_| ()).map_err(|_| 299u32)
     }
 }
 
@@ -196,6 +347,7 @@ fn remote(unc: String) -> Vec<Entry> {
         inherited: false,
         rules: vec![],
         root: PathBuf::new(),
+        access: None,
     }]
 }
 
@@ -283,6 +435,7 @@ pub fn inspect(path: &Path) -> Result<Vec<Entry>, u32> {
                     unc,
                     inherited: path.components().count() != base.components().count(),
                     rules: rules(item.shi502_security_descriptor),
+                    access: snapshot(item, share),
                     root: base,
                 });
             }
@@ -369,6 +522,22 @@ mod tests {
             "{:?}",
             rows[1].rules
         );
+        if std::env::var_os("LUMA_SHARE_EDIT_LAB").is_some() {
+            assert_eq!(rows[1].editable(0), None);
+            let mut page = Page::default();
+            page.accept(0, Ok(rows));
+            assert_eq!(page.current().unwrap().editable(0), Some(LEVELS[0].0));
+            page.draft = Some(LEVELS[0].0);
+            assert!(page.change().is_none());
+            page.draft = Some(LEVELS[1].0);
+            let first = page.change().unwrap();
+            first.apply().unwrap();
+            assert_eq!(first.apply(), Err(1306));
+            page.accept(0, Ok(inspect(&root.join("Folder")).unwrap()));
+            assert_eq!(page.current().unwrap().editable(0), Some(LEVELS[1].0));
+            page.draft = Some(LEVELS[0].0);
+            page.change().unwrap().apply().unwrap();
+        }
         assert!(inspect(&root.with_file_name("other")).unwrap().is_empty());
     }
 }

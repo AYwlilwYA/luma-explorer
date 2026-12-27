@@ -12256,6 +12256,18 @@ mod win_app {
                 }
                 kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
             }
+            HitTarget::ShareDraft(level)=>{
+                if let Some(pm)=ctx.state.properties_modal.as_mut(){
+                    pm.sharing.draft=if level==0 {None} else {Some(level)};
+                    ctx.state.share_controls=Default::default();
+                }
+            }
+            HitTarget::ShareApply=>{
+                if let Some(pm)=ctx.state.properties_modal.as_mut()
+                    && let Some(change)=pm.sharing.change(){
+                    ctx.engine.send(WorkerCmd::EditShare{id:pm.sharing.begin(),path:pm.path.clone(),change});
+                }
+            }
             HitTarget::ShareRefresh=>{
                 if let Some(pm)=ctx.state.properties_modal.as_mut() {
                     ctx.engine.send(WorkerCmd::ReadShares{id:pm.sharing.begin(),path:pm.path.clone()});

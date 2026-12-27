@@ -193,6 +193,8 @@ pub mod win {
         PropertiesTab(PropsTab, usize),
         ShareRefresh,
         ShareNext(bool),
+        ShareDraft(u32),
+        ShareApply,
         ShareCopy(bool),
         ShareManage,
         PropertiesToggleReadonly,
@@ -5923,7 +5925,9 @@ pub mod win {
                                                 let n=entry.rules.len();
                                                 rows.push(ActionRow(format!("共享权限  ·  {} / {}",page.rule+1,n),rule.clone(),
                                                     if n>1{"下一条"}else{"复制权限"},if n>1{HitTarget::ShareNext(true)}else{HitTarget::ShareCopy(true)}));
-                                                if n>1{
+                                                if let Some(mask)=entry.editable(page.rule){
+                                                    rows.push(ActionRow("调整此账户的权限".into(),"仅影响当前网络共享，不更改文件系统权限".into(),"编辑权限",HitTarget::ShareDraft(mask)));
+                                                }else if n>1{
                                                     rows.push(ActionRow("完整权限列表".into(),format!("共 {n} 条共享访问规则"),"复制全部",HitTarget::ShareCopy(true)));
                                                 }
                                             }else if !remote{
@@ -5945,6 +5949,27 @@ pub mod win {
                                 }
                                 if page.result.is_some(){
                                     rows.push(ActionRow("更新共享信息".into(),"在系统属性中更改后，可重新读取".into(),"刷新",HitTarget::ShareRefresh));
+                                }
+                                if let Some(entry)=page.current()
+                                    && let Some(old)=entry.editable(page.rule)
+                                    && let Some(draft)=page.draft {
+                                    let rule=&entry.rules[page.rule];
+                                    rows.clear();
+                                    rows.push(Section(LumaIcon::Network,"编辑共享权限".into(),entry.unc.clone()));
+                                    rows.push(ActionRow("当前访问规则".into(),rule.clone(),"复制全部",HitTarget::ShareCopy(true)));
+                                    rows.push(Choices("允许此账户通过网络访问",crate::sharing::LEVELS.iter()
+                                        .map(|&(m,label)|(label,draft==m,HitTarget::ShareDraft(m))).collect()));
+                                    let detail=match draft {
+                                        0x1f01ff=>"可以读写、删除和修改权限，请仅授予受信任的账户",
+                                        0x1301bf=>"可以读取、新建、修改和删除共享中的文件",
+                                        _=>"可以浏览和读取文件，不能写入或删除",
+                                    };
+                                    rows.push(Section(LumaIcon::Network,"此共享下的所有文件夹和文件".into(),detail.into()));
+                                    rows.push(ActionRow("保留原权限".into(),"返回共享详情，不保存修改".into(),"取消",HitTarget::ShareDraft(0)));
+                                    if draft!=old {
+                                        rows.push(ActionRow(format!("{} → {}",crate::sharing::rights(old),crate::sharing::rights(draft)),
+                                            rule.clone(),"确认更改",HitTarget::ShareApply));
+                                    }
                                 }
                                 let viewport=luma_ui::RectF::new(mx+20.,cy,mw-40.,mh-140.);
                                 state.share_controls.borrow_mut().draw(canvas,&crate::appearance::palette(),viewport,cy,

@@ -386,4 +386,10 @@
 
 - 副屏底边停留后，luma-ui/edge_shelf.rs 的 DwellRow::fit_slots 在原分配上核算整项容量。shell-host 的 render_all_docks 使用 GPU 布局同一套紧凑图标和详细卡片容量，按副屏缩放换算。只交换能多显示至少一项且另一侧不丢项的最少像素，等价时先给副屏。沿用 LUMA_DEBUG=dock 的可用宽度、DPI 和开关事件。
 - 双栏均拥挤时各自滚动；不足两栏最低宽度和间距时同排交替，单栏也放不下时保持原状。沿用可打断的底边转场，无第二行。回退点 rollback/dwell-slots-47ce425。
-- 固定客机脚本 guestlab/dock9.cmd，新增 spare_pixels_restore_slots_without_displacing_visible_apps 用逐像素枚举校验紧凑、详细模式，含临界宽度。已编译，待 UE 空闲执行。真实多屏混合 DPI 需另验。
+- 固定客机脚本 guestlab/dock9.cmd，新增 spare_pixels_restore_slots_without_displacing_visible_apps 用逐像素枚举校验紧凑、详细模式，含临界宽度。固定客机 vm-out/dock9 中 shell-host 119 通过、2 忽略，luma-ui 272 通过，包含新增逐像素枚举测试。真实多屏混合 DPI 需另验。
+
+### 第五批 · 直接共享的标准权限编辑（2026-12-27）
+
+- 文件夹属性 → 共享 → 编辑权限。renderer.rs 用 luma-ui 的 PreferenceGroup、Choices、ActionRow 和 HoverDeck 呈现原规则、范围、三级选项、取消与独立确认。main.rs 在明确确认后才提交；同值不提供写入。仅本机直接共享且能识别账户的标准允许项可改。拒绝、自定义、上级目录、远程共享保留原有处理方式。添加、删除账户和创建共享仍经系统属性页。
+- sharing.rs 的 Change 记录选中规则和完整 ACE 序列，engine_worker.rs 后台按名称、目录、共享类型和规则重读复核，仅更新选中掩码，提交后再次读取并核对。进程内写入串行，外部管理员在最后核对与提交之间的并发写入不具备原子保护。NTFS 权限不变。日志 luma_files::sharing 不输出账户与路径。回退点 rollback/share-edit-2e6198a。
+- 专用客机 guestlab/share10.cmd 在临时目录验证同值不提交、过期规则拒绝、读取与更改往返，并用 Get-SmbShareAccess 核对 GUI 取消和保存。已编译，待客机执行。未验证域账户、实际双机访问和 Win11。
