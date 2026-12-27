@@ -42,6 +42,15 @@ fn video_bounds(rect: Option<Area>) -> Option<(i32, i32, i32, i32)> {
     (w >= 64 && h >= 40).then_some((l as i32, t as i32, w, h))
 }
 
+fn source_dimensions(response: &str) -> Option<(u32, u32)> {
+    let mut values = response.split_whitespace();
+    let _x = values.next()?.parse::<i32>().ok()?;
+    let _y = values.next()?.parse::<i32>().ok()?;
+    let width = values.next()?.parse::<u32>().ok()?;
+    let height = values.next()?.parse::<u32>().ok()?;
+    (width > 0 && height > 0 && values.next().is_none()).then_some((width, height))
+}
+
 struct Session {
     id: u64,
     video: bool,
@@ -79,6 +88,18 @@ impl Session {
                 0
             };
             let probe = std::env::var_os("LUMA_MEDIA_PROBE").is_some();
+            let source = if video {
+                command(&format!("where {alias} source"))
+                    .ok()
+                    .and_then(|r| source_dimensions(&r))
+                    .or_else(|| {
+                        command(&format!("where {alias} source max"))
+                            .ok()
+                            .and_then(|r| source_dimensions(&r))
+                    })
+            } else {
+                None
+            };
             let mut paused = false;
             let mut last_frame = None;
             let mut last_time = None;
@@ -92,10 +113,11 @@ impl Session {
                     }
                 }
                 if video {
-                    let next = video_bounds(*self.frame.lock().unwrap_or_else(|e| e.into_inner()));
+                    let next = video_bounds(*self.frame.lock().unwrap_or_else(|e| e.into_inner()))
+                        .map(|area| luma_ui::media_transport::Layout::video_fit(area, source));
                     if last_frame != Some(next) {
                         if probe {
-                            tracing::debug!(target:"luma_files::media",id,visible=next.is_some(),frame=?next,"media_frame");
+                            tracing::debug!(target:"luma_files::media",id,visible=next.is_some(),frame=?next,source=?source,"media_frame");
                         }
                         if let Some((x, y, w, h)) = next {
                             command(&format!("put {alias} window at {x} {y} {w} {h}"))?;
@@ -236,6 +258,14 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_rect_is_not_screen_size() {
+        assert_eq!(source_dimensions("0 0 128 80"), Some((128, 80)));
+        assert_eq!(source_dimensions("-2 8 80 128 "), Some((80, 128)));
+        for bad in ["", "0 0 0 1", "0 0 1 -1", "0 1 2", "0 0 2 3 4"] {
+            assert_eq!(source_dimensions(bad), None);
+        }
+    }
     #[test]
     fn resize_and_occlusion_preserve_frame_coordinates() {
         assert_eq!(video_bounds(None), None);

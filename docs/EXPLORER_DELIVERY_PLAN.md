@@ -405,3 +405,8 @@
 - 属性 → 共享 → 查看账户 → 添加账户。luma-ui 的 PreferenceGroup、Choices 和 ActionRow 承担账户、选项、悬停、点击与确认，renderer.rs 编排，main.rs 绑定。engine_worker.rs 后台枚举本机用户和本地组，按请求与共享入口丢弃迟到结果。过滤停用用户和已有规则的账户。选择后默认只读；确认与进入按钮错开，避免连续点击直接提交。
 - 编辑权限 → 移除规则，只允许移除该共享的标准允许项，不删除系统账户。sharing.rs 提交前重新解析新增账户并比较 SID，保留其他条目顺序，重建后回读逐条比对。删除最后一条时写入显式空 ACL。未限制访问的空指针、复杂规则、上级共享与远程共享不开放本地增删。进程外并发竞态仍存在，域用户、创建共享等保留系统入口。回退点 rollback/share-members-90912dc。
 - 固定客机 guestlab/share14.cmd，B4485479，vm-out/share14/report.log 23 项检查通过。常规 257 通过、13 忽略；独立运行 sharing_guest 验证重复添加拒绝、移除最后一项后显式空列表、恢复原权限。界面测试对空本地组 00LumaTest 添加只读，取消移除及确认移除，Get-SmbShareAccess 复核原账户保留，五规则回归通过。未验双机访问和域环境。
+
+### 第四批 · 视频预览原比例显示
+
+- apps/luma-files/src/playback.rs 在播放线程向 MCI 读取源矩形。窗口变更后按 crates/luma-ui/src/media_transport.rs 的 Layout::video_fit 将源画面等比居中到扣除进度条的区域，renderer.rs 在播放、暂停时不再垫一张静态缩略图。无源尺寸的驱动沿用原有窗口尺寸。沿用 luma_files::media 与 LUMA_MEDIA_PROBE 记录尺寸，回退点 rollback/media-aspect-b7d8ec8。
+- 固定 Win10 客机 guestlab/aspect15.cmd，3E245001，vm-out/aspect15。文件管理器 258 通过、13 忽略，UI 273、Studio 12 通过。横向和纵向无压缩 AVI 各 14 项、WAV 10 项通过。media/video 与 media/portrait 的 02-play.png 分别测到 224×140 和 129×206；横向缩小后 200×125。覆盖暂停定位、方向键、继续、菜单遮挡、调整窗口、停止再播与切文件。未覆盖像素非方形、旋转标记、硬件解码和所有编码。

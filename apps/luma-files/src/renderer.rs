@@ -4361,7 +4361,12 @@ pub mod win {
             self.cached_preview_body = body.clone();
             self.preview_max_scroll = 0.0;
 
-            if let Some(max)=self.draw_sheet(state,luma_ui::RectF::new(l+13.,box_t+6.,r-l-26.,box_b-box_t-12.),false){
+            if self.transport_layout.is_some()
+                && matches!(&state.preview,PreviewContentUi::Media{mime_type,..} if mime_type.starts_with("video/"))
+                && matches!(state.media.mode,luma_ui::media_transport::Mode::Playing | luma_ui::media_transport::Mode::Paused) {
+                // 视频子窗口两侧保留面板底色，避免露出静态缩略图。
+                self.cached_preview_body.clear();
+            } else if let Some(max)=self.draw_sheet(state,luma_ui::RectF::new(l+13.,box_t+6.,r-l-26.,box_b-box_t-12.),false){
                 self.preview_max_scroll=max;
                 self.cached_preview_body.clear();
             } else if let PreviewContentUi::Image { width: iw, height: ih, png_bytes, .. } = state.displayed_preview() {

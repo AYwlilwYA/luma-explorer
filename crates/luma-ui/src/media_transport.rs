@@ -34,6 +34,21 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// 在扣除传输控件的像素区域内等比例居中，留白不盖住进度条。
+    pub fn video_fit(
+        bounds: (i32, i32, i32, i32),
+        source: Option<(u32, u32)>,
+    ) -> (i32, i32, i32, i32) {
+        let (x, y, w, h) = bounds;
+        let Some((sw, sh)) = source.filter(|&(a, b)| a > 0 && b > 0 && w > 0 && h > 0) else {
+            return bounds;
+        };
+        let scale = (w as f64 / sw as f64).min(h as f64 / sh as f64);
+        let width = ((sw as f64 * scale).round() as i32).clamp(1, w);
+        let height = ((sh as f64 * scale).round() as i32).clamp(1, h);
+        (x + (w - width) / 2, y + (h - height) / 2, width, height)
+    }
+
     pub fn opened_top(&self, top: f32) -> f32 {
         let area = RectF::new(
             self.toggle.x,
@@ -357,6 +372,14 @@ mod tests {
         }
         assert!(!m.animating());
         assert!(m.feedback.iter().all(|f| f.value.abs() < 0.01));
+    }
+    #[test]
+    fn video_centered_on_both_axes() {
+        let r = (732, 170, 224, 206);
+        assert_eq!(Layout::video_fit(r, Some((128, 80))), (732, 203, 224, 140));
+        assert_eq!(Layout::video_fit(r, Some((80, 128))), (779, 170, 129, 206));
+        assert_eq!(Layout::video_fit(r, Some((0, 80))), r);
+        assert_eq!(Layout::video_fit(r, None), r);
     }
     #[test]
     fn compact_layout_stays_inside() {
