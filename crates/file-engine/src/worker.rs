@@ -258,7 +258,12 @@ fn index_loop(drive: char, database: &Path, status: Status, stop: &AtomicBool, w
     };
     let mut buffer = vec![0; BUFFER_SIZE];
     let mut read_ahead = None;
+    let mut next_trim = Instant::now();
     while !stop.load(Relaxed) {
+        if Instant::now() >= next_trim {
+            index.trim_wal();
+            next_trim = Instant::now() + Duration::from_secs(60);
+        }
         let mut delay = POLL_INTERVAL;
         let mut mode = IndexState::Ready;
         let result = refresh(

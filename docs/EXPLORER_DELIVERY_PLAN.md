@@ -713,3 +713,10 @@
 
 - vendor/nickel-uwu/src/lib.rs 在消息循环处理第一次定时器且 presenter.tick 返回后，复核退出信号及桌面所有者再发布就绪。apps/shell-host/src/uwp_session.rs 将 PID 与启动时间一起记录，校验同一 HWND 的所有者和就绪标记。启动中的请求共享宿主自启动起 25 秒期限，原为各等 8 秒。启动慢时等待可能增加，消息循环不参与等待。已就绪直接通过，未就绪退出记录 uwp_session 下的 activation_wait_ended。未改变支持的 Windows 版本、登录和恢复策略。回退点 rollback/uwp76。
 - 固定 Win10 客机 guestlab/act76.cmd，vm-out/act76。生命周期 2、请求合并与超时 3、nickel 22 项单测通过。未运行受限于 Win11 版本的真实宿主，不能据此判定独立登录可以激活 UWP。未部署。
+
+### 77. 日用右键与第三批卷索引空间
+
+- apps/luma-files/src/shell_ext.rs 的 CtxScheduler 共享缓存与同目标请求，点击和后台预热分开取任务，分别使用独立管道、互斥体及助手 STA。两者仍各自空闲退出。同一目标已在预热时保留单次查询，故慢处理程序本身仍可能晚到。沿用 luma_files::menu，menu query 增加 lane、queued_us、query_us、total_us、received，不写入路径。未更改菜单组件和布局。
+- crates/file-engine/src/index.rs 和 worker.rs 只在卷索引写入连接设置 8 MiB journal_size_limit。写入线程首轮、重建提交后及轮询间隔至少 60 秒检查物理日志超过保留量时，交由 SQLite 执行 wal_checkpoint(TRUNCATE)。不等待读者释放锁，忙时留给下轮，不截断文件句柄。日志用原 tracing 的 index WAL 分类。上限针对重置后，非正在使用的事务硬上限。不做 VACUUM，不主动清理离线卷，不涉及操作历史和正文索引。
+- 只读采样约 14.04 GiB，主库 7.376、WAL 6.656、共享内存 0.007。多次采样总数不变，部分有效帧数变化。离线盘与盘符变更占用已包含在统计内。旧库未改动，未在主机部署。回退点 rollback/menu77。
+- 本轮 release 文件管理器、文件管理器与引擎测试包编译通过。guestlab/menu77.cmd 已备，目标覆盖持有读事务、释放后回收、校验一致性与慢预热隔离。UnrealEditor 运行中，未启动客机，以上运行结果待验。

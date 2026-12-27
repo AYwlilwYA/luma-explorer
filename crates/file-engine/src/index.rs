@@ -11,6 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const APPLICATION_ID: i32 = 0x4b53_4645;
 const SCHEMA_VERSION: i32 = 2;
+// 只限制日志复用后的保留量。大事务和活跃读者仍可暂时超过此值。
+const WAL_RETAIN_BYTES: i64 = 8 * 1024 * 1024;
 const LINK_SCHEMA: &str = "
 CREATE UNIQUE INDEX entries_by_file ON entries(file_id, parent, name);
 CREATE TABLE pending_links(file_id INTEGER PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0);";
@@ -240,7 +242,26 @@ impl Index {
         txn.commit()?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
+        db.pragma_update(None, "journal_size_limit", WAL_RETAIN_BYTES)?;
         Ok(Self(db))
+    }
+
+    // 仅由持写入锁的索引线程调用。由 SQLite 判断是否仍有读者，绝不直接改动旁文件。
+    #[cfg(windows)]
+    pub(crate) fn trim_wal(&self) {
+        let Some(path) = self.0.path().filter(|p| !p.is_empty()) else { return };
+        let Ok(meta) = std::fs::metadata(format!("{path}-wal")) else { return };
+        if meta.len() <= WAL_RETAIN_BYTES as u64 { return; }
+        if self.0.busy_timeout(Duration::ZERO).is_err() { return; }
+        let result = self.0.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i32>(0));
+        if self.0.busy_timeout(Duration::from_millis(500)).is_err() {
+            tracing::warn!("index writer busy timeout restore failed");
+        }
+        match result {
+            Ok(0) => tracing::debug!(previous_bytes = meta.len(), "index WAL truncated"),
+            Ok(_) => tracing::debug!("index WAL trim deferred while busy"),
+            Err(err) => tracing::warn!(code = ?err.sqlite_error_code(), "index WAL trim deferred"),
+        }
     }
 
     pub(crate) fn checkpoint(&self) -> Result<Option<Checkpoint>, Error> {
@@ -320,6 +341,8 @@ impl Index {
         let version = prior.map_or(1, |current| current.version + 1);
         let committed = save_checkpoint(&txn, volume, journal, next_usn, version)?;
         txn.commit()?;
+        #[cfg(windows)]
+        self.trim_wal();
         Ok(committed)
     }
 
@@ -796,4 +819,37 @@ fn hardlink_v1_migration_preserves_searchable_rows_and_requires_alias_rebuild() 
     let page = db.search(&q, &AtomicBool::new(false), |_, _| true).unwrap();
     assert_eq!(page.items[0].item.id, 919);
     assert!(db.pending_links().unwrap().is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "uses an isolated guest directory"]
+fn index_wal_trim_preserves_reader_and_checkpoint() {
+    let path = std::path::PathBuf::from(std::env::var_os("LUMA_WAL_LAB").unwrap()).join("index77.db");
+    std::fs::File::create_new(&path).unwrap();
+    let writer = Index::open_writer(&path).unwrap();
+    let wal = format!("{}-wal", path.display());
+    let size = || std::fs::metadata(&wal).unwrap().len();
+    let limit: i64 = writer.0.query_row("PRAGMA journal_size_limit", [], |r| r.get(0)).unwrap();
+    assert_eq!(limit, WAL_RETAIN_BYTES);
+    writer.0.execute_batch("INSERT INTO checkpoint VALUES(1,'lab',1,10,1,0); CREATE TABLE sample(data BLOB);").unwrap();
+    let reader = Index::open_reader(&path).unwrap();
+    let hold = reader.0.unchecked_transaction().unwrap();
+    assert_eq!(reader.checkpoint().unwrap().unwrap().next_usn, 10);
+    writer.0.execute_batch("BEGIN; INSERT INTO sample VALUES(zeroblob(12582912)); UPDATE checkpoint SET next_usn=11; COMMIT;").unwrap();
+    let peak = size();
+    assert!(peak > WAL_RETAIN_BYTES as u64);
+    writer.trim_wal();
+    assert_eq!(size(), peak);
+    assert_eq!(reader.checkpoint().unwrap().unwrap().next_usn, 10);
+    hold.commit().unwrap();
+    writer.trim_wal();
+    eprintln!("peak={peak} after={}", size());
+    assert_eq!(size(), 0);
+    assert_eq!(reader.checkpoint().unwrap().unwrap().next_usn, 11);
+    let bytes: i64 = reader.0.query_row("SELECT length(data) FROM sample", [], |r| r.get(0)).unwrap();
+    assert_eq!(bytes, 12582912);
+    assert_eq!(writer.0.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0)).unwrap(), 500);
+    let check: String = reader.0.query_row("PRAGMA quick_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(check, "ok");
 }
