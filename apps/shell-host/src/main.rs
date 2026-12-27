@@ -9950,7 +9950,7 @@ fn run_windows_host() {
             }
         }
 
-        fn finish_notification_open(&mut self, id: (u64, u64), banner: bool, ok: bool, reason: &str) {
+        fn notification_source_live(&self, id: (u64, u64), banner: bool) -> bool {
             let banner_live = self.toast_banner.as_ref().is_some_and(|tb| {
                 tb.notif_id == Some(id.0) && tb.version == id.1 && tb.visible && !tb.closing
             });
@@ -9960,7 +9960,11 @@ fn run_windows_host() {
                     && nc.item_meta.get(&id.0).is_some_and(|m| m.4 == id.1)
                     && nc.center.items.iter().any(|item| item.id == id.0 && !item.dismissing)
             });
-            if !(if banner { banner_live } else { center_live }) {
+            if banner { banner_live } else { center_live }
+        }
+
+        fn finish_notification_open(&mut self, id: (u64, u64), banner: bool, ok: bool, reason: &str) {
+            if !self.notification_source_live(id, banner) {
                 log_input_event("notif", &format!("open_stale reason={reason}"));
                 return;
             }
@@ -16464,7 +16468,10 @@ fn run_windows_host() {
 
             // 3c-toast. Stage K r148: Top-right slide-in notification toast banner animation + 5s auto-dismiss
             if let Some(job) = self.notif_open.as_ref() {
-                if let Some(outcome) = job.poll() {
+                if !self.notification_source_live(job.id, job.banner) {
+                    log_input_event("notif", "open_stale reason=source_changed");
+                    self.notif_open = None;
+                } else if let Some(outcome) = job.poll() {
                     let (id, banner) = (job.id, job.banner);
                     self.notif_open = None;
                     self.finish_notification_open(id, banner, outcome.opened(), outcome.reason());

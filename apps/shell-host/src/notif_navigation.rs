@@ -148,7 +148,8 @@ pub struct Pending {
     pub id: (u64, u64),
     pub banner: bool,
     result: std::sync::mpsc::Receiver<Result<(), &'static str>>,
-    start: std::time::Instant,
+    deadline: std::time::Instant,
+    _live: std::sync::Arc<()>,
 }
 
 #[cfg(windows)]
@@ -181,7 +182,10 @@ impl Pending {
         ms.map_or(std::time::Duration::from_secs(10), |ms| std::time::Duration::from_millis(ms.clamp(50, 60_000)))
     }
 
-    fn spawn(id: (u64, u64), banner: bool, work: impl FnOnce() -> Result<(), &'static str> + Send + 'static) -> Option<Self> {
+    fn spawn(id: (u64, u64), banner: bool, work: impl FnOnce(std::time::Instant, std::sync::Weak<()>) -> Result<(), &'static str> + Send + 'static) -> Option<Self> {
+        let deadline = std::time::Instant::now() + Self::timeout();
+        let live = std::sync::Arc::new(());
+        let weak = std::sync::Arc::downgrade(&live);
         let (tx, result) = std::sync::mpsc::channel();
         std::thread::Builder::new().name("luma-notif-open".into()).spawn(move || {
             if let Ok(ms) = std::env::var("LUMA_TEST_NOTIF_OPEN_DELAY_MS") {
@@ -189,13 +193,15 @@ impl Pending {
                     std::thread::sleep(std::time::Duration::from_millis(ms.min(30_000)));
                 }
             }
-            let _ = tx.send(work());
+            if weak.strong_count() != 0 && std::time::Instant::now() < deadline {
+                let _ = tx.send(work(deadline, weak));
+            }
         }).ok()?;
-        Some(Self { id, banner, result, start: std::time::Instant::now() })
+        Some(Self { id, banner, result, deadline, _live: live })
     }
 
     pub fn luma_settings(id:(u64,u64),banner:bool)->Option<Self>{
-        Self::spawn(id,banner,||{
+        Self::spawn(id,banner,|_, _|{
             let exe=shell_core::suite_apps::SuiteApp::Settings.installed_path().ok_or("settings_missing")?;
             let page=shell_core::suite_apps::settings_page("ms-settings:").ok_or("settings_route")?;
             crate::launch_placement::spawn(std::process::Command::new(exe).arg("--tab").arg(page.to_string()))
@@ -204,13 +210,20 @@ impl Pending {
     }
 
     pub fn launch(id: (u64, u64), banner: bool, target: String) -> Option<Self> {
-        Self::spawn(id, banner, move || unsafe {
+        if platform_win32::apps_index::packaged_id(&target).is_some() {
+            let host = crate::uwp_session::generation();
+            return Self::spawn(id, banner, move |deadline, live| {
+                crate::launch_placement::notification_package(&target, host, deadline, live)
+            });
+        }
+        if target.starts_with(r"shell:AppsFolder\") {
+            return None;
+        }
+        Self::spawn(id, banner, move |_, _| unsafe {
             use windows::{Win32::{System::Com::*, UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL}}, core::{HSTRING, w}};
             let co = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let opened = if co.is_err() {
                 false
-            } else if target.starts_with(r"shell:AppsFolder\") {
-                platform_win32::apps_index::activate_packaged_app(&target).is_ok()
             } else {
                 let file = HSTRING::from(target);
                 let mut request = SHELLEXECUTEINFOW {
@@ -229,14 +242,14 @@ impl Pending {
     }
 
     pub fn focus_window(id: (u64, u64), banner: bool, hwnd_raw: isize, pid: u32) -> Option<Self> {
-        Self::spawn(id, banner, move || if focus(hwnd_raw, pid) { Ok(()) } else { Err("focus_failed") })
+        Self::spawn(id, banner, move |_, _| if focus(hwnd_raw, pid) { Ok(()) } else { Err("focus_failed") })
     }
 
     pub fn poll(&self) -> Option<OpenOutcome> {
         match self.result.try_recv() {
             Ok(Ok(())) => Some(OpenOutcome::Opened),
             Ok(Err(reason)) => Some(OpenOutcome::Failed(reason)),
-            Err(std::sync::mpsc::TryRecvError::Empty) if self.start.elapsed() < Self::timeout() => None,
+            Err(std::sync::mpsc::TryRecvError::Empty) if std::time::Instant::now() < self.deadline => None,
             Err(_) => Some(OpenOutcome::TimedOut),
         }
     }
@@ -245,6 +258,61 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn replaced_card_cancels_waiting_package_without_dispatch() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let (ready, waiting) = channel();
+        let (resume, gate) = channel();
+        let (result, received) = channel();
+        let pending = Pending::spawn((9, 1), true, move |deadline, live| {
+            ready.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(3)).unwrap();
+            let outcome = crate::launch_placement::notification_package(
+                r"shell:AppsFolder\Luma.NotPresent_123456789abcd!App", None, deadline, live,
+            );
+            result.send(outcome).unwrap();
+            outcome
+        }).unwrap();
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(pending);
+        resume.send(()).unwrap();
+        assert_eq!(received.recv_timeout(Duration::from_secs(3)).unwrap(), Err("host_unavailable"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expired_notification_and_invalid_package_cannot_launch() {
+        let live = std::sync::Arc::new(());
+        let result = crate::launch_placement::notification_package(
+            "", None, std::time::Instant::now(), std::sync::Arc::downgrade(&live),
+        );
+        assert_eq!(result, Err("host_unavailable"));
+        assert!(Pending::launch((1, 2), true, r"shell:AppsFolder\bad id".into()).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "隔离客机激活 Windows 设置"]
+    fn notification_guest_settings() {
+        use std::time::{Duration, Instant};
+        assert_eq!(std::env::var("LUMA_RESUME_LAB").as_deref(), Ok("activate50"));
+        let source = "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+        let Target::Direct(path) = target(source, None) else { panic!("missing application") };
+        let start = Instant::now();
+        let job = Pending::launch((1, 2), true, path).unwrap();
+        loop {
+            if let Some(result) = job.poll() {
+                println!("notification settings {result:?} elapsed={:?}", start.elapsed());
+                assert_eq!(result, OpenOutcome::Opened);
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(12));
+            std::thread::sleep(Duration::from_millis(16));
+        }
+    }
+
     #[test]
     fn notification_prefers_safe_destination_and_never_launches_arbitrary_text() {
         let uri = "https://example.org/mail/5";

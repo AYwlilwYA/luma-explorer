@@ -403,6 +403,58 @@ fn resume_settings(path: &str, origin: Option<&Origin>, start: Instant, generati
         })
 }
 
+fn dispatch_package(
+    target: &str,
+    host: Option<Instant>,
+    budget: Option<Duration>,
+    current_host: impl Fn() -> bool + Send + 'static,
+) -> windows::core::Result<Option<u32>> {
+    let app = target.to_owned();
+    let activate = move |deadline| {
+        if !current_host() {
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x800704C7u32 as i32)));
+        }
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if com.is_err() { return Err(windows::core::Error::from_hresult(com)); }
+        let result = platform_win32::apps_index::activate_packaged_guarded(&app, deadline, current_host);
+        unsafe { CoUninitialize(); }
+        result
+    };
+    if let Some(limit) = budget {
+        pending::bounded(target, host, limit, move |until| activate(Some(until)))
+            .unwrap_or_else(|hr| Err(windows::core::Error::from_hresult(windows::core::HRESULT(hr as i32))))
+    } else { activate(None) }
+}
+
+// 通知使用自己的超时和失败反馈，避免再弹一条启动失败通知。
+pub(crate) fn notification_package(
+    target: &str,
+    host: Option<Instant>,
+    deadline: Instant,
+    live: std::sync::Weak<()>,
+) -> Result<(), &'static str> {
+    let current = move || live.strong_count() != 0 && Instant::now() < deadline
+        && crate::uwp_session::generation() == host;
+    if !current() || host.is_some_and(|epoch| !crate::uwp_session::await_ready_while(epoch, &current)) {
+        return Err("host_unavailable");
+    }
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let pid = dispatch_package(target, host, Some(remaining().min(Duration::from_secs(8))), current.clone())
+        .map_err(|hr| match hr.code().0 as u32 {
+            0x800705B4 => "timeout",
+            0x800703E5 => "launch_pending",
+            _ => "launch_failed",
+        })?;
+    if !current() {
+        return Err("superseded");
+    }
+    if presentation::needs_check(target)
+        && !presentation::wait(target, pid, remaining().min(Duration::from_secs(6)), current) {
+        return Err("window_unconfirmed");
+    }
+    Ok(())
+}
+
 fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::PathBuf>) {
     let target = path.to_owned();
     let generation = LATEST.load(Ordering::Relaxed);
@@ -447,21 +499,7 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
             return;
         }
         let current_host = move || host == crate::uwp_session::generation();
-        let app = target.clone();
-        let activate = move |deadline| {
-            if !current_host() {
-                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x800704C7u32 as i32)));
-            }
-            let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            if com.is_err() { return Err(windows::core::Error::from_hresult(com)); }
-            let result = platform_win32::apps_index::activate_packaged_guarded(&app, deadline, current_host);
-            unsafe { CoUninitialize(); }
-            result
-        };
-        let result = if guarded {
-            pending::bounded(&target, host, Duration::from_secs(8), move |until| activate(Some(until)))
-                .unwrap_or_else(|hr| Err(windows::core::Error::from_hresult(windows::core::HRESULT(hr as i32))))
-        } else { activate(None) };
+        let result = dispatch_package(&target, host, guarded.then_some(Duration::from_secs(8)), current_host);
         let mut confirmed = true;
         if host.is_some() && presentation::needs_check(&target) && let Ok(pid) = &result {
             confirmed = presentation::wait(&target, *pid, Duration::from_secs(6), current_host);

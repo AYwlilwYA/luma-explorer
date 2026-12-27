@@ -41,7 +41,14 @@ pub(crate) fn generation() -> Option<Instant> {
 
 // 所有请求共享宿主的启动期限。已运行的宿主无需再等一个启动周期。
 pub(crate) fn await_ready(start: Instant) -> bool {
+    await_ready_while(start, || true)
+}
+
+pub(crate) fn await_ready_while(start: Instant, current: impl Fn() -> bool) -> bool {
     loop {
+        if !current() {
+            return false;
+        }
         let Some((pid, epoch)) = active() else {
             return false;
         };

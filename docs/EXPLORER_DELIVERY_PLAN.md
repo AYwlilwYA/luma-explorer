@@ -777,3 +777,7 @@
 ### 89. 大图标缩略图的按压反馈
 - 回退点 rollback/thumbnail89。luma-ui::file_grid::FileGrid::draw 对缩略图固定图像和命中位置。文件管理器 main.rs 绑定按下、释放及取消，state.rs 的 step_ui_anims 推进公共 HoverDeck，renderer.rs 按窗格和行传入 press_amount。原有选中框、微光和点击晕染沿用。普通图标升降也改为连续值。
 - 固定 Win10 客机，vm-out/thumb89/measure.txt。将主机在用程序复制到客机运行，第一张图片顶部空闲 142、悬停 141、按住 143、松开 141、移走 142。原脚本第二次替换客机文件遇占用，未计入。复位后 guestlab/verify89.cmd 独立运行修复版，15 张采样中图像 x=229..324、y=142..213 均与静止时相同。卡片底色采样 B 通道按下 51→54→65→82→83，松开进入选中后 109→100→96→92→90。未部署。
+
+### 88. 从通知打开打包应用
+- 回退点 rollback/notification88。通知与常规入口共用 dispatch_package，使用原通知倒计时、存活凭证与发起时宿主代次。设置、商店、计算器须核实前台内容。沿用 notif 的 open_stale 和打开失败反馈。已派发的 Windows 操作不能保证撤回。
+- vm-out/act88，19 项通过，Win10 原生桌面从通知处理入口冷启真实设置约 779 ms。首次随即最小化后 resume_guest_settings 在 2.2 ms 返回失败；同一客机再由通知入口打开约 332 ms，原窗口还原约 111 ms。间歇失败仍需追踪，不能视为已解决。未实测整组通知交互及 Win11 无 Explorer。未部署。

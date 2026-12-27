@@ -612,7 +612,7 @@ pub fn activate_packaged_until(path: &str, deadline: Option<std::time::Instant>)
 pub fn activate_packaged_guarded(
     path: &str,
     deadline: Option<std::time::Instant>,
-    current: impl Fn() -> bool + Copy + Send + 'static,
+    current: impl Fn() -> bool + Send + 'static,
 ) -> windows::core::Result<Option<u32>> {
     let check = move || {
         check_launch_time(deadline)?;
@@ -629,7 +629,7 @@ pub fn activate_packaged_guarded(
         crate::log_input_event("app_activate", &format!(
             "stage=request shell={shell} managed={} elevated={:?}", crate::shell_launcher::active(), elevated_host()));
     }
-    match activate_with_manager(id, check) {
+    match activate_with_manager(id, &check) {
         Ok(pid) => Ok(Some(pid)),
         Err(err) if retry_entry(err.code()) => {
             check()?;
