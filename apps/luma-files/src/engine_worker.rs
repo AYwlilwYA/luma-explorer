@@ -5984,7 +5984,7 @@ pub mod win {
                                 hwnd_raw,
                                 WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Table {
                                     sheet, sheet_index, sheet_count,
-                                    rows,
+                                    rows:std::sync::Arc::new(rows),
                                     truncated,
                                 } },
                             );

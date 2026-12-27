@@ -62,6 +62,11 @@ impl Default for PreviewOptions {
     }
 }
 
+#[path = "preview_cells.rs"]
+mod cells;
+pub use cells::SheetCells;
+use cells::collect_sheet;
+
 #[derive(Debug)]
 pub enum Preview {
     Png {
@@ -79,7 +84,7 @@ pub enum Preview {
         sheet: String,
         sheet_index: u16,
         sheet_count: u32,
-        rows: Vec<Vec<String>>,
+        rows: SheetCells,
         truncated: bool,
     },
     Archive {
@@ -330,7 +335,7 @@ fn visible_sheet(sheets:&[calamine::Sheet],index:u16)->Result<(String,u32),Error
     Ok((sheet.name.clone(),count as u32))
 }
 
-fn spreadsheet_preview(data: &[u8], extension: &str, sheet_index:u16) -> Result<Preview, Error> {
+fn spreadsheet_preview(data: &[u8], extension: &str, sheet_index:u16, cancel:&std::sync::atomic::AtomicBool) -> Result<Preview, Error> {
     let mut zip = open_zip(data)?;
     let mut decoded_size = 0_u64;
     for index in 0..zip.len() {
@@ -351,7 +356,7 @@ fn spreadsheet_preview(data: &[u8], extension: &str, sheet_index:u16) -> Result<
         let mut reader = workbook
             .worksheet_cells_reader(&sheet)
             .map_err(|_| Error::InvalidRecord)?;
-        collect_sheet(sheet, sheet_index,sheet_count, || {
+        collect_sheet(sheet, sheet_index,sheet_count, cancel, || {
             reader.next_cell().map_err(|_| Error::InvalidRecord)
         })
     } else {
@@ -361,60 +366,10 @@ fn spreadsheet_preview(data: &[u8], extension: &str, sheet_index:u16) -> Result<
         let mut reader = workbook
             .worksheet_cells_reader(&sheet)
             .map_err(|_| Error::InvalidRecord)?;
-        collect_sheet(sheet, sheet_index,sheet_count, || {
+        collect_sheet(sheet, sheet_index,sheet_count, cancel, || {
             reader.next_cell().map_err(|_| Error::InvalidRecord)
         })
     }
-}
-
-fn collect_sheet<'a>(
-    sheet: String,
-    sheet_index:u16,
-    sheet_count:u32,
-    mut next: impl FnMut() -> Result<Option<calamine::Cell<calamine::DataRef<'a>>>, Error>,
-) -> Result<Preview, Error> {
-    let mut rows = vec![vec![String::new(); 40]; 100];
-    let (mut height, mut width) = (0, 0);
-    let mut truncated = false;
-    for index in 0..40_000 {
-        let Some(cell) = next()? else { break };
-        let (row, column) = cell.get_position();
-        if row >= 100 || index == 39_999 {
-            truncated = true;
-            break;
-        }
-        if column >= 40 {
-            truncated = true;
-            continue;
-        }
-        let (row, column) = (row as usize, column as usize);
-        height = height.max(row + 1);
-        width = width.max(column + 1);
-        let value = calamine::Data::from(cell.get_value().clone()).to_string();
-        rows[row][column] = if value.len() > 1024 {
-            truncated = true;
-            let boundary = value
-                .char_indices()
-                .map(|(offset, _)| offset)
-                .take_while(|offset| *offset <= 1024)
-                .last()
-                .unwrap_or(0);
-            value[..boundary].to_owned()
-        } else {
-            value
-        };
-    }
-    rows.truncate(height);
-    for row in &mut rows {
-        row.truncate(width);
-    }
-    Ok(Preview::Table {
-        sheet,
-        sheet_index,
-        sheet_count,
-        rows,
-        truncated,
-    })
 }
 
 fn text_preview(mut data: Vec<u8>) -> Result<Preview, Error> {

@@ -562,3 +562,10 @@
 - 普通页眉页脚段落支持简单和复合 PAGE、NUMPAGES、SECTIONPAGES 域，按预览页数生成，支持当前节起始编号、罗马数字等。其他域仅保留已有显示结果。应用仍由 renderer.rs 的侧栏和速览使用 luma-ui 的 document::Pager、SharedAxisAnim，没有新增控件或改变翻页命中区域。
 - 固定 Win10 客机 guestlab/word51.cmd 与 vm-out/word51/run.log。两项通过。三页样本对照首页、偶数页、普通页的不同页眉颜色和正文位置，页脚内嵌内容控件的缓存值为 999/888，逐页像素与手写 1/3、2/3、3/3 的参照文档一致。原正文分页、图片、表格和取消测试通过。
 - 限制：多节不套用末节页眉页脚，表格内域不重算，浮动图形、复杂制表位、特殊字段开关及实际 Office 印刷分页不保证一致。未在安装 Word 的设备对照打印渲染。
+
+### 第四批 · 工作表按真实行列浏览
+
+- 回退点 rollback/book52。取代前 100 行、40 列、单格 1024 字节限制。XLSX、XLSM、XLSB 流式读取，按原始坐标保存非空值，切换目标时检查取消标识。保留压缩包展开总量 32 MiB 限制，单表最多扫描 1,048,576 条单元格记录，保存 524,288 项或 16 MiB 文本。超出时显示摘录，不承诺重算公式、还原格式或参数无限大。
+- crates/luma-ui/src/sheet_grid.rs 的 Grid 按可见范围查询单格，双轴复用 scrollbar::ScrollBar 的命中、拖动、悬停和收起动画。renderer.rs 的 draw_sheet 同时用于侧栏及空格速览，main.rs 的 sheet_input 绑定方向键、Page Up/Down、Home/End、Ctrl+Home/End、Ctrl+C。UI Studio 通过 DemoSheet 使用同一网格。复制 TSV 保持中间空格和空行，转义引号与分隔符，整个矩形超过 16 MiB 时可单独复制选中值。
+- RUST_LOG=file_engine::preview::sheet=debug,luma_files::workbook=debug 可查读取量、页序、滚动偏移和选格坐标，不记录内容。验收入口 guestlab/book52.cmd，使用 AX510 和 A510 样本，定位远端、拖动双轴、跨隐藏工作表和复制，另查 XFD1048576 稀疏坐标与复制保护。
+- 构建 F444A296。固定 Win10 客机 vm-out/book52/engine_tests.log 与 ui_tests.log 定向 3+2 项通过，覆盖稀疏存储、TSV 转义与空行、隐藏工作表、选格和键盘定位边界。GUI 脚本路径检查已修正，重跑前 UnrealEditor 重启，已关机复位。保留 guestlab/grid52.cmd 仅续测 GUI，不重跑以上用例。未完成真实鼠标拖动、剪贴板与 XLSB 验收。

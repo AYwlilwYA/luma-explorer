@@ -19,10 +19,6 @@ pub struct Cursor {
 }
 
 impl Cursor {
-    pub fn value<'a>(&self, rows: &'a [Vec<String>]) -> Option<&'a str> {
-        let (r, c) = self.selected?;
-        Some(rows.get(r)?.get(c)?.as_str())
-    }
     pub fn apply(&mut self, a: Action) {
         match a {
             Action::Cell(r, c) => self.selected = (self.selected != Some((r, c))).then_some((r, c)),
@@ -39,7 +35,9 @@ impl Cursor {
 
 pub struct Sheet<'a> {
     pub name: &'a str,
-    pub rows: &'a [Vec<String>],
+    pub rows: usize,
+    pub columns: usize,
+    pub value: &'a dyn Fn(usize, usize) -> &'a str,
     pub page: u16,
     pub count: u32,
     pub truncated: bool,
@@ -60,13 +58,108 @@ fn col_label(col: usize) -> String {
 #[derive(Default)]
 pub struct Grid {
     motion: HoverDeck<Action>,
+    bars: [crate::ScrollBar; 2],
+    metrics: [crate::ScrollMetrics; 2],
+    visible: f32,
+    fit: usize,
+    offset: f32,
+    start: usize,
+    cw: f32,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scroll {
+    Vertical(f32),
+    Horizontal(usize),
+}
+#[derive(Clone, Copy)]
+pub enum Key {
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
 impl Grid {
+    pub fn dragging(&self) -> bool {
+        self.bars.iter().any(|b| b.dragging())
+    }
+    pub fn release(&mut self) {
+        for b in &mut self.bars {
+            b.release();
+        }
+    }
+    pub fn scroll(&mut self, x: f32, y: f32, press: bool) -> Option<Scroll> {
+        for (i, b) in self.bars.iter_mut().enumerate() {
+            let m = self.metrics[i];
+            let pos = if press {
+                b.press(m, x, y)
+            } else {
+                b.move_to(m, x, y)
+            };
+            if let Some(pos) = pos {
+                return Some(if i == 0 {
+                    Scroll::Vertical(pos)
+                } else {
+                    Scroll::Horizontal((pos / self.cw.max(1.)).round() as usize)
+                });
+            }
+        }
+        None
+    }
+    pub fn navigate(
+        &self,
+        cursor: &mut Cursor,
+        key: Key,
+        ctrl: bool,
+        rows: usize,
+        columns: usize,
+    ) -> Option<f32> {
+        if rows == 0 || columns == 0 || self.visible <= 0. || self.fit == 0 {
+            return None;
+        }
+        let page = (self.visible / 25.).floor().max(1.) as usize;
+        let first = (self.offset / 25.).ceil() as usize;
+        let (mut r, mut c) = cursor.selected.unwrap_or((first, self.start));
+        match key {
+            Key::Left => c = if ctrl { 0 } else { c.saturating_sub(1) },
+            Key::Right => c = if ctrl { columns - 1 } else { c + 1 },
+            Key::Up => r = if ctrl { 0 } else { r.saturating_sub(1) },
+            Key::Down => r = if ctrl { rows - 1 } else { r + 1 },
+            Key::PageUp => r = r.saturating_sub(page),
+            Key::PageDown => r += page,
+            Key::Home => {
+                c = 0;
+                if ctrl {
+                    r = 0;
+                }
+            }
+            Key::End => {
+                c = columns - 1;
+                if ctrl {
+                    r = rows - 1;
+                }
+            }
+        }
+        r = r.min(rows - 1);
+        c = c.min(columns - 1);
+        cursor.selected = Some((r, c));
+        cursor.column = self.start.min(c).max((c + 1).saturating_sub(self.fit));
+        let top = r as f32 * 25.;
+        Some(
+            self.offset
+                .clamp((top + 25. - self.visible).min(top).max(0.), top),
+        )
+    }
+
     pub fn tick(&mut self, dt: f32) -> bool {
-        self.motion.tick(dt)
+        self.motion.tick(dt) | self.bars[0].tick(dt) | self.bars[1].tick(dt)
     }
     pub fn active(&self) -> bool {
-        self.motion.is_animating()
+        self.motion.is_animating() || self.bars.iter().any(|b| b.is_animating())
     }
     pub fn draw(
         &mut self,
@@ -80,6 +173,8 @@ impl Grid {
         press: Option<(f32, f32)>,
         mut hit: impl FnMut(RectF, Action),
     ) -> f32 {
+        self.metrics = Default::default();
+        self.visible = 0.;
         if b.w < 96. || b.h < 96. {
             return 0.;
         }
@@ -137,11 +232,19 @@ impl Grid {
             TextStyle::BodyBold,
             p.text_primary,
         );
-        let columns = data.rows.iter().map(Vec::len).max().unwrap_or(0);
-        let start = cursor.column.min(columns.saturating_sub(1));
-        let fit = (((b.w - 40.) / 98.).floor() as usize).clamp(1, 40);
+        let columns = data.columns;
+        let gutter = if data.rows > 99999 {
+            62.
+        } else if data.rows > 999 {
+            50.
+        } else {
+            33.
+        };
+        let available = (b.w - gutter - 18.).max(1.);
+        let fit = ((available / 98.).floor() as usize).clamp(1, 40);
+        let start = cursor.column.min(columns.saturating_sub(fit));
         let end = (start + fit).min(columns);
-        let cw = (b.w - 40.) / (end - start).max(1) as f32;
+        let cw = available / (end - start).max(1) as f32;
         let by = bottom - 28.;
         button(
             RectF::new(x, by, 26., 28.),
@@ -169,7 +272,7 @@ impl Grid {
             button(
                 RectF::new(right - copy_w, by, copy_w, 28.),
                 &copy,
-                (!data.rows.is_empty()).then_some(Action::Copy),
+                (data.rows > 0).then_some(Action::Copy),
             );
         }
         if data.has_original && b.w >= 190. {
@@ -181,8 +284,9 @@ impl Grid {
         }
         let head = top + 31.;
         let body = head + 23.;
-        let visible = (by - 3. - body).max(0.);
-        let height = data.rows.len() as f32 * 25.;
+        let hbar = if columns > fit { 18. } else { 0. };
+        let visible = (by - 3. - body - hbar).max(0.);
+        let height = data.rows as f32 * 25.;
         let max = (height - visible).max(0.);
         let offset = scroll.clamp(0., max);
         c.fill_rounded(RectF::new(x, head, b.w, 23.), 5., p.accent_soft);
@@ -195,14 +299,19 @@ impl Grid {
         for col in start..end {
             c.draw_text_vcenter(
                 &col_label(col),
-                RectF::new(x + 39. + (col - start) as f32 * cw, head, cw - 6., 23.),
+                RectF::new(
+                    x + gutter + 6. + (col - start) as f32 * cw,
+                    head,
+                    cw - 6.,
+                    23.,
+                ),
                 TextStyle::Caption,
                 p.accent,
             );
         }
         let view = RectF::new(x, body, b.w, visible);
         c.push_clip(view);
-        if data.rows.is_empty() {
+        if data.rows == 0 {
             c.draw_text_vcenter(
                 if data.truncated {
                     "数据超出预览范围"
@@ -214,9 +323,9 @@ impl Grid {
                 p.text_secondary,
             );
         }
-        for (i, row) in data.rows.iter().enumerate().skip((offset / 25.) as usize) {
+        for i in (offset / 25.) as usize..data.rows {
             let y = body + i as f32 * 25. - offset;
-            if y >= by - 3. {
+            if y >= body + visible {
                 break;
             }
             if i % 2 == 1 {
@@ -228,12 +337,12 @@ impl Grid {
             }
             c.draw_text_vcenter(
                 &(i + 1).to_string(),
-                RectF::new(x + 6., y, 27., 25.),
+                RectF::new(x + 3., y, gutter - 4., 25.),
                 TextStyle::Caption,
                 p.text_secondary,
             );
             for col in start..end {
-                let rect = RectF::new(x + 33. + (col - start) as f32 * cw, y, cw - 2., 24.);
+                let rect = RectF::new(x + gutter + (col - start) as f32 * cw, y, cw - 2., 24.);
                 let key = Action::Cell(i, col);
                 if let Some(v) = crate::SideNavRow::visible_rect(rect, view) {
                     zone(v, key);
@@ -245,7 +354,8 @@ impl Grid {
                 } else if hot > 0.001 {
                     c.fill_rounded(rect, 4., p.text_primary.with_alpha(hot * 0.085));
                 }
-                if let Some(v) = row.get(col) {
+                let v = (data.value)(i, col);
+                if !v.is_empty() {
                     c.draw_text_vcenter(
                         v,
                         RectF::new(rect.x + 6., y, rect.w - 10., 24.),
@@ -256,18 +366,24 @@ impl Grid {
             }
         }
         c.pop_clip();
-        if max > 0. && visible > 1. {
-            let thumb = (visible * visible / height).max(14.).min(visible);
-            c.fill_rounded(
-                RectF::new(
-                    right - 5.,
-                    body + offset / max * (visible - thumb),
-                    4.,
-                    thumb,
-                ),
-                2.,
-                p.text_secondary.with_alpha(0.6),
+        self.offset = offset;
+        self.visible = visible;
+        self.fit = fit;
+        self.cw = cw;
+        self.start = start;
+        self.metrics[0] = crate::ScrollMetrics::vertical(view, max, offset);
+        if hbar > 0. {
+            self.metrics[1] = crate::ScrollMetrics::horizontal(
+                RectF::new(x + gutter, body + visible, available, hbar),
+                (columns - fit) as f32 * cw,
+                start as f32 * cw,
             );
+        }
+        for (bar, m) in self.bars.iter_mut().zip(self.metrics) {
+            bar.set_hover_from_cursor(m, Some(pointer));
+            if m.is_scrollable() {
+                bar.draw(c, m, p.text_secondary);
+            }
         }
         c.pop_clip();
         self.motion.set_hovered(hovered);
@@ -282,9 +398,30 @@ fn grid_selection_does_not_leak_between_columns() {
     assert_eq!(col_label(26), "AA");
     assert_eq!(col_label(39), "AN");
     let mut c = Cursor::default();
-    let rows = vec![vec!["example".into()]];
     c.apply(Action::Cell(0, 0));
-    assert_eq!(c.value(&rows), Some("example"));
+    assert_eq!(c.selected, Some((0, 0)));
     c.apply(Action::Column(2));
-    assert_eq!(c.value(&rows), None);
+    assert_eq!(c.selected, None);
+}
+
+#[test]
+fn sparse_sheet_navigation_reaches_excel_edges() {
+    let mut c = Cursor::default();
+    let grid = Grid {
+        visible: 240.,
+        fit: 4,
+        ..Default::default()
+    };
+    assert_eq!(
+        grid.navigate(&mut c, Key::End, true, 1048576, 16384),
+        Some(26214160.)
+    );
+    assert_eq!(c.selected, Some((1048575, 16383)));
+    assert_eq!(c.column, 16380);
+    assert_eq!(col_label(16383), "XFD");
+    assert_eq!(
+        grid.navigate(&mut c, Key::Home, true, 1048576, 16384),
+        Some(0.)
+    );
+    assert_eq!(c.selected, Some((0, 0)));
 }

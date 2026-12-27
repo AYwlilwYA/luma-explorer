@@ -1103,6 +1103,7 @@ mod win_app {
         pending_collapse_click: Option<(PaneId, String, usize)>,
         marquee_start: Option<MarqueeDrag>,
         scrollbar_drag: Option<(PaneId, f32, f32)>,
+        sheet_drag: Option<usize>,
         sidebar_scrollbar_drag: Option<(f32, f32)>,
         before_resize: Option<DetailsColumnWidths>,
         col_resize_drag: Option<(DetailsColKind, f32, f32)>,
@@ -2779,6 +2780,7 @@ mod win_app {
                     pending_collapse_click: None,
                     marquee_start: None,
                     scrollbar_drag: None,
+                    sheet_drag: None,
                     sidebar_scrollbar_drag: None,
                     before_resize: None,
                     col_resize_drag: None,
@@ -5928,6 +5930,87 @@ mod win_app {
         if check_saved(ctx,saved){ctx.state.quick.config.order=order;ctx.state.rebuild_quick();}
     }
 
+    fn sheet_input(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::WM_KILLFOCUS;
+        use luma_ui::sheet_grid::{Key,Scroll};
+        if !matches!(msg,WM_LBUTTONDOWN|WM_MOUSEMOVE|WM_LBUTTONUP|WM_CANCELMODE|WM_CAPTURECHANGED|WM_KILLFOCUS|WM_KEYDOWN) {
+            return false;
+        }
+        let (mut capture,mut release)=(false,false);
+        let handled=APP.with(|cell|{
+            let Ok(mut app)=cell.try_borrow_mut() else{return false};
+            let Some(ctx)=app.as_mut() else{return false};
+            let large=ctx.state.active_popup==ActivePopup::QuickLookModal;
+            let ready=if large{!ctx.state.modal_anim.active && !ctx.state.closing_quicklook}
+                else{ctx.state.active_popup==ActivePopup::None && ctx.state.preview_open && !ctx.state.details_mode};
+            let index=usize::from(large);
+            let available=ready && matches!(ctx.state.displayed_preview(),PreviewContentUi::Table{..})
+                && ctx.state.sheet_cursor.pending.is_none();
+            if let Some(old)=ctx.sheet_drag && (old!=index || !available ||
+                !ctx.state.sheet_grids[old].get_mut().dragging() ||
+                matches!(msg,WM_KILLFOCUS|WM_CAPTURECHANGED|WM_CANCELMODE|WM_KEYDOWN|WM_LBUTTONDOWN)) {
+                ctx.state.sheet_grids[old].get_mut().release();
+                ctx.sheet_drag=None;
+                release=msg!=WM_CAPTURECHANGED;
+                return msg==WM_LBUTTONUP;
+            }
+            if !available {return false;}
+            let action=if msg==WM_KEYDOWN{
+                if (!large && (!ctx.state.preview_focused || ctx.state.input_focus!=InputFocus::None))
+                    || ctx.ime_composing || is_alt_down() || is_shift_down(){return false;}
+                let ctrl=is_ctrl_down();
+                if ctrl && wp.0==0x43{
+                    if lp.0&(1<<30)==0{
+                        dispatch_hit_target(ctx,HitTarget::SheetAction(luma_ui::sheet_grid::Action::Copy),0.,0.);
+                    }
+                    return true;
+                }
+                let key=match wp.0 as u16 {
+                    0x25=>Key::Left,0x27=>Key::Right,0x26=>Key::Up,0x28=>Key::Down,
+                    0x21=>Key::PageUp,0x22=>Key::PageDown,0x24=>Key::Home,0x23=>Key::End,
+                    _=>return false
+                };
+                let PreviewContentUi::Table{rows,..}=&ctx.state.preview else{return false};
+                let pos=ctx.state.sheet_grids[index].get_mut().navigate(
+                    &mut ctx.state.sheet_cursor,key,ctrl,rows.height(),rows.width());
+                pos.map(Scroll::Vertical)
+            }else{
+                if msg!=WM_LBUTTONDOWN && ctx.sheet_drag.is_none(){return false;}
+                let (x,y)=(lp.0 as i16 as f32,(lp.0>>16) as i16 as f32);
+                let grid=ctx.state.sheet_grids[index].get_mut();
+                let action=grid.scroll(x,y,msg==WM_LBUTTONDOWN);
+                if msg==WM_LBUTTONDOWN && action.is_some(){
+                    ctx.sheet_drag=Some(index);
+                    capture=true;
+                }
+                if msg==WM_LBUTTONUP{
+                    grid.release();
+                    ctx.sheet_drag=None;
+                    release=true;
+                }
+                action
+            };
+            let Some(action)=action else{return release};
+            ctx.state.preview_focused=true;
+            match action{
+                Scroll::Vertical(y) if large=>ctx.state.quick_look_scroll_y=y,
+                Scroll::Vertical(y)=>{
+                    ctx.state.preview_scroll_y=y;
+                    ctx.state.preview_scroll_target_y=y;
+                }
+                Scroll::Horizontal(c)=>ctx.state.sheet_cursor.column=c,
+            }
+            if msg!=WM_MOUSEMOVE{
+                tracing::debug!(target:"luma_files::workbook",large,?action,cell=?ctx.state.sheet_cursor.selected,"网格导航");
+            }
+            kick_motion_timer(hwnd,ctx.state.motion_level);
+            true
+        });
+        unsafe{if capture{let _=SetCapture(hwnd);}if release{let _=ReleaseCapture();}}
+        if handled||release{repaint(hwnd);}
+        handled
+    }
+
     fn reading_input(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->bool{
         use windows::Win32::UI::WindowsAndMessaging::WM_KILLFOCUS;
         use luma_ui::document::ViewAction;
@@ -6528,7 +6611,7 @@ mod win_app {
             unsafe { let _ = KillTimer(Some(hwnd), TIMER_HOVER_PREWARM); }
             repaint(hwnd);
         }
-        if reading_input(hwnd,msg,wparam,lparam) || media_input(hwnd,msg,wparam,lparam) || address_popup_input(hwnd,msg,wparam,lparam) || pin_input(hwnd,msg,lparam) || conflict_input(hwnd, msg, wparam, lparam) {
+        if sheet_input(hwnd,msg,wparam,lparam) || reading_input(hwnd,msg,wparam,lparam) || media_input(hwnd,msg,wparam,lparam) || address_popup_input(hwnd,msg,wparam,lparam) || pin_input(hwnd,msg,lparam) || conflict_input(hwnd, msg, wparam, lparam) {
             return LRESULT(0);
         }
         match msg {
@@ -7653,7 +7736,7 @@ mod win_app {
                                             continue;
                                         }
                                         if let PreviewContentUi::Table{sheet_index,sheet_count,rows,truncated,..}=&preview{
-                                            tracing::debug!(target:"luma_files::workbook",page=*sheet_index,count=*sheet_count,rows=rows.len(),cols=rows.first().map_or(0,Vec::len),truncated,"工作表就绪");
+                                            tracing::debug!(target:"luma_files::workbook",page=*sheet_index,count=*sheet_count,rows=rows.height(),cols=rows.width(),truncated,"工作表就绪");
                                             ctx.state.reset_preview_view();
                                         }
                                         if let (PreviewContentUi::Image {pdf_page:from,pdf_page_count:Some(_),..},
@@ -12915,6 +12998,8 @@ URL=https://
                     && copy_text_to_clipboard(ctx.hwnd, &txt)
                 {
                     set_toast(ctx, "已复制预览文本到剪贴板");
+                } else if matches!(ctx.state.preview,PreviewContentUi::Table{..}){
+                    set_toast(ctx,"无法整表复制，请选中单元格复制");
                 }
             }
             HitTarget::PreviewSetTag(tag_opt) | HitTarget::CtxSetTag(tag_opt) => {
@@ -12972,9 +13057,9 @@ URL=https://
                         ctx.engine.send(WorkerCmd::PreviewFile{epoch:ctx.state.preview_epoch.clone(),archive_folder:false,req_gen:ctx.state.preview_gen,path:path.into(),max_edge:1440,pdf_page:index});
                     }
                     Action::Copy=>{
-                        let value=ctx.state.sheet_cursor.value(rows).map(str::to_owned).or_else(||ctx.state.copyable_preview_text());
+                        let value=rows.selected(ctx.state.sheet_cursor.selected).map(str::to_owned).or_else(||ctx.state.copyable_preview_text());
                         let ok=value.as_deref().is_some_and(|text|copy_text_to_clipboard(ctx.hwnd,text));
-                        set_toast(ctx,if ok{"已复制工作表内容"}else{"无法复制，请重试"});
+                        set_toast(ctx,if ok{"已复制工作表内容"}else if value.is_none(){"表格范围过大，请选中单元格复制"}else{"无法复制，请重试"});
                     }
                     _=>{
                         ctx.state.sheet_cursor.apply(action);

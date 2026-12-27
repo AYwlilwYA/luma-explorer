@@ -1555,7 +1555,7 @@ pub mod win {
         fn draw_sheet(&mut self,state:&LumaFilesState,b:luma_ui::RectF,large:bool)->Option<f32>{
             let PreviewContentUi::Table{sheet,rows,sheet_index,sheet_count,truncated}=state.displayed_preview() else{return None;};
             let canvas=self.menu_canvas.as_ref()?;
-            let data=luma_ui::sheet_grid::Sheet{name:sheet,rows,page:*sheet_index,count:*sheet_count,truncated:*truncated,has_original:state.registered_preview.is_some()};
+            let data=luma_ui::sheet_grid::Sheet{name:sheet,rows:rows.height(),columns:rows.width(),value:&|r,c|rows.value(r,c),page:*sheet_index,count:*sheet_count,truncated:*truncated,has_original:state.registered_preview.is_some()};
             let scroll=if large{state.quick_look_scroll_y}else{state.preview_scroll_y};
             let interactive=if large{!state.closing_quicklook && !state.modal_anim.active}else{state.active_popup==ActivePopup::None};
             if interactive {self.hits.push(HitRegion{rect:b.to_d2d(),target:HitTarget::ModalBody});}
@@ -4254,7 +4254,7 @@ pub mod win {
                     folder_body(*folder_count,*file_count,*partial,preview_entries,18),
                 PreviewContentUi::Text { text, .. } => text.chars().take(12000).collect(),
                 PreviewContentUi::Table { sheet, rows, .. } => {
-                    format!("工作表: {sheet}\n行数: {}", rows.len())
+                    format!("工作表: {sheet}\n{} 行 × {} 列", rows.height(),rows.width())
                 }
                 PreviewContentUi::Archive { entries, total_entries } => {
                     format!("压缩包 ({total_entries} 项)\n{}", entries.iter().take(10).cloned().collect::<Vec<_>>().join("\n"))

@@ -1896,7 +1896,7 @@ pub enum PreviewContentUi {
     Loading,
     Folder { folder_count: usize, file_count: usize, partial: bool, preview_entries: Vec<(String, bool)> },
     Text { text: String, truncated: bool },
-    Table { sheet: String, sheet_index:u16, sheet_count:u32, rows: Vec<Vec<String>>, truncated: bool },
+    Table { sheet: String, sheet_index:u16, sheet_count:u32, rows: std::sync::Arc<file_engine::preview::SheetCells>, truncated: bool },
     Archive { entries: Vec<String>, total_entries: usize },
     Media { mime_type: String, size_bytes: u64 },
     Image { width: u32, height: u32, png_bytes: Vec<u8>, embedded_thumbnail: bool, pdf_page: u16, pdf_page_count: Option<u32> },
@@ -4016,24 +4016,7 @@ impl LumaFilesState {
     pub fn copyable_preview_text(&self) -> Option<String> {
         match &self.preview {
             PreviewContentUi::Text { text, .. } => Some(text.clone()),
-            PreviewContentUi::Table { rows, .. } => {
-                // 保持粘贴坐标，单元格内的换行和分隔符不能拆成多行多列。
-                let mut out = String::new();
-                for (i, row) in rows.iter().enumerate() {
-                    if i > 0 { out.push_str("\r\n"); }
-                    for (j, value) in row.iter().enumerate() {
-                        if j > 0 { out.push('\t'); }
-                        if value.contains(['\t', '\r', '\n', '"']) {
-                            out.push('"');
-                            out.push_str(&value.replace('"', "\"\""));
-                            out.push('"');
-                        } else {
-                            out.push_str(value);
-                        }
-                    }
-                }
-                Some(out)
-            }
+            PreviewContentUi::Table { rows, .. } => rows.tsv(),
             PreviewContentUi::Archive { entries, .. } => Some(entries.join("\n")),
             PreviewContentUi::Folder { folder_count, file_count, partial, .. } => {
                 Some(folder_summary(*folder_count,*file_count,*partial))
@@ -4044,7 +4027,7 @@ impl LumaFilesState {
 
     pub fn preview_selected_text(&self) -> Option<String> {
         if self.preview_focused && let PreviewContentUi::Table{rows,..}=self.displayed_preview()
-            && let Some(value)=self.sheet_cursor.value(rows){return Some(value.to_owned());}
+            && let Some(value)=rows.selected(self.sheet_cursor.selected){return Some(value.to_owned());}
         let (a, b) = (self.preview_sel_anchor?, self.preview_sel_caret?);
         if a == b {
             return None;
@@ -4153,18 +4136,6 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn worksheet_copy_keeps_empty_cells_and_embedded_separators() {
-        let mut state = LumaFilesState::new(r"C:\local".into());
-        state.preview = PreviewContentUi::Table {
-            sheet: "季度".into(), sheet_index: 0, sheet_count: 2, truncated: false,
-            rows: vec![vec!["编号".into(), "".into(), "备注".into()],
-                       vec!["1".into(), "a\tb".into(), "c\n\"d\"".into()]],
-        };
-        assert_eq!(state.copyable_preview_text().as_deref(),
-            Some("编号\t\t备注\r\n1\t\"a\tb\"\t\"c\n\"\"d\"\"\""));
-    }
-
     #[cfg(windows)]
     #[test]
     fn registered_preview_preserves_copy_and_marks_fallback() {

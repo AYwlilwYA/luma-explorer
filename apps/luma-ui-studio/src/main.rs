@@ -3885,7 +3885,7 @@ mod win_app {
                 }
                 {
                     let data=vec![vec!["地区".into(),"数量".into(),"季度".into()],vec!["上海".into(),(22+self.demo_sheet_page).to_string(),"春季".into()]];
-                    let sheet=luma_ui::sheet_grid::Sheet{name:if self.demo_sheet_page==0{"计划"}else{"完成"},rows:&data,page:self.demo_sheet_page,count:2,truncated:false,has_original:false};
+                    let sheet=luma_ui::sheet_grid::Sheet{name:if self.demo_sheet_page==0{"计划"}else{"完成"},rows:data.len(),columns:data[0].len(),value:&|r,c|data[r][c].as_str(),page:self.demo_sheet_page,count:2,truncated:false,has_original:false};
                     let mut id=28500;
                     self.demo_grid.draw(&canvas,&palette,RectF::new(gx,y+dy,gw.min(420.),158.),sheet,self.demo_sheet_cursor,0.,
                         self.cursor_pos.unwrap_or((-1.,-1.)),self.pressed_id.and(self.cursor_pos),|rect,a|{

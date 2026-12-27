@@ -102,7 +102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let result = ready(browser.preview(target("sample.xlsx")?, options)?)?;
     assert!(
-        matches!(result, Preview::Table { rows, truncated: false, .. } if rows[0] == ["key-shell", "42"])
+        matches!(result, Preview::Table { rows, truncated: false, .. } if rows.value(0,0) == "key-shell" && rows.value(0,1) == "42")
     );
     let result = ready(browser.preview(target("sample.zip")?, options)?)?;
     assert!(

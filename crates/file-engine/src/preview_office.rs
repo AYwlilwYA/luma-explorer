@@ -136,9 +136,9 @@ pub(super) fn preview_page(data: &[u8], ext: &str, edge: u32, page:u16, cancel:&
         if page!=0 || slide.is_ok() || matches!(slide, Err(Error::Cancelled)){return slide;}
     }
     let table_error = if matches!(format,"xlsx"|"xlsb") {
-        match spreadsheet_preview(data,format,page) {
+        match spreadsheet_preview(data,format,page,cancel) {
             Ok(table)=>return Ok(table),
-            Err(e) if page!=0=>return Err(e),
+            Err(e) if page!=0 || matches!(e,Error::Cancelled)=>return Err(e),
             Err(e)=>Some(e),
         }
     } else { None };
