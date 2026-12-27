@@ -36,7 +36,7 @@ pub fn run(ready: impl FnOnce(), stop: impl Fn() -> bool) -> Result<(), String> 
     if timer == 0 {
         return Err("timer".into());
     }
-    ready();
+    let mut first_pump = Some(ready);
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         if msg.hwnd == shell.window && msg.message == WM_TIMER && msg.wParam.0 == timer {
@@ -44,6 +44,13 @@ pub fn run(ready: impl FnOnce(), stop: impl Fn() -> bool) -> Result<(), String> 
                 break;
             }
             presenter.tick();
+            // 控制器返回时消息队列可能还没开始处理内容窗口。
+            if let Some(publish) = first_pump.take() {
+                if stop() || unsafe { GetShellWindow() } != shell.window {
+                    break;
+                }
+                publish();
+            }
         } else {
             unsafe {
                 let _ = TranslateMessage(&msg);

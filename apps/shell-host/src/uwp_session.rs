@@ -8,8 +8,8 @@ use std::{
     },
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -28,25 +28,35 @@ use windows::{
 pub const FLAG: &str = "--uwp-session";
 const START: &[u8; 8] = b"LUMA-U01";
 
-static ACTIVE: AtomicU32 = AtomicU32::new(0);
+static ACTIVE: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
 
-pub(crate) fn managed_pid() -> u32 {
-    ACTIVE.load(Ordering::Acquire)
+fn active() -> Option<(u32, Instant)> {
+    *ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-// 仅从激活工作线程调用。就绪后无额外休眠。
+pub(crate) fn managed_pid() -> u32 {
+    active().map_or(0, |(pid, _)| pid)
+}
+
+// 所有请求共享宿主的启动期限。已运行的宿主无需再等一个启动周期。
 pub(crate) fn await_ready(pid: u32) -> bool {
-    let start = Instant::now();
-    while managed_pid() == pid {
+    let Some(session @ (id, start)) = active() else {
+        return false;
+    };
+    if id != pid {
+        return false;
+    }
+    loop {
         if ready_for(pid) {
-            return true;
+            return active() == Some(session);
         }
-        if start.elapsed() >= Duration::from_secs(8) {
+        let left = lifecycle::remaining(start.elapsed());
+        if left.is_zero() || active() != Some(session) {
+            log("activation_wait_ended");
             return false;
         }
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(left.min(Duration::from_millis(40)));
     }
-    false
 }
 
 fn log(stage: &str) {
@@ -54,9 +64,12 @@ fn log(stage: &str) {
 }
 
 fn owner() -> u32 {
+    owner_of(unsafe { GetShellWindow() })
+}
+
+fn owner_of(hwnd: windows::Win32::Foundation::HWND) -> u32 {
     let mut id = 0;
     unsafe {
-        let hwnd = GetShellWindow();
         if !hwnd.is_invalid() {
             GetWindowThreadProcessId(hwnd, Some(&mut id));
         }
@@ -67,7 +80,7 @@ fn owner() -> u32 {
 fn publish_ready() {
     let hwnd = unsafe { GetShellWindow() };
     if !hwnd.is_invalid()
-        && owner() == std::process::id()
+        && owner_of(hwnd) == std::process::id()
         && unsafe {
             SetPropW(
                 hwnd,
@@ -84,8 +97,9 @@ fn publish_ready() {
 fn ready_for(pid: u32) -> bool {
     let hwnd = unsafe { GetShellWindow() };
     !hwnd.is_invalid()
-        && owner() == pid
+        && owner_of(hwnd) == pid
         && unsafe { GetPropW(hwnd, w!("Luma.UwpSession.Ready.1")) }.0 as usize == 1
+        && unsafe { GetShellWindow() } == hwnd
 }
 
 pub fn child_main() -> i32 {
@@ -174,12 +188,13 @@ impl Session {
             .ok_or("pipe")?
             .write_all(START)
             .map_err(|_| "start")?;
-        ACTIVE.store(child.id(), Ordering::Release);
+        let start = Instant::now();
+        *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((child.id(), start));
         log("starting");
         Ok(Self {
             child,
             job: Some(job),
-            start: Instant::now(),
+            start,
             registered: false,
         })
     }
@@ -214,7 +229,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        ACTIVE.store(0, Ordering::Release);
+        *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         drop(self.child.stdin.take());
         if self.job.is_none() {
             return;

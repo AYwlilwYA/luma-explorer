@@ -1,5 +1,11 @@
 use std::time::Duration;
 
+const STARTUP_LIMIT: Duration = Duration::from_secs(25);
+
+pub(super) fn remaining(age: Duration) -> Duration {
+    STARTUP_LIMIT.saturating_sub(age)
+}
+
 pub(super) fn expired(
     registered: bool,
     current: u32,
@@ -13,12 +19,22 @@ pub(super) fn expired(
     if current == child && ready {
         return false;
     }
-    registered || age >= Duration::from_secs(25)
+    registered || remaining(age).is_zero()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn launches_share_the_remaining_startup_budget() {
+        assert_eq!(remaining(Duration::from_secs(8)), Duration::from_secs(17));
+        assert_eq!(
+            remaining(Duration::from_millis(24995)),
+            Duration::from_millis(5)
+        );
+        assert_eq!(remaining(Duration::from_secs(25)), Duration::ZERO);
+        assert_eq!(remaining(Duration::from_secs(50)), Duration::ZERO);
+    }
     #[test]
     fn session_timeout_distinguishes_registration_from_readiness() {
         let deadline = Duration::from_secs(25);
