@@ -13,6 +13,7 @@ mod folder_stats;
 mod shell_ext;
 mod engine_worker;
 mod index_daemon;
+mod index_storage;
 #[cfg(windows)]
 mod search_expr;
 #[cfg(windows)]
@@ -6894,7 +6895,7 @@ mod win_app {
                                 },
                                 _=>None,
                             };
-                            sink.send(WorkerEvent::TextSnapshot(serial,info,volumes));
+                            sink.send(WorkerEvent::TextSnapshot(serial,info,volumes,crate::index_storage::Storage::read()));
                         }).is_ok(){ctx.state.text_poll=Some(serial);}
                     });
                     return LRESULT(0);
@@ -7417,12 +7418,13 @@ mod win_app {
                                         }
                                     }
                                 }
-                                WorkerEvent::TextSnapshot(serial,info,volumes)=>{
+                                WorkerEvent::TextSnapshot(serial,info,volumes,storage)=>{
                                     ctx.state.text_poll=None;
                                     if serial==ctx.state.text_serial && !ctx.state.text_busy && !ctx.state.text_clear
                                         && ctx.state.active_popup==ActivePopup::SettingsModal
                                         && ctx.state.settings_tab==crate::state::SettingsTab::Index
                                         && !ctx.state.index_busy {
+                                        ctx.state.index_storage=Some(storage);
                                         ctx.state.index_info=volumes;
                                         if let Some(mut info)=info {
                                             info.skipped=ctx.state.text_info.skipped;
@@ -7474,8 +7476,9 @@ mod win_app {
                                         }
                                     }
                                 }
-                                WorkerEvent::IndexOverview(info)=>{
+                                WorkerEvent::IndexOverview(info,storage)=>{
                                     ctx.state.index_busy=false;
+                                    ctx.state.index_storage=Some(storage);
                                     ctx.state.index_info=info;
                                 }
                                 WorkerEvent::AddressChoices { query, paths } => {
@@ -11707,7 +11710,9 @@ mod win_app {
                 _=>None,
             };
             tracing::debug!(target:"luma_files::index",start,online=info.is_some(),count=info.as_ref().map_or(0,|v|v.0.len()),"overview");
-            sink.send(WorkerEvent::IndexOverview(info));
+            let storage=crate::index_storage::Storage::read();
+            tracing::debug!(target:"luma_files::index",bytes=storage.total().total(),wal=storage.total().wal,incomplete=storage.incomplete,"volume storage");
+            sink.send(WorkerEvent::IndexOverview(info,storage));
         }).is_err(){ctx.state.index_busy=false;set_toast(ctx,"无法读取索引状态");}
     }
 

@@ -720,3 +720,12 @@
 - crates/file-engine/src/index.rs 和 worker.rs 只在卷索引写入连接设置 8 MiB journal_size_limit。写入线程首轮、重建提交后及轮询间隔至少 60 秒检查物理日志超过保留量时，交由 SQLite 执行 wal_checkpoint(TRUNCATE)。不等待读者释放锁，忙时留给下轮，不截断文件句柄。日志用原 tracing 的 index WAL 分类。上限针对重置后，非正在使用的事务硬上限。不做 VACUUM，不主动清理离线卷，不涉及操作历史和正文索引。
 - 只读采样约 14.04 GiB，主库 7.376、WAL 6.656、共享内存 0.007。多次采样总数不变，部分有效帧数变化。离线盘与盘符变更占用已包含在统计内。旧库未改动，未在主机部署。回退点 rollback/menu77。
 - 本轮 release 文件管理器、文件管理器与引擎测试包编译通过。guestlab/menu77.cmd 已备，目标覆盖持有读事务、释放后回收、校验一致性与慢预热隔离。UnrealEditor 运行中，未启动客机，以上运行结果待验。
+
+### 78. 第三批 · 卷索引空间明细
+
+- apps/luma-files/src/index_storage.rs 只读取本地索引目录的文件元数据。严格匹配 mft-单个字母.db、-wal、-shm，不合并操作历史、锁文件和独立正文库。统计文件逻辑长度，非占用簇数，也非可回收估计。读取不全时标记已统计。后台 files-index-overview 和 files-text-status 返回快照，luma_files::index 的 volume storage 日志仅记录总量、日志字节及完整性。
+- 文件夹选项的索引页通过 apps/luma-files/src/renderer.rs 绑定 crates/luma-ui/src/preference_group.rs 中的 StorageRow。沿用原视口裁剪、滚动、主题和页面动效。共同标尺为占用最大的单卷，强调色为主库和共享内存，灰色为日志。盘符缺失单独标离线，盘符可见但服务无记录标未跟踪或服务离线，均不自动删除。仅凭盘符不能判定原卷已回归，此页不提供按盘符删除。后续空间整理须基于完整卷身份和写锁确认。
+- 回退点 rollback/index78。guestlab/index78.cmd 仅在固定客机运行，隔离目录中模拟缺失盘及主库、日志、共享内存，检查汇总、窄窗口末行、状态刷新和卷信息。另有 guestlab/menu77.cmd 验证索引读事务与后台日志收缩。未在主机执行任何索引整理。
+
+- 第 77 项补验。vm-out/menu77/wal.txt、wal.err 验证读者持有旧快照时保留 12693752 字节，读者释放后收缩为 0，新检查点和样本数据可读且 quick_check 正常。4 项索引与硬链接单测通过。阻塞预热助手管道时由另一进程 313 ms 返回 25 项且预热随后恢复。首轮脚本重复复制测试文件被拒，移除重复复制后用 menu77b.cmd 接续同一客机样本，文件管理器 26 项测试通过，实际 Shift 和 25、49 项菜单均可执行到末项。5 次首帧 12.5–34.7 ms，Shift 请求排队 6.5 ms，查询 343 ms。未验证任意第三方处理程序或同一文件慢查询的完成时间。
+- 第 78 项客机实测。vm-out/index78/ui 的界面与统计 3 项单测通过，显示总计 6.5 MiB，日志 2.0 MiB，主库 4.5 MiB，共享内存 32 KiB。首次窄窗脚本仍点原位置，落到右键菜单页，many 结果未计入。修正后 index78b.cmd 的 narrow/bottom.png 显示 778 × 665 窗口中十个离线样本可滚动到 Z 盘及底部操作，未遮挡。客机已关机、复位，未部署。

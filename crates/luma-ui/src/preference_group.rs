@@ -5,6 +5,13 @@ pub struct PreferenceGroup {
 }
 pub enum Item<A> {
     Section(LumaIcon, String, String),
+    StorageRow {
+        title: String,
+        detail: String,
+        bytes: u64,
+        journal: u64,
+        scale: u64,
+    },
     ActionRow(String, String, &'static str, A),
     Toggle(&'static str, &'static str, bool, A),
     Views(&'static str, Vec<(&'static str, bool, A)>),
@@ -14,6 +21,7 @@ impl<A> Item<A> {
     fn height(&self) -> f32 {
         match self {
             Self::Section(..) => 60.,
+            Self::StorageRow { .. } => 68.,
             Self::Toggle(..) | Self::ActionRow(..) => 52.,
             Self::Views(_, values) => 30. + values.len().div_ceil(3) as f32 * 44.,
             Self::Choices(_, values) => {
@@ -22,6 +30,15 @@ impl<A> Item<A> {
         }
     }
 }
+fn meter_widths(width: f32, bytes: u64, journal: u64, scale: u64) -> (f32, f32) {
+    if scale == 0 || bytes == 0 {
+        return (0., 0.);
+    }
+    let used = width.max(0.) * (bytes.min(scale) as f64 / scale as f64) as f32;
+    let log = used * (journal.min(bytes) as f64 / bytes as f64) as f32;
+    (used - log, log)
+}
+
 impl PreferenceGroup {
     pub fn height<A>(items: &[Item<A>]) -> f32 {
         items.iter().map(Item::height).sum::<f32>() + 8.
@@ -67,6 +84,41 @@ impl PreferenceGroup {
                 (key, pressed == Some(key))
             };
             match item {
+                Item::StorageRow {
+                    title,
+                    detail,
+                    bytes,
+                    journal,
+                    scale,
+                } => {
+                    let left = x + 12.;
+                    let width = (w - 24.).max(0.);
+                    c.draw_text_vcenter(
+                        title,
+                        RectF::new(left, y + 4., width, 22.),
+                        BodyBold,
+                        p.text_primary,
+                    );
+                    c.draw_text_vcenter(
+                        detail,
+                        RectF::new(left, y + 25., width, 20.),
+                        Caption,
+                        p.text_secondary,
+                    );
+                    let (main, log) = meter_widths(width, *bytes, *journal, *scale);
+                    let track = |offset: f32, length: f32, color| {
+                        if length >= 0.5 {
+                            c.fill_rounded(
+                                RectF::new(left + offset, y + 50., length, 4.),
+                                2f32.min(length * 0.5),
+                                color,
+                            );
+                        }
+                    };
+                    track(0., width, p.divider);
+                    track(0., main, p.accent);
+                    track(main, log, p.text_muted);
+                }
                 Item::Section(icon, title, note) => {
                     c.fill_rounded(RectF::new(x + 4., y + 14., 36., 36.), 10., p.accent_soft);
                     c.draw_luma_icon(*icon, x + 22., y + 32., 19., p.accent);
@@ -256,4 +308,12 @@ fn choice_grid_reserves_every_row() {
         PreferenceGroup::height(&[Item::Views("view", vec![("v", false, ()); 9])]),
         170.
     );
+}
+
+#[test]
+fn storage_meter_clamps_inconsistent_samples() {
+    assert_eq!(meter_widths(200., 80, 20, 100), (120., 40.));
+    assert_eq!(meter_widths(200., 10, 30, 5), (0., 200.));
+    assert_eq!(meter_widths(200., 0, 0, 0), (0., 0.));
+    assert_eq!(meter_widths(-1., 30, 10, 40), (0., 0.));
 }

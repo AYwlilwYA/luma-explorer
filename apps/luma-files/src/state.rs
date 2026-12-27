@@ -2327,6 +2327,7 @@ pub struct LumaFilesState {
     pub text_serial:u64,
     pub text_poll:Option<u64>,
     pub text_clear:bool,
+    pub index_storage: Option<crate::index_storage::Storage>,
     pub index_busy: bool,
     pub index_info: Option<(Vec<crate::index_daemon::VolumeIndexInfo>, Vec<char>)>,
     pub settings_scrollbar:std::cell::RefCell<luma_ui::ScrollBar>,
@@ -2547,6 +2548,7 @@ impl LumaFilesState {
             #[cfg(windows)]
             text_info:Default::default(),
             text_busy:false,text_serial:0,text_poll:None,text_clear:false,
+            index_storage:None,
             index_busy:false,
             index_info:None,
             settings_scrollbar:Default::default(),

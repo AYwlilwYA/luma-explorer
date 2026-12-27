@@ -5121,14 +5121,43 @@ pub mod win {
                         }
                         let info=state.index_info.as_ref();
                         let offline=info.is_none()&&!state.index_busy;
-                        options.push(Section(Icon::Drive,"文件名与路径".into(),if state.index_busy{"正在读取卷状态…"}else if offline{"索引服务未响应"}else{"按卷跟踪名称与路径变化"}.into()));
+                        use crate::index_storage::bytes;
+                        let storage = state.index_storage.as_ref();
+                        let total = storage.map(|s| s.total()).unwrap_or_default();
+                        let scale = storage.and_then(|s| s.volumes.values().map(|v|v.total()).max()).unwrap_or(0);
+                        let title = match storage {
+                            Some(s) if s.incomplete => format!("文件名与路径 · 已统计 {}", bytes(total.total())),
+                            Some(_) => format!("文件名与路径 · {}", bytes(total.total())),
+                            None => "文件名与路径".to_owned(),
+                        };
+                        let note = if storage.is_some() {total.detail()} else if offline {
+                            "索引服务未响应".to_owned()
+                        } else {"正在读取卷状态…".to_owned()};
+                        options.push(Section(Icon::Drive,title,note));
+                        let mut drives = std::collections::BTreeMap::new();
                         if let Some((volumes,pending))=info {
-                            for (drive,status) in volumes.iter().map(|v|(v.drive,v.state.as_str())).chain(pending.iter().filter(|d|!volumes.iter().any(|v|v.drive==**d)).map(|d|(*d,"Pending"))){
-                                let name=match status{
-                                    "Ready"=>"就绪","Building"=>"建立中","CatchingUp"=>"同步变更中","ReadOnly"=>"只读",
-                                    "Rebuilding"=>"重建中","Unsupported"=>"不支持该文件系统","AccessDenied"=>"权限不足",
-                                    "LowSpace"=>"索引存储盘空间不足，释放空间后自动重试","Offline"=>"离线","JournalUnavailable"=>"变更日志不可用","Error"=>"索引异常","Pending"=>"等待扫描",_=>"状态未知"
-                                };
+                            for d in pending {drives.insert(*d,"Pending");}
+                            for v in volumes {drives.insert(v.drive,v.state.as_str());}
+                        }
+                        if let Some(s) = storage {
+                            for &drive in s.volumes.keys() {
+                                if s.absent(drive) {drives.insert(drive,"Offline");}
+                                else {drives.entry(drive).or_insert("Untracked");}
+                            }
+                        }
+                        for (drive,status) in drives {
+                            let name=match status{
+                                "Ready"=>"就绪","Building"=>"建立中","CatchingUp"=>"同步变更中","ReadOnly"=>"只读",
+                                "Rebuilding"=>"重建中","Unsupported"=>"不支持该文件系统","AccessDenied"=>"权限不足",
+                                "LowSpace"=>"空间不足，释放后自动重试","Offline"=>"离线 · 保留上次索引","JournalUnavailable"=>"变更日志不可用",
+                                "Untracked" if offline=>"服务离线","Untracked"=>"未跟踪","Error"=>"索引异常","Pending"=>"等待扫描",_=>"状态未知"
+                            };
+                            if let Some(v)=storage.and_then(|s|s.volumes.get(&drive)) {
+                                options.push(StorageRow {
+                                    title:format!("{drive}:    {}    ·    {name}",bytes(v.total())),
+                                    detail:v.detail(),bytes:v.total(),journal:v.wal,scale,
+                                });
+                            } else {
                                 options.push(Section(Icon::Drive,format!("{drive}:"),name.into()));
                             }
                         }

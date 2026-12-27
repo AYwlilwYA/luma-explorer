@@ -318,11 +318,11 @@ pub mod win {
     pub enum WorkerEvent {
         Candidates(u64,usize,Result<Vec<crate::sharing::Member>,u32>),
         Shares(u64,Result<Vec<crate::sharing::Entry>,u32>),
-        TextSnapshot(u64,Option<crate::fulltext::Overview>,Option<(Vec<crate::index_daemon::VolumeIndexInfo>,Vec<char>)>),
+        TextSnapshot(u64,Option<crate::fulltext::Overview>,Option<(Vec<crate::index_daemon::VolumeIndexInfo>,Vec<char>)>, crate::index_storage::Storage),
         TextOverview{serial:u64,done:bool,result:Result<crate::fulltext::Overview,String>},
         ZipPending(bool,Result<Vec<zip_external::Offer>,String>),
         ZipSaved(Result<(),String>),
-        IndexOverview(Option<(Vec<crate::index_daemon::VolumeIndexInfo>,Vec<char>)>),
+        IndexOverview(Option<(Vec<crate::index_daemon::VolumeIndexInfo>,Vec<char>)>, crate::index_storage::Storage),
         GalleryChanged,
         GalleryMonths{tab_id:u64,pane:PaneId,req_gen:u64,months:crate::state::GallerySummary},
         PlaybackEnd{id:u64,failed:bool},
