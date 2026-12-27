@@ -3119,7 +3119,6 @@ mod win_app {
         ctx.floating_ctx_pressed = None;
         if ctx.state.submenu_anim.opening && ctx.state.submenu_anim.progress.value < 0.001 {
             ctx.floating_child_scroll = 0.;
-            ctx.renderer.embedded_menus[1] = Default::default();
         }
         kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
         true
@@ -3173,7 +3172,7 @@ mod win_app {
 
     fn sync_floating_ctx_menu(ctx: &mut AppContext) {
         if ctx.ctx_menu_hwnd.0.is_null() { return; }
-        let Some((x, y)) = ctx.state.active_popup.floating_anchor() else {
+        let Some((x, y)) = ctx.state.floating_anchor() else {
             if ctx.floating_origin.is_some() {
                 reset_overlay(ctx);
                 unsafe { let _ = ShowWindow(ctx.ctx_menu_hwnd, SW_HIDE); }
@@ -3539,7 +3538,7 @@ mod win_app {
                         let mut point = POINT::default();
                         if unsafe { GetCursorPos(&mut point) }.is_ok() { leave_menu_layers(ctx, point); }
                         ctx.floating_ctx_hover = (-1., -1.);
-                        if ctx.state.active_popup.floating_anchor().is_some() && !ctx.state.closing_ctx_menu {
+                        if ctx.state.floating_anchor().is_some() && !ctx.state.closing_ctx_menu {
                             if ctx.state.set_active_hover_key(None) {
                                 kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
                             }
@@ -3578,7 +3577,7 @@ mod win_app {
                         }
                         ctx.menu_focus = None;
                         if !ctx.state.closing_ctx_menu
-                            && ctx.state.active_popup.floating_anchor().is_some()
+                            && ctx.state.floating_anchor().is_some()
                         {
                             let scroll = ctx.floating_menu_bars.pointer(fx, fy);
                             if ctx.floating_menu_bars.is_animating() { kick_motion_timer(ctx.hwnd, ctx.state.motion_level); }
@@ -3771,7 +3770,7 @@ mod win_app {
         APP.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut()
                 && let Some(ctx) = guard.as_mut()
-                && (ctx.state.active_popup.floating_anchor().is_some()
+                && (ctx.state.floating_anchor().is_some()
                     || ctx.state.closing_ctx_menu
                     || (!ctx.ctx_menu_hwnd.0.is_null() && unsafe { IsWindowVisible(ctx.ctx_menu_hwnd).as_bool() }))
             {
@@ -6519,7 +6518,7 @@ mod win_app {
                     if let Some(m) = ctx.state.open_with.as_mut() { m.chooser.leave(); }
                     ctx.state.hovered_tooltip = None;
                     ctx.state.hint_text.clear();
-                    if ctx.state.active_popup.floating_anchor().is_none()
+                    if ctx.state.floating_anchor().is_none()
                         && ctx.state.set_active_hover_key(None) {
                         kick_motion_timer(hwnd, ctx.state.motion_level);
                     }
@@ -6686,7 +6685,7 @@ mod win_app {
                         if let Some(player)=&ctx.player {
                             // 独立菜单由系统叠放，保持视频表面不变。窗口内弹层才需要让出画面。
                             let floating = !ctx.ctx_menu_hwnd.0.is_null()
-                                && ctx.state.active_popup.floating_anchor().is_some();
+                                && ctx.state.floating_anchor().is_some();
                             let visible=(ctx.state.active_popup==ActivePopup::None || floating)
                                 && !ctx.state.conflict_dialog.is_visible()
                                 && ctx.renderer.transport_layout.is_some();
@@ -7031,7 +7030,6 @@ mod win_app {
                             if pact {
                                 still_active = true;
                             }
-                            for menu in &mut ctx.renderer.embedded_menus { still_active |= menu.tick(dt); }
                             let bar_act = ctx.floating_menu_bars.tick(dt);
                             let was_animating = ctx.state.ctx_menu_anim.active;
                             let ctx_act = ctx.state.ctx_menu_anim.step(dt);
@@ -7039,7 +7037,6 @@ mod win_app {
                             let sub_act = ctx.state.step_submenu(dt);
                             if was_closing && ctx.state.submenu_anim.opening {
                                 ctx.floating_child_scroll = 0.;
-                                ctx.renderer.embedded_menus[1] = Default::default();
                             }
                             let hint_act = ctx.state.hint_anim.step(dt);
                             if ctx.state.closing_ctx_menu && !ctx_act {
@@ -7941,7 +7938,7 @@ mod win_app {
                 }
                 APP.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
-                        if ctx.state.active_popup.floating_anchor().is_some() {
+                        if ctx.state.floating_anchor().is_some() {
                             let mut physical = POINT { x: sx, y: sy };
                             let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetPhysicalCursorPos(&mut physical) };
                             menu_wheel(ctx, physical, delta);
@@ -7949,15 +7946,6 @@ mod win_app {
                         }
                         // 1. Modals capture and consume ALL wheel events (zero bleed-through!)
                         let eff_ml_modal = shell_core::anim::effective_motion_level().min(ctx.state.motion_level as u8);
-                        if matches!(ctx.state.active_popup, ActivePopup::MoreMenu) {
-                            if ctx.state.closing_ctx_menu { return; }
-                            let layers = 1;
-                            if ctx.renderer.embedded_menus[..layers].iter_mut().rev().any(|menu|
-                                menu.wheel(pt.x as f32, pt.y as f32, -delta * 0.5, eff_ml_modal == 0)) {
-                                kick_motion_timer(hwnd, ctx.state.motion_level);
-                            }
-                            return;
-                        }
                         if matches!(ctx.state.active_popup, ActivePopup::QuickLookModal) {
                             let max_q = ctx.renderer.quick_look_max_scroll.max(0.0);
                             let raw = ctx.state.quick_look_scroll_y - delta * 0.5;
@@ -8514,7 +8502,7 @@ mod win_app {
                 let ch = (client_rc.bottom - client_rc.top).max(0) as f32;
                 APP.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
-                        if ctx.state.active_popup.floating_anchor().is_some() {
+                        if ctx.state.floating_anchor().is_some() {
                             let mut pt = POINT { x: x as i32, y: y as i32 };
                             if unsafe { windows::Win32::UI::WindowsAndMessaging::GetPhysicalCursorPos(&mut pt) }.is_ok() {
                                 leave_menu_layers(ctx, pt);
@@ -9307,7 +9295,6 @@ mod win_app {
                 APP.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
                         ctx.menu_aim.reset();
-                        ctx.renderer.embedded_menus = Default::default();
                         ctx.state.reset_submenu();
                         cancel_menu_request(ctx);
                         ctx.right_press = None;
@@ -9511,7 +9498,7 @@ mod win_app {
                     let mut opened = false;
                     APP.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
-                            if ctx.state.active_popup.floating_anchor().is_some() {
+                            if ctx.state.floating_anchor().is_some() {
                                 return;
                             }
                             open_context_menu_from_keyboard(ctx);
@@ -9564,7 +9551,7 @@ mod win_app {
                 let mut release_cap = false;
                 APP.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
-                        if ctx.state.active_popup.floating_anchor().is_some() {
+                        if ctx.state.floating_anchor().is_some() {
                             floating_key(ctx, vk, shift, is_repeat);
                             return;
                         }
@@ -9995,7 +9982,7 @@ mod win_app {
             }
             WM_CHAR => {
                 if APP.with(|cell| cell.try_borrow().is_ok_and(|guard|
-                    guard.as_ref().is_some_and(|ctx| ctx.state.active_popup.floating_anchor().is_some()))) {
+                    guard.as_ref().is_some_and(|ctx| ctx.state.floating_anchor().is_some()))) {
                     return LRESULT(0);
                 }
                 if wparam.0 == 0x0D || wparam.0 == 0x0A {
@@ -11828,32 +11815,32 @@ mod win_app {
                 };
                 send_navigate(ctx, ap, cur_path, None);
             }
-            HitTarget::BtnViewMenu => {
-                if ctx.state.active_popup == ActivePopup::ViewMenu && !ctx.state.closing_ctx_menu {
+            button @ (HitTarget::BtnViewMenu | HitTarget::BtnSortMenu | HitTarget::BtnMoreMenu) => {
+                let popup = match button {
+                    HitTarget::BtnViewMenu => ActivePopup::ViewMenu,
+                    HitTarget::BtnSortMenu => ActivePopup::SortMenu,
+                    _ => ActivePopup::MoreMenu,
+                };
+                if ctx.state.active_popup == popup && !ctx.state.closing_ctx_menu {
                     close_popup_animated(ctx);
                 } else {
-                    let ox = ctx.width-10.;
-                    ctx.state.open_animated_popup(ActivePopup::ViewMenu, ox, 114.0);
-                    kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
-                }
-            }
-            HitTarget::BtnSortMenu => {
-                if ctx.state.active_popup == ActivePopup::SortMenu && !ctx.state.closing_ctx_menu {
-                    close_popup_animated(ctx);
-                } else {
-                    let ox = ctx.width-10.;
-                    ctx.state.open_animated_popup(ActivePopup::SortMenu, ox, 114.0);
-                    kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
-                }
-            }
-            HitTarget::BtnMoreMenu => {
-                if ctx.state.active_popup == ActivePopup::MoreMenu && !ctx.state.closing_ctx_menu {
-                    close_popup_animated(ctx);
-                } else {
-                    let ox = ctx.width-10.;
-                    // 新一轮菜单从首项开始，避免上次滚动后点到完全不同的命令。
-                    ctx.renderer.embedded_menus = Default::default();
-                    ctx.state.open_animated_popup(ActivePopup::MoreMenu, ox, 114.0);
+                    let (x, y) = ctx.renderer.hits.iter().find(|h| h.target == button)
+                        .map(|h| (if popup == ActivePopup::SortMenu { h.rect.left } else { h.rect.right }, h.rect.bottom + 3.))
+                        .unwrap_or((ctx.width - 10., 114.));
+                    if ctx.ctx_menu_hwnd.0.is_null() {
+                        set_toast(ctx, "无法创建菜单窗口，请重新打开文件管理器");
+                        return;
+                    }
+                    cancel_menu_request(ctx);
+                    ctx.state.ctx_menu_session_id = ctx.state.ctx_menu_session_id.wrapping_add(1).max(1);
+                    ctx.menu_opened_at = Some(Instant::now());
+                    ctx.menu_first_frame_logged = false;
+                    ctx.menu_first_rows = 0;
+                    ctx.menu_core_logged = false;
+                    ctx.menu_ext_logged = false;
+                    ctx.menu_source = "toolbar";
+                    reset_overlay(ctx);
+                    ctx.state.open_animated_popup(popup, x, y);
                     kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
                 }
             }

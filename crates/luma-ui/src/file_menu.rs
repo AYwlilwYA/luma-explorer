@@ -65,6 +65,8 @@ impl FileMenuPress {
 pub struct FileMenu<'a> {
     pub rows: Vec<FileRow<'a>>,
     pub plain_width: Option<f32>,
+    /// 工具栏下拉按按钮边缘对齐，普通菜单仍跟随指针。
+    pub dropdown_right: Option<bool>,
     pub children: Vec<String>,
     pub child_marks: Vec<&'static str>,
     pub child_separators: Vec<bool>,
@@ -448,6 +450,16 @@ impl FileMenu<'_> {
         let mut size = self.measure((work[3] - work[1]) as f32 / scale);
         size.width = size.width.min((r - l).max(1) as f32 / scale);
         let (w, h) = (pixels(size.width), pixels(size.height));
+        let previous = if let Some(right) = self.dropdown_right {
+            let above = anchor.1 - pixels(31.);
+            let below_room = b - anchor.1;
+            let above_room = above - t;
+            let upward = below_room < h && above_room > below_room;
+            let room = if upward { above_room } else { below_room }.max(1);
+            size.height = size.height.min(room as f32 / scale);
+            let y = if upward { above - h.min(room) } else { anchor.1 };
+            Some((if right { anchor.0 - w } else { anchor.0 }, y))
+        } else { previous };
         let (px, py) = previous.unwrap_or_else(|| {
             let x = if anchor.0 + w > r { anchor.0 - w } else { anchor.0 };
             (x, anchor.1)
@@ -1062,6 +1074,35 @@ mod tests {
             tags: vec![Rgba::new(1., 0., 0., 1.)],
             children: vec!["示例".to_string(); 42],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn toolbar_dropdown_aligns_and_uses_the_larger_side_when_constrained() {
+        let a = opened();
+        for dpi in [96, 120, 144, 192] {
+            let scale = dpi as f32 / 96.;
+            let mut menu = FileMenu {
+                plain_width: Some(218.), dropdown_right: Some(true),
+                rows: (0..5).map(|_| FileRow::default()).collect(), ..Default::default()
+            };
+            let show = |m: &FileMenu<'_>, y, height, scroll| m.on_screen(
+                [-1800, 0, 0, height], dpi, (-600, y), None, scroll, 0., &a, &a, 2);
+            let down = show(&menu, 160, 1200, 0.);
+            assert_eq!(down.root, (-600 - (218. * scale).ceil() as i32, 160));
+            assert_eq!(down.layout.max_scroll, 0.);
+            menu.dropdown_right = Some(false);
+            let up = show(&menu, 1120, 1200, 0.);
+            assert_eq!(up.root.0, -600);
+            assert!(up.root.1 + (up.height * scale).round() as i32 <= 1120 - (31. * scale).ceil() as i32);
+            assert_eq!(up.layout.max_scroll, 0.);
+            menu.rows.extend((0..36).map(|_| FileRow::default()));
+            let clipped = show(&menu, 110, 520, 0.);
+            assert!(clipped.layout.max_scroll > 0.);
+            assert_eq!(clipped.root, (-600, 110));
+            let end = show(&menu, 110, 520, clipped.layout.max_scroll);
+            assert_eq!(end.root, clipped.root);
+            assert!(end.root.1 + (end.height * scale).round() as i32 <= 520);
         }
     }
 

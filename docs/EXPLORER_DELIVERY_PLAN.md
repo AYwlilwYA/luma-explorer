@@ -527,3 +527,8 @@
 - 沿用 DwellRow 布局。先比较两栏自然宽度与状态区之间的可用宽度，挤满时按整项容量让位并独立滚动。放不下两个最小栏和间距时同排交替，连一栏也放不下时保留副屏原状。紧凑栏最少 92 DIP，详细栏 160 DIP。
 - crates/luma-ui/src/edge_shelf.rs 的 DockWheel 由 apps/shell-host/src/main.rs 的 dock_wnd_proc 调用。每 120 单位移动一项，按实际输入累计，反向清余量。跨栏或溢出状态改变后吞掉惯性，连续 220ms 无输入再开始新手势。滚动后重置旧悬浮轨迹与轮换下标。沿用 LUMA_DEBUG=dock，wheel viewport 仅含位置和步数。回退点 rollback/dwell-wheel43。
 - cargo test --offline --locked --release -p luma-ui -p shell-host --bins --lib --no-run 编译通过。guestlab/wheel43.cmd 备测 dock_wheel 两项、dwell_row_tests、壳层回归。UnrealEditor 在启动检查中出现，客机未启动，实测与双屏混合 DPI 画面待验。
+
+### 工具栏浮层与视频暂停帧
+- 回退点 rollback/toolbar44。移除文件管理器内嵌的视图、排序、更多菜单。FilesRenderer::floating_model 绑定操作、快捷键、勾选和禁用态，按钮按实际命中框定位。公共库 crates/luma-ui/src/file_menu.rs 的 FileMenu::on_screen 处理左右对齐、向上翻转、屏幕限高和滚动。由 sync_floating_ctx_menu 复用独立菜单窗口、动效、键盘、触摸与外部点击关闭，日志沿用 luma_files::menu。
+- 固定客机 guestlab/read44.cmd，vm-out/read44 记录 files 271、shell 120、studio 12、ui 281 通过，18 忽略。含 DockWheel 两项、负坐标 96/120/144/192 DPI 工具栏布局和菜单状态绑定。单屏布局测试不能代替真实双屏。
+- 970×650 窗口 GUI 39/39。视频暂停 3437ms，独立右键、更多、视图、排序、关闭后画面采样均保留 858 点，继续播放至 4340ms。PDF 第 2 页续页和右键保留。更多右沿 960，视图右沿 784，排序左沿 482，三者顶部 114。End 选末项时 last_more.png 仍有向下箭头，单列处理。未覆盖真正隐藏播放器子窗口的其他模态界面。客机已关机复位。

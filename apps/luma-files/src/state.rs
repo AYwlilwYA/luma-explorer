@@ -3020,6 +3020,14 @@ impl LumaFilesState {
         self.active_popup = popup;
     }
 
+    pub fn floating_anchor(&self) -> Option<(i32, i32)> {
+        match self.active_popup {
+            ActivePopup::ViewMenu | ActivePopup::SortMenu | ActivePopup::MoreMenu =>
+                Some((self.ctx_menu_anim.origin_x.round() as i32, self.ctx_menu_anim.origin_y.round() as i32)),
+            _ => self.active_popup.floating_anchor(),
+        }
+    }
+
     /// Opens an animated dropdown/context menu anchored at `(origin_x, origin_y)` (DIP),
     /// starting the smooth open spring (`ctx_menu_anim`) for scale + opacity reveal.
     pub fn open_animated_popup(&mut self, popup: ActivePopup, origin_x: f32, origin_y: f32) {
@@ -5250,12 +5258,14 @@ mod tests {
 
         st.open_animated_popup(ActivePopup::MoreMenu, 980.0, 114.0);
         assert_eq!(st.active_popup, ActivePopup::MoreMenu);
+        assert_eq!(st.floating_anchor(), Some((980, 114)));
         assert!(!st.closing_ctx_menu);
         assert!(st.ctx_menu_anim.progress.target > 0.99);
         assert!(st.ctx_menu_anim.progress.value < 0.5);
 
         st.open_animated_popup(ActivePopup::ViewMenu, 840.0, 114.0);
         assert_eq!(st.active_popup, ActivePopup::ViewMenu);
+        assert_eq!(st.floating_anchor(), Some((840, 114)));
         assert!(st.ctx_menu_anim.progress.target > 0.99);
     }
 

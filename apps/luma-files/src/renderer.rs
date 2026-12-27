@@ -403,7 +403,6 @@ pub mod win {
         font_center: IDWriteTextFormat,
         font_right: IDWriteTextFormat,
         menu_canvas: Option<luma_ui::LumaCanvas>,
-        pub embedded_menus: [luma_ui::menu::EmbeddedMenu; 2],
         target: ID2D1HwndRenderTarget,
         _dw_factory: IDWriteFactory,
         _d2d_factory: ID2D1Factory,
@@ -624,7 +623,6 @@ pub mod win {
                 Ok(Self {
                     hwnd,
                     menu_canvas: None,
-                    embedded_menus: Default::default(),
                     _d2d_factory: d2d_factory,
                     _dw_factory: dw_factory,
                     target,
@@ -930,17 +928,6 @@ pub mod win {
         }
 
         /// r140: 140ms smooth hover/press background for in-window popup menu rows (exact-keyed to push_hit rect).
-        fn draw_popup_row_bg(&self, state: &LumaFilesState, l: f32, t: f32, r: f32, b: f32, enabled: bool) -> f32 {
-            if !enabled {
-                return 0.0;
-            }
-            let (raw_hov, prs) = self.modal_btn_state(state, l, t, r, b);
-            let ht = state.hover_t(Self::rect_hover_key(l, t, r, b), raw_hov);
-            let dy = if prs { 1.0 } else { 0.0 };
-            self.bind_row(luma_ui::RectF::new(l + 5., t + dy, r - l - 10., b - t), 6., false, ht, prs, 1.);
-            dy
-        }
-
         // 绘制跟随强调色的键盘焦点环。
         fn draw_focus_ring(&self, l: f32, t: f32, r: f32, b: f32, rad: f32) {
             let col = file_accent(0.95);
@@ -4616,6 +4603,85 @@ pub mod win {
             let mut menu = FileMenu::default();
             let mut children = Vec::new();
             let (width, rows) = match &state.active_popup {
+                ActivePopup::ViewMenu => {
+                    menu.dropdown_right = Some(true);
+                    let mut rows: Vec<_> = ViewStyle::ALL.into_iter().map(|v|
+                        (v.label().to_owned(), "", false, true, state.active_view() == v, HitTarget::ViewPick(v))).collect();
+                    rows.extend([
+                        (state.show_nav_pane, "导航窗格", HitTarget::ToggleNavPane),
+                        (state.compact_rows, "紧凑视图", HitTarget::ToggleCompact),
+                        (state.show_checkboxes, "项目复选框", HitTarget::ToggleCheckboxes),
+                        (state.show_extensions, "文件扩展名", HitTarget::ToggleExtensions),
+                        (state.show_hidden, "隐藏的项目", HitTarget::ToggleHidden),
+                    ].into_iter().enumerate().map(|(i, (checked, label, target))|
+                        (label.to_owned(), "", i == 0, true, checked, target)));
+                    (218., rows)
+                }
+                ActivePopup::SortMenu => {
+                    menu.dropdown_right = Some(false);
+                    let mut rows: Vec<_> = [SortField::Name, SortField::Modified, SortField::FileType,
+                        SortField::Size, SortField::Tag].into_iter().map(|f|
+                        (f.label().to_owned(), "", false, true, state.sort_field == f, HitTarget::SortPick(f))).collect();
+                    rows.push(("递增".into(), "", true, true, state.sort_asc, HitTarget::SortDir(true)));
+                    rows.push(("递减".into(), "", false, true, !state.sort_asc, HitTarget::SortDir(false)));
+                    rows.extend(GroupByField::ALL.into_iter().enumerate().map(|(i, g)|
+                        (format!("分组 · {}", g.label()), "", i == 0, true, state.group_by == g, HitTarget::GroupByPick(g))));
+                    (218., rows)
+                }
+                ActivePopup::MoreMenu => {
+                    let undo = state.last_undo_label.as_ref().map(|label| format!("撤销：{label}"))
+                        .unwrap_or_else(|| "撤销（暂无可撤销操作）".into());
+                    let mut items = vec![
+                        ("文件夹选项…".into(), "luma_settings", false, true),
+                        ("Luma 搜索索引…".into(), "index_options", false, true),
+                        ("预览窗格".into(), "preview_pane", true, true),
+                        ("详细信息窗格".into(), "details_pane", false, true),
+                        (undo, "undo", false, state.last_undo_label.is_some()),
+                        (state.last_redo_label.as_ref().map(|label| format!("重做：{label}")).unwrap_or_else(|| "重做".into()), "redo", false, state.last_redo_label.is_some()),
+                        ("检查 ZIP 编辑…".into(), "zip_check", false, true),
+                        ("打开 ZIP 编辑副本".into(), "zip_copies", false, true),
+                        ("最近操作记录…".into(), "transfer_reports", false, state.transfer_history.available()),
+                        ("替换备份与恢复…".into(), "review_replacements", false, true),
+                        ("跨卷移动备份管理…".into(), "cross_vol_backups", false, true),
+                        ("连接到媒体服务器".into(), "media_server", true, true),
+                        ("手机与相机".into(),"devices",true,true),
+                        ("添加一个网络位置".into(), "add_network", false, true),
+                        ("映射网络驱动器".into(), "map_drive", false, true),
+                        ("断开网络驱动器的连接".into(), "disconnect_drive", false, true),
+                        ("属性".into(), "properties", true, true),
+                    ];
+                    let pane=state.current_tab().active();
+                    if let Some(index)=crate::state::gallery_page(&pane.current_path) {
+                        let current=crate::state::gallery_month(&pane.current_path);
+                        if current.is_some(){items.insert(0,("显示所有月份".into(),"gallery_all",false,true));}
+                        let months=&pane.gallery.months;
+                        if let Some(m)=months.iter().rev().copied().find(|m|current.is_some_and(|c|*m>c)){
+                            items.insert(0,(format!("下一月 · {} 年 {} 月",m/100,m%100),"gallery_newer",false,true));
+                        }
+                        if let Some(m)=months.iter().copied().find(|m|current.is_none_or(|c|*m<c)){
+                            let title=if current.is_none(){"按月浏览"}else{"上一月"};
+                            items.insert(0,(format!("{title} · {} 年 {} 月",m/100,m%100),"gallery_older",false,true));
+                        }
+                        items.insert(0,("下一页 · 更早的照片".into(),"gallery_next",false,pane.gallery_more));
+                        items.insert(0,(format!("上一页 · 当前第 {} 页",index+1),"gallery_prev",false,index>0));
+                    }
+                    if pane.current_path.eq_ignore_ascii_case("shell:Home") && !state.quick.config.hidden_recent.is_empty() {
+                        items.insert(0,("恢复隐藏的最近记录".into(),"recent_reset",false,true));
+                    }
+                    let items = items.into_iter().map(|(label, action, sep, enabled)| {
+                        let (hint, checked) = match action {
+                            "transfer_reports" => ("Ctrl+Shift+J", false),
+                            "preview_pane" => ("Alt+P", state.preview_open && !state.details_mode),
+                            "details_pane" => ("Alt+Shift+P", state.preview_open && state.details_mode),
+                            "redo" => ("Ctrl+Y", false),
+                            "undo" => ("Ctrl+Z", false),
+                            _ => ("", false),
+                        };
+                        (label, hint, sep, enabled, checked, HitTarget::MoreAction(action))
+                    }).collect();
+                    menu.dropdown_right = Some(true);
+                    (264., items)
+                }
                 ActivePopup::ContextMenu { pane, submenu, .. } => return Self::file_menu_model(state, *pane, *submenu),
                 ActivePopup::TabContextMenu { tab_idx, .. } => {
                     let tab_items: Vec<(String, &'static str, bool, bool, bool, HitTarget)> = vec![
@@ -4802,60 +4868,12 @@ pub mod win {
                     HitTarget::BlankAction("new_menu") | HitTarget::SidebarCtxAction("open_new_tab") => Some(LumaIcon::Plus),
                     _ => None,
                 };
-                let checked = matches!(target, HitTarget::ColToggle(_)) && selected;
+                let checked = (menu.dropdown_right.is_some() || matches!(target, HitTarget::ColToggle(_))) && selected;
                 menu.rows.push(FileRow { label, hint, separator, disabled: !enabled, active: selected && !checked,
                     icon, fallback: if checked { "✓" } else { "" }, bitmap, ..Default::default() });
                 actions.push(target);
             }
             (menu, actions, children)
-        }
-
-        fn draw_unified_menu(
-            &mut self,
-            state: &LumaFilesState,
-            anchor: (f32, f32),
-            width: f32,
-            items: &[(String, &'static str, bool, bool, bool, HitTarget)],
-            parent: Option<f32>,
-        ) -> (luma_ui::RectF, Option<f32>) {
-            use windows::core::Interface;
-            let mut rows = Vec::new();
-            let mut actions = Vec::new();
-            let mut active = None;
-            for (i, (label, hint, sep, enabled, selected, target)) in items.iter().enumerate() {
-                if *sep {
-                    rows.push(luma_ui::LumaMenuItem::separator());
-                    actions.push(None);
-                }
-                if *selected { active = Some(rows.len()); }
-                rows.push(luma_ui::LumaMenuItem::action_owned(i.to_string(), label.clone(), *hint)
-                    .with_disabled(!enabled));
-                actions.push(Some(target));
-            }
-            let size = unsafe { self.target.GetSize() };
-            let reduced = shell_core::anim::effective_motion_level().min(state.motion_level as u8) == 0;
-            let progress = if parent.is_some() { state.submenu_anim.progress.value } else { state.ctx_menu_anim.progress.value };
-            let menu = &mut self.embedded_menus[usize::from(parent.is_some())];
-            let (panel, sub_y, hits) = menu.bind_toolbar_right(luma_ui::RectF::new(0., 32., size.width, (size.height - 32.).max(0.)),
-                anchor, width, parent, rows, active, state.hover_pos, state.pressed_pos, progress, reduced);
-            if self.menu_canvas.is_none() {
-                self.menu_canvas = self.target.cast().ok().and_then(|rt|
-                    luma_ui::LumaCanvas::from_render_target(self._d2d_factory.clone(), self._dw_factory.clone(), rt).ok());
-            }
-            if let Some(canvas) = self.menu_canvas.as_mut() {
-                let interactive = !state.closing_ctx_menu && (parent.is_none() || state.submenu_anim.opening);
-                canvas.set_file_reveal(state.hover_pos, interactive);
-                canvas.draw_embedded_menu(menu, &crate::appearance::palette(), interactive);
-                if interactive {
-                    if parent.is_some() { self.submenu_hit_start = Some(self.hits.len()); }
-                    for (idx, rect) in hits {
-                        if let Some(action) = actions[idx] {
-                            self.hits.push(HitRegion { rect: rect.to_d2d(), target: action.clone() });
-                        }
-                    }
-                }
-            }
-            (panel, sub_y)
         }
 
         fn render_popups(&mut self, state: &LumaFilesState, width: f32, height: f32) {
@@ -4867,180 +4885,7 @@ pub mod win {
 
             match &state.active_popup {
                 ActivePopup::None | ActivePopup::RightDragMenu { .. } => {}
-                ActivePopup::ViewMenu => {
-                    let mw = 204.0;
-                    let mh = 376.0;
-                    let mx = (width - mw - 140.0).max(12.0);
-                    let my = 114.0;
-                    let p = state.ctx_menu_anim.progress.value.clamp(0.0, 1.0);
-                    let anim_s = 0.88 + 0.12 * p;
-                    let anim_a = p;
-                    if anim_a > 0.01 {
-                        let piv_x = mx + mw;
-                        let piv_y = my;
-                        let slide_y = (1.0 - anim_a) * -6.0;
-                        let mut prev_xf = Default::default();
-                        unsafe {
-                            self.target.GetTransform(&mut prev_xf);
-                            let mut anim_xf = prev_xf;
-                            anim_xf.M11 = anim_s;
-                            anim_xf.M12 = 0.0;
-                            anim_xf.M21 = 0.0;
-                            anim_xf.M22 = anim_s;
-                            anim_xf.M31 = piv_x * (1.0 - anim_s);
-                            anim_xf.M32 = piv_y * (1.0 - anim_s) + slide_y;
-                            self.target.SetTransform(&anim_xf);
-                        }
-                        let panel_a = D2D1_COLOR_F { a: panel.a * anim_a, ..panel };
-                        let border_a = D2D1_COLOR_F { a: border.a * anim_a, ..border };
-                        let text_a = D2D1_COLOR_F { a: text_main.a * anim_a, ..text_main };
-                        self.fill_rr(mx + 1.0, my + 4.0, mx + mw + 1.0, my + mh + 5.0, 11.0, rgba(0.0, 0.0, 0.0, 0.28 * anim_a));
-                        self.fill_rr(mx, my, mx + mw, my + mh, 10.0, panel_a);
-                        self.stroke_rr(mx, my, mx + mw, my + mh, 10.0, border_a);
-                        let mut y = my + 8.0;
-                        for v in ViewStyle::ALL {
-                            let dy = if !state.closing_ctx_menu { self.draw_popup_row_bg(state, mx, y, mx + mw, y + 24.0, true) } else { 0.0 };
-                            let mark = if state.active_view() == v { "● " } else { "   " };
-                            self.draw_text(&format!("{mark}{}", v.label()), &self.font_ui, mx + 12.0, y + dy, mx + mw - 12.0, y + 24.0 + dy, text_a);
-                            if !state.closing_ctx_menu {
-                                self.push_hit(mx, y, mx + mw, y + 24.0, HitTarget::ViewPick(v));
-                            }
-                            y += 24.0;
-                        }
-                        self.draw_line(mx + 10.0, y + 4.0, mx + mw - 10.0, y + 4.0, border_a);
-                        y += 10.0;
-                        for (checked, lbl, tgt) in [
-                            (state.show_nav_pane, "导航窗格", HitTarget::ToggleNavPane),
-                            (state.compact_rows, "紧凑视图", HitTarget::ToggleCompact),
-                            (state.show_checkboxes, "项目复选框", HitTarget::ToggleCheckboxes),
-                            (state.show_extensions, "文件扩展名", HitTarget::ToggleExtensions),
-                            (state.show_hidden, "隐藏的项目", HitTarget::ToggleHidden),
-                        ] {
-                            let dy = if !state.closing_ctx_menu { self.draw_popup_row_bg(state, mx, y, mx + mw, y + 24.0, true) } else { 0.0 };
-                            let mark = if checked { "✓ " } else { "   " };
-                            self.draw_text(&format!("{mark}{lbl}"), &self.font_ui, mx + 12.0, y + dy, mx + mw - 12.0, y + 24.0 + dy, text_a);
-                            if !state.closing_ctx_menu {
-                                self.push_hit(mx, y, mx + mw, y + 24.0, tgt);
-                            }
-                            y += 26.0;
-                        }
-                        unsafe { self.target.SetTransform(&prev_xf); }
-                    }
-                }
-                ActivePopup::SortMenu => {
-                    let mw = 188.0;
-                    let mh = 374.0;
-                    let mx = 420.0f32.min(width - mw - 12.0).max(12.0);
-                    let my = 114.0;
-                    let p = state.ctx_menu_anim.progress.value.clamp(0.0, 1.0);
-                    let anim_s = 0.88 + 0.12 * p;
-                    let anim_a = p;
-                    if anim_a > 0.01 {
-                        let piv_x = mx;
-                        let piv_y = my;
-                        let slide_y = (1.0 - anim_a) * -6.0;
-                        let mut prev_xf = Default::default();
-                        unsafe {
-                            self.target.GetTransform(&mut prev_xf);
-                            let mut anim_xf = prev_xf;
-                            anim_xf.M11 = anim_s;
-                            anim_xf.M12 = 0.0;
-                            anim_xf.M21 = 0.0;
-                            anim_xf.M22 = anim_s;
-                            anim_xf.M31 = piv_x * (1.0 - anim_s);
-                            anim_xf.M32 = piv_y * (1.0 - anim_s) + slide_y;
-                            self.target.SetTransform(&anim_xf);
-                        }
-                        let panel_a = D2D1_COLOR_F { a: panel.a * anim_a, ..panel };
-                        let border_a = D2D1_COLOR_F { a: border.a * anim_a, ..border };
-                        let text_a = D2D1_COLOR_F { a: text_main.a * anim_a, ..text_main };
-                        let dim_a = D2D1_COLOR_F { a: text_dim.a * anim_a, ..text_dim };
-                        self.fill_rr(mx + 1.0, my + 4.0, mx + mw + 1.0, my + mh + 5.0, 11.0, rgba(0.0, 0.0, 0.0, 0.28 * anim_a));
-                        self.fill_rr(mx, my, mx + mw, my + mh, 10.0, panel_a);
-                        self.stroke_rr(mx, my, mx + mw, my + mh, 10.0, border_a);
-                        let mut y = my + 8.0;
-                        for f in [SortField::Name, SortField::Modified, SortField::FileType, SortField::Size, SortField::Tag] {
-                            let dy = if !state.closing_ctx_menu { self.draw_popup_row_bg(state, mx, y, mx + mw, y + 24.0, true) } else { 0.0 };
-                            let mark = if state.sort_field == f { "● " } else { "   " };
-                            self.draw_text(&format!("{mark}{}", f.label()), &self.font_ui, mx + 12.0, y + dy, mx + mw - 12.0, y + 24.0 + dy, text_a);
-                            if !state.closing_ctx_menu {
-                                self.push_hit(mx, y, mx + mw, y + 24.0, HitTarget::SortPick(f));
-                            }
-                            y += 24.0;
-                        }
-                        self.draw_line(mx + 10.0, y + 4.0, mx + mw - 10.0, y + 4.0, border_a);
-                        y += 10.0;
-                        let dy_asc = if !state.closing_ctx_menu { self.draw_popup_row_bg(state, mx, y, mx + mw, y + 24.0, true) } else { 0.0 };
-                        self.draw_text(if state.sort_asc { "● 递增" } else { "   递增" }, &self.font_ui, mx + 12.0, y + dy_asc, mx + mw - 12.0, y + 24.0 + dy_asc, text_a);
-                        if !state.closing_ctx_menu {
-                            self.push_hit(mx, y, mx + mw, y + 24.0, HitTarget::SortDir(true));
-                        }
-                        y += 24.0;
-                        let dy_desc = if !state.closing_ctx_menu { self.draw_popup_row_bg(state, mx, y, mx + mw, y + 24.0, true) } else { 0.0 };
-                        self.draw_text(if !state.sort_asc { "● 递减" } else { "   递减" }, &self.font_ui, mx + 12.0, y + dy_desc, mx + mw - 12.0, y + 24.0 + dy_desc, text_a);
-                        if !state.closing_ctx_menu {
-                            self.push_hit(mx, y, mx + mw, y + 24.0, HitTarget::SortDir(false));
-                        }
-                        y += 26.0;
-                        self.draw_line(mx + 10.0, y + 2.0, mx + mw - 10.0, y + 2.0, border_a);
-                        y += 8.0;
-                        self.draw_text("分组依据", &self.font_small, mx + 12.0, y, mx + mw - 12.0, y + 20.0, dim_a);
-                        y += 20.0;
-                        for g in GroupByField::ALL {
-                            let dy = if !state.closing_ctx_menu { self.draw_popup_row_bg(state, mx, y, mx + mw, y + 24.0, true) } else { 0.0 };
-                            let mark = if state.group_by == g { "● " } else { "   " };
-                            self.draw_text(&format!("{mark}{}", g.label()), &self.font_ui, mx + 12.0, y + dy, mx + mw - 12.0, y + 24.0 + dy, text_a);
-                            if !state.closing_ctx_menu {
-                                self.push_hit(mx, y, mx + mw, y + 24.0, HitTarget::GroupByPick(g));
-                            }
-                            y += 24.0;
-                        }
-                        unsafe { self.target.SetTransform(&prev_xf); }
-                    }
-                }
-                ActivePopup::MoreMenu => {
-                    let undo = state.last_undo_label.as_ref().map(|label| format!("撤销：{label}"))
-                        .unwrap_or_else(|| "撤销（暂无可撤销操作）".into());
-                    let mut items = vec![
-                        ("文件夹选项…".into(), "luma_settings", false, true),
-                        ("Luma 搜索索引…".into(), "index_options", false, true),
-                        ("预览窗格".into(), "preview_pane", true, true),
-                        ("详细信息窗格".into(), "details_pane", false, true),
-                        (undo, "undo", false, state.last_undo_label.is_some()),
-                        (state.last_redo_label.as_ref().map(|label| format!("重做：{label}")).unwrap_or_else(|| "重做".into()), "redo", false, state.last_redo_label.is_some()),
-                        ("检查 ZIP 编辑…".into(), "zip_check", false, true),
-                        ("打开 ZIP 编辑副本".into(), "zip_copies", false, true),
-                        ("最近操作记录…".into(), "transfer_reports", false, state.transfer_history.available()),
-                        ("替换备份与恢复…".into(), "review_replacements", false, true),
-                        ("跨卷移动备份管理…".into(), "cross_vol_backups", false, true),
-                        ("连接到媒体服务器".into(), "media_server", true, true),
-                        ("手机与相机".into(),"devices",true,true),
-                        ("添加一个网络位置".into(), "add_network", false, true),
-                        ("映射网络驱动器".into(), "map_drive", false, true),
-                        ("断开网络驱动器的连接".into(), "disconnect_drive", false, true),
-                        ("属性".into(), "properties", true, true),
-                    ];
-                    let pane=state.current_tab().active();
-                    if let Some(index)=crate::state::gallery_page(&pane.current_path) {
-                        let current=crate::state::gallery_month(&pane.current_path);
-                        if current.is_some(){items.insert(0,("显示所有月份".into(),"gallery_all",false,true));}
-                        let months=&pane.gallery.months;
-                        if let Some(m)=months.iter().rev().copied().find(|m|current.is_some_and(|c|*m>c)){
-                            items.insert(0,(format!("下一月 · {} 年 {} 月",m/100,m%100),"gallery_newer",false,true));
-                        }
-                        if let Some(m)=months.iter().copied().find(|m|current.is_none_or(|c|*m<c)){
-                            let title=if current.is_none(){"按月浏览"}else{"上一月"};
-                            items.insert(0,(format!("{title} · {} 年 {} 月",m/100,m%100),"gallery_older",false,true));
-                        }
-                        items.insert(0,("下一页 · 更早的照片".into(),"gallery_next",false,pane.gallery_more));
-                        items.insert(0,(format!("上一页 · 当前第 {} 页",index+1),"gallery_prev",false,index>0));
-                    }
-                    if pane.current_path.eq_ignore_ascii_case("shell:Home") && !state.quick.config.hidden_recent.is_empty() {
-                        items.insert(0,("恢复隐藏的最近记录".into(),"recent_reset",false,true));
-                    }
-                    let items:Vec<_>=items.into_iter().map(|(label, action, sep, enabled)| (label, match action { "transfer_reports" => "Ctrl+Shift+J", "preview_pane" => "Alt+P", "details_pane" => "Alt+Shift+P", "redo" => "Ctrl+Y", "undo" => "Ctrl+Z", _ => "" }, sep, enabled, false, HitTarget::MoreAction(action))).collect();
-                    self.draw_unified_menu(state, (width - 10., 114.), 264., &items, None);
-                }
+                ActivePopup::ViewMenu | ActivePopup::SortMenu | ActivePopup::MoreMenu => {}
                 ActivePopup::TabContextMenu { .. } | ActivePopup::ColumnMenu { .. } => {}
                 ActivePopup::ColumnChooserModal => {
                     let bounds = luma_ui::RectF::new(0.,0.,width,height);
@@ -6563,6 +6408,36 @@ mod d2d_recovery_tests {
         assert_eq!(wt, def.file_type);
         assert_eq!(we, def.extension);
         assert!(nw + wm + wc + wt + we + ws + wtg + 26.0 <= 1080.01);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn toolbar_menus_bind_each_row_and_reflect_active_pane() {
+        use super::win::{FilesRenderer, HitTarget};
+        use crate::state::{ActivePopup, LumaFilesState};
+        let mut st = LumaFilesState::new("C:\\Users\\Demo".into());
+        for (open, details) in [(false, false), (true, false), (true, true)] {
+            st.preview_open = open;
+            st.details_mode = details;
+            st.open_animated_popup(ActivePopup::MoreMenu, 944., 114.);
+            let (menu, actions, children) = FilesRenderer::floating_model(&st);
+            assert_eq!(menu.dropdown_right, Some(true));
+            assert!(children.is_empty());
+            assert_eq!(actions.len(), menu.rows.len());
+            let row = |action| actions.iter().position(|t| *t == HitTarget::MoreAction(action)).unwrap();
+            assert_eq!(menu.rows[row("preview_pane")].fallback == "✓", open && !details);
+            assert_eq!(menu.rows[row("details_pane")].fallback == "✓", open && details);
+            assert!(menu.rows[row("undo")].disabled);
+            assert!(menu.rows[row("redo")].disabled);
+        }
+        for (popup, right) in [(ActivePopup::SortMenu, false), (ActivePopup::ViewMenu, true)] {
+            st.open_animated_popup(popup, 555., 114.);
+            let (menu, actions, _) = FilesRenderer::floating_model(&st);
+            assert_eq!(menu.dropdown_right, Some(right));
+            assert_eq!(menu.rows.len(), actions.len());
+            assert!(menu.rows.iter().any(|r| r.fallback == "✓"));
+            assert!(menu.rows.iter().any(|r| r.separator));
+        }
     }
 
     #[test]
