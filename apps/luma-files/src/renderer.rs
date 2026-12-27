@@ -3714,7 +3714,7 @@ pub mod win {
                 } else if pane.current_path.eq_ignore_ascii_case("shell:RecycleBinFolder") {
                     "回收站为空"
                 } else if pane.current_path.eq_ignore_ascii_case("shell:NetworkPlacesFolder") {
-                    "网络发现和文件共享已关闭，或当前局域网内未发现其他计算机"
+                    "未发现设备，按 F5 刷新"
                 } else if pane.current_path.eq_ignore_ascii_case("shell:Wsl") {
                     "未检测到已安装的 WSL Linux 发行版"
                 } else if pane.current_path.eq_ignore_ascii_case("shell:PrintersFolder") {
