@@ -26,6 +26,41 @@ struct Sample {
     content: (u32, u32),
 }
 
+// 最小化时 Windows 可把 CoreWindow 暂时移出外框。仅记住本会话中
+// 曾在前台完整核验的设置窗口对，不能把其他空框架当成设置。
+static SETTINGS: std::sync::Mutex<Option<Sample>> = std::sync::Mutex::new(None);
+
+fn remember_settings(target: &str, window: Sample) {
+    if window.frame != window.body
+        && platform_win32::apps_index::packaged_id(target)
+            .is_some_and(crate::activation::is_settings)
+    {
+        *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(window);
+    }
+}
+
+pub(super) fn detached_settings(frame: HWND, target: &str) -> bool {
+    use platform_win32::icon_extract::matches_package_window;
+    if !platform_win32::apps_index::packaged_id(target).is_some_and(crate::activation::is_settings)
+        || !unsafe { IsIconic(frame).as_bool() }
+    {
+        return false;
+    }
+    let Some(saved) = *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return false;
+    };
+    let body = HWND(saved.body as _);
+    saved.frame == frame.0 as isize
+        && read_window_pid_tid(frame) == saved.owner
+        && read_window_pid_tid(body) == saved.content
+        && class_is(frame, "ApplicationFrameWindow")
+        && class_is(body, "Windows.UI.Core.CoreWindow")
+        && unsafe { GetAncestor(body, GA_ROOT) == body }
+        && unsafe { FindWindowExW(Some(frame), None, w!("Windows.UI.Core.CoreWindow"), None) }
+            .is_err()
+        && matches_package_window(body, saved.content.0, target)
+}
+
 fn responsive(hwnd: HWND) -> bool {
     let mut rect = RECT::default();
     unsafe {
@@ -103,16 +138,28 @@ pub(super) fn wait(
         let frame = unsafe { GetForegroundWindow() };
         let now = sample(frame, target, pid);
         if stable(previous, now) && current() && frame == unsafe { GetForegroundWindow() } {
+            if let Some(identity) = now {
+                remember_settings(target, identity);
+            }
             return true;
         }
         previous = now;
-        std::thread::sleep(Duration::from_millis(90));
+        std::thread::sleep(Duration::from_millis(90).min(budget.saturating_sub(start.elapsed())));
     }
     false
 }
 
 pub(super) fn ready_now(hwnd: HWND, target: &str) -> bool {
-    !needs_check(target) || sample(hwnd, target, None).is_some()
+    if !needs_check(target) {
+        return true;
+    }
+    let Some(identity) = sample(hwnd, target, None) else {
+        return false;
+    };
+    if unsafe { GetForegroundWindow() } == hwnd {
+        remember_settings(target, identity);
+    }
+    true
 }
 
 #[test]

@@ -363,10 +363,18 @@ fn resume_package(path: &str, origin: Option<&Origin>, current: impl Fn() -> boo
     for hwnd in windows {
         if !current() { break; }
         let owner = read_window_pid_tid(hwnd);
-        if !eligible(hwnd) || !matches_package_window(hwnd, owner.0, path) { continue; }
+        if !eligible(hwnd) { continue; }
+        let detached = !matches_package_window(hwnd, owner.0, path);
+        if detached && !presentation::detached_settings(hwnd, path) { continue; }
         // 避免先把无响应或仅剩框架的后台窗口拉到前台。
         if !unsafe { IsIconic(hwnd).as_bool() } && !presentation::ready_now(hwnd, path) { continue; }
         if !current() || read_window_pid_tid(hwnd) != owner { return false; }
+        if detached {
+            if !presentation::detached_settings(hwnd, path) || !current() { return false; }
+            log_input_event("app_activate", "stage=restore_detached_settings");
+            #[cfg(test)]
+            eprintln!("restore_detached_settings");
+        }
         unsafe {
             if IsIconic(hwnd).as_bool() { let _ = ShowWindowAsync(hwnd, SW_RESTORE); }
             let _ = SetForegroundWindow(hwnd);
@@ -375,10 +383,13 @@ fn resume_package(path: &str, origin: Option<&Origin>, current: impl Fn() -> boo
         let restoring = Instant::now();
         while restoring.elapsed() < Duration::from_millis(750) {
             if !current() || read_window_pid_tid(hwnd) != owner { return false; }
-            if unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() }
+            let focused = || current() && read_window_pid_tid(hwnd) == owner
+                && unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() };
+            if focused()
                 && matches_package_window(hwnd, owner.0, path)
-                && presentation::ready_now(hwnd, path)
-                && current() && unsafe { GetForegroundWindow() } == hwnd
+                && (!presentation::needs_check(path)
+                    || presentation::wait(path, None, Duration::from_millis(750).saturating_sub(restoring.elapsed()), &focused))
+                && focused()
             {
                 if let Some(origin) = origin.filter(|o| o.valid() && o.monitor().is_some()) {
                     let _ = move_to_monitor(hwnd, origin.monitor);
@@ -501,7 +512,7 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
         let current_host = move || host == crate::uwp_session::generation();
         let result = dispatch_package(&target, host, guarded.then_some(Duration::from_secs(8)), current_host);
         let mut confirmed = true;
-        if host.is_some() && presentation::needs_check(&target) && let Ok(pid) = &result {
+        if presentation::needs_check(&target) && let Ok(pid) = &result {
             confirmed = presentation::wait(&target, *pid, Duration::from_secs(6), current_host);
         }
         if !current_host() {
@@ -557,28 +568,33 @@ fn resume_guest_settings() {
     assert!(presentation::wait(settings,None,Duration::from_secs(2), || true));
     assert!(!presentation::wait(settings,Some(u32::MAX),Duration::from_millis(200), || true));
     assert!(!presentation::ready_now(hwnd,CALCULATOR));
-    unsafe { let _ = ShowWindowAsync(hwnd, SW_MINIMIZE); }
-    for _ in 0..40 {
-        if unsafe { IsIconic(hwnd).as_bool() } { break; }
-        std::thread::sleep(Duration::from_millis(25));
+    for round in 0..8 {
+        eprintln!("minimize cycle {round}");
+        unsafe { let _ = ShowWindowAsync(hwnd, SW_MINIMIZE); }
+        for _ in 0..40 {
+            if unsafe { IsIconic(hwnd).as_bool() } { break; }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(unsafe { IsIconic(hwnd).as_bool() });
+        assert!(!presentation::ready_now(hwnd, settings));
+        assert!(!presentation::detached_settings(hwnd, CALCULATOR));
+        assert!(!resume_package(settings, None, || false));
+        let generation = LATEST.load(Ordering::Relaxed);
+        let click = platform_win32::last_lbutton_down_ms();
+        assert!(!resume_settings(CALCULATOR, None, Instant::now(), generation, click));
+        assert!(!resume_settings(settings, None, Instant::now(), generation.wrapping_add(1), click));
+        assert!(!resume_settings(settings, None, Instant::now(), generation, click.wrapping_add(1)));
+        assert!(unsafe { IsIconic(hwnd).as_bool() });
+        let start = Instant::now();
+        let resumed = std::thread::spawn(move || resume_settings(settings, None, start, generation, click)).join().unwrap();
+        eprintln!("resumed={resumed} elapsed={:?} foreground={:?} expected={hwnd:?} iconic={} ready={} current_click={} current_generation={}",
+            start.elapsed(),unsafe { GetForegroundWindow() }, unsafe { IsIconic(hwnd).as_bool() },
+            presentation::ready_now(hwnd,settings), click == platform_win32::last_lbutton_down_ms(), generation == LATEST.load(Ordering::Relaxed));
+        assert!(resumed);
+        assert!(presentation::ready_now(hwnd, settings));
+        eprintln!("settings warm resume {:?}", start.elapsed());
+        assert_eq!(unsafe { GetForegroundWindow() }, hwnd);
     }
-    assert!(unsafe { IsIconic(hwnd).as_bool() });
-    assert!(!presentation::ready_now(hwnd, settings));
-    assert!(!resume_package(settings, None, || false));
-    let generation = LATEST.load(Ordering::Relaxed);
-    let click = platform_win32::last_lbutton_down_ms();
-    assert!(!resume_settings(CALCULATOR, None, Instant::now(), generation, click));
-    assert!(!resume_settings(settings, None, Instant::now(), generation.wrapping_add(1), click));
-    assert!(!resume_settings(settings, None, Instant::now(), generation, click.wrapping_add(1)));
-    assert!(unsafe { IsIconic(hwnd).as_bool() });
-    let start = Instant::now();
-    let resumed = std::thread::spawn(move || resume_settings(settings, None, start, generation, click)).join().unwrap();
-    eprintln!("resumed={resumed} elapsed={:?} foreground={:?} expected={hwnd:?} iconic={} ready={} current_click={} current_generation={}",
-        start.elapsed(),unsafe { GetForegroundWindow() }, unsafe { IsIconic(hwnd).as_bool() },
-        presentation::ready_now(hwnd,settings), click == platform_win32::last_lbutton_down_ms(), generation == LATEST.load(Ordering::Relaxed));
-    assert!(resumed);
-    eprintln!("settings warm resume {:?}", start.elapsed());
-    assert_eq!(unsafe { GetForegroundWindow() }, hwnd);
     eprintln!("calculator_registered={:?}", platform_win32::apps_index::calculator_registered());
 }
 
