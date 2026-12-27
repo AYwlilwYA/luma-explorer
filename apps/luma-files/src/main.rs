@@ -2466,7 +2466,8 @@ mod win_app {
                 Default::default(),
                 class_name,
                 PCWSTR(title.as_ptr()),
-                WS_OVERLAPPEDWINDOW,
+                // 播放器是子窗口，父级刷新列表时不能覆盖暂停画面。
+                WS_OVERLAPPEDWINDOW | windows::Win32::UI::WindowsAndMessaging::WS_CLIPCHILDREN,
                 win_x,
                 win_y,
                 1260,
@@ -6683,7 +6684,11 @@ mod win_app {
                         }
                         ctx.renderer.render(&ctx.state, ctx.width, ctx.height);
                         if let Some(player)=&ctx.player {
-                            let visible=ctx.state.active_popup==ActivePopup::None && !ctx.state.conflict_dialog.is_visible()
+                            // 独立菜单由系统叠放，保持视频表面不变。窗口内弹层才需要让出画面。
+                            let floating = !ctx.ctx_menu_hwnd.0.is_null()
+                                && ctx.state.active_popup.floating_anchor().is_some();
+                            let visible=(ctx.state.active_popup==ActivePopup::None || floating)
+                                && !ctx.state.conflict_dialog.is_visible()
                                 && ctx.renderer.transport_layout.is_some();
                             player.layout(visible.then_some(ctx.renderer.preview_box_rect));
                         }

@@ -513,3 +513,10 @@
 - text32/pc500.png 中仍选中 250 项，右侧已回到空提示。此前每批追加会重置预览代次，且此电脑内的选项不会恢复。main::sync_preview_for_active_tab 与直接选中合用请求逻辑，按路径区分磁盘、普通文件和归档。切换搜索词时立即清除失效的选中预览。
 - PaneState::apply_search_rows 追加后台已去重的分页结果时保留滚动、主选、阅读位置。SearchResults 只在替换时重新同步预览，沿用 luma_files::query 的数量和代次日志。回退点 rollback/search-preview32。
 - 固定客机 vm-out/text33 全部 30 项 GUI 通过。此电脑 250→500→530 的两次追加均保留第一项，first500/pc500 与 first530/pc530 文本区域均有 63 个亮像素，差 0。单测 engine 62、files 270、ui 278、studio 12 通过，默认忽略 20 项中另跑 6 项通过。已关机复位。PDF 翻页和视频续播需要专项验证。
+
+### 搜索预览续页与暂停画面
+- 固定客机 read34 测试包缺少 PDFium，read35 按 installer/runtime.sha256 核对 preview-runtime/pdfium.dll 后重跑。双页 PDF 到第二页继续加载 250→500→521，页码和预览代次不变。视频暂停时间仍为 3474ms，但 paused521.png 已空白，时间戳不能证明画面可见。
+- 文件管理器主窗口增加 WS_CLIPCHILDREN，避免主窗口重绘覆盖 MCI 子窗口。保持 playback.rs 的布局、遮挡和停止生命周期，使用 luma_ui::media_transport::Layout::video_fit。回退点 rollback/read35。日志仅在客机打开 LUMA_MEDIA_PROBE 与 luma_files::query。
+- guestlab/read36.cmd 使用 970×650 窗口，固定 PDF 第二页和 30 秒 128×80 AVI，每组配 520 个同关键词文本。vm-out/read36 暂停续页前后时间均为 3534ms，画面 858 个彩色采样点，缩为 900×600 再恢复仍为 858。播放恢复到 4413ms。
+- 扩展 read37 发现独立右键菜单关闭后进度保留但视频帧消失。read38 重绘命令返回成功却没有画面。read39 按位置重新定位仍为空且回退 80ms。read40 移出客户区未能保留画面。以上三种尝试未保留。
+- 现对拥有独立 HWND 的浮动菜单由系统负责叠放，不再隐藏视频子窗口。冲突框及窗口内弹层仍需隐藏。guestlab/read41.cmd 已编译备测，检查两次弹出、实际重叠、暂停帧、零时间偏移、缩放恢复、续播和切换文件。引擎重启后固定客机已关机复位。read36 的 15 项结果仅覆盖窗口裁剪改动，独立菜单策略尚待客机复测。真正隐藏子窗口再显示的暂停帧仍有风险。
