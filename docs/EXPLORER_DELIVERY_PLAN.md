@@ -901,3 +901,9 @@
 ### 121 共享别名显示及 120 回归
 - file-engine 的 Browser::share_alias_root 只返回替代盘最终指向的网络盘符。luma-files 的 engine_worker.rs 在能读取容量时显示共享目录和来源盘。renderer.rs 在后台提取来源盘图标，保留原缓存键、导航及操作路径。未加新的 UI 控件。回退 6383210。
 - 17763 客机 guestlab/map121.cmd，vm-out/map121/engine.log 5 项、activation.log 14 项通过，覆盖激活限制策略、超时占位和旧请求隔离。对照 map119 和 map121 的 mapped.png，Q、R 由断开红叉变为正常图标和来源 Z。左栏 65 项已定位 item-045，右栏仍为本地，fil_mapped.log 两次共享读取 complete=true。未验证真实断线 SMB、实际第三方应用挂起和原生应用纯壳冷启动。已 Stop、Reset、Status。
+
+### 122 完全接管的应用兼容服务响应状态
+- 回退点 rollback/host122。vendor/nickel-uwu/src/lib.rs 在呈现后复核所有者，apps/shell-host/src/uwp_session.rs 在当前子进程自有 Shell 窗口更新单调时间。超过 5000ms 未更新提示响应超时，按原有等待路径再给 1200ms 恢复机会，不因休眠或卡帧强退进程。退出或宿主更换时不重放旧请求。沿用 uwp_session 的 ready 和 activation_wait_ended 日志。
+- crates/platform-win32/src/takeover.rs 状态值 6 对应响应超时。设置页 win_app/takeover.rs 的 desktop_rows 仍使用 luma-ui/src/takeover_cards.rs 信息与警告组件。激活通知区分超时与版本不匹配，不覆盖权限错误。无登录策略和支持版本变化。
+
+- 17763 客机首轮 host122 发现普通超时误归因为版本不兼容，已恢复原错误语义。vm-out/host122b/unit.log 21 通过、1 子夹具忽略，settings.log 6 通过。消息窗口测试使用真实窗口属性和模拟时间，未验证匹配系统上的实际休眠恢复。report.log 记录 Explorer 退出、原生设置冷启动失败，cold.png 显示 0x87B20C15。检测到 UnrealEditor，立即 Stop、Reset、Status，未完成备用按钮与设置截图。后续检查发现 Warning 卡额外标注“无法读取”，已改用 Info，编译通过，待 guestlab/host122c.cmd 复核。

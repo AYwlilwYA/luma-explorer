@@ -113,6 +113,7 @@ pub enum AppHost {
     Unsupported = 3,
     Stopped = 4,
     Managed = 5,
+    Unresponsive = 6,
 }
 
 pub fn app_host_query() -> u32 {
@@ -135,6 +136,7 @@ fn read_app_host(base: &Path, hwnd: HWND, tid: u32, mode: usize) -> AppHost {
         3 => AppHost::Unsupported,
         4 => AppHost::Stopped,
         5 => AppHost::Managed,
+        6 => AppHost::Unresponsive,
         _ => AppHost::Unknown,
     }
 }

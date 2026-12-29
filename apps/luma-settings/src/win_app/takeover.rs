@@ -276,6 +276,7 @@ impl State {
         if let Some(d) = status.filter(|d| independent(d.current)) {
             let (label, detail, warning) = match d.app_host {
                 AppHost::Starting => ("正在启动", "兼容服务尚未就绪，请稍后刷新。", false),
+                AppHost::Unresponsive => ("响应超时", "兼容服务暂未响应。已有窗口会保留，恢复后可重新打开应用。", false),
                 AppHost::Ready => ("已就绪", "兼容服务已响应，具体应用仍需单独验证。", false),
                 AppHost::Unsupported => ("版本不匹配", "当前 Windows 版本未适配，商店、计算器等可能无法启动。", false),
                 AppHost::Stopped => ("未运行", "兼容服务未启动或已退出，部分应用可能无法打开。", false),
@@ -485,7 +486,7 @@ mod tests {
     }
     #[test]
     fn host_diagnostics_are_read_only_and_follow_current_session() {
-        for (host, label) in [(AppHost::Unsupported, "版本不匹配"), (AppHost::Stopped, "未运行"),
+        for (host, label) in [(AppHost::Unresponsive, "响应超时"), (AppHost::Unsupported, "版本不匹配"), (AppHost::Stopped, "未运行"),
             (AppHost::Unknown, "未确认"), (AppHost::Ready, "已就绪"),
             (AppHost::Managed, "由系统管理"), (AppHost::Starting, "正在启动")] {
             let mut d = desktop(Mode::Full, Mode::Native);

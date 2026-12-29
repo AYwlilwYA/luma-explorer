@@ -110,6 +110,7 @@ fn reason(hr: u32) -> &'static str {
 fn activation_reason(hr: u32, host: platform_win32::takeover::AppHost) -> &'static str {
     use platform_win32::takeover::AppHost;
     match (hr, host) {
+        (0x800705B4, AppHost::Unresponsive) => "应用兼容服务暂未响应，请稍后重试",
         (0x87B20C15 | 0x80270257, AppHost::Unsupported) => "当前 Windows 版本未适配完全接管的应用兼容服务",
         (0x87B20C15 | 0x80270257, AppHost::Stopped) => "应用兼容服务未运行，请查看桌面接管设置",
         _ => reason(hr),
@@ -178,6 +179,8 @@ mod tests {
             assert_eq!(activation_reason(hr, AppHost::Unsupported), reason(hr));
         }
         assert!(activation_reason(0x87B20C15, AppHost::Unsupported).contains("未适配"));
+        assert!(activation_reason(0x800705B4, AppHost::Unresponsive).contains("暂未响应"));
+        assert_eq!(activation_reason(0x80070005, AppHost::Unresponsive), reason(0x80070005));
         assert_eq!(activation_reason(0x87B20C15, AppHost::Ready), reason(0x87B20C15));
     }
     #[test]

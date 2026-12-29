@@ -20,6 +20,7 @@ use windows::{
         Foundation::HANDLE,
         System::{
             JobObjects::*,
+            SystemInformation::GetTickCount64,
             Threading::{CREATE_NO_WINDOW, GetCurrentProcess},
         },
         UI::WindowsAndMessaging::{GetPropW, GetShellWindow, GetWindowThreadProcessId, SetPropW},
@@ -58,8 +59,7 @@ fn pure_without_host_retains_activation_limits() {
 
 pub(crate) fn status() -> AppHost {
     match active() {
-        Some((pid, _)) if pid != 0 && ready_for(pid) => AppHost::Ready,
-        Some(_) => AppHost::Starting,
+        Some((pid, _)) => host_health(pid),
         None => *INACTIVE.lock().unwrap_or_else(|e| e.into_inner()),
     }
 }
@@ -78,6 +78,7 @@ pub(crate) fn await_ready(start: Instant) -> bool {
 }
 
 pub(crate) fn await_ready_while(start: Instant, current: impl Fn() -> bool) -> bool {
+    let wait_start = Instant::now();
     loop {
         if !current() {
             return false;
@@ -88,10 +89,12 @@ pub(crate) fn await_ready_while(start: Instant, current: impl Fn() -> bool) -> b
         if epoch != start {
             return false;
         }
-        if pid != 0 && ready_for(pid) {
-            return active() == Some((pid, start));
-        }
-        let left = lifecycle::remaining(start.elapsed());
+        let left = match host_health(pid) {
+            AppHost::Ready => return active() == Some((pid, start)),
+            // 唤醒后允许消息队列重新运转，不沿用已耗尽的首次启动期限。
+            AppHost::Unresponsive => Duration::from_millis(1200).saturating_sub(wait_start.elapsed()),
+            _ => lifecycle::remaining(start.elapsed()),
+        };
         if left.is_zero() {
             log("activation_wait_ended");
             return false;
@@ -146,29 +149,33 @@ fn owner_of(hwnd: windows::Win32::Foundation::HWND) -> u32 {
     id
 }
 
-fn publish_ready() {
-    let hwnd = unsafe { GetShellWindow() };
-    if !hwnd.is_invalid()
-        && owner_of(hwnd) == std::process::id()
-        && unsafe {
-            SetPropW(
-                hwnd,
-                w!("Luma.UwpSession.Ready.1"),
-                Some(HANDLE(1usize as _)),
-            )
-        }
-        .is_ok()
-    {
-        log("ready")
-    }
+fn publish_pulse(hwnd: windows::Win32::Foundation::HWND, stamp: u64) -> bool {
+    !hwnd.is_invalid() && owner_of(hwnd) == std::process::id()
+        && unsafe { SetPropW(hwnd, w!("Luma.UwpSession.Pulse.1"), Some(HANDLE(stamp.max(1) as usize as _))) }.is_ok()
 }
 
-fn ready_for(pid: u32) -> bool {
+fn pulse_of(hwnd: windows::Win32::Foundation::HWND, pid: u32) -> u64 {
+    if pid == 0 || hwnd.is_invalid() || owner_of(hwnd) != pid { return 0; }
+    unsafe { GetPropW(hwnd, w!("Luma.UwpSession.Pulse.1")) }.0 as usize as u64
+}
+
+fn classify_pulse(stamp: u64, now: u64) -> AppHost {
+    if stamp == 0 { AppHost::Starting }
+    else if now.saturating_sub(stamp) > 5000 { AppHost::Unresponsive }
+    else { AppHost::Ready }
+}
+
+fn host_health(pid: u32) -> AppHost {
+    if pid == 0 { return AppHost::Starting; }
     let hwnd = unsafe { GetShellWindow() };
-    !hwnd.is_invalid()
-        && owner_of(hwnd) == pid
-        && unsafe { GetPropW(hwnd, w!("Luma.UwpSession.Ready.1")) }.0 as usize == 1
-        && unsafe { GetShellWindow() } == hwnd
+    let stamp = pulse_of(hwnd, pid);
+    if unsafe { GetShellWindow() } != hwnd { return AppHost::Starting; }
+    classify_pulse(stamp, unsafe { GetTickCount64() })
+}
+
+// 一次慢帧或系统休眠不能导致监护程序退出并带走应用窗口。
+fn ready_for(pid: u32) -> bool {
+    matches!(host_health(pid), AppHost::Ready | AppHost::Unresponsive)
 }
 
 fn validate_start(mut pipe: impl Read, in_job: impl FnOnce() -> bool) -> Result<(), &'static str> {
@@ -210,7 +217,14 @@ pub fn child_main() -> i32 {
     {
         return 3;
     }
-    match nickel_uwu::run(publish_ready, || stop.load(Ordering::Acquire)) {
+    let mut first = true;
+    let pulse = || {
+        if publish_pulse(unsafe { GetShellWindow() }, unsafe { GetTickCount64() }) && first {
+            first = false;
+            log("ready");
+        }
+    };
+    match nickel_uwu::run(pulse, || stop.load(Ordering::Acquire)) {
         Ok(()) => 0,
         Err(reason) => {
             log(&format!("disabled reason={reason}"));
@@ -423,6 +437,24 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_tracks_real_window_without_blocking_or_changing_desktop() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let pid = std::process::id();
+        let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), w!(""),
+            WS_CHILD, 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.unwrap();
+        let probe = |now| classify_pulse(pulse_of(hwnd, pid), now);
+        assert_eq!(probe(1), AppHost::Starting);
+        assert!(publish_pulse(hwnd, 100));
+        assert_eq!(pulse_of(hwnd, pid + 1), 0);
+        assert_eq!(probe(5100), AppHost::Ready);
+        assert_eq!(probe(5101), AppHost::Unresponsive);
+        assert!(publish_pulse(hwnd, 86400000));
+        assert_eq!(probe(86400010), AppHost::Ready);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+        assert_eq!(probe(86400011), AppHost::Starting);
+    }
 
     #[test]
     fn desktop_receiver_waits_once_and_can_be_cancelled() {

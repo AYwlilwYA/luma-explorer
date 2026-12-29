@@ -16,7 +16,7 @@ impl Drop for Apartment {
     }
 }
 
-pub fn run(ready: impl FnOnce(), stop: impl Fn() -> bool) -> Result<(), String> {
+pub fn run(mut pulse: impl FnMut(), stop: impl Fn() -> bool) -> Result<(), String> {
     if stop() || !unsafe { GetShellWindow() }.is_invalid() {
         return Err("busy".into());
     }
@@ -36,7 +36,6 @@ pub fn run(ready: impl FnOnce(), stop: impl Fn() -> bool) -> Result<(), String> 
     if timer == 0 {
         return Err("timer".into());
     }
-    let mut first_pump = Some(ready);
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         if msg.hwnd == shell.window && msg.message == WM_TIMER && msg.wParam.0 == timer {
@@ -44,13 +43,11 @@ pub fn run(ready: impl FnOnce(), stop: impl Fn() -> bool) -> Result<(), String> 
                 break;
             }
             presenter.tick();
-            // 控制器返回时消息队列可能还没开始处理内容窗口。
-            if let Some(publish) = first_pump.take() {
-                if stop() || unsafe { GetShellWindow() } != shell.window {
-                    break;
-                }
-                publish();
+            // 仅在本轮呈现完成且仍持有桌面时发布心跳。
+            if stop() || unsafe { GetShellWindow() } != shell.window {
+                break;
             }
+            pulse();
         } else {
             unsafe {
                 let _ = TranslateMessage(&msg);
