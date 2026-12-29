@@ -447,7 +447,7 @@ impl ControlCenterEditVisual {
     // 直接复用 Studio 磁贴板的逐项弹簧，滚动偏移不参与弹簧计算。
     pub fn sync_board(&mut self, board: &mut crate::LumaReorderBoard, w: f32, h: f32) {
         let mut active = self.cc_grid_items.clone();
-        if let (Some(id), Some(slot)) = (&self.dragging_id, self.cc_insert_slot) {
+        if self.live.is_none_or(|l|l.board.is_none()) && let (Some(id), Some(slot)) = (&self.dragging_id, self.cc_insert_slot) {
             let item = active
                 .iter()
                 .position(|v| &v.0 == id)

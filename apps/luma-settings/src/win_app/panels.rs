@@ -503,6 +503,27 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
         .aliases("文件管理器 资源管理器 文件夹设置 文件夹选项 索引 文件视图 explorer folder options"));
     rows.push(Row::new(3,"自动补位","控制中心 · 移除磁贴后自动填补空位",Widget::Toggle(s.cc_auto_fill,
         Action::Set(Area::Shell,"cc_auto_fill",json!(!s.cc_auto_fill)))).at(Page::Bar));
+    let mut devices=vec![("volume".to_owned(),"音量".to_owned())];
+    for key in s.cc_grid.keys().filter(|k|k.starts_with("brightness:")){
+        let name=if key=="brightness:merged"{"合并亮度".to_owned()}else{
+            let slot=s.cc_grid[key];
+            format!("亮度 · 第 {} 行第 {} 列",slot[1] as usize+1,slot[0] as usize+1)
+        };
+        devices.push((key.clone(),name));
+    }
+    if devices.len()==1{devices.push(("brightness.default".into(),"显示器亮度".into()));}
+    for (key,name) in devices{
+        let id=if key=="volume"&&!s.cc_grid.contains_key("volume"){"volume.default"}else{&key};
+        let dims=s.cc_grid.get(id).copied().unwrap_or([0,0,4,1,0]);
+        let mut layout=s.cc_grid.clone();
+        let options=[("1×1",1,1),("1×2",2,1),("1×4",4,1),("2×1",1,2),("4×1",1,4)];
+        let active=options.iter().position(|(_,w,h)|(*w,*h)==(dims[2],dims[3])).unwrap_or(options.len());
+        let choices=options.into_iter().map(|(label,w,h)|{
+            layout.insert(id.to_string(),[dims[0],dims[1],w,h,dims[4]&1]);
+            (label,Action::Set(Area::Shell,"cc_grid",json!(layout)))
+        }).collect();
+        rows.push(Row::new(3,name,format!("控制中心 · {}×{}{}",dims[3],dims[2],if dims[4]&2!=0{" · 选择尺寸后恢复显示"}else{""}),Widget::Choices(active,choices)).at(Page::Bar));
+    }
     let sizes = shell_protocol::cc_tile_sizes(&s.cc_tiles, &s.cc_sizes);
     for (i, id) in s.cc_tiles.iter().take(12).enumerate() {
         let Some(&(_,_,name))=shell_protocol::CC_CATALOG.iter().find(|t|t.0==id) else { continue };
@@ -2203,6 +2224,16 @@ mod tests {
                 ));
             }
         }
+    }
+    #[test]
+    fn control_center_device_choices_keep_locations_and_restore_hidden_levels(){
+        let mut config=ShellConfig::default();
+        config.cc_grid.insert("volume".into(),[2,3,1,2,3]);
+        let rows=catalog(&Data::default(),&config,&FilesPrefs::default());
+        let row=rows.iter().find(|r|r.title=="音量"&&r.page==Page::Bar).unwrap();
+        let Widget::Choices(3,options)=&row.widget else{panic!()};
+        let Action::Set(Area::Shell,"cc_grid",map)=&options[0].1 else{panic!()};
+        assert_eq!(map["volume"],json!([2,3,1,1,1]));
     }
     #[test]
     fn control_center_sizes_follow_ids_and_keep_other_tiles() {

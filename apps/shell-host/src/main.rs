@@ -25892,13 +25892,27 @@ fn run_windows_host() {
                                                         cc.edit_cc_draft.insert(ins.min(cc.edit_cc_draft.len()),item);
                                                     }
                                                 }
-                                            } else if cc.level_keys.contains(&drag_id){
-                                                if (layout.view.contains(cx,cy)||layout.hit(cx,cy).is_some_and(|t|matches!(t.0,ControlCenterAction::EditCcPoolItem(j) if edit_vis.cc_pool_items.get(j).is_some_and(|v|v.0==drag_id))))
-                                                    && let Some(saved)=cc.edit_grid.get_mut(&drag_id){saved[4]&=!2;}
-                                            } else if cc.edit_cc_draft.len()<12 && !cc.edit_cc_draft.contains(&drag_id)
-                                                && (slot.is_some() || (dist<8.0 && layout.hit(cx,cy).is_some_and(|t|matches!(t.0,ControlCenterAction::EditCcPoolItem(j) if edit_vis.cc_pool_items.get(j).is_some_and(|v|v.0==drag_id))))) {
-                                                let i=slot.unwrap_or(cc.edit_cc_draft.len()).min(cc.edit_cc_draft.len());
-                                                cc.edit_cc_draft.insert(i,drag_id);
+                                            } else if let Some(mut board)=cc.edit_nav.board {
+                                                use luma_ui::control_center::grid::Cell;
+                                                let click=dist<8. && layout.hit(cx,cy).is_some_and(|t|matches!(t.0,ControlCenterAction::EditCcPoolItem(j) if edit_vis.cc_pool_items.get(j).is_some_and(|v|v.0==drag_id)));
+                                                let device=cc.level_keys.iter().position(|k|*k==drag_id);
+                                                let i=device.map_or(cc.edit_cc_draft.len(),|i|i+12);
+                                                let default=if device.is_some(){4}else{match cc.edit_sizes.get(&drag_id).copied(){
+                                                    Some(3)=>4,Some(2)=>2,None if matches!(drag_id.as_str(),"wifi"|"bluetooth")=>2,_=>1}};
+                                                let [_,_,w,h,style]=cc.edit_grid.get(&drag_id).copied().unwrap_or([0,0,default,1,0]);
+                                                let drop=layout.drop_cell(cx,cy,Cell{x:0,y:0,w,h,style:style&1});
+                                                if (click||drop.is_some())&&(device.is_some()||i<12)&&!cc.edit_cc_draft.contains(&drag_id){
+                                                    if device.is_some(){
+                                                        if let Some(saved)=cc.edit_grid.get_mut(&drag_id){saved[4]&=!2;}
+                                                    }else{cc.edit_cc_draft.push(drag_id);}
+                                                    if let Some(c)=drop{
+                                                        let placed=board.place(i,c);
+                                                        if device.is_some()||cc.edit_nav.unlocked||board.cells[12..]==placed.cells[12..]{
+                                                            board=placed;
+                                                            board.store(&cc.edit_cc_draft,&cc.level_keys,&mut cc.edit_grid);
+                                                        }
+                                                    }
+                                                }
                                             }
                                         } else {
                                             // Right column: Topbar status strip

@@ -85,7 +85,8 @@ impl Board {
                 }
             };
             let raw = saved.get(key);
-            let [x, y, w, h, style] = raw.copied().unwrap_or([0, 0, default, 1, 0]);
+            let preset=if i<BASE{None}else if key=="volume"{saved.get("volume.default")}else{saved.get("brightness.default")};
+            let [x, y, w, h, style] = raw.or(preset).copied().unwrap_or([0, 0, default, 1, 0]);
             if style & 2 != 0 && i >= BASE {
                 continue;
             }

@@ -484,6 +484,18 @@ impl EditLayout {
             h,
         )
     }
+    pub fn drop_cell(self,x:f32,y:f32,mut cell:super::grid::Cell)->Option<super::grid::Cell>{
+        let layout=self.live?;
+        let board=layout.board?;
+        if !self.view.contains(x,y)||x<super::CONTROL_CENTER_PAD_DIP||x>layout.width-super::CONTROL_CENTER_PAD_DIP{return None}
+        let line=(y-layout.shift()-54.)/board.pitch;
+        if !(0.0..board.rows as f32+0.5).contains(&line){return None}
+        cell.w=cell.w.clamp(1,board.cols);
+        cell.h=cell.h.clamp(1,4);
+        cell.x=(((x-super::CONTROL_CENTER_PAD_DIP)/board.pitch)as u8).min(board.cols-cell.w);
+        cell.y=(line as u8).min(112);
+        Some(cell)
+    }
     pub fn slot(self, x: f32, y: f32) -> Option<usize> {
         if let Some(l) = self.live {
             return (0..self.grid).find(|i| self.view.contains(x, y) && l.tile(*i).contains(x, y));
@@ -544,6 +556,19 @@ impl EditLayout {
 mod tests {
     use super::*;
 
+    #[test]
+    fn gallery_drop_uses_empty_cell_without_reordering_neighbors(){
+        use super::super::grid::{Board,Cell};
+        let mut nav=CenterNav::default();
+        let b=Board::resolve(372.,&["a".into()],&[],&Default::default(),[1;12],0,false);
+        nav.board=Some(b);
+        let l=ControlLayout::new(372.,240.,1,0,false,false).with_nav(&nav);
+        let edit=EditLayout::inplace(l,false);
+        let dest=edit.drop_cell(315.,l.tile(0).y+15.,Cell::default()).unwrap();
+        assert_eq!((dest.x,dest.y),(3,0));
+        assert_eq!(b.place(1,dest).cells[0],b.cells[0]);
+        assert!(edit.drop_cell(315.,300.,dest).is_none());
+    }
     #[test]
     fn locked_levels_resize_cancel_and_free_slots(){
         let mut nav=CenterNav::default();

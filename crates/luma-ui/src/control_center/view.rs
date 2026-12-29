@@ -1976,6 +1976,12 @@ pub fn render_luma_control_center_edit(
             }
             canvas.pop_clip();
             canvas.pop_clip();
+            if let (Some(id),Some((x,y)))=(&edit.dragging_id,edit.drag_pos_dip)
+                && let Some((_,_,label))=edit.cc_pool_items.iter().find(|item|&item.0==id){
+                let ghost=RectF::new((x-40.).clamp(0.,(w-80.).max(0.)),y-22.,80.,44.);
+                canvas.fill_rounded(ghost,9.,palette.accent.mul_alpha(a*0.92));
+                canvas.draw_text_centered(label,ghost,TextStyle::Caption,palette.text_on_accent.mul_alpha(a));
+            }
         }
         return;
     }
