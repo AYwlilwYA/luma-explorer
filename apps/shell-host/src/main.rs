@@ -665,9 +665,9 @@ fn run_windows_host() {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         HSHELL_GETMINRECT, SHELLHOOKINFO,
-        CallNextHookEx, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HHOOK,
-        KillTimer, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage, SetTimer, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, MSG, WH_MOUSE_LL, WM_ACTIVATE, WM_APP,
+        DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        KillTimer, PostMessageW, PostQuitMessage, SetTimer,
+        TranslateMessage, MSG, WM_ACTIVATE, WM_APP,
         WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_GETOBJECT,
         WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN,
@@ -707,43 +707,25 @@ fn run_windows_host() {
         luma_ui::motion::reveal_panel(spring, reversing, initial);
     }
 
-    /// D19: Lightweight global WH_MOUSE_LL hook that only posts an outside-click dismissal
-    /// message when a shell context menu / cascading submenu is open.
-    unsafe extern "system" fn ctx_outside_click_mouse_proc(
-        code: i32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if code >= 0 && lparam.0 != 0 {
-            let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-            if folder_click::paired(wparam.0 as u32, info.time, (info.pt.x,info.pt.y)) {
-                return LRESULT(1);
-            }
-        }
-        if code >= 0 && (CTX_MENU_OPEN_FLAG.load(Ordering::Relaxed)
-            || (TRAY_DRAWER_OPEN.load(Ordering::Relaxed)
-                && matches!(wparam.0 as u32, WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCRBUTTONDOWN))) {
-            let m = wparam.0 as u32;
-            if matches!(
-                m,
-                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN
-            ) {
-                let raw_hwnd = CTX_HOOK_MSG_HWND.load(Ordering::Relaxed);
-                if raw_hwnd != 0 && lparam.0 != 0 {
-                    let info = unsafe { *(lparam.0 as *const MSLLHOOKSTRUCT) };
-                    let target = HWND(raw_hwnd as *mut c_void);
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(target),
-                            WM_SHELL_CTX_OUTSIDE_CLICK,
-                            WPARAM(info.pt.x as usize),
-                            LPARAM(info.pt.y as isize),
-                        );
-                    }
+    // 复用独立输入线程。菜单命中判断交给 UI，钩子只异步投递按下事件。
+    fn shell_pointer_filter(msg: u32, at: u32, pt: (i32, i32)) -> bool {
+        if folder_click::paired(msg, at, pt) { return true; }
+        let outside = match msg {
+            WM_LBUTTONDOWN | WM_NCLBUTTONDOWN => CTX_MENU_OPEN_FLAG.load(Ordering::Relaxed),
+            WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCRBUTTONDOWN =>
+                CTX_MENU_OPEN_FLAG.load(Ordering::Relaxed) || TRAY_DRAWER_OPEN.load(Ordering::Relaxed),
+            _ => false,
+        };
+        if outside {
+            let raw = CTX_HOOK_MSG_HWND.load(Ordering::Acquire);
+            if raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(raw as *mut c_void)), WM_SHELL_CTX_OUTSIDE_CLICK,
+                        WPARAM(pt.0 as usize), LPARAM(pt.1 as isize));
                 }
             }
         }
-        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+        false
     }
 
     static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -18956,13 +18938,16 @@ fn run_windows_host() {
     set_input_log_enabled(config.enable_input_log);
     log_input_event("host", &format!("startup priority=ABOVE_NORMAL topbar_bottom={}", config.topbar_bottom));
     let side_binding = SideButtonBinding::from_env();
-    let input_hooks = GlobalInputHooks::install(
+    CTX_HOOK_MSG_HWND.store(hidden.message_hwnd.0 as isize, Ordering::Release);
+    let input_hooks = GlobalInputHooks::install_with_filter(
         hidden.message_hwnd,
         WM_SHELL_TOGGLE_START_MENU,
         WM_SHELL_RADIAL_EVENT,
         WM_SHELL_ALTTAB_EVENT,
         side_binding,
+        Some(shell_pointer_filter),
     );
+    log_input_event("host", if input_hooks.mouse_active() { "pointer filter on luma-input-hooks" } else { "pointer filter unavailable" });
     let test_radial_enabled = is_test_radial_enabled();
     if test_radial_enabled {
         let ok = register_test_radial_hotkeys(hidden.message_hwnd, HOTKEY_TEST_RADIAL_BASE);
@@ -19308,10 +19293,6 @@ fn run_windows_host() {
     let mut health = platform_win32::is_input_log_enabled()
         .then(|| ui_health::UiHealth::start(log_input_event))
         .flatten();
-    CTX_HOOK_MSG_HWND.store(hidden.message_hwnd.0 as isize, Ordering::Relaxed);
-    let ctx_mouse_hook: Option<HHOOK> = unsafe {
-        SetWindowsHookExW(WH_MOUSE_LL, Some(ctx_outside_click_mouse_proc), None, 0).ok()
-    };
     unsafe {
         let mut msg = MSG::default();
         let mut checked_watchdog = std::time::Instant::now();
@@ -19375,12 +19356,7 @@ fn run_windows_host() {
     }
 
     CTX_MENU_OPEN_FLAG.store(false, Ordering::Relaxed);
-    CTX_HOOK_MSG_HWND.store(0, Ordering::Relaxed);
-    if let Some(hh) = ctx_mouse_hook {
-        unsafe {
-            let _ = UnhookWindowsHookEx(hh);
-        }
-    }
+    CTX_HOOK_MSG_HWND.store(0, Ordering::Release);
     drop(input_hooks);
     set_taskbar_suppression_active(false);
     if ALT_SPACE_HOTKEY_REGISTERED.swap(false, Ordering::Relaxed) {

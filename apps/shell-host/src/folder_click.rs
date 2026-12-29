@@ -158,13 +158,22 @@ impl FollowUp {
         }
     }
 }
+// UI 只交出第一次点击。后续按下和抬起由输入线程独占，普通移动无需取锁。
+static PENDING: std::sync::Mutex<FollowUp> = std::sync::Mutex::new(FollowUp::Idle);
+static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn publish(next: FollowUp) {
+    if let Ok(mut pending) = PENDING.lock() {
+        *pending = next;
+        ARMED.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
 thread_local! { static NEXT:std::cell::Cell<FollowUp>=const {std::cell::Cell::new(FollowUp::Idle)}; }
 
 // 应用可能在两击之间被激活。用现有指针回调归并同一位置的一对按下和抬起。
 pub fn arm(at: u32, pt: (i32, i32)) {
     use windows::Win32::UI::{Input::KeyboardAndMouse::GetDoubleClickTime, WindowsAndMessaging::*};
     unsafe {
-        NEXT.set(FollowUp::Waiting {
+        publish(FollowUp::Waiting {
             at,
             pt,
             window: GetDoubleClickTime(),
@@ -177,6 +186,12 @@ pub fn arm(at: u32, pt: (i32, i32)) {
 }
 pub fn paired(msg: u32, at: u32, pt: (i32, i32)) -> bool {
     let mut state = NEXT.take();
+    if ARMED.load(std::sync::atomic::Ordering::Acquire) && !matches!(state, FollowUp::Paired)
+        && let Ok(mut pending) = PENDING.try_lock()
+    {
+        state = std::mem::take(&mut *pending);
+        ARMED.store(false, std::sync::atomic::Ordering::Release);
+    }
     let consumed = state.handle(msg, at, pt);
     NEXT.set(state);
     consumed
@@ -185,6 +200,30 @@ pub fn paired(msg: u32, at: u32, pt: (i32, i32)) -> bool {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
+    #[test]
+    fn cross_thread_pointer_filter_never_waits_for_ui() {
+        publish(FollowUp::Waiting { at: 10, pt: (-123, 42), window: 300, radius: (3,3) });
+        std::thread::spawn(|| {
+            assert!(paired(WM_LBUTTONDOWN, 32, (-123,42)));
+            assert!(paired(WM_LBUTTONUP, 60, (-123,42)));
+            assert!(!paired(WM_LBUTTONDOWN, 70, (-123,42)));
+        }).join().unwrap();
+        let guard = PENDING.lock().unwrap();
+        ARMED.store(true, std::sync::atomic::Ordering::Release);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for m in [WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                assert!(!paired(m, 80, (0,0)));
+            }
+            tx.send(()).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        ARMED.store(false, std::sync::atomic::Ordering::Release);
+        drop(guard);
+        worker.join().unwrap();
+        result.unwrap();
+    }
+
     #[test]
     fn click_requires_the_original_child_and_no_drag() {
         let mut g = DesktopGridState::new(900., 700.);

@@ -231,6 +231,11 @@ mod win_hooks {
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
+    type PointerFilter = fn(u32, u32, (i32, i32)) -> bool;
+    thread_local! {
+        static POINTER_FILTER: std::cell::Cell<Option<PointerFilter>> = const { std::cell::Cell::new(None) };
+    }
+
     impl GlobalInputHooks {
         pub fn install(
             target_hwnd: HWND,
@@ -238,6 +243,14 @@ mod win_hooks {
             radial_msg: u32,
             alttab_msg: u32,
             side_binding: SideButtonBinding,
+        ) -> Self {
+            Self::install_with_filter(target_hwnd, toggle_msg, radial_msg, alttab_msg, side_binding, None)
+        }
+
+        /// 只在输入线程执行。回调不得等待界面、磁盘或互斥锁。
+        pub fn install_with_filter(
+            target_hwnd: HWND, toggle_msg: u32, radial_msg: u32, alttab_msg: u32,
+            side_binding: SideButtonBinding, filter: Option<PointerFilter>,
         ) -> Self {
             HOOK_TARGET_HWND.store(target_hwnd.0 as isize, Ordering::SeqCst);
             HOOK_TOGGLE_MSG.store(toggle_msg as u16, Ordering::SeqCst);
@@ -258,6 +271,7 @@ mod win_hooks {
                 .spawn(move || unsafe {
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                     let tid = GetCurrentThreadId();
+                    POINTER_FILTER.set(filter);
                     let kbd_hook: Option<HHOOK> =
                         SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_kbd_proc), None, 0).ok();
                     let mouse_hook: Option<HHOOK> =
@@ -544,6 +558,10 @@ mod win_hooks {
     ) -> LRESULT {
         if code >= 0 && lparam.0 != 0 {
             let msg = wparam.0 as u32;
+            if let Some(filter) = POINTER_FILTER.get() {
+                let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+                if filter(msg, ms.time, (ms.pt.x, ms.pt.y)) { return LRESULT(1); }
+            }
             match msg {
                 WM_MOUSEWHEEL => {
                     if RADIAL_ACTIVE_FLAG.load(Ordering::Acquire) {
