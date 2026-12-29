@@ -812,3 +812,7 @@
 ### 100. 第五批 · 目录分页中断与跨窗交接
 - 后续页错误随 PanePageAppended 按标签、窗格、请求、路径校验，只有当前窗格提示。PaneState::finish_listing_page 在末页前保持加载中，已有行时保留内容，活动窗格原状态栏提示未加载完整和 F5 重试。沿用 luma-ui 原有列表、提示及动效，无新增控件。错误状态交给 restore_delivery 与 Snapshot::restore 拒绝成功交接。日志 luma_files::network 记录请求和窗格，不含路径。
 - 回退点 rollback/partial100。Win10 客机 guestlab/part100.cmd，vm-out/part100/run.log。交接、超时、部分加载状态 6 项和共享 2 项通过。真实 VMware 共享读取首批 40 行后直接调用 Load::fail 模拟后续页失败，事件只到原右窗格，保留 40 行且不套用原滚动位置。独立取消重开读回 40+25 项。未实测 SMB 物理断网、跨窗拖动、状态栏视觉与 F5 点击链路。
+
+### 101. 第五批 · 共享目录刷新保留现场
+- share_read::Load 首次打开仍分屏返回，同路径重读时在工作线程暂存分页结果，齐全后一次交给 PaneLoaded。PaneState::retain_on_refresh_error 在同一绝对目录刷新无结果且报错时保留已有行、滚动、选择和预览，排除切换目录、搜索与标签交接。沿用既有列表和状态栏，标明上次内容及 F5 重试。luma_files::network 记录窗格与代号，不记录路径。
+- 回退点 rollback/refresh101。正式版及测试版编译通过。固定 Win10 客机 guestlab/c101.cmd，vm-out/retry101c 下 7+2 项通过，覆盖分页中断不发半页及重试。双栏 GUI 实测暂时改名可写共享样本目录，F5 后 failed.png 保留 65 项、第 45 项选中及预览，底栏提示刷新失败。恢复原名后 F5，before、online、recovered 三图 SHA256 相同。另 vm-out/retry101 解除盘符映射时按设备移除返回此电脑；retry101b 在只读共享改名失败，未计入成功。未验证真实 SMB 服务中断。刷新期间额外占用一份新列表内存。

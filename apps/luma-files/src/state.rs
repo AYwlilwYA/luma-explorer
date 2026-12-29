@@ -1470,6 +1470,7 @@ pub struct PaneState {
     pub loading: bool,
     pub loading_started_at: Option<std::time::Instant>,
     pub error_message: Option<String>,
+    pub stale_listing: bool,
     pub active_template: FolderTemplate,
     pub search_active: bool,
     pub search_query: String,
@@ -1513,6 +1514,7 @@ impl PaneState {
             loading: false,
             loading_started_at: None,
             error_message: None,
+            stale_listing: false,
             active_template,
             search_active: false,
             search_query: String::new(),
@@ -1568,11 +1570,25 @@ impl PaneState {
         self.loading_started_at = Some(std::time::Instant::now());
     }
 
+    pub fn retain_on_refresh_error(&mut self, path: &str, reason: &str) -> bool {
+        if self.pending_navigation || self.entries.is_empty() || self.search_active
+            || self.handoff.is_some() || !self.current_path.eq_ignore_ascii_case(path)
+            || !std::path::Path::new(path).is_absolute()
+        {
+            return false;
+        }
+        self.finish_loading();
+        self.stale_listing = true;
+        self.error_message = Some(reason.into());
+        true
+    }
+
     pub fn partial_listing(&self) -> bool {
         self.error_message.is_some() && !self.entries.is_empty()
     }
 
     pub fn finish_listing_page(&mut self, done: bool, error: Option<String>) {
+        self.stale_listing = false;
         self.error_message = error;
         if done {
             self.finish_loading();
@@ -1683,6 +1699,7 @@ impl PaneState {
     }
 
     pub fn reset_content(&mut self) {
+        self.stale_listing = false;
         self.invalidate_layout();
         self.size_requests.clear();
         self.property_sort=None;
@@ -4283,6 +4300,25 @@ mod tests {
             drive_used_ratio: None,
             tag,
         }
+    }
+
+    #[test]
+    fn failed_refresh_keeps_same_folder_only() {
+        let path = r"\\server\share";
+        let mut p = PaneState::new(path);
+        p.entries.push(mk_row("keep.txt", false, 12, 1, None));
+        p.selected_paths.insert("keep.txt".into());
+        p.scroll_y = 171.;
+        assert!(!p.retain_on_refresh_error(r"\\server\other", "断线"));
+        p.pending_navigation = true;
+        assert!(!p.retain_on_refresh_error(path, "断线"));
+        p.pending_navigation = false;
+        assert!(p.retain_on_refresh_error(path, "断线"));
+        assert!(p.stale_listing && p.partial_listing() && p.selected_paths.contains("keep.txt"));
+        assert_eq!(p.scroll_y, 171.);
+        assert_eq!(p.entries[0].name, "keep.txt");
+        p.finish_listing_page(true, None);
+        assert!(!p.stale_listing && !p.partial_listing());
     }
 
     #[test]

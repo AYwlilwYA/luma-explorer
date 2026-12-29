@@ -5106,11 +5106,16 @@ pub mod win {
             devices.borrow_mut().remove(&(tab_id, pane));
             shares.borrow_mut().remove(&(tab_id, pane));
             if Browser::is_share_path(Path::new(path_str)) {
-                pane_locs.remove(&(tab_id, pane));
+                let refresh = pane_locs.get(&(tab_id, pane)).is_some_and(|loc|
+                    loc.path().to_string_lossy().eq_ignore_ascii_case(path_str));
+                if !refresh { pane_locs.remove(&(tab_id, pane)); }
                 let options = ListOptions { sort: DirectorySort::Name, descending: false,
                     folders_first: true, include_hidden, include_system };
                 match share_read::Load::start(browser, req_gen, path_str, select_file, options) {
-                    Ok(load) => { shares.borrow_mut().insert((tab_id, pane), load); }
+                    Ok(mut load) => {
+                        if refresh { load.keep_visible_until_complete(); }
+                        shares.borrow_mut().insert((tab_id, pane), load);
+                    }
                     Err(e) => emit(events, hwnd_raw, WorkerEvent::PaneLoaded {
                         tab_id, pane, req_gen, path: path_str.into(), entries: vec![],
                         select_file: None, done: true, error: Some(friendly_error(&e)),

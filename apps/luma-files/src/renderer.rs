@@ -2922,7 +2922,9 @@ pub mod win {
             }
             let visible_cnt = state.row_layout(active_pane, state.pane_view(active_pane)).count();
             let sel_cnt = active_pane.selected_paths.len();
-            let mut status_left = if active_pane.partial_listing() {
+            let mut status_left = if active_pane.stale_listing && active_pane.partial_listing() {
+                format!("刷新失败 · F5 重试 · 上次显示 {visible_cnt} 项")
+            } else if active_pane.partial_listing() {
                 format!("未加载完整 · F5 重试 · 已显示 {visible_cnt} 项")
             } else if active_pane.loading && visible_cnt == 0 {
                 if active_pane.current_path.eq_ignore_ascii_case("shell:RecycleBinFolder") {

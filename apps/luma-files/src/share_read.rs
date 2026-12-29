@@ -115,6 +115,32 @@ mod tests {
         assert_eq!(names.len(), 65);
         assert!(names.contains("item-045.txt"));
         assert!(locs.contains_key(&key) && watches.contains_key(&key));
+
+        for interrupted in [true, false] {
+            let mut refresh = start(3);
+            refresh.keep_visible_until_complete();
+            let received = std::cell::RefCell::new(vec![]);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while refresh.poll(key, &browser, &mut next, &mut locs, &mut watches, |e| received.borrow_mut().push(e)) {
+                assert!(Instant::now() < deadline);
+                assert!(received.borrow().is_empty());
+                if interrupted && refresh.refresh.as_ref().unwrap().len() == 40 {
+                    refresh.fail(key, "断线".into(), |e| received.borrow_mut().push(e));
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            let mut events = received.into_inner();
+            assert_eq!(events.len(), 1);
+            match events.pop().unwrap() {
+                WorkerEvent::PaneLoaded { entries, done: true, error, select_file, .. } => {
+                    assert_eq!(error.is_some(), interrupted);
+                    assert_eq!(entries.len(), if interrupted { 0 } else { 65 });
+                    if !interrupted { assert_eq!(select_file, Some(target.clone())); }
+                }
+                _ => panic!("refresh must produce one scoped result"),
+            }
+        }
     }
 }
 enum Stage {
@@ -130,6 +156,7 @@ pub(super) struct Load {
     stage: Stage,
     started: Instant,
     appended: bool,
+    refresh: Option<Vec<FileRow>>,
     watch: Option<WatchSubscription>,
 }
 
@@ -150,8 +177,13 @@ impl Load {
             stage: Stage::Opening(open),
             started: Instant::now(),
             appended: false,
+            refresh: None,
             watch: None,
         })
+    }
+
+    pub(super) fn keep_visible_until_complete(&mut self) {
+        self.refresh = Some(Vec::new());
     }
 
     fn fail(&self, (tab_id, pane): Key, message: String, send: impl Fn(WorkerEvent)) {
@@ -219,35 +251,44 @@ impl Load {
                     let Some(page) = request.try_result()? else {
                         return Ok(false);
                     };
-                    let entries = directory_rows(loc, page.entries);
+                    let mut entries = directory_rows(loc, page.entries);
                     let done = page.next_cursor.is_none();
-                    let path = self.path.clone();
-                    if self.appended {
-                        send(WorkerEvent::PanePageAppended {
-                            tab_id,
-                            pane,
-                            req_gen,
-                            path,
-                            entries,
-                            done,
-                            error: None,
-                        });
-                    } else {
-                        locations.insert(key, loc.clone());
-                        send(WorkerEvent::PaneLoaded {
-                            tab_id,
-                            pane,
-                            req_gen,
-                            path,
-                            entries,
-                            done,
-                            select_file: self.selected.take(),
-                            error: None,
-                        });
-                        self.appended = true;
+                    // 同目录重读时保留旧列表，避免首屏截短列表导致选中项和滚动位置跳动。
+                    if let Some(buffer) = self.refresh.as_mut() {
+                        buffer.append(&mut entries);
+                        if done {
+                            entries = std::mem::take(buffer);
+                        }
                     }
-                    if done {
-                        return Ok(true);
+                    if self.refresh.is_none() || done {
+                        let path = self.path.clone();
+                        if self.appended {
+                            send(WorkerEvent::PanePageAppended {
+                                tab_id,
+                                pane,
+                                req_gen,
+                                path,
+                                entries,
+                                done,
+                                error: None,
+                            });
+                        } else {
+                            locations.insert(key, loc.clone());
+                            send(WorkerEvent::PaneLoaded {
+                                tab_id,
+                                pane,
+                                req_gen,
+                                path,
+                                entries,
+                                done,
+                                select_file: self.selected.take(),
+                                error: None,
+                            });
+                            self.appended = true;
+                        }
+                        if done {
+                            return Ok(true);
+                        }
                     }
                     (loc.clone(), page.next_cursor, 1000)
                 }

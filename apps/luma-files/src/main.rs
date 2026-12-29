@@ -7569,6 +7569,15 @@ mod win_app {
                                     {
                                         continue;
                                     }
+                                    if done && entries.is_empty() && let Some(reason) = &error
+                                        && ctx.state.tabs[ti].pane_mut(pane).retain_on_refresh_error(&path, reason)
+                                    {
+                                        tracing::debug!(target:"luma_files::network", req_gen, ?pane, "刷新失败，保留原列表");
+                                        if ti == ctx.state.active_tab_idx && pane == ctx.state.tabs[ti].active_pane {
+                                            set_toast(ctx, format!("刷新失败，保留上次内容。{reason}"));
+                                        }
+                                        continue;
+                                    }
                                     let path=if done && error.is_none() && let Some(page)=crate::state::gallery_page(&path)
                                         && page>=ctx.state.tabs[ti].pane(pane).gallery.pages() {
                                         let last=ctx.state.tabs[ti].pane(pane).gallery.pages()-1;
