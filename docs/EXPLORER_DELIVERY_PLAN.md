@@ -985,3 +985,10 @@
 
 - 任务管理器设置页视觉与交互。已有未提交工作，包括公共设置行、滚动和偏好保存。主机隔离配置下离屏渲染与偏好读写格式测试通过，真实窗口、托盘恢复和重启后使用待核实。未换版。
 - 文件管理器与右键菜单动画在约 60%–80% 位置停顿再跳至终点。需对齐该进程的帧间隔、输入到绘制及最后一帧提交时间。尚无匹配的归因证据，不把桌面壳的调度日志当成文件管理器的原因。
+
+## 140 日用修复与桌面启动（2026-12-29）
+
+- 文件管理器浮层在同一次菜单内复用 DC、位图和 D2D 目标，尺寸或 DPI 改变、绘制失败及关闭时释放。只有浮层变化时跳过底层文件窗口刷新，其他变化合并到 WM_PAINT。重入时保留计时器，视觉步长上限 25 ms，惯性滚动沿用原步长。可通过 luma_files::menu 的 debug late_frame 和 trace surface_create 区分迟帧与资源重建，间隔记录上限 64 ms。
+- 任务管理器复用 crates/luma-ui/src/taskmgr_widgets.rs 的 LumaSettingList，apps/luma-taskmgr/src/view.rs 的 build_setting_list 和 draw_settings_page 绑定分组与自适应布局。window.rs 负责偏好保存、主题跟随、键盘与滚动、最小化到托盘及动画收尾。
+- 主机隔离 APPDATA、LOCALAPPDATA 后运行 cargo test --offline --locked -p luma-taskmgr -p luma-files -j 3 -- menu_frame_ settings_responsive_controls preferences_round_trip --test-threads=1，4 项通过。包括三个画布规格各 30 帧、模拟 180 ms 停顿和中途反向、设置页离屏渲染及偏好解析。没有采集用户桌面。实际重负载下帧间隔、托盘恢复仍待验证。
+- 当前会话保留已有 Explorer，启动新版 shell-host --desktop-session。只确认两块桌面、两条状态栏、三个 Dock 窗口和桥接进程存活。保留现有应用及登录策略，第五批完全接管仍未关闭。

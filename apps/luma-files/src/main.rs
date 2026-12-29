@@ -320,8 +320,8 @@ mod win_app {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use windows::Win32::Graphics::Gdi::{
         ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-        GetDC, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ReleaseDC, ScreenToClient,
-        SelectObject, UpdateWindow, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        HDC, HBITMAP, HGDIOBJ, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ScreenToClient,
+        SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
         BLENDFUNCTION, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI,
@@ -493,25 +493,35 @@ mod win_app {
         }
     }
 
-    fn present_layered_d2d_overlay<F, R>(
-        hwnd: HWND,
-        d2d_factory: &ID2D1Factory,
-        screen_x: i32,
-        screen_y: i32,
-        w_dip: f32,
-        h_dip: f32,
-        dpi: u32,
-        draw_fn: F,
-    ) -> Option<R>
-    where
-        F: FnOnce(&ID2D1DCRenderTarget) -> R,
-    {
-        let scale = (dpi.max(96) as f32) / 96.0;
-        let w_px = (w_dip * scale).ceil().max(4.0) as i32;
-        let h_px = (h_dip * scale).ceil().max(4.0) as i32;
+    struct LayerCanvas {
+        key: (i32, i32, u32),
+        mem_dc: HDC,
+        bitmap: HBITMAP,
+        old: HGDIOBJ,
+        target: Option<ID2D1DCRenderTarget>,
+    }
+
+    impl Drop for LayerCanvas {
+        fn drop(&mut self) {
+            self.target.take();
+            unsafe {
+                let _ = SelectObject(self.mem_dc, self.old);
+                let _ = DeleteObject(self.bitmap.into());
+                let _ = DeleteDC(self.mem_dc);
+            }
+        }
+    }
+
+    fn acquire_canvas(
+        cache: &mut Option<LayerCanvas>, d2d_factory: &ID2D1Factory,
+        key: (i32, i32, u32),
+    ) -> Option<bool> {
+        if cache.as_ref().is_some_and(|c| c.key == key) { return Some(false); }
+        *cache = None;
+        let (w_px, h_px, dpi) = key;
         unsafe {
-            let screen_dc = GetDC(None);
-            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            let mem_dc = CreateCompatibleDC(None);
+            if mem_dc.is_invalid() { return None; }
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -529,11 +539,12 @@ mod win_app {
                 Ok(b) => b,
                 Err(_) => {
                     let _ = DeleteDC(mem_dc);
-                    let _ = ReleaseDC(None, screen_dc);
                     return None;
                 }
             };
             let old_obj = SelectObject(mem_dc, hbm.into());
+            let mut surface = LayerCanvas { key, mem_dc, bitmap: hbm, old: old_obj, target: None };
+            if old_obj.is_invalid() { return None; }
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -543,15 +554,87 @@ mod win_app {
                 dpiY: dpi as f32,
                 ..Default::default()
             };
-            let mut out = None;
-            if let Ok(dc_rt) = d2d_factory.CreateDCRenderTarget(&props) {
-                let bind_rc = RECT { left: 0, top: 0, right: w_px, bottom: h_px };
-                if dc_rt.BindDC(mem_dc, &bind_rc).is_ok() {
-                    dc_rt.BeginDraw();
-                    dc_rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-                    out = Some(draw_fn(&dc_rt));
-                    let _ = dc_rt.EndDraw(None, None);
+            let target = d2d_factory.CreateDCRenderTarget(&props).ok()?;
+            target.BindDC(mem_dc, &RECT { left: 0, top: 0, right: w_px, bottom: h_px }).ok()?;
+            surface.target = Some(target);
+            *cache = Some(surface);
+            tracing::trace!(target: "luma_files::menu", w_px, h_px, dpi, "surface_create");
+            Some(true)
+        }
+    }
+
+    fn visual_frame_delta(dt: f32) -> f32 { dt.min(0.025) }
+
+    #[test]
+    fn menu_frame_reuses_canvas_until_resize_or_dpi_change() {
+        use windows::Win32::Graphics::Direct2D::{D2D1CreateFactory, D2D1_FACTORY_TYPE_SINGLE_THREADED};
+        let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap() };
+        let mut cache = None;
+        for key in [(200, 330, 96), (320, 330, 96), (320, 330, 144)] {
+            assert_eq!(acquire_canvas(&mut cache, &factory, key), Some(true));
+            for _ in 0..30 {
+                assert_eq!(acquire_canvas(&mut cache, &factory, key), Some(false));
+                let target = cache.as_ref().unwrap().target.as_ref().unwrap();
+                unsafe {
+                    target.BeginDraw();
+                    target.Clear(Some(&D2D1_COLOR_F::default()));
+                    target.EndDraw(None, None).unwrap();
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn menu_frame_stall_keeps_intermediate_frames_and_reverses() {
+        let mut anim = shell_core::anim::PopupOriginAnim::closed();
+        anim.open_from(42., 24.);
+        if shell_core::anim::effective_motion_level() == 0 {
+            assert_eq!(anim.progress.value, 1.);
+            return;
+        }
+        for _ in 0..6 { anim.step(0.016); }
+        let before = anim.progress.value;
+        assert!(anim.step(visual_frame_delta(0.18)));
+        assert!(anim.progress.value > before && anim.progress.value < 0.95);
+        anim.close_to_origin();
+        for _ in 0..6 { anim.step(0.016); }
+        assert!(anim.step(visual_frame_delta(0.18)));
+        let mid = anim.progress.value;
+        anim.open_from(42., 24.);
+        assert_eq!(anim.progress.value, mid);
+        for _ in 0..20 { anim.step(0.016); }
+        assert_eq!(anim.progress.value, 1.);
+        assert!(!anim.active);
+    }
+
+    fn present_layered_d2d_overlay<F, R>(
+        cache: &mut Option<LayerCanvas>,
+        hwnd: HWND,
+        d2d_factory: &ID2D1Factory,
+        screen_x: i32,
+        screen_y: i32,
+        w_dip: f32,
+        h_dip: f32,
+        dpi: u32,
+        draw_fn: F,
+    ) -> Option<R>
+    where
+        F: FnOnce(&ID2D1DCRenderTarget) -> R,
+    {
+        let scale = (dpi.max(96) as f32) / 96.0;
+        let w_px = (w_dip * scale).ceil().max(4.0) as i32;
+        let h_px = (h_dip * scale).ceil().max(4.0) as i32;
+        unsafe {
+            let fresh = acquire_canvas(cache, d2d_factory, (w_px, h_px, dpi))?;
+            let canvas = cache.as_ref()?;
+            let mem_dc = canvas.mem_dc;
+            let dc_rt = canvas.target.as_ref()?;
+            dc_rt.BeginDraw();
+            dc_rt.Clear(Some(&D2D1_COLOR_F::default()));
+            let out = draw_fn(dc_rt);
+            if dc_rt.EndDraw(None, None).is_err() {
+                *cache = None;
+                return None;
             }
             let pt_dst = POINT { x: screen_x, y: screen_y };
             let sz = SIZE { cx: w_px, cy: h_px };
@@ -562,9 +645,9 @@ mod win_app {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let _ = UpdateLayeredWindow(
+            if UpdateLayeredWindow(
                 hwnd,
-                Some(screen_dc),
+                None,
                 Some(&pt_dst),
                 Some(&sz),
                 Some(mem_dc),
@@ -572,8 +655,11 @@ mod win_app {
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            );
-            let _ = SetWindowPos(
+            ).is_err() {
+                *cache = None;
+                return None;
+            }
+            if fresh && SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
                 screen_x,
@@ -581,12 +667,11 @@ mod win_app {
                 w_px,
                 h_px,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            SelectObject(mem_dc, old_obj);
-            let _ = DeleteObject(hbm.into());
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(None, screen_dc);
-            out
+            ).is_err() {
+                *cache = None;
+                return None;
+            }
+            Some(out)
         }
     }
 
@@ -599,7 +684,7 @@ mod win_app {
         let ((x, y), (w, h), capsule) = luma_ui::drag_capsule::Capsule::overlay(
             (pt.x, pt.y), (work.left, work.top, work.right, work.bottom), dpi, &dc.label, angle,
         );
-        let _ = present_layered_d2d_overlay(dc.hwnd, &dc.d2d_factory, x, y, w, h, dpi, |rt| {
+        let _ = present_layered_d2d_overlay(&mut None, dc.hwnd, &dc.d2d_factory, x, y, w, h, dpi, |rt| {
             capsule.draw(rt, &dc.font_center, &dc.label, dc.is_copy);
         });
     }
@@ -1131,6 +1216,7 @@ mod win_app {
         floating_child_bounds: luma_ui::RectF,
         floating_child_scroll: f32,
         floating_child_max_scroll: f32,
+        floating_canvas: Option<LayerCanvas>,
         floating_origin: Option<(i32, i32)>,
         menu_navigation: Vec<(FileSlot, f32)>,
         menu_focus: Option<(FileSlot, HitTarget)>,
@@ -2844,6 +2930,7 @@ mod win_app {
                     floating_child_bounds: Default::default(),
                     floating_child_scroll: 0.,
                     floating_child_max_scroll: 0.,
+                    floating_canvas: None,
                     floating_origin: None,
                     menu_navigation: Vec::new(),
                     menu_focus: None,
@@ -3194,6 +3281,7 @@ mod win_app {
         ctx.state.ctx_menu_locked_win_pos = None;
         ctx.state.ctx_menu_screen_pos = None;
         if ctx.floating_origin.is_some() { watch_menu_press(None); }
+        ctx.floating_canvas = None;
         ctx.floating_origin = None;
         ctx.menu_focus = None;
         ctx.menu_navigation.clear();
@@ -3296,7 +3384,7 @@ mod win_app {
         ctx.floating_ctx_dpi = dpi;
         let d2d = ctx.renderer.d2d_factory().clone();
         let hits = present_layered_d2d_overlay(
-            ctx.ctx_menu_hwnd, &d2d, screen.x, screen.y, screen.width, screen.height, dpi,
+            &mut ctx.floating_canvas, ctx.ctx_menu_hwnd, &d2d, screen.x, screen.y, screen.width, screen.height, dpi,
             |rt| ctx.renderer.render_floating_ctx_on_dc(rt, &ctx.state, &menu, layout, &actions, &children,
                 ctx.floating_ctx_hover, ctx.floating_ctx_pressed, &ctx.floating_menu_bars),
         );
@@ -7251,8 +7339,11 @@ mod win_app {
                 }
                 if tid == TIMER_SMOOTH_SCROLL {
                     let mut still_active = false;
+                    let mut advanced = false;
+                    let mut overlay_only = false;
                     APP.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
+                            advanced = true;
                             let ml = if motion_timer_ms(ctx.state.motion_level).is_none() { MotionLevel::Off } else { ctx.state.motion_level };
                             let dt = ctx.last_anim_tick.replace(Instant::now())
                                 .map(|prev| prev.elapsed().as_secs_f32().clamp(0.004, 0.064))
@@ -7293,6 +7384,11 @@ mod win_app {
                             if pact {
                                 still_active = true;
                             }
+                            if dt > 0.032 && ctx.floating_origin.is_some() {
+                                tracing::debug!(target: "luma_files::menu", bounded_gap_ms = dt * 1000., "late_frame");
+                            }
+                            let dt = visual_frame_delta(dt);
+                            let was_hint = !ctx.state.hint_anim.is_settled();
                             let bar_act = ctx.floating_menu_bars.tick(dt);
                             let was_animating = ctx.state.ctx_menu_anim.active;
                             let ctx_act = ctx.state.ctx_menu_anim.step(dt);
@@ -7306,6 +7402,7 @@ mod win_app {
                                 ctx.state.complete_ctx_menu_close();
                                 sync_floating_ctx_menu(ctx);
                             } else if was_animating || ctx_act || sub_act || bar_act {
+                                overlay_only = !still_active && !was_hint && ctx.floating_origin.is_some();
                                 sync_floating_ctx_menu(ctx);
                                 still_active = true;
                             }
@@ -7313,10 +7410,12 @@ mod win_app {
                                 still_active = true;
                             }
                             if ctx.state.step_ui_anims(dt) || ctx.state.ripples.is_animating() || ctx.renderer.has_active_thumb_fade || ctx.renderer.has_deferred_icons {
+                                overlay_only = false;
                                 still_active = true;
                             }
                         }
                     });
+                    if !advanced { return LRESULT(0); }
                     if !still_active {
                         APP.with(|cell| {
                             if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
@@ -7328,10 +7427,7 @@ mod win_app {
                             MOTION_INTERVAL.set((0, 0));
                         }
                     }
-                    repaint(hwnd);
-                    unsafe {
-                        let _ = UpdateWindow(hwnd);
-                    }
+                    if !overlay_only { repaint(hwnd); }
                     return LRESULT(0);
                 }
                 unsafe {
