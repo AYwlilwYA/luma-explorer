@@ -75,6 +75,34 @@ fn owner() -> u32 {
     owner_of(unsafe { GetShellWindow() })
 }
 
+fn initializing() -> bool {
+    active().is_some_and(|(pid, _)| pid == 0 || !ready_for(pid))
+}
+
+#[derive(Default)]
+pub(crate) struct TaskmanClaim {
+    pending: bool,
+}
+
+impl TaskmanClaim {
+    pub(crate) fn request(&mut self, enabled: bool) -> bool {
+        self.pending = enabled;
+        self.take_ready()
+    }
+
+    pub(crate) fn take_ready(&mut self) -> bool {
+        self.poll(initializing)
+    }
+
+    fn poll(&mut self, waiting: impl FnOnce() -> bool) -> bool {
+        if !self.pending || waiting() {
+            return false;
+        }
+        self.pending = false;
+        true
+    }
+}
+
 fn owner_of(hwnd: windows::Win32::Foundation::HWND) -> u32 {
     let mut id = 0;
     unsafe {
@@ -110,15 +138,31 @@ fn ready_for(pid: u32) -> bool {
         && unsafe { GetShellWindow() } == hwnd
 }
 
-pub fn child_main() -> i32 {
+fn validate_start(mut pipe: impl Read, in_job: impl FnOnce() -> bool) -> Result<(), &'static str> {
+    // 先等待父进程完成作业绑定。收到启动信号后仍要核验作业和桌面。
+    let mut command = [0; 8];
+    if pipe.read_exact(&mut command).is_err() || &command != START {
+        return Err("startup_pipe_invalid");
+    }
+    if !in_job() {
+        return Err("startup_no_job");
+    }
+    Ok(())
+}
+
+fn managed_process() -> bool {
     let mut managed = windows::core::BOOL::default();
-    if unsafe { IsProcessInJob(GetCurrentProcess(), None, &mut managed) }.is_err()
-        || !managed.as_bool()
-    {
+    unsafe { IsProcessInJob(GetCurrentProcess(), None, &mut managed) }.is_ok() && managed.as_bool()
+}
+
+pub fn child_main() -> i32 {
+    if let Err(stage) = validate_start(std::io::stdin(), managed_process) {
+        log(stage);
         return 2;
     }
-    let mut command = [0; 8];
-    if std::io::stdin().read_exact(&mut command).is_err() || &command != START || owner() != 0 {
+    let desktop = owner();
+    if desktop != 0 {
+        log(&format!("startup_owner pid={desktop}"));
         return 2;
     }
     let stop = Arc::new(AtomicBool::new(false));
@@ -338,14 +382,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_receiver_waits_once_and_can_be_cancelled() {
+        let mut claim = TaskmanClaim { pending: true };
+        assert!(!claim.poll(|| true));
+        assert!(!claim.poll(|| true));
+        assert!(claim.poll(|| false));
+        assert!(!claim.poll(|| panic!("already registered")));
+        claim.pending = true;
+        assert!(!claim.request(false));
+        assert!(!claim.poll(|| false));
+    }
+
+    #[test]
+    fn startup_handshake_checks_job_only_after_parent_signal() {
+        for bad in [&START[..7], b"BADSTART"] {
+            assert_eq!(validate_start(bad, || panic!("premature job check")), Err("startup_pipe_invalid"));
+        }
+        assert_eq!(validate_start(&START[..], || false), Err("startup_no_job"));
+        assert_eq!(validate_start(&START[..], || true), Ok(()));
+    }
+
+    #[test]
     #[ignore]
     fn pipe_fixture() {
         if std::env::var_os("LUMA_UWP_PIPE_FIXTURE").is_none() {
             return;
         }
-        let mut start = [0; 8];
-        std::io::stdin().read_exact(&mut start).unwrap();
-        assert_eq!(&start, START);
+        validate_start(std::io::stdin(), managed_process).unwrap();
         std::process::exit(17);
     }
 

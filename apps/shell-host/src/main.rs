@@ -4197,6 +4197,7 @@ fn run_windows_host() {
         audio_monitor: Option<crate::control_devices::Devices>,
         msg_hwnd: HWND,
         shell_hook_hwnd: HWND,
+        taskman_claim: uwp_session::TaskmanClaim,
         msg_taskbar_created: u32,
         watchdog_active: bool,
         min_target_pending: bool,
@@ -4823,8 +4824,10 @@ fn run_windows_host() {
                     return;
                 }
                 if taskbar_changed {
-                    if next.takeover_taskbar {
+                    if self.taskman_claim.request(next.takeover_taskbar) {
                         let _ = set_taskman_window(self.shell_hook_hwnd);
+                    }
+                    if next.takeover_taskbar {
                         self.tray_bridge = TrayBridgeSupervisor::spawn(self.msg_hwnd);
                     } else {
                         set_taskbar_suppression_active(false);
@@ -18878,7 +18881,10 @@ fn run_windows_host() {
         ))
     };
     RELOAD_SHELL_CONFIG_MSG.store(reload_shell_msg, std::sync::atomic::Ordering::Relaxed);
-    let taskman_ok = config.takeover_taskbar && !test_allow_second && !trial && set_taskman_window(hidden.broadcast_hwnd);
+    // 纯壳启动时先让应用宿主登记桌面，避免广播窗口占用空缺的桌面位置。
+    let mut taskman_claim = uwp_session::TaskmanClaim::default();
+    let taskman_ok = taskman_claim.request(config.takeover_taskbar && !test_allow_second && !trial)
+        && set_taskman_window(hidden.broadcast_hwnd);
     let shellhook_ok = register_shell_hook_window(hidden.broadcast_hwnd);
     log_input_event("minimize", &format!("shell_receiver top={} registered={shellhook_ok} owner={}",
         hidden.broadcast_hwnd.0 as usize, platform_win32::get_taskman_window() == hidden.broadcast_hwnd.0 as isize));
@@ -19202,6 +19208,7 @@ fn run_windows_host() {
             audio_monitor,
             msg_hwnd: hidden.message_hwnd,
             shell_hook_hwnd: hidden.broadcast_hwnd,
+            taskman_claim,
             msg_taskbar_created: hidden.msg_taskbar_created,
             watchdog_active: watchdog_ok && !pure,
             min_target_pending: true,
@@ -19283,6 +19290,12 @@ fn run_windows_host() {
             if t0.duration_since(checked_watchdog).as_secs() >= 1 {
                 checked_watchdog = t0;
                 if pure && platform_win32::win32_impl::explorer_ready() {break;}
+                if UI_APP.with(|cell| cell.borrow_mut().as_mut().is_some_and(|app| app.taskman_claim.take_ready())) {
+                    use windows::Win32::UI::WindowsAndMessaging::GetShellWindow;
+                    let before = GetShellWindow();
+                    let ok = set_taskman_window(hidden.broadcast_hwnd);
+                    log_input_event("minimize", &format!("taskman_deferred ok={ok} before={before:?} after={:?}", GetShellWindow()));
+                }
                 if watchdog_ok && UI_APP.with(|cell| cell.borrow().as_ref().is_some_and(|app|
                     app.config.takeover_taskbar && app.tray_bridge.as_ref().is_none_or(|b|
                         b.join.as_ref().is_none_or(|j|j.is_finished())))) {

@@ -781,3 +781,11 @@
 ### 88. 从通知打开打包应用
 - 回退点 rollback/notification88。通知与常规入口共用 dispatch_package，使用原通知倒计时、存活凭证与发起时宿主代次。设置、商店、计算器须核实前台内容。沿用 notif 的 open_stale 和打开失败反馈。已派发的 Windows 操作不能保证撤回。
 - vm-out/act88，19 项通过，Win10 原生桌面从通知处理入口冷启真实设置约 779 ms。首次随即最小化后 resume_guest_settings 在 2.2 ms 返回失败；同一客机再由通知入口打开约 332 ms，原窗口还原约 111 ms。间歇失败仍需追踪，不能视为已解决。未实测整组通知交互及 Win11 无 Explorer。未部署。
+
+### 90. 第五批 · 系统设置原窗还原
+- a7af1f5 在最小化前记录已确认的设置外框和内容窗口。还原前检查身份，恢复后等待连续前台采样一致。固定 Win10 客机原生桌面 vm-out/act90c 日志显示通知冷启、热启、首页与显示页分别八次还原通过。缺少最后的 restored.png，不能确认最后画面。此测试有 Explorer。
+
+### 91. 第五批 · 纯壳启动顺序
+- 基线 a7af1f5。vm-out/act91/report.log 记录 Explorer 已退出，系统桌面句柄与接收最小化消息的窗口相同。shell-input.log 记录宿主退出码 2、原生设置激活失败 0x87B20C15。cold.png 显示重试及打开 Luma 设置。旧版退出码无法区分作业、管道或桌面归属，不能据此判定唯一根因。
+- 子进程收到管道信号后才检查作业，再检查桌面归属。输入日志 uwp_session 分别记录 startup_pipe_invalid、startup_no_job、startup_owner。最小化接收窗口延后登记到宿主就绪或退出，由原有消息循环检查，接管关闭可取消。minimize 的 taskman_deferred 记录登记前后句柄。
+- shell-host release 构建及测试编译通过。客机已关机还原，UE 运行期间未重新启动。待通过 guestlab/act91.cmd 验证启动管道、登记顺序、Dock 点击和失败回退，结果目录 vm-out/act92。仅 Win11 匹配组件启用原生宿主。Win10 客机回退成功也不能算原生设置启动通过。
