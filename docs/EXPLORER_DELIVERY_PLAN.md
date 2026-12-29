@@ -927,3 +927,7 @@
 ### 126 设备操作进度与底栏取消
 - 回退点 rollback/device126。crates/file-engine/src/portable_transfer.rs 在复制和删除前回调写入来源序号。嵌套文件不重复计数，序号不代表成功数量。apps/luma-files/src/portable.rs 和 transfer_report.rs 分开显示核对、准备、当前序号与取消中。main.rs 仅在派发后启动 150ms 轮询，状态改变时刷新，结束后停止。底栏按批次 ID 校验取消，更多菜单保留原弱引用，已执行的项目不回滚。日志 luma_files::portable 仅记批次号。
 - 复用 crates/luma-ui/src/widgets.rs 的 draw_button，apps/luma-files/src/renderer.rs 在复制路径左侧绑定带悬浮过渡、按压和提示的按钮。客机 guestlab/device126.cmd 的 sink/operation/files/browse 分别通过 4/1/18/1 项。Shell 临时目录真实双文件复制回调到 2，取消第二项保留第一项，第二项被占用时回执为 Done、Failed。首轮隐藏启动使 GUI 无法定位，改用 guestlab/d126.cmd 单独运行界面测试。vm-out/device126/hover.png、stopping.png、after.png 和 stdout.txt 确认模拟进度第 3/12 项、点击取消、禁用、移除，footer_cancelled=true。客机未连接 MTP 设备，拔线和真实手机传输仍待验。已关机复位。
+
+### 127 云盘和设备并发任务
+- 回退点 rollback/cloud127。apps/luma-files/src/cloud.rs 为云文件任务绑定批次 ID，区分核对、等待确认、执行、等待同步应用与取消。文件夹确认期间隐藏对应按钮。main.rs 共用 150ms 计时器，状态变化刷新底栏和更多菜单，两类任务都结束后停止计时。日志 luma_files::cloud 记录取消的批次号。renderer.rs、transfer_report.rs 使用 crates/luma-ui/src/widgets.rs 的 draw_button、量字、悬停及按压反馈。宽度不足时先收起目录类别、缩短文案，再保留操作名。云盘数字按已处理项目计，设备数字为当前来源序号，成功数以报告为准。
+- 固定客机 guestlab/c127.cmd，vm-out/cloud127/provider.log 的 Windows Cloud Files 受控提供程序验证离线、首次取数取消、重试完成、保留和取消固定、文件夹替换拒绝。并发界面用模拟任务，先取消云盘，waiting.png 到 deviceonly.png 设备从第 3 项推进到第 5 项。第二轮压缩文案后 guestlab/c127b.cmd，vm-out/cloud127b/tests.log 16 通过，stdout.txt 两项分别取消。narrow.png 530px 同时显示云盘下载 2/12 和设备复制 1/12，cloudonly.png 确认先取消设备后云盘仍等待。生产构建通过，客机已关机复位。未使用真实云盘账户和实体手机。

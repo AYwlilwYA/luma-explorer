@@ -125,6 +125,9 @@ impl Action {
 #[derive(Debug)]
 pub struct Task {
     pub action: Action,
+    pub id: u64,
+    submitted: AtomicBool,
+    previous: AtomicU64,
     total: usize,
     finished: AtomicUsize,
     cancelled: AtomicBool,
@@ -133,8 +136,12 @@ pub struct Task {
 }
 impl Task {
     pub fn new(action: Action, total: usize) -> Arc<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
             action,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            submitted: AtomicBool::new(false),
+            previous: AtomicU64::new(u64::MAX),
             total,
             finished: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
@@ -148,7 +155,54 @@ impl Task {
     pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
+    #[cfg(test)]
+    pub(crate) fn simulate_wait(&self) {
+        self.finished.store(2, Ordering::Release);
+        std::thread::sleep(std::time::Duration::from_millis(1800));
+        self.waiting.store(true, Ordering::Release);
+        for _ in 0..120 {
+            if self.cancelled() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        println!("cloud_cancelled={}", self.cancelled());
+        std::thread::sleep(std::time::Duration::from_millis(800));
+    }
+
+    pub fn submit(&self) { self.submitted.store(true, Ordering::Release); }
+
+    fn checking(&self) -> bool {
+        self.action.folder() && !self.submitted.load(Ordering::Acquire)
+    }
+
+    pub fn changed(&self) -> bool {
+        let key = ((self.finished.load(Ordering::Acquire) as u64) << 3)
+            | ((self.waiting.load(Ordering::Acquire) as u64) << 2)
+            | ((self.checking() as u64) << 1)
+            | self.cancelled() as u64;
+        self.previous.swap(key, Ordering::Relaxed) != key
+    }
+
+    pub fn footer(&self, compact: bool) -> String {
+        if self.cancelled() { return "云盘 · 正在取消".into(); }
+        if self.checking() { return "核对云文件夹 · 取消".into(); }
+        if self.waiting.load(Ordering::Acquire) { return "等待云盘响应 · 取消".into(); }
+        let label = match self.action {
+            Action::Keep => "云盘保留",
+            Action::Release => "释放空间",
+            Action::Download => "云盘下载",
+            Action::KeepTree => "保留云文件夹",
+            Action::ReleaseTree => "取消固定云文件夹",
+        };
+        let n = self.finished.load(Ordering::Acquire);
+        if self.action.folder() || self.total == 1 {
+            return format!("{label} · 取消");
+        }
+        if compact { return format!("{label} {n}/{} · 取消", self.total); }
+        format!("{label} · 已处理 {n}/{} · 取消", self.total)
+    }
+
     pub fn progress(&self) -> String {
+        if self.checking() && !self.cancelled() { return self.footer(false); }
         let verb = if self.cancelled() {
             "正在取消"
         } else {
@@ -169,6 +223,17 @@ impl Task {
 }
 #[derive(Debug, Default)]
 pub struct Active(pub Weak<Task>);
+impl Active {
+    pub fn visible(&self) -> Option<Arc<Task>> {
+        self.0.upgrade().filter(|task| !task.checking() || task.folder.get().is_none())
+    }
+
+    pub fn cancel_id(&self, id: u64) -> bool {
+        let Some(task) = self.visible().filter(|t| t.id == id && !t.cancelled()) else { return false };
+        task.cancel();
+        true
+    }
+}
 impl Drop for Active {
     fn drop(&mut self) {
         if let Some(t) = self.0.upgrade() {
@@ -632,6 +697,26 @@ mod tests {
             apply(&exe, &Task::new(Action::Release, 1)),
             Err("目标不是云文件")
         );
+    }
+    #[test]
+    fn cloud_footer_tracks_wait_and_checks_identity() {
+        let first = Task::new(Action::Download, 6);
+        let mut active = Active(Arc::downgrade(&first));
+        assert!(first.changed() && !first.changed());
+        first.finished.store(2, Ordering::Release);
+        assert!(first.changed() && first.footer(false).contains("已处理 2/6"));
+        assert!(first.footer(true).contains("2/6"));
+        first.waiting.store(true, Ordering::Release);
+        assert!(first.changed() && first.footer(true).contains("等待云盘"));
+        let second = Task::new(Action::KeepTree, 1);
+        active.0 = Arc::downgrade(&second);
+        assert!(!active.cancel_id(first.id) && !second.cancelled());
+        assert!(second.footer(false).contains("核对"));
+        second.folder.set((PathBuf::from("sample"), 1, [0; 16])).unwrap();
+        assert!(active.visible().is_none() && !active.cancel_id(second.id));
+        second.submit();
+        assert!(active.cancel_id(second.id) && !active.cancel_id(second.id));
+        assert!(second.footer(false).contains("正在取消"));
     }
     #[test]
     fn closing_window_cancels_remaining_items() {

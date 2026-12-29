@@ -401,7 +401,7 @@ mod win_app {
     const TIMER_TAGS: usize = 111;
     const TIMER_MENU_AIM: usize = 0x6D41;
     const TIMER_SELECT:usize=114;
-    const TIMER_DEVICE_PROGRESS: usize = 0x6D42;
+    const TIMER_TRANSFER_PROGRESS: usize = 0x6D42;
     const TIMER_VOLUMES: usize = 112;
     const WM_PRINT_FAILURE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 36;
     const WM_MENU_READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 34;
@@ -2420,6 +2420,13 @@ mod win_app {
         run();
     }
 
+    #[test]
+    #[ignore = "VMware 客机双任务测试，不读写云文件或设备"]
+    fn guest_parallel_footer() {
+        assert!(std::env::var_os("LUMA_OPS_LAB").is_some());
+        run();
+    }
+
     pub fn run() {
         let raw_args: Vec<String> = std::env::args().collect();
         let folder_options=raw_args.get(1).is_some_and(|a|a=="--folder-options");
@@ -2885,11 +2892,17 @@ mod win_app {
             });
 
             #[cfg(test)]
-            if raw_args.iter().any(|v| v == "guest_device_footer") {
+            if raw_args.iter().any(|v| v == "guest_device_footer" || v == "guest_parallel_footer") {
                 APP.with(|cell| {
                     let mut guard = cell.borrow_mut();
                     let ctx = guard.as_mut().unwrap();
                     use std::time::Duration;
+                    if raw_args.iter().any(|v| v == "guest_parallel_footer") {
+                        let cloud = crate::cloud::Task::new(crate::cloud::Action::Download, 12);
+                        cloud.submit();
+                        ctx.state.cloud_task.0 = std::sync::Arc::downgrade(&cloud);
+                        std::thread::spawn(move || cloud.simulate_wait());
+                    }
                     let task = ctx.state.device_task.begin(12, false).unwrap();
                     start_device_progress(hwnd, &task);
                     std::thread::spawn(move || {
@@ -4195,6 +4208,7 @@ mod win_app {
                 })
             }
             HitTarget::CopyAddressPath => Some("复制当前目录路径".to_string()),
+            HitTarget::StopCloud(_) => Some("取消本批云盘操作，已生效的保留策略不会回滚".into()),
             HitTarget::StopDevice(_) => Some("取消后续项目，已完成的操作会保留".into()),
             HitTarget::CopyStatusPath => {
                 let active = ctx.state.current_tab().active();
@@ -4552,7 +4566,11 @@ mod win_app {
 
     fn start_device_progress(hwnd: HWND, task: &crate::transfer_report::DeviceTask) {
         task.submit();
-        unsafe { let _ = SetTimer(Some(hwnd), TIMER_DEVICE_PROGRESS, 150, None); }
+        start_transfer_progress(hwnd);
+    }
+
+    fn start_transfer_progress(hwnd: HWND) {
+        unsafe { let _ = SetTimer(Some(hwnd), TIMER_TRANSFER_PROGRESS, 150, None); }
         repaint(hwnd);
     }
 
@@ -6360,7 +6378,11 @@ mod win_app {
                                 start_device_progress(ctx.hwnd, task);
                                 "正在核对设备项目，可从底栏取消删除"
                             }
-                            WorkerCmd::CloudAction{..} => "正在设置云文件夹及其内容，可从「更多」取消",
+                            WorkerCmd::CloudAction{task,..} => {
+                                task.submit();
+                                start_transfer_progress(ctx.hwnd);
+                                "正在设置云文件夹及其内容，可从底栏取消"
+                            }
                             _ => "正在更新 ZIP…",
                         };
                         ctx.engine.send(cmd);
@@ -6945,13 +6967,15 @@ mod win_app {
             }
             WM_TIMER => {
                 let tid = wparam.0;
-                if tid == TIMER_DEVICE_PROGRESS {
+                if tid == TIMER_TRANSFER_PROGRESS {
                     APP.with(|cell| {
                         let Ok(mut guard) = cell.try_borrow_mut() else { return };
                         let Some(ctx) = guard.as_mut() else { return };
-                        let done = ctx.state.device_task.active().is_none_or(|t| !t.submitted());
+                        let cloud = ctx.state.cloud_task.visible();
+                        let cloud_changed = cloud.as_ref().is_some_and(|t| t.changed());
+                        let done = cloud.is_none() && ctx.state.device_task.active().is_none_or(|t| !t.submitted());
                         if done { unsafe { let _ = KillTimer(Some(hwnd), tid); } }
-                        if ctx.state.device_task.changed() || done {
+                        if ctx.state.device_task.changed() || cloud_changed || done {
                             if ctx.state.active_popup == ActivePopup::MoreMenu { sync_floating_ctx_menu(ctx); }
                             repaint(hwnd);
                         }
@@ -11401,7 +11425,7 @@ mod win_app {
                 | HitTarget::PdfStep(_)
                 | HitTarget::SheetAction(_)
                 | HitTarget::QuickLookClose
-                | HitTarget::CopyStatusPath | HitTarget::StopDevice(_) | HitTarget::ShowCategory | HitTarget::TemplateDefault(..)
+                | HitTarget::CopyStatusPath | HitTarget::StopDevice(_) | HitTarget::StopCloud(_) | HitTarget::ShowCategory | HitTarget::TemplateDefault(..)
                 | HitTarget::PaneMoveToOther(_)
                 | HitTarget::PaneCopyToOther(_)
                 | HitTarget::PaneSwap
@@ -12142,6 +12166,12 @@ mod win_app {
                 if copy_text_to_clipboard(ctx.hwnd, &path) {
                     set_toast(ctx, "已复制当前目录路径");
                 }
+            }
+            HitTarget::StopCloud(id) => {
+                if ctx.state.cloud_task.cancel_id(id) {
+                    tracing::debug!(target:"luma_files::cloud", id, "底栏请求取消云盘任务");
+                    set_toast(ctx, "已请求取消，已生效的设置会保留");
+                } else { set_toast(ctx, "原云盘操作已结束或正在取消"); }
             }
             HitTarget::StopDevice(id) => {
                 if ctx.state.device_task.cancel_id(id) {
@@ -13537,6 +13567,7 @@ URL=https://
                         let action = if act == "cloud_keep_tree" { Action::KeepTree } else { Action::ReleaseTree };
                         let task = Task::new(action, 1);
                         ctx.state.cloud_task.0 = std::sync::Arc::downgrade(&task);
+                        start_transfer_progress(ctx.hwnd);
                         let events = ctx.engine.event_handle();
                         let tab = ctx.state.current_tab().id;
                         let path = paths[0].clone();
@@ -13555,7 +13586,9 @@ URL=https://
                             let action=match act{"cloud_keep"=>Action::Keep,"cloud_release"=>Action::Release,_=>Action::Download};
                             let task=Task::new(action,paths.len());
                             ctx.state.cloud_task.0=std::sync::Arc::downgrade(&task);
-                            set_toast(ctx,format!("{} · {} 项，可从「更多」取消",action.label(),paths.len()));
+                            task.submit();
+                            start_transfer_progress(ctx.hwnd);
+                            set_toast(ctx,format!("{} · {} 项，可从底栏取消",action.label(),paths.len()));
                             ctx.engine.send(WorkerCmd::CloudAction { task, paths });
                         }
                     }

@@ -22,6 +22,19 @@ impl DeviceTask {
     pub fn submit(&self) { self.submitted.store(true, Ordering::Release); }
     pub fn submitted(&self) -> bool { self.submitted.load(Ordering::Acquire) }
     pub fn dispatch(&self) { self.dispatched.store(true, Ordering::Release); }
+    pub fn footer(&self, compact: bool) -> String {
+        let action = if self.deleting { "设备删除" } else { "设备复制" };
+        if self.cancelled() { return self.progress(); }
+        let total = self.total;
+        if !self.dispatched.load(Ordering::Acquire) {
+            let checked = self.checked.load(Ordering::Acquire);
+            return format!("设备核对 {checked}/{total} · 取消");
+        }
+        let current = self.current.load(Ordering::Acquire);
+        if current == 0 { return format!("{action} · 准备中 · 取消"); }
+        if compact { return format!("{action} {current}/{total} · 取消"); }
+        format!("{action} · 第 {current}/{total} 项 · 取消")
+    }
     pub fn progress(&self) -> String {
         let action = if self.deleting { "设备删除" } else { "设备复制" };
         if self.cancelled() { return format!("{action} · 正在取消"); }
@@ -467,6 +480,7 @@ mod tests {
         assert!(task.progress().contains("准备 8 项"));
         task.current.store(3, Ordering::Release);
         assert!(slot.changed() && task.progress().contains("第 3/8 项"));
+        assert!(task.footer(true).contains("3/8"));
         drop(task);
         let second = slot.begin(8, false).unwrap();
         second.submit();

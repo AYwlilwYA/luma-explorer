@@ -186,6 +186,7 @@ pub mod win {
         PaneBlank(PaneId),
         CopyStatusPath,
         StopDevice(usize),
+        StopCloud(u64),
         PreviewOpen(std::path::PathBuf),
         PreviewOpenWith,
         PreviewTransport,
@@ -2860,7 +2861,12 @@ pub mod win {
             }).flatten();
             let status_copy_w = if hint.is_some() { 0. } else { 84.0 };
             let task = state.device_task.active().filter(|t| t.submitted());
-            let task_w = if task.is_some() { 214. } else { 0. };
+            let cloud = state.cloud_task.visible();
+            let count = task.is_some() as u8 + cloud.is_some() as u8;
+            let room = (width - status_copy_w - 106.).max(0.);
+            let compact = room < 214. * f32::from(count);
+            let slot = if count == 0 { 0. } else { (room / f32::from(count)).min(214.) };
+            let task_w = slot * f32::from(count);
             let category = state.local_template(active_pane).filter(|_| width - task_w >= 365.);
             let category_w = if category.is_some() { 138. } else { 0. };
             if let Some(t) = category && let Some(canvas) = &self.menu_canvas {
@@ -2875,15 +2881,27 @@ pub mod win {
             let page=crate::state::gallery_page(&active_pane.current_path);
             let pages=active_pane.gallery.pages();
             let mut footer_end=width-status_copy_w-category_w-12.;
-            if let Some(task) = task && let Some(canvas) = &self.menu_canvas {
-                let x = (footer_end-task_w).max(12.);
-                let rect = luma_ui::RectF::new(x,foot_t+2.,footer_end-x-4.,21.);
+            let transfers = [
+                task.map(|t| (HitTarget::StopDevice(t.id), t.cancelled(), t.footer(compact))),
+                cloud.map(|t| (HitTarget::StopCloud(t.id), t.cancelled(), t.footer(compact))),
+            ];
+            for (hit, stopping, title) in transfers.into_iter().flatten() {
+                if slot < 70. { break; }
+                let Some(canvas) = &self.menu_canvas else { break };
+                let x = footer_end - slot;
+                let rect = luma_ui::RectF::new(x,foot_t+2.,slot-4.,21.);
                 let (hover,pressed) = self.btn_hover_t(state,x,rect.y,rect.right(),rect.bottom());
-                let enabled = !task.cancelled();
-                canvas.draw_button(rect,&task.progress(),luma_ui::ButtonTone::Tinted,
-                    &crate::appearance::palette(),if enabled {hover} else {0.},
-                    (enabled && pressed) as u8 as f32,if enabled {1.} else {0.65});
-                if enabled { self.push_hit(x,rect.y,rect.right(),rect.bottom(),HitTarget::StopDevice(task.id)); }
+                let short = match hit {
+                    HitTarget::StopCloud(_) => "云盘取消",
+                    _ => "设备取消",
+                };
+                let label = if canvas.measure_text_width(&title,luma_ui::TextStyle::BodyBold)+16. <= rect.w {
+                    title.as_str()
+                } else if stopping { "取消中" } else { short };
+                canvas.draw_button(rect,label,luma_ui::ButtonTone::Tinted,
+                    &crate::appearance::palette(),if stopping {0.} else {hover},
+                    (!stopping && pressed) as u8 as f32,if stopping {0.65} else {1.});
+                if !stopping { self.push_hit(x,rect.y,rect.right(),rect.bottom(),hit); }
                 footer_end=x;
             }
             let mut pager_visible=false;
