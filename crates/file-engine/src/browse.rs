@@ -206,20 +206,20 @@ fn query_drive(letter: u8) -> DriveTarget {
 }
 
 // SUBST 可以指向另一个别名。每个盘符至多查询一次，绝不打开远程目录。
-fn share_drive(letter: u8, mut query: impl FnMut(u8) -> DriveTarget) -> bool {
+fn share_drive(letter: u8, mut query: impl FnMut(u8) -> DriveTarget) -> Option<u8> {
     let mut next = letter.to_ascii_uppercase();
     let mut seen = 0u32;
     while next.is_ascii_uppercase() {
         let bit = 1u32 << (next - b'A');
-        if seen & bit != 0 { return false; }
+        if seen & bit != 0 { return None; }
         seen |= bit;
         match query(next) {
-            DriveTarget::Share => return true,
-            DriveTarget::Other => return false,
+            DriveTarget::Share => return Some(next),
+            DriveTarget::Other => return None,
             DriveTarget::Alias(target) => next = target,
         }
     }
-    false
+    None
 }
 
 #[cfg(test)]
@@ -260,14 +260,14 @@ mod share_queue_tests {
                     b'S' => last,
                     _ => unreachable!(),
                 })
-            }), expected);
+            }), expected.then_some(b'S'));
             assert_eq!(visited, b"XYS");
         }
         let mut count = 0;
-        assert!(!share_drive(b'A', |letter| {
+        assert!(share_drive(b'A', |letter| {
             count += 1;
             DriveTarget::Alias(if letter == b'Z' { b'A' } else { letter + 1 })
-        }));
+        }).is_none());
         assert_eq!(count, 26);
     }
 
@@ -491,12 +491,21 @@ impl Browser {
         })
     }
 
+    /// 仅返回多层替代路径最终指向的共享盘符，普通盘符保留自身 Shell 信息。
+    pub fn share_alias_root(path: &Path) -> Option<char> {
+        let Component::Prefix(prefix) = path.components().next()? else { return None };
+        let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else { return None };
+        share_drive(letter, query_drive)
+            .filter(|root| *root != letter.to_ascii_uppercase())
+            .map(char::from)
+    }
+
     pub fn is_share_path(path: &Path) -> bool {
         let Some(Component::Prefix(p)) = path.components().next() else { return false };
         match p.kind() {
             Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
             Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
-                share_drive(letter, query_drive)
+                share_drive(letter, query_drive).is_some()
             }
             _ => false,
         }

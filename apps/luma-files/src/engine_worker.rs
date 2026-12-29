@@ -1345,6 +1345,12 @@ pub mod win {
             }
         };
 
+        // Shell 常将 SUBST 误报为断开的映射盘，仅在此别名可读时采用共享名称。
+        if total_bytes > 0 && free_hint != "—"
+            && let Some(source) = Browser::share_alias_root(std::path::Path::new(&format!("{ch}:\\")))
+        {
+            return (format!("共享目录 ({ch}:) · {source}:"), "网络驱动器".into(), free_hint, used_ratio);
+        }
         (display, ftype, free_hint, used_ratio)
     }
 

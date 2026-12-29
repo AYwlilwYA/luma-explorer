@@ -1253,7 +1253,13 @@ pub mod win {
             self.draw_ui_icon(luma_ui::icons::LumaIcon::File, x + sz * 0.5, y + sz * 0.5, sz, pal.text_secondary.to_d2d());
         }
 
-        fn extract_image(job: Job) -> Option<Pixels> {
+        fn extract_image(mut job: Job) -> Option<Pixels> {
+            // 只替换图标提取路径，缓存键与点击目标仍属于原别名。
+            if matches!(job.source, Source::Drive(_))
+                && let Some(source) = file_engine::Browser::share_alias_root(&job.path)
+            {
+                job.path = format!("{source}:\\").into();
+            }
             let mut flags = SHGFI_ICON | if job.large { SHGFI_LARGEICON } else { SHGFI_SMALLICON };
             let attrs = match job.source {
                 Source::Thumbnail(px) => return Self::extract_shell_image_bgra(&job.path, px, false),

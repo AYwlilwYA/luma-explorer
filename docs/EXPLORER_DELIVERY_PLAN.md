@@ -897,3 +897,7 @@
 ### 118–119 客机复核与 120 激活等待
 - 17763 客机 vm-out/cf118/tests.log 三种状态 10000 次变宽请求共建 6 个布局，1753 微秒仅代表测试循环。refresh3.png 窄列、wide.png 宽列复核通过。vm-out/map119/engine.log 5 项通过。report.log 实测 Q 指向 R，R 指向 Z 的子目录，Z 指向 VMware 共享。fil_mapped.log 共享读取完成，mapped.png 定位 item-045，随后地址栏进入本地及 UNC。侧栏 Q、R 误报断开，另列 121。客机已关机复位。
 - 回退点 rollback/activation120。uwp_session.rs 兼容宿主停止或系统不支持时，launch_placement.rs 将其他打包应用也纳入原有 8 秒等待、同应用在途合并和最大 8 个 COM 名额。仅限制等待，不会终止系统调用。混合和系统管理模式沿用原策略。沿用 app_activate 日志。未解决缺失兼容宿主时的系统冷启动。待测 guestlab/map121.cmd。
+
+### 121 共享别名显示及 120 回归
+- file-engine 的 Browser::share_alias_root 只返回替代盘最终指向的网络盘符。luma-files 的 engine_worker.rs 在能读取容量时显示共享目录和来源盘。renderer.rs 在后台提取来源盘图标，保留原缓存键、导航及操作路径。未加新的 UI 控件。回退 6383210。
+- 17763 客机 guestlab/map121.cmd，vm-out/map121/engine.log 5 项、activation.log 14 项通过，覆盖激活限制策略、超时占位和旧请求隔离。对照 map119 和 map121 的 mapped.png，Q、R 由断开红叉变为正常图标和来源 Z。左栏 65 项已定位 item-045，右栏仍为本地，fil_mapped.log 两次共享读取 complete=true。未验证真实断线 SMB、实际第三方应用挂起和原生应用纯壳冷启动。已 Stop、Reset、Status。
