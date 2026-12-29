@@ -73,7 +73,8 @@ pub(crate) fn generation() -> Option<Instant> {
 }
 
 // 所有请求共享宿主的启动期限。已运行的宿主无需再等一个启动周期。
-pub(crate) fn await_ready(start: Instant) -> bool {
+#[cfg(test)]
+fn await_ready(start: Instant) -> bool {
     await_ready_while(start, || true)
 }
 

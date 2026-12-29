@@ -677,17 +677,42 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
             }
             return;
         }
-        if host.is_some_and(|generation| !crate::uwp_session::await_ready(generation)) {
-            if request.is_some_and(|ticket| ticket.finish().is_none()) {
+        let current_host = move || host == crate::uwp_session::generation();
+        let settings = platform_win32::apps_index::packaged_id(&target).is_some_and(crate::activation::is_settings);
+        let result = loop {
+            let intent = NotificationIntent { host, generation, click };
+            let live = move || !settings || intent.unchanged();
+            let ready = host.is_none_or(|epoch| crate::uwp_session::await_ready_while(epoch, live));
+            if !current_host() {
                 log_input_event("app_activate", "stage=host_superseded");
                 return;
             }
-            log_input_event("app_activate", "stage=host_unavailable");
-            crate::activation::report(&target, Some(0x800705B4));
-            return;
-        }
-        let current_host = move || host == crate::uwp_session::generation();
-        let result = dispatch_package(&target, host, guarded.then_some(Duration::from_secs(8)), current_host);
+            if ready && live() {
+                // 只在投递前取消。系统已经接受的请求不可因再次点击重复派发。
+                let gate = pending::DispatchGate::default();
+                let check = gate.watch(move || current_host() && live());
+                let result = dispatch_package(&target, host, guarded.then_some(Duration::from_secs(8)), check);
+                if !gate.rejected() { break result; }
+            } else if live() {
+                let Some((_, g, c)) = request.and_then(|ticket| ticket.finish()) else { return; };
+                if current_host() && (!settings || (NotificationIntent { host, generation: g, click: c }).unchanged()) {
+                    log_input_event("app_activate", "stage=host_unavailable");
+                    crate::activation::report(&target, Some(0x800705B4));
+                }
+                return;
+            }
+            // 仅合并到同一请求的新点击可重新排队，不能重放已撤销的旧操作。
+            let Some(ticket) = request.as_mut() else { return; };
+            match ticket.settle(|(_, g, c)| (*g, *c) == (generation, click)) {
+                Some(Err((next, g, c))) if current_host() => {
+                    (origin, generation, click) = (next, g, c);
+                }
+                _ => {
+                    log_input_event("app_activate", "stage=dispatch_superseded");
+                    return;
+                }
+            }
+        };
         let input = (origin, generation, click);
         let ((origin, generation, click), confirmed) = if let Some(ticket) = request {
             if presentation::needs_check(&target) && let Ok(pid) = &result {

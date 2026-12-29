@@ -152,6 +152,26 @@ impl Drop for Lease {
     }
 }
 
+// 区分调用前撤销与 Windows 返回的取消错误，后者不可自动重放。
+#[derive(Default)]
+pub(super) struct DispatchGate(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl DispatchGate {
+    pub(super) fn watch<F: Fn() -> bool + Send + 'static>(&self, current: F)
+        -> impl Fn() -> bool + Send + 'static + use<F>
+    {
+        let rejected = self.0.clone();
+        move || {
+            if !current() { rejected.store(true, std::sync::atomic::Ordering::Release); }
+            !rejected.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    pub(super) fn rejected(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 pub(super) fn bounded<T: Send + 'static>(
     path: &str,
     epoch: Option<Instant>,
@@ -193,6 +213,27 @@ pub(super) fn bounded<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancellation_before_dispatch_preserves_new_click_but_not_old_com_work() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let requests = Requests::default();
+        let mut ticket = requests.begin("settings", 1, None).unwrap();
+        let seq = std::sync::Arc::new(AtomicU64::new(1));
+        let current = seq.clone();
+        let gate = DispatchGate::default();
+        let check = gate.watch(move || current.load(Ordering::Acquire) == 1);
+        assert!(check());
+        seq.store(2, Ordering::Release);
+        assert!(requests.begin("Settings", 2, None).is_none());
+        assert!(!std::thread::spawn(move || check()).join().unwrap());
+        assert!(gate.rejected());
+        assert_eq!(ticket.settle(|v| *v == 1), Some(Err(2)));
+        let next = DispatchGate::default();
+        assert!(next.watch(|| true)());
+        assert!(!next.rejected());
+        assert_eq!(ticket.finish(), Some(2));
+    }
+
     #[test]
     fn confirming_window_observes_only_last_retry_and_never_holds_lock() {
         let requests = Requests::default();

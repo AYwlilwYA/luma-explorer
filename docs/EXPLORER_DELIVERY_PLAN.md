@@ -942,3 +942,12 @@
 - 回退点 rollback/rejoin131。沿用 crates/luma-ui/src/dialog.rs 的 ReportSelect 按钮、S 键、悬停与按压反馈。apps/luma-files/src/main.rs 调用 state.rs 的 select_unfinished_sources，先按当前栏实际行布局查找，无匹配时才检查可见的另一栏。沿用切栏、滚动定位、首选项预览与提示。保持非目标栏选择，不跨标签，不自动重试或删除。luma_files::results 的 reselect_visible 调试日志增加窗格标识，不记录路径。
 - 验收入口 guestlab/s132.cmd。设备错误回执使用样本，验证单栏隐藏、另一栏过滤、切换焦点、选中位置、原栏选择保留和两栏同时匹配时的优先级。
 - 固定 Win10 客机 vm-out/select132/files.log 17 项通过，2 项需独立设备夹具的用例跳过。studio.log 12 项通过。覆盖状态逻辑，尚未实测鼠标点击后的双栏滚动、真实手机或云同步故障。客机已关机复位。
+
+### 133–134 完全接管下设置包恢复的分段计时
+- 固定客机 guestlab/r133.cmd，vm-out/rejoin133/native_stages.log 的 Explorer 对照组调用 Resume 约 47 ms 返回 S_FALSE。接管后的样本没有挂起线程，不作为挂起恢复依据。
+- 重置后 guestlab/r134.cmd 仅在确认原进程全部 21 个线程挂起时运行。vm-out/rejoin134/pure.log 显示组件创建与接口查询约 16 ms，已进入 Resume，至观测结束未记录返回。report.log 显示首次等待 2500 ms 超时，之后未找到原设置进程，原框架未恢复。不能由时间顺序推断进程退出原因。不调用此方法作为日用恢复方案。
+
+### 135 设置等待期间撤销旧启动
+- 回退点 rollback/intent135。apps/shell-host/src/launch_placement.rs 和 pending.rs 在等待兼容宿主、派发前与系统备用入口复核设置的启动序号和点击时刻。若检查已拒绝，只有合并进来的新请求可以继续。区分系统实际返回的取消和派发前撤销，避免自动重放。沿用 app_activate 输入日志，新增 dispatch_superseded。不会取消已经进入系统执行的调用。
+- Release 构建通过。固定客机 guestlab/i135.cmd，vm-out/intent135/launch.log 34 通过、6 忽略，含工作线程撤销与合并新点击测试。另运行 cold、control、warm、notice。先打开设置再退出 Explorer，warm.err 8 次还原约 263–294 ms。restored.png 搜索框焦点，focused.png 两次 Tab 后系统项有焦点，定向客机按回车后 system.png 进入显示页。未更改显示参数。客机已关机复位。
+- 实际窗口测试覆盖已运行且交接时在前台的设置。延迟期间撤销使用模拟序号验证。仍缺已挂起状态交接、纯壳登录冷启动、实际计算器和商店验证。
