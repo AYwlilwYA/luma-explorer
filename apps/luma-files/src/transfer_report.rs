@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[derive(Debug)]
 pub(crate) struct DeviceTask {
     pub cancel: Arc<AtomicBool>,
+    pub current: Arc<AtomicUsize>,
+    pub id: usize,
+    submitted: AtomicBool,
     deleting: bool,
     total: usize,
     checked: AtomicUsize,
@@ -16,26 +19,46 @@ impl DeviceTask {
     pub fn cancelled(&self) -> bool { self.cancel.load(Ordering::Acquire) }
     pub fn stop(&self) { self.cancel.store(true, Ordering::Release); }
     pub fn checked(&self) { self.checked.fetch_add(1, Ordering::Relaxed); }
+    pub fn submit(&self) { self.submitted.store(true, Ordering::Release); }
+    pub fn submitted(&self) -> bool { self.submitted.load(Ordering::Acquire) }
     pub fn dispatch(&self) { self.dispatched.store(true, Ordering::Release); }
     pub fn progress(&self) -> String {
         let action = if self.deleting { "设备删除" } else { "设备复制" };
         if self.cancelled() { return format!("{action} · 正在取消"); }
         if self.dispatched.load(Ordering::Acquire) {
-            return format!("取消{action} · {} 项", self.total);
+            let current = self.current.load(Ordering::Acquire);
+            if current == 0 { return format!("取消{action} · 准备 {} 项", self.total); }
+            return format!("取消{action} · 第 {current}/{} 项", self.total);
         }
         format!("取消{action} · 核对 {}/{}", self.checked.load(Ordering::Relaxed), self.total)
     }
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct DeviceSlot(std::sync::Weak<DeviceTask>);
+pub(crate) struct DeviceSlot(std::sync::Weak<DeviceTask>, Option<(usize, String)>);
 
 impl DeviceSlot {
     pub fn active(&self) -> Option<Arc<DeviceTask>> { self.0.upgrade() }
 
+    pub fn changed(&mut self) -> bool {
+        let now = self.active().filter(|t| t.submitted()).map(|t| (t.id, t.progress()));
+        if now == self.1 { return false; }
+        self.1 = now;
+        true
+    }
+
+    pub fn cancel_id(&self, id: usize) -> bool {
+        let Some(task) = self.active().filter(|t| t.id == id && t.submitted()) else { return false };
+        task.stop();
+        true
+    }
+
     pub fn begin(&mut self, total: usize, deleting: bool) -> Option<Arc<DeviceTask>> {
         if self.active().is_some() || total == 0 { return None; }
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
         let task = Arc::new(DeviceTask {
+            id: NEXT.fetch_add(1, Ordering::Relaxed), submitted: AtomicBool::new(false),
+            current: Arc::new(AtomicUsize::new(0)),
             cancel: Arc::new(AtomicBool::new(false)), total, deleting,
             checked: AtomicUsize::new(0), dispatched: AtomicBool::new(false),
         });
@@ -432,6 +455,24 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn device_footer_excludes_confirmation_and_rejects_stale_clicks() {
+        let mut slot = DeviceSlot::default();
+        let task = slot.begin(8, true).unwrap();
+        let id = task.id;
+        assert!(!slot.changed() && !slot.cancel_id(id));
+        task.submit();
+        assert!(slot.changed() && !slot.changed());
+        task.dispatch();
+        assert!(task.progress().contains("准备 8 项"));
+        task.current.store(3, Ordering::Release);
+        assert!(slot.changed() && task.progress().contains("第 3/8 项"));
+        drop(task);
+        let second = slot.begin(8, false).unwrap();
+        second.submit();
+        assert!(!slot.cancel_id(id) && !second.cancelled());
+        assert!(slot.cancel_id(second.id) && second.cancelled());
+    }
     #[test]
     fn device_cancel_holds_slot_until_worker_returns() {
         let mut slot = DeviceSlot::default();

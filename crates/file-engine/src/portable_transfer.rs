@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{HRESULT, Ref, implement};
 
@@ -48,11 +48,15 @@ impl Receipt {
 }
 
 #[implement(IFileOperationProgressSink)]
-struct Sink(Arc<Mutex<Receipt>>, Arc<AtomicBool>);
+struct Sink(Arc<Mutex<Receipt>>, Arc<AtomicBool>, Option<(Arc<AtomicUsize>, usize)>);
 
 impl Sink {
     fn proceed(&self) -> windows_core::Result<()> {
-        if !self.1.load(Ordering::Acquire) { return Ok(()); }
+        if !self.1.load(Ordering::Acquire) {
+            // 子目录回调共享顶层来源序号，不能当作又完成了一个项目。
+            if let Some((current, ordinal)) = &self.2 { current.store(*ordinal, Ordering::Release); }
+            return Ok(());
+        }
         if let Ok(mut receipt) = self.0.lock() { receipt.record(COPYENGINE_E_USER_CANCELLED); }
         Err(windows_core::Error::from_hresult(COPYENGINE_E_USER_CANCELLED))
     }
@@ -259,6 +263,16 @@ pub fn prepare_portable_batch(
     owner: HWND,
     cancel: Arc<AtomicBool>,
 ) -> Result<PortableBatch, PreparationError> {
+    prepare_portable_batch_tracked(items, dest, owner, cancel, None)
+}
+
+pub fn prepare_portable_batch_tracked(
+    items: &[ShellLocation],
+    dest: Option<&ShellLocation>,
+    owner: HWND,
+    cancel: Arc<AtomicBool>,
+    current: Option<Arc<AtomicUsize>>,
+) -> Result<PortableBatch, PreparationError> {
     if items.is_empty()
         || items.iter().any(|src| match src {
             ShellLocation::Item(_) => false,
@@ -292,7 +306,7 @@ pub fn prepare_portable_batch(
             Ok(item)
         })
         .collect::<Result<Vec<_>, PreparationError>>()?;
-    execute(&sources, folder.as_ref(), owner, FOFX_EARLYFAILURE, cancel)
+    execute(&sources, folder.as_ref(), owner, FOFX_EARLYFAILURE, cancel, current)
 }
 
 fn execute(
@@ -301,6 +315,7 @@ fn execute(
     owner: HWND,
     flags: FILEOPERATION_FLAGS,
     cancel: Arc<AtomicBool>,
+    current: Option<Arc<AtomicUsize>>,
 ) -> Result<PortableBatch, PreparationError> {
     let op: IFileOperation =
         unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }
@@ -314,7 +329,7 @@ fn execute(
         for (index, item) in items.iter().enumerate() {
             if cancel.load(Ordering::Acquire) { return Err(Error::Cancelled.into()); }
             let slot = Arc::new(Mutex::new(Receipt::default()));
-            let sink: IFileOperationProgressSink = Sink(slot.clone(), cancel.clone()).into();
+            let sink: IFileOperationProgressSink = Sink(slot.clone(), cancel.clone(), current.clone().map(|v| (v, index + 1))).into();
             if let Some(to) = folder {
                 op.CopyItem(item, to, PCWSTR::null(), &sink)
                     .map_err(|e| PreparationError::Source(index, browse_error(e)))?;
@@ -365,10 +380,23 @@ pub fn portable_operation(
 mod tests {
     use super::*;
     #[test]
+    fn portable_ordinal_tracks_top_level_only() {
+        let position = Arc::new(AtomicUsize::new(0));
+        let flag = Arc::new(AtomicBool::new(false));
+        let sink = |n| Sink(Default::default(), flag.clone(), Some((position.clone(), n)));
+        let first = sink(1);
+        first.proceed().unwrap();
+        first.proceed().unwrap();
+        assert_eq!(position.load(Ordering::Acquire), 1);
+        flag.store(true, Ordering::Release);
+        assert!(sink(2).proceed().is_err());
+        assert_eq!(position.load(Ordering::Acquire), 1);
+    }
+    #[test]
     fn cancellation_only_stops_new_work_and_preserves_prior_errors() {
         let flag = Arc::new(AtomicBool::new(false));
         let receipt = Arc::new(Mutex::new(Receipt::default()));
-        let sink = Sink(receipt.clone(), flag.clone());
+        let sink = Sink(receipt.clone(), flag.clone(), None);
         assert!(sink.proceed().is_ok());
         flag.store(true, Ordering::Release);
         assert_eq!(sink.proceed().unwrap_err().code(), COPYENGINE_E_USER_CANCELLED);
@@ -424,14 +452,17 @@ mod tests {
             std::fs::write(&path, name).unwrap();
             items.push(item_at(&ShellLocation::Path(path)).unwrap());
         }
+        let current = Arc::new(AtomicUsize::new(0));
         let results = execute(
             &items,
             Some(&folder),
             HWND::default(),
             FOF_NO_UI | FOFX_EARLYFAILURE,
             Arc::new(AtomicBool::new(false)),
+            Some(current.clone()),
         )
         .unwrap();
+        assert_eq!(current.load(Ordering::Acquire), 2);
         assert_eq!(results.interruption, None);
         assert_eq!(results.items, vec![PortableOutcome::Done; 2]);
         for name in ["one.txt", "二 号.txt"] {
@@ -445,7 +476,7 @@ mod tests {
         let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }.unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let slot = Arc::new(Mutex::new(Receipt::default()));
-        let sink: IFileOperationProgressSink = Sink(slot.clone(), cancel.clone()).into();
+        let sink: IFileOperationProgressSink = Sink(slot.clone(), cancel.clone(), None).into();
         unsafe {
             op.SetOperationFlags(FOF_NO_UI | FOFX_EARLYFAILURE).unwrap();
             op.CopyItem(&items[0], &to, PCWSTR::null(), None).unwrap();
@@ -467,12 +498,14 @@ mod tests {
             .share_mode(0)
             .open(root.join("二 号.txt"))
             .unwrap();
+        let current = Arc::new(AtomicUsize::new(0));
         let results = execute(
             &items,
             Some(&folder),
             HWND::default(),
             FOF_NO_UI | FOFX_EARLYFAILURE,
             Arc::new(AtomicBool::new(false)),
+            Some(current.clone()),
         )
         .unwrap();
         println!("partial={results:?}");

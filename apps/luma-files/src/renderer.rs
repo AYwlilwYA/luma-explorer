@@ -185,6 +185,7 @@ pub mod win {
         FileCheckbox { pane: PaneId, idx: usize },
         PaneBlank(PaneId),
         CopyStatusPath,
+        StopDevice(usize),
         PreviewOpen(std::path::PathBuf),
         PreviewOpenWith,
         PreviewTransport,
@@ -2858,7 +2859,9 @@ pub mod win {
                 }
             }).flatten();
             let status_copy_w = if hint.is_some() { 0. } else { 84.0 };
-            let category = state.local_template(active_pane).filter(|_| width >= 365.);
+            let task = state.device_task.active().filter(|t| t.submitted());
+            let task_w = if task.is_some() { 214. } else { 0. };
+            let category = state.local_template(active_pane).filter(|_| width - task_w >= 365.);
             let category_w = if category.is_some() { 138. } else { 0. };
             if let Some(t) = category && let Some(canvas) = &self.menu_canvas {
                 let x = width - status_copy_w - category_w - 10.;
@@ -2872,6 +2875,17 @@ pub mod win {
             let page=crate::state::gallery_page(&active_pane.current_path);
             let pages=active_pane.gallery.pages();
             let mut footer_end=width-status_copy_w-category_w-12.;
+            if let Some(task) = task && let Some(canvas) = &self.menu_canvas {
+                let x = (footer_end-task_w).max(12.);
+                let rect = luma_ui::RectF::new(x,foot_t+2.,footer_end-x-4.,21.);
+                let (hover,pressed) = self.btn_hover_t(state,x,rect.y,rect.right(),rect.bottom());
+                let enabled = !task.cancelled();
+                canvas.draw_button(rect,&task.progress(),luma_ui::ButtonTone::Tinted,
+                    &crate::appearance::palette(),if enabled {hover} else {0.},
+                    (enabled && pressed) as u8 as f32,if enabled {1.} else {0.65});
+                if enabled { self.push_hit(x,rect.y,rect.right(),rect.bottom(),HitTarget::StopDevice(task.id)); }
+                footer_end=x;
+            }
             let mut pager_visible=false;
             if let Some(i)=page && pages>1 && i<pages && !active_pane.loading && !active_pane.search_active
                 && state.toast_message.is_none() && footer_end>=355.

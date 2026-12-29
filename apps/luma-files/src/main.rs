@@ -401,6 +401,7 @@ mod win_app {
     const TIMER_TAGS: usize = 111;
     const TIMER_MENU_AIM: usize = 0x6D41;
     const TIMER_SELECT:usize=114;
+    const TIMER_DEVICE_PROGRESS: usize = 0x6D42;
     const TIMER_VOLUMES: usize = 112;
     const WM_PRINT_FAILURE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 36;
     const WM_MENU_READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 34;
@@ -2412,6 +2413,13 @@ mod win_app {
         crate::parse_initial_args_from(std::env::args().skip(1), fallback_dir)
     }
 
+    #[test]
+    #[ignore = "VMware 客机手动驱动，模拟设备序号，不执行文件操作"]
+    fn guest_device_footer() {
+        assert!(std::env::var_os("LUMA_OPS_LAB").is_some());
+        run();
+    }
+
     pub fn run() {
         let raw_args: Vec<String> = std::env::args().collect();
         let folder_options=raw_args.get(1).is_some_and(|a|a=="--folder-options");
@@ -2876,6 +2884,30 @@ mod win_app {
                 }
             });
 
+            #[cfg(test)]
+            if raw_args.iter().any(|v| v == "guest_device_footer") {
+                APP.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let ctx = guard.as_mut().unwrap();
+                    use std::time::Duration;
+                    let task = ctx.state.device_task.begin(12, false).unwrap();
+                    start_device_progress(hwnd, &task);
+                    std::thread::spawn(move || {
+                        for _ in 0..12 {
+                            task.checked();
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        task.dispatch();
+                        for i in 1..=12 {
+                            if task.cancelled() { break; }
+                            task.current.store(i, std::sync::atomic::Ordering::Release);
+                            std::thread::sleep(Duration::from_millis(900));
+                        }
+                        println!("footer_cancelled={}", task.cancelled());
+                        std::thread::sleep(Duration::from_millis(900));
+                    });
+                });
+            }
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = InvalidateRect(Some(hwnd), None, false);
 
@@ -4163,6 +4195,7 @@ mod win_app {
                 })
             }
             HitTarget::CopyAddressPath => Some("复制当前目录路径".to_string()),
+            HitTarget::StopDevice(_) => Some("取消后续项目，已完成的操作会保留".into()),
             HitTarget::CopyStatusPath => {
                 let active = ctx.state.current_tab().active();
                 Some(active.primary_selected.clone().unwrap_or_else(|| active.current_path.clone()))
@@ -4515,6 +4548,12 @@ mod win_app {
                 expected:[Some(tab.left.active_request_id),dual.then_some(tab.right.active_request_id)], restored:[false;2]});
         }
         ctx.state.search_input.set_all(ctx.state.current_tab().active().search_query.clone(),false);
+    }
+
+    fn start_device_progress(hwnd: HWND, task: &crate::transfer_report::DeviceTask) {
+        task.submit();
+        unsafe { let _ = SetTimer(Some(hwnd), TIMER_DEVICE_PROGRESS, 150, None); }
+        repaint(hwnd);
     }
 
     fn send_navigate(ctx: &mut AppContext, pane: PaneId, path: String, select_file: Option<String>) {
@@ -5635,8 +5674,9 @@ mod win_app {
                 set_toast(ctx, "设备操作尚未结束，可从「更多」查看或取消");
                 return false;
             };
+            start_device_progress(ctx.hwnd, &task);
             ctx.engine.send(WorkerCmd::Portable{paths:sources,dest:Some(dest_dir),owner:ctx.hwnd.0 as isize,task});
-            set_toast(ctx,"正在核对设备项目，可从「更多」取消复制");return true;
+            set_toast(ctx,"正在核对设备项目，可从底栏取消复制");return true;
         }
         if let Some((file,prefix))=zip_target(&dest_dir){
             if is_move{set_toast(ctx,"ZIP 只接受复制，请用 Ctrl+C 或按住 Ctrl 拖动");return false}
@@ -6316,7 +6356,10 @@ mod win_app {
                     if let Some(cmd)=ctx.guarded_action.take() && choice==luma_ui::DialogHit::Confirm{
                         if matches!(cmd,WorkerCmd::CommitZipEdit(_)){ctx.zip_busy=true;}
                         let msg = match &cmd {
-                            WorkerCmd::Portable{..} => "正在核对设备项目，可从「更多」取消删除",
+                            WorkerCmd::Portable{task,..} => {
+                                start_device_progress(ctx.hwnd, task);
+                                "正在核对设备项目，可从底栏取消删除"
+                            }
                             WorkerCmd::CloudAction{..} => "正在设置云文件夹及其内容，可从「更多」取消",
                             _ => "正在更新 ZIP…",
                         };
@@ -6902,6 +6945,19 @@ mod win_app {
             }
             WM_TIMER => {
                 let tid = wparam.0;
+                if tid == TIMER_DEVICE_PROGRESS {
+                    APP.with(|cell| {
+                        let Ok(mut guard) = cell.try_borrow_mut() else { return };
+                        let Some(ctx) = guard.as_mut() else { return };
+                        let done = ctx.state.device_task.active().is_none_or(|t| !t.submitted());
+                        if done { unsafe { let _ = KillTimer(Some(hwnd), tid); } }
+                        if ctx.state.device_task.changed() || done {
+                            if ctx.state.active_popup == ActivePopup::MoreMenu { sync_floating_ctx_menu(ctx); }
+                            repaint(hwnd);
+                        }
+                    });
+                    return LRESULT(0);
+                }
                 if tid==TIMER_ADDRESS_PROBE {
                     APP.with(|cell| {
                         let Ok(mut guard)=cell.try_borrow_mut() else {return};
@@ -11345,7 +11401,7 @@ mod win_app {
                 | HitTarget::PdfStep(_)
                 | HitTarget::SheetAction(_)
                 | HitTarget::QuickLookClose
-                | HitTarget::CopyStatusPath | HitTarget::ShowCategory | HitTarget::TemplateDefault(..)
+                | HitTarget::CopyStatusPath | HitTarget::StopDevice(_) | HitTarget::ShowCategory | HitTarget::TemplateDefault(..)
                 | HitTarget::PaneMoveToOther(_)
                 | HitTarget::PaneCopyToOther(_)
                 | HitTarget::PaneSwap
@@ -12086,6 +12142,12 @@ mod win_app {
                 if copy_text_to_clipboard(ctx.hwnd, &path) {
                     set_toast(ctx, "已复制当前目录路径");
                 }
+            }
+            HitTarget::StopDevice(id) => {
+                if ctx.state.device_task.cancel_id(id) {
+                    tracing::debug!(target:"luma_files::portable", id, "底栏请求取消设备任务");
+                    set_toast(ctx, "已请求取消，正在处理的项目可能仍会完成");
+                } else { set_toast(ctx, "原设备操作已结束"); }
             }
             HitTarget::CopyStatusPath => {
                 let active = ctx.state.current_tab().active();

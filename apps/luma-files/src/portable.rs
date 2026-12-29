@@ -386,7 +386,7 @@ fn perform(
     })?;
     if task.cancelled() { return Err(CheckFailure::Batch("核对已取消，未向设备提交操作".into())); }
     task.dispatch();
-    file_engine::shell::prepare_portable_batch(&sources, to.as_ref(), HWND(owner as _), task.cancel.clone())
+    file_engine::shell::prepare_portable_batch_tracked(&sources, to.as_ref(), HWND(owner as _), task.cancel.clone(), Some(task.current.clone()))
         .map_err(CheckFailure::from)
 }
 pub(super) fn open(path: &str) -> Result<(), Error> {

@@ -531,4 +531,4 @@ pub fn portable_root(entry: &ShellEntry) -> bool {
 
 #[path = "portable_transfer.rs"]
 mod portable_transfer;
-pub use portable_transfer::{prepare_portable_batch, PreparationError, portable_batch, portable_batch_cancellable, portable_operation, portable_results, PortableBatch, PortableOutcome};
+pub use portable_transfer::{prepare_portable_batch_tracked, prepare_portable_batch, PreparationError, portable_batch, portable_batch_cancellable, portable_operation, portable_results, PortableBatch, PortableOutcome};

@@ -923,3 +923,7 @@
 ### 125 映射盘容量探测超时与刷新
 - 回退点 rollback/drives125。apps/luma-files/src/drive_probe.rs 在三个后台槽位中以当前程序的 --luma-network-volume 单盘符入口隔离网络提供程序。main.rs 在普通窗口启动前分流。每次启动后限时 4 秒，排队时间另计。查询失败、容量不可用、超时均保留盘符和 F5 重试提示。engine_worker.rs 将未知容量作为 None，沿用 renderer.rs 的 render_pane 和 crates/luma-ui/src/device_grid.rs 的 Cell::draw，避免显示空的容量条。RUST_LOG=luma_files::network=debug 记录结果和时长。
 - Win10 固定客机 guestlab/map125.cmd，vm-out/map125/tests.log 中三项通过，独立睡眠夹具由超时用例调用，短时限 400ms。fil_mapped.log 初始三个查询 627–720ms，进入此电脑 137–239ms，F5 后 179–229ms，均在子进程正常退出后解析成功。refresh.png 三盘容量一致，report.log 切至本地与 UNC 后 DONE。同名进程总数含其他用途，不能当作探测进程数量。尚未验证真实 SMB 掉线及超时画面。客机已 Stop、Reset、Status 关机。
+
+### 126 设备操作进度与底栏取消
+- 回退点 rollback/device126。crates/file-engine/src/portable_transfer.rs 在复制和删除前回调写入来源序号。嵌套文件不重复计数，序号不代表成功数量。apps/luma-files/src/portable.rs 和 transfer_report.rs 分开显示核对、准备、当前序号与取消中。main.rs 仅在派发后启动 150ms 轮询，状态改变时刷新，结束后停止。底栏按批次 ID 校验取消，更多菜单保留原弱引用，已执行的项目不回滚。日志 luma_files::portable 仅记批次号。
+- 复用 crates/luma-ui/src/widgets.rs 的 draw_button，apps/luma-files/src/renderer.rs 在复制路径左侧绑定带悬浮过渡、按压和提示的按钮。客机 guestlab/device126.cmd 的 sink/operation/files/browse 分别通过 4/1/18/1 项。Shell 临时目录真实双文件复制回调到 2，取消第二项保留第一项，第二项被占用时回执为 Done、Failed。首轮隐藏启动使 GUI 无法定位，改用 guestlab/d126.cmd 单独运行界面测试。vm-out/device126/hover.png、stopping.png、after.png 和 stdout.txt 确认模拟进度第 3/12 项、点击取消、禁用、移除，footer_cancelled=true。客机未连接 MTP 设备，拔线和真实手机传输仍待验。已关机复位。
