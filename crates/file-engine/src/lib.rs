@@ -18,6 +18,10 @@ mod ole_files;
 #[cfg(windows)]
 pub mod operations;
 #[cfg(windows)]
+mod index_budget;
+#[cfg(windows)]
+pub use index_budget::VOLUME_INDEX_LIMIT;
+#[cfg(windows)]
 pub mod preview;
 #[cfg(windows)]
 mod request;

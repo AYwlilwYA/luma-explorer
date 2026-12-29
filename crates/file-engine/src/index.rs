@@ -340,6 +340,8 @@ impl Index {
         directory: Option<&Path>,
         load: impl FnOnce(&mut RecordWriter<'_>) -> Result<i64, Error>,
     ) -> Result<Checkpoint, Error> {
+        #[cfg(windows)]
+        let budget = crate::index_budget::Budget::enter(&self.0)?;
         let txn = self.0.transaction()?;
         let prior = checkpoint(&txn)?;
         txn.execute_batch(
@@ -358,6 +360,8 @@ impl Index {
         txn.execute_batch(TRIGGERS)?;
         let version = prior.map_or(1, |current| current.version + 1);
         let committed = save_checkpoint(&txn, volume, journal, next_usn, version)?;
+        #[cfg(windows)]
+        let _reservation = budget.check_growth(&txn)?;
         txn.commit()?;
         #[cfg(windows)]
         self.trim_wal();
@@ -373,6 +377,8 @@ impl Index {
         records: impl IntoIterator<Item = &'a Record>,
         persist_cursor: bool,
     ) -> Result<Checkpoint, Error> {
+        #[cfg(windows)]
+        let budget = crate::index_budget::Budget::enter(&self.0)?;
         let txn = self.0.transaction()?;
         let current = checkpoint(&txn)?.ok_or(Error::JournalGap)?;
         if current.volume != volume || current.journal != journal || current.next_usn != start || next <= start {
@@ -390,6 +396,8 @@ impl Index {
         }
         let version = current.version + u64::from(changed);
         let committed = save_checkpoint(&txn, &current.volume, journal, next, version)?;
+        #[cfg(windows)]
+        let _reservation = budget.check_growth(&txn)?;
         txn.commit()?;
         Ok(committed)
     }
@@ -405,6 +413,8 @@ impl Index {
         expected: &Checkpoint,
         resolved: &[(u64, Option<Vec<Record>>)],
     ) -> Result<Checkpoint, Error> {
+        #[cfg(windows)]
+        let budget = crate::index_budget::Budget::enter(&self.0)?;
         let txn = self.0.transaction()?;
         let current = checkpoint(&txn)?.ok_or(Error::JournalGap)?;
         if current.volume != expected.volume || current.journal != expected.journal
@@ -440,6 +450,8 @@ impl Index {
         let committed = if changed {
             save_checkpoint(&txn, &current.volume, current.journal, current.next_usn, current.version + 1)?
         } else { current };
+        #[cfg(windows)]
+        let _reservation = budget.check_growth(&txn)?;
         txn.commit()?;
         Ok(committed)
     }

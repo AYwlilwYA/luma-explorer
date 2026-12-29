@@ -1009,7 +1009,7 @@ impl IFileOperationProgressSink_Impl for RecycleSink_Impl {
     }
 }
 
-fn recycle(path: &Path, cancel: &Arc<AtomicBool>) -> Result<ItemResult, Error> {
+pub(crate) fn recycle(path: &Path, cancel: &Arc<AtomicBool>) -> Result<ItemResult, Error> {
     if cancel.load(Relaxed) {
         return Err(Error::Cancelled);
     }

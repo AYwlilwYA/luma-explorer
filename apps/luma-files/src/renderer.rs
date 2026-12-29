@@ -5201,7 +5201,7 @@ pub mod win {
                         let scale = storage.and_then(|s| s.volumes.values().map(|v|v.total()).max()).unwrap_or(0);
                         let title = match storage {
                             Some(s) if s.incomplete => format!("文件名与路径 · 已统计 {}", bytes(total.total())),
-                            Some(_) => format!("文件名与路径 · {}", bytes(total.total())),
+                            Some(_) => format!("文件名与路径 · {}　主库上限 {}", bytes(total.total()), bytes(file_engine::VOLUME_INDEX_LIMIT)),
                             None => "文件名与路径".to_owned(),
                         };
                         let note = if storage.is_some() {total.detail()} else if offline {
@@ -5223,7 +5223,7 @@ pub mod win {
                             let name=match status{
                                 "Ready"=>"就绪","Building"=>"建立中","CatchingUp"=>"同步变更中","ReadOnly"=>"只读",
                                 "Rebuilding"=>"重建中","Unsupported"=>"不支持该文件系统","AccessDenied"=>"权限不足",
-                                "LowSpace"=>"空间不足，释放后自动重试","Offline"=>"离线 · 保留上次索引","JournalUnavailable"=>"变更日志不可用",
+                                "Quota"=>"达到主库上限，保留已有索引","LowSpace"=>"空间不足，释放后自动重试","Offline"=>"离线 · 保留上次索引","JournalUnavailable"=>"变更日志不可用",
                                 "Untracked" if offline=>"服务离线","Untracked"=>"未跟踪","Error"=>"索引异常","Pending"=>"等待扫描",_=>"状态未知"
                             };
                             if let Some(v)=storage.and_then(|s|s.volumes.get(&drive)) {

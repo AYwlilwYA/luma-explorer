@@ -517,7 +517,7 @@ mod win_impl {
                             let st = eng.index_status();
                             volumes.push(VolumeIndexInfo {
                                 drive: drv,
-                                state: if st.native_error == Some(112) { "LowSpace" } else { index_state_label(st.state) }.to_string(),
+                                state: if st.native_error == Some(1816) { "Quota" } else if st.native_error == Some(112) { "LowSpace" } else { index_state_label(st.state) }.to_string(),
                                 index_version: st.index_version,
                             });
                         }
@@ -862,12 +862,17 @@ mod win_impl {
 
                     if !any_cold_building && last_idle.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
                         last_idle = Some(Instant::now());
+                        let usage = crate::index_storage::Storage::read();
+                        let pressured = usage.total().db >= file_engine::VOLUME_INDEX_LIMIT * 95 / 100;
                         for drive in 'A'..='Z' {
                             if state.shutdown.load(Ordering::Relaxed) { break; }
                             if fixed_drives.contains(&drive) { continue; }
                             let path = crate::engine_worker::mft_db_path(drive);
                             if Engine::checkpoint_idle(&path).is_err() {
                                 tracing::debug!(target: "luma_files::index", %drive, "idle checkpoint deferred");
+                            } else if !usage.incomplete && !fixed_drives.is_empty() && path.is_file()
+                                && Engine::retire_inactive_index(&path, pressured).is_err() {
+                                tracing::debug!(target: "luma_files::index", %drive, "inactive volume retained");
                             }
                         }
                     }
@@ -900,21 +905,48 @@ mod win_impl {
             let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
         }
 
-        let state = Arc::new(DaemonState {
-            started_at: Instant::now(),
-            engines: RwLock::new(HashMap::new()),
-            pending_drives: Mutex::new(VecDeque::new()),
-            dir_size_cache: Mutex::new(HashMap::new()),
-            next_req_id: AtomicU64::new(1),
-            shutdown: AtomicBool::new(false),
-        });
+        let state = empty_daemon();
         start_index_coordinator(Arc::clone(&state));
         let stop=Arc::clone(&state);
         let _=std::thread::Builder::new().name("luma-fulltext".into()).spawn(move||{
             crate::fulltext::maintain(|| stop.shutdown.load(Ordering::Relaxed));
         });
 
-        let pipe_w = HSTRING::from(INDEX_PIPE_NAME);
+        serve(state, INDEX_PIPE_NAME.to_owned());
+        unsafe { let _ = CloseHandle(mh); }
+    }
+
+    fn empty_daemon() -> Arc<DaemonState> {
+        Arc::new(DaemonState {
+            started_at: Instant::now(),
+            engines: RwLock::new(HashMap::new()),
+            pending_drives: Mutex::new(VecDeque::new()),
+            dir_size_cache: Mutex::new(HashMap::new()),
+            next_req_id: AtomicU64::new(1),
+            shutdown: AtomicBool::new(false),
+        })
+    }
+
+    fn serve(state: Arc<DaemonState>, name: String) {
+        // 阻塞接入只在监听线程发生。主线程等回复写完，不依赖下一个客户端唤醒。
+        let (done, ack) = std::sync::mpsc::channel();
+        let listener = Arc::clone(&state);
+        let accept = std::thread::Builder::new().name("luma-index-accept".into())
+            .spawn(move || accept_loop(listener, done, &name));
+        if accept.is_ok() {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = ack.recv_timeout(Duration::from_millis(100)) {
+                if state.shutdown.load(Ordering::Acquire) {
+                    let _ = ack.recv_timeout(Duration::from_millis(500));
+                    break;
+                }
+            }
+        }
+        if let Ok(mut writers) = state.engines.write() { writers.clear(); }
+        tracing::debug!(target:"luma_files::index", "index daemon stopped");
+    }
+
+    fn accept_loop(state: Arc<DaemonState>, done: std::sync::mpsc::Sender<()>, name: &str) {
+        let pipe_w = HSTRING::from(name);
         loop {
             if state.shutdown.load(Ordering::SeqCst) {
                 break;
@@ -945,6 +977,7 @@ mod win_impl {
                 }
                 continue;
             }
+            let ack = done.clone();
             let st = Arc::clone(&state);
             let pipe_raw = pipe.0 as usize;
             std::thread::spawn(move || {
@@ -958,6 +991,7 @@ mod win_impl {
                     },
                     Err(e) => DaemonResponse::Error { message: e },
                 };
+                let stopping = matches!(&resp, DaemonResponse::Ack { .. }) && st.shutdown.load(Ordering::Acquire);
                 if let Ok(mut out) = serde_json::to_string(&resp) {
                     out.push('\n');
                     let _ = write_all_handle(h, out.as_bytes());
@@ -969,12 +1003,10 @@ mod win_impl {
                     let _ = DisconnectNamedPipe(h);
                     let _ = CloseHandle(h);
                 }
+                if stopping { let _ = ack.send(()); }
             });
         }
 
-        unsafe {
-            let _ = CloseHandle(mh);
-        }
     }
 
     type Reply = Result<DaemonResponse, String>;
@@ -1004,7 +1036,31 @@ mod win_impl {
     }
 
     fn pipe_exchange(req: &DaemonRequest, deadline: Instant) -> Reply {
-        let pipe_w = HSTRING::from(INDEX_PIPE_NAME);
+        pipe_exchange_at(req, deadline, INDEX_PIPE_NAME)
+    }
+
+    #[test]
+    fn idle_shutdown_one_request() {
+        let name = format!(r"\\.\pipe\luma-idle-test-{}", std::process::id());
+        let pipe = HSTRING::from(name.as_str());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = name.clone();
+        std::thread::spawn(move || {
+            serve(empty_daemon(), server);
+            tx.send(()).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !unsafe { WaitNamedPipeW(&pipe, 50) }.as_bool() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let response = pipe_exchange_at(&DaemonRequest::Shutdown, deadline, &name).unwrap();
+        assert!(matches!(response, DaemonResponse::Ack { .. }));
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    fn pipe_exchange_at(req: &DaemonRequest, deadline: Instant, name: &str) -> Reply {
+        let pipe_w = HSTRING::from(name);
         let h = loop {
             let res = unsafe {
                 CreateFileW(

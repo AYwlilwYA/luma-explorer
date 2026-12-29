@@ -208,6 +208,7 @@ fn disk_full(error: &Error) -> bool {
     match error {
         Error::Windows(112 | 39) => true,
         Error::Io(e) => matches!(e.raw_os_error(), Some(112 | 39)),
+        Error::Windows(1816) => true,
         Error::Database(e) => e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull),
         _ => false,
     }
@@ -221,6 +222,7 @@ fn update_status(
 ) {
     let mut current = status.write().unwrap_or_else(|error| error.into_inner());
     let native_error = match error {
+        Some(Error::Windows(1816)) => Some(1816),
         Some(e) if disk_full(e) => Some(112),
         Some(Error::Windows(code)) => Some(*code),
         Some(Error::Io(error)) => error.raw_os_error().map(|code| code as u32),
@@ -245,7 +247,7 @@ fn update_status(
     }
 }
 
-fn writer_lock(database: &Path) -> Result<File, Error> {
+pub(crate) fn writer_lock(database: &Path) -> Result<File, Error> {
     let mut guard = database.as_os_str().to_os_string();
     guard.push(".writer.lock");
     Ok(OpenOptions::new()
@@ -309,7 +311,10 @@ fn index_loop(drive: char, database: &Path, status: Status, stop: &AtomicBool, w
             }
             Err(Error::Closed) => break,
             Err(error) => {
-                if disk_full(&error) {
+                if matches!(&error, Error::Windows(1816)) {
+                    // 全卷建库成本高，预算耗尽时等待回收或显式刷新。
+                    delay = Duration::from_secs(900);
+                } else if disk_full(&error) {
                     delay = Duration::from_secs(60);
                 }
                 let state = match error {
