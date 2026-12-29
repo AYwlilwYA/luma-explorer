@@ -795,3 +795,7 @@
 - 基线 f669f16。act93 首页第六次还原，前台外框相同但内容不响应。act94 在同一会话再探测，内容窗口与外框均可见却无父子关系，通知激活等待 6 秒仍无法确认。屏幕上看到首页不能说明控件可操作。
 - launch_placement 在已核实的设置窗口最小化后，最多等待 160 ms 让内容移出外框，再复核身份并还原。取得焦点后只被动检查最多 3 秒。仅没有可还原窗口时进入常规启动。旧请求失效或已获得焦点后切走不再补发启动。pending::Ticket::settle 处理还原期间合并的新点击，沿用 app_activate 输入日志，记录 restore_handoff、restore_content_ready、restore_unconfirmed、restore_superseded。
 - guestlab/act96.cmd，固定 Win10 原生桌面。vm-out/act96/run.log 记录 26 项通过、3 项单独调用，通知冷启和热启通过。首页与显示页各 8 次原窗还原通过，耗时约 228–377 ms。两页均另测还原后撤销请求（以 IsIconic 状态变化模拟撤销），日志 cancel_after_restore=Superseded。最终内容父句柄与外框一致，restored.png 显示正确的显示页，定向客机回车后 detail.png 显示夜间模式设置页，未调整设置。没有覆盖真人切窗、混合 DPI 或 Win11 独立登录。
+
+### 97. 第五批 · 云文件固定后的本地可用性
+- 基线 9a97dc5。“始终保留在此设备上”确认固定后，如果仍为已同步的联机文件，在原工作线程复用同一句柄发起可取消下载。保留策略未变、本地已可用且同步完成才报告完成。未同步不主动取数。下载取消或失败不会撤销已生效的固定意愿，Ctrl+Shift+J 可看逐项原因。界面沿用 luma-ui::FileMenu 和 LumaDialog 的操作记录。
+- 固定 Win10 客机 guestlab/cloud97.cmd，vm-out/cloud97/cloud.log 六项通过，另在隔离 NTFS 根执行 cloud_guest_roundtrip。离线保留返回等待同步并提示启动同步应用，释放原空占位后检查固定状态，主动下载取消及重试通过。新建独立 keep.bin，单次保留触发一次实际取数，重复保留跳过，8192 字节逐字节一致，读取没有新增取数。测试程序输出中文经客机 PowerShell 转码后乱码，离线提示用 Rust 断言核验。未接入真实供应商账户，未实测保留期间取消或磁盘满。

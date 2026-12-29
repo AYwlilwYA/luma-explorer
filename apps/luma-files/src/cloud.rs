@@ -212,7 +212,7 @@ fn read_status(handle: HANDLE) -> Result<(Status, CF_PIN_STATE), &'static str> {
     Ok((status, basic.PinState))
 }
 // 异步下载只改变内容可用性，保留同步应用的长期固定策略。
-fn hydrate(handle: HANDLE, task: &Task) -> Result<(), &'static str> {
+fn hydrate(handle: HANDLE, task: &Task) -> windows::core::Result<()> {
     use windows::Win32::{
         Foundation::{CloseHandle, ERROR_IO_PENDING, WAIT_TIMEOUT},
         System::{
@@ -220,8 +220,7 @@ fn hydrate(handle: HANDLE, task: &Task) -> Result<(), &'static str> {
             Threading::{CreateEventW, WaitForSingleObject},
         },
     };
-    let event =
-        unsafe { CreateEventW(None, true, false, None) }.map_err(|e| failure("event", e))?;
+    let event = unsafe { CreateEventW(None, true, false, None) }?;
     let mut ov = OVERLAPPED {
         hEvent: event,
         ..Default::default()
@@ -252,7 +251,7 @@ fn hydrate(handle: HANDLE, task: &Task) -> Result<(), &'static str> {
     unsafe {
         let _ = CloseHandle(event);
     }
-    result.map_err(|e| failure("hydrate", e))
+    result
 }
 
 fn released(status: Status, info: &CF_PLACEHOLDER_STANDARD_INFO) -> bool {
@@ -287,6 +286,44 @@ fn release_feedback(handle: HANDLE, status: Status) -> Outcome {
     Outcome::CloudWaiting("已取消固定，等待云盘释放本地数据")
 }
 
+fn finish_keep(handle: HANDLE, status: Status, task: &Task) -> Outcome {
+    if !status.synced {
+        return Outcome::CloudWaiting("已设置保留，等待文件同步后下载");
+    }
+    if !status.remote {
+        return Outcome::Complete;
+    }
+    // 固定仅表达保留意愿。继续用同一个句柄取回内容，取消不撤销已确认的策略。
+    let cancelled = Outcome::CloudWaiting("已设置保留，本次下载已取消，云盘仍可继续同步");
+    if task.cancelled() {
+        return cancelled;
+    }
+    let result = hydrate(handle, task).map_err(|err| {
+        let code = err.code().0 as u32;
+        failure("keep_download", err);
+        code
+    });
+    let Ok((after, pin)) = read_status(handle) else {
+        return Outcome::CloudWaiting("已设置保留，无法确认本地状态，请刷新");
+    };
+    if pin != CF_PIN_STATE_PINNED {
+        return Outcome::CloudWaiting("同步应用更改了保留策略，请刷新核对");
+    }
+    if after.synced && !after.remote {
+        return Outcome::Complete;
+    }
+    if task.cancelled() {
+        return cancelled;
+    }
+    Outcome::CloudWaiting(match result {
+        Err(0x8007016a) => "已设置保留，请启动云盘同步应用后继续下载",
+        Err(0x80070070) => "已设置保留，本地磁盘空间不足，请腾出空间后下载",
+        Err(0x80070184) => "已设置保留，请在联网后继续下载",
+        Err(_) => "已设置保留，下载未完成，请检查云盘后重试“立即下载”",
+        Ok(()) => "已设置保留，等待云盘确认本地状态",
+    })
+}
+
 fn apply(path: &Path, task: &Task) -> Result<Outcome, &'static str> {
     let keep = task.action == Action::Keep;
     let download = task.action == Action::Download;
@@ -298,7 +335,7 @@ fn apply(path: &Path, task: &Task) -> Result<Outcome, &'static str> {
         .access_mode(FILE_READ_ATTRIBUTES.0)
         .custom_flags(
             (FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL).0
-                | if download { FILE_FLAG_OVERLAPPED.0 } else { 0 },
+                | if download || keep { FILE_FLAG_OVERLAPPED.0 } else { 0 },
         )
         .open(path)
         .map_err(|e| {
@@ -325,7 +362,7 @@ fn apply(path: &Path, task: &Task) -> Result<Outcome, &'static str> {
             return if task.cancelled() {
                 Ok(Outcome::Stopped)
             } else {
-                Err(e)
+                Err(failure("hydrate", e))
             };
         }
         let (after, pin) = read_status(handle).map_err(|_| "下载已返回，无法确认本地状态")?;
@@ -355,10 +392,8 @@ fn apply(path: &Path, task: &Task) -> Result<Outcome, &'static str> {
     if pin != intent {
         return Err("同步应用未确认设置，请刷新");
     }
-    Ok(if keep && !after.remote && after.synced {
-        Outcome::Complete
-    } else if keep {
-        Outcome::CloudWaiting("已设置保留，等待同步应用下载")
+    Ok(if keep {
+        finish_keep(handle, after, task)
     } else {
         release_feedback(handle, after)
     })
@@ -590,10 +625,9 @@ fn cloud_guest_roundtrip() {
     println!("disconnected download={download:?}");
     assert!(download.is_err());
     assert!(observe().allowed(true));
-    assert!(matches!(
-        apply(&path, &Task::new(Action::Keep, 1)),
-        Ok(Outcome::CloudWaiting(_))
-    ));
+    let offline_keep = apply(&path, &Task::new(Action::Keep, 1));
+    println!("offline_keep={offline_keep:?}");
+    assert!(matches!(offline_keep, Ok(Outcome::CloudWaiting(reason)) if reason.contains("启动云盘")));
     assert!(observe().allowed(false));
     assert!(matches!(
         apply(&path, &Task::new(Action::Release, 1)),
@@ -686,4 +720,30 @@ fn cloud_guest_roundtrip() {
     let state = observe();
     assert!(!state.remote() && !state.pinned && state.synced);
     assert!(std::fs::read(&path).unwrap().as_slice() == DATA);
+
+    // 单次“保留”必须能在仅响应取数请求的提供程序上落地，不能靠测试读取触发。
+    let id = [5u8, 6, 7, 8];
+    let mut keep = CF_PLACEHOLDER_CREATE_INFO {
+        RelativeFileName: w!("keep.bin"),
+        FsMetadata: sample.FsMetadata,
+        FileIdentity: id.as_ptr().cast(),
+        FileIdentityLength: 4,
+        Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+        ..Default::default()
+    };
+    unsafe {
+        CfCreatePlaceholders(&root.0, std::slice::from_mut(&mut keep), CF_CREATE_FLAG_NONE, None)
+    }.unwrap();
+    keep.Result.ok().unwrap();
+    let keep_path = dir.join("keep.bin");
+    let previous = FETCHES.load(Ordering::SeqCst);
+    SENT.store(false, Ordering::SeqCst);
+    let result = apply(&keep_path, &Task::new(Action::Keep, 1));
+    let count = FETCHES.load(Ordering::SeqCst);
+    println!("keep={result:?} fetch_delta={}", count - previous);
+    assert_eq!(result, Ok(Outcome::Complete));
+    assert!(count > previous && SENT.load(Ordering::SeqCst));
+    assert_eq!(apply(&keep_path, &Task::new(Action::Keep, 1)), Ok(Outcome::Skipped));
+    assert_eq!(std::fs::read(&keep_path).unwrap().as_slice(), DATA);
+    assert_eq!(FETCHES.load(Ordering::SeqCst), count);
 }
