@@ -311,6 +311,7 @@ pub fn quick_list_hit_surface_dip(
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ControlCenterAction {
+    LevelPage(Option<usize>),
     None,
     OpenNetworkSettings,
     OpenBluetoothSettings,
@@ -560,6 +561,7 @@ pub use navigation::{Gallery, CenterNav, CenterPage, EditLayout, KeyAction};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ControlLayout {
+    pub detail:Option<usize>,
     pub board:Option<grid::Board>,
     pub sizes: [u8; 12],
     pub modules: u8,
@@ -630,7 +632,7 @@ impl ControlLayout {
             height,
             sizes,
             modules,
-            board:None,
+            detail:None,board:None,
             tiles: tiles.min(12),
             monitors,
             bottom,
@@ -765,6 +767,19 @@ impl ControlLayout {
             self.main_y=if if media{first}else{self.bottom}{self.height-self.main_h}else{0.};
             self.media_y=media.then_some(if first{self.main_y-72.}else{self.main_h+10.});
         }
+        if let (Some(i),Some(mut b))=(nav.detail,self.board) && i<=self.monitors
+            && b.cells.get(i+12).is_some_and(|c|c.small()){
+            self.detail=Some(i);
+            self.tiles=0;
+            self.main_h=self.height;
+            self.main_y=0.;
+            self.media_y=None;
+            b.cells=Default::default();
+            b.rows=1;
+            b.cells[i+12]=grid::Cell{w:b.cols,h:1,..Default::default()};
+            self.board=Some(b);
+            self.max_scroll=0.;
+        }
         self.scroll = nav.offset(self.max_scroll);
         self.audio_unavailable = nav.audio_unavailable;
         self.media_disabled = nav.media_disabled;
@@ -877,6 +892,10 @@ impl ControlLayout {
             RectF::new(end - 30.0, self.header(), 30.0, 30.0),
             9.0,
         ));
+        if self.detail.is_some(){
+            v.clear();
+            v.push((A::LevelPage(None),RectF::new(CONTROL_CENTER_PAD_DIP,self.header(),76.,30.),9.));
+        }
         for i in 0..self.tiles {
             v.push((A::CcGridTile(i), self.tile(i), 12.0));
         }
@@ -885,6 +904,7 @@ impl ControlLayout {
                 let Some(c)=b.cells.get(12+i) else{continue};
                 if c.w==0{continue}
                 let r=self.tile(12+i);
+                if c.small(){v.push((A::LevelPage(Some(i)),r,9.));continue;}
                 let a=if i==self.monitors{A::VolumeSlider(0.)}else{A::MonitorBrightnessSlider(i,0.)};
                 if i==self.monitors && !c.small() && !c.vertical(){
                     v.push((A::ToggleVolumeMute,RectF::new(r.x,r.y,40.,32.),8.));
@@ -921,6 +941,7 @@ impl ControlLayout {
             RectF::new(end - fw.min(116.0), fy, fw.min(116.0), 32.0),
             10.0,
         ));
+        if self.detail.is_some(){v.retain(|(a,_,_)|!matches!(a,A::OpenSystemSettings|A::LockScreen));}
         if self.audio_unavailable {
             v.retain(|(a, _, _)| !matches!(a, A::VolumeSlider(_) | A::ToggleVolumeMute));
         }

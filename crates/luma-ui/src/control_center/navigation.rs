@@ -64,7 +64,7 @@ pub struct CenterPage {
 fn in_body(a: A) -> bool {
     matches!(
         a,
-        A::CcGridTile(_)
+        A::LevelPage(Some(_)) | A::CcGridTile(_)
             | A::CcTileArrow(_)
             | A::VolumeSlider(_)
             | A::MonitorBrightnessSlider(_, _)
@@ -525,6 +525,27 @@ impl EditLayout {
 mod tests {
     use super::*;
 
+    #[test]
+    fn compact_level_opens_without_setting_and_respects_vertical_drag(){
+        for bottom in [false,true]{
+            let mut nav=CenterNav::default();
+            let mut saved=super::super::grid::Saved::new();
+            saved.insert("display".into(),[0,0,1,1,0]);
+            saved.insert("volume".into(),[1,0,1,3,1]);
+            nav.board=Some(super::super::grid::Board::resolve(372.,&[],&["display".into(),"volume".into()],&saved,nav.sizes,0,false));
+            let base=ControlLayout::new(372.,440.,0,1,false,bottom);
+            let l=base.with_nav(&nav);
+            let r=l.tile(12);
+            assert_eq!(l.hit(r.x+12.,r.y+18.).unwrap().0,A::LevelPage(Some(0)));
+            let v=l.tile(13);
+            assert!((l.level_ratio(1,v.x+1.,v.y+v.h*0.25)-0.75).abs()<0.001);
+            nav.detail=Some(0);
+            let detail=base.with_nav(&nav);
+            let slider=detail.slider(0);
+            assert!(matches!(detail.hit(slider.x+10.,slider.y+10.).unwrap().0,A::MonitorBrightnessSlider(0,_)));
+            assert!(detail.controls().iter().all(|(a,_,_)|matches!(a,A::LevelPage(None)|A::MonitorBrightnessSlider(0,_))));
+        }
+    }
     #[test]
     fn gallery_preserves_live_geometry_and_scroll(){
         for bottom in [false,true]{

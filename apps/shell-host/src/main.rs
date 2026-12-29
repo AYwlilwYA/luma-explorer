@@ -25396,7 +25396,11 @@ fn run_windows_host() {
                             if let Ok(mut guard) = cell.try_borrow_mut()
                                 && let Some(app) = guard.as_mut()
                             {
-                                if app.control_center.as_ref().is_some_and(|cc| cc.edit_active) {
+                                if let Some(cc)=&mut app.control_center && cc.nav.detail.take().is_some(){
+                                    cc.nav.focus=None;
+                                    cc.hovered_action=ControlCenterAction::None;
+                                    let _=app.render_control_center_internal();
+                                }else if app.control_center.as_ref().is_some_and(|cc| cc.edit_active) {
                                     if let Some(cc) = &mut app.control_center {
                                         cc.edit_active = false;
                                         cc.edit_drag_id = None;
@@ -25427,6 +25431,7 @@ fn run_windows_host() {
                             && let Some(app) = guard.as_mut()
                         {
                             if let Some(cc)=app.control_center.as_ref(){
+                                if cc.nav.detail.is_some(){return}
                                 let sc=96./cc.surface.dpi.max(96.);
                                 let (w,h)=(cc.surface.width_px as f32*sc,cc.surface.height_px as f32*sc);
                                 let l=if cc.edit_active{app.live_edit_layout(cc,w,h)}else{
@@ -26060,6 +26065,16 @@ fn run_windows_host() {
                                 other => other,
                             };
                             match act {
+                                ControlCenterAction::LevelPage(target)=>{
+                                    if let Some(cc)=&mut app.control_center{
+                                        cc.nav.detail=target;
+                                        cc.nav.focus=None;
+                                        cc.hovered_action=ControlCenterAction::None;
+                                        log_input_event("control_center",if target.is_some(){"level_open"}else{"level_return"});
+                                    }
+                                    let _=app.render_control_center_internal();
+                                    app.ensure_anim_running();
+                                }
                                 ControlCenterAction::SelectTab(t) => {
                                     if let Some(cc) = &mut app.control_center {
                                         cc.active_tab = t.min(1);

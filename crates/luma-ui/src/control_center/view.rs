@@ -1322,7 +1322,12 @@ pub fn render_luma_control_center_modular(
     } else {
         main_y_off + 12.0
     };
-    if p_cc > 0.02 && !extras.nav.editing {
+    if let Some(i)=layout.detail{
+        let back=RectF::new(pad,hdr_y,76.,30.);
+        let hot=hovered_action==ControlCenterAction::LevelPage(None);
+        canvas.draw_button_rounded(back,9.,"‹  返回",ButtonTone::Secondary,palette,if hot{1.}else{0.},if hot&&pressed{1.}else{0.},p_cc);
+        canvas.draw_text(if i==layout.monitors{"调节音量"}else{"调节亮度"},RectF::new(pad+88.,hdr_y+3.,w-pad-100.,24.),TextStyle::Heading,palette.text_primary.mul_alpha(p_cc));
+    }else if p_cc > 0.02 && !extras.nav.editing {
         canvas.draw_text(
             "控制中心",
             RectF::new(pad, hdr_y + 4.0, 140.0, 22.0),
@@ -1398,7 +1403,7 @@ pub fn render_luma_control_center_modular(
     if a0 > 0.02 {
         let x0 = 0.0f32;
 
-        let vis_tiles = tiles.len().min(12);
+        let vis_tiles = tiles.len().min(layout.tiles);
         for (i, tile) in tiles.iter().take(vis_tiles).enumerate() {
             let mut tile_r = layout.tile(i).translate(0.0, body_y_shift - layout.shift());
             if let Some((_, x, y)) = extras.nav.positions.iter().find(|v| v.0 == tile.id) {
@@ -1456,7 +1461,7 @@ pub fn render_luma_control_center_modular(
                     else{(brightness_sliders[i].0.as_str(),brightness_sliders[i].1)};
                 let value=value.clamp(0.,1.);
                 let level=if audio && (muted||layout.audio_unavailable){0.}else{value};
-                let hover=matches!(hovered_action,ControlCenterAction::MonitorBrightnessSlider(j,_) if i==j)
+                let hover=hovered_action==ControlCenterAction::LevelPage(Some(i))||matches!(hovered_action,ControlCenterAction::MonitorBrightnessSlider(j,_) if i==j)
                     || audio && matches!(hovered_action,ControlCenterAction::VolumeSlider(_)|ControlCenterAction::OpenVolumeMixer|ControlCenterAction::ToggleVolumeMute);
                 let t=smooth_hover(13,300+i as u32,hover);
                 let a=a0*if audio&&layout.audio_unavailable{0.55}else{1.};
@@ -1620,7 +1625,9 @@ pub fn render_luma_control_center_modular(
 
         }
         let foot_y = layout.footer_y() + body_y_shift - layout.shift();
-        if extras.nav.editing {
+        if layout.detail.is_some(){
+            canvas.draw_text_centered("拖动滑条调整 · Esc 返回",RectF::new(8.,foot_y,w-16.,30.),TextStyle::Caption,palette.text_secondary.mul_alpha(a0));
+        }else if extras.nav.editing {
             canvas.draw_text_centered(
                 "右键调整 · 拖动排布 · 点减号移除",
                 RectF::new(8.0, foot_y, w - 16.0, 30.0),
