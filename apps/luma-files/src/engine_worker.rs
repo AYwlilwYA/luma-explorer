@@ -332,7 +332,13 @@ pub mod win {
         SidebarBranch { tab_id: u64, pane: PaneId, path: String, tree: crate::navigation::Tree },
         Conflict(crate::state::ConflictPromptUi),
         DropConflict(u64),
+        NetworkDrive {
+            ch: char,
+            targets: Vec<DriveTarget>,
+            info: (String, String, String, f32),
+        },
         PlacesLoaded {
+            generation: u64,
             places: Vec<SidebarPlace>,
             drives: Vec<SidebarPlace>,
         },
@@ -4835,17 +4841,22 @@ pub mod win {
         WorkerEvent::Toast(msg)
     }
 
-    fn start_places_worker(browser: Browser, events: Arc<Mutex<Vec<WorkerEvent>>>, hwnd_raw: isize) -> mpsc::SyncSender<()> {
+    mod drive_probe { include!("drive_probe.rs"); }
+    pub use drive_probe::DriveTarget;
+
+    fn start_places_worker(probes: drive_probe::Queue, browser: Browser, events: Arc<Mutex<Vec<WorkerEvent>>>, hwnd_raw: isize) -> mpsc::SyncSender<()> {
         let (tx, rx) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new().name("luma-places".into()).spawn(move || {
             use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+            let mut generation = 0u64;
             while rx.recv().is_ok() {
                 if let Ok(req) = browser.get_places()
                     && let Ok(Some(places)) = req.wait(Duration::from_secs(3))
                 {
                     let mut quick = Vec::new();
                     let mut drives = Vec::new();
+                    let mut deferred = Vec::new();
                     for p in places {
                         match p {
                             Place::KnownFolder(kf) => {
@@ -4862,7 +4873,7 @@ pub mod win {
                                 }
                             }
                             Place::Drive(ch) => {
-                                let (dname, _, free_hint, used_ratio) = resolve_drive_info(ch);
+                                let (dname, _, free_hint, used_ratio) = drive_probe::initial(ch, &mut deferred);
                                 drives.push(SidebarPlace {
                                     label: dname,
                                     path: format!("{ch}:\\"),
@@ -4873,14 +4884,11 @@ pub mod win {
                             }
                         }
                     }
-                    emit(
-                        &events,
-                        hwnd_raw,
-                        WorkerEvent::PlacesLoaded {
-                            places: quick,
-                            drives,
-                        },
-                    );
+                    generation += 1;
+                    emit(&events, hwnd_raw, WorkerEvent::PlacesLoaded {
+                        generation, places: quick, drives,
+                    });
+                    probes.submit(deferred, DriveTarget::Sidebar(generation));
                 }
             }
             if com { unsafe { CoUninitialize(); } }
@@ -5047,7 +5055,8 @@ pub mod win {
         }
         let prefetch_cache = std::cell::RefCell::new(PrefetchDirCache::new());
         let mut previews = preview_job::Queue::default();
-        let places_tx = start_places_worker(browser.clone(), events.clone(), hwnd_raw);
+        let probes = drive_probe::Queue::new(events.clone(), hwnd_raw);
+        let places_tx = start_places_worker(probes.clone(), browser.clone(), events.clone(), hwnd_raw);
         let is_pane_gen_stale = |tab_id: u64, pane: PaneId, req_gen: u64| -> bool {
             if req_gen == 0 {
                 return false;
@@ -5290,14 +5299,11 @@ pub mod win {
                         .collect();
                     drive_chars.sort();
                     drive_chars.dedup();
+                    let mut deferred = Vec::new();
                     let rows: Vec<FileRow> = drive_chars
                         .into_iter()
                         .map(|ch| {
-                            let (dname, mut dtype, free_hint, used_ratio) = resolve_drive_info(ch);
-                            let root = windows::core::HSTRING::from(format!("{ch}:\\"));
-                            match unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&root) } {
-                                2=>dtype="可移动磁盘".into(),4=>dtype="网络驱动器".into(),5=>dtype="光驱".into(),_=>{}
-                            }
+                            let (dname, dtype, free_hint, used_ratio) = drive_probe::initial(ch, &mut deferred);
                             FileRow {
                                 id: format!("{ch}:\\"),
                                 name: dname,
@@ -5330,6 +5336,7 @@ pub mod win {
                             error: None,
                         },
                     );
+                    probes.submit(deferred, DriveTarget::Pane(tab_id, pane, req_gen));
                     return;
                 }
                 Locator::KnownFolder(KnownFolder::Desktop)

@@ -7320,7 +7320,13 @@ mod win_app {
                         let events = ctx.engine.drain_events();
                         for ev in events {
                             match ev {
-                                WorkerEvent::PlacesLoaded { places, drives } => {
+                                WorkerEvent::NetworkDrive { ch, targets, info } => {
+                                    for target in targets {
+                                        target.apply(&mut ctx.state, ch, &info);
+                                    }
+                                }
+                                WorkerEvent::PlacesLoaded { generation, places, drives } => {
+                                    ctx.state.sidebar_generation = generation;
                                     ctx.state.quick.known = places;
                                     ctx.state.rebuild_quick();
                                     ctx.state.sidebar_drives = drives;

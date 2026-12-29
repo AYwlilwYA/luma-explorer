@@ -914,3 +914,8 @@
 - guestlab/pages123.cmd 在 17763 客机退出 Explorer 后验证 36、35、34、6、3、36，vm-out/pages123/report.log 均为 PID 3996、HWND 131358，无 SystemSettings。页面截图确认打印机和已保存网络，客机 WLAN 服务未运行，未测试真实连接。首轮重定向输出在关闭设置后才读完，后续用 pages123b 加入窗口仍响应时读完管道的断言。
 
 - pages123b 中仅将标准流设为空仍触发 stdio held open。改用 CreateProcessW 显式关闭句柄继承，保留启动进程身份和定位规则。壳、设置、文件管理器 release 联合构建通过。guestlab/pages123c.cmd 已备好，UnrealEditor 运行中，待验证最终启动路径、管道关闭与切页。
+
+### 124 网络盘探测不占用浏览线程
+- 123 补验 vm-out/pages123c，退出 Explorer 后本地设置 36→35→34→6→3→36 复用 PID 508、HWND 131362，窗口存活时 7 ms 读完管道。合计 15 passed，3 ignored。未测试 Win11 原生设置冷启动。
+- 回退点 rollback/drives124。apps/luma-files/src/drive_probe.rs 将已识别的共享盘符先显示为网络驱动器，三条独立线程按盘符合并查询。engine_worker.rs 分别发布侧栏与此电脑的初始内容，main.rs 按目标窗格、请求和 state.rs 侧栏代次原位补齐。日志 RUST_LOG=luma_files::network=debug 记录耗时，不记录路径。
+- 固定 Win10 客机执行 guestlab/map124.cmd 后同一会话执行 map124b.cmd。初次共享路径直接运行测试无输出，改为复制到客机校验再执行。100 次刷新合并单测通过，vm-out/map124b/drives.png 可见 Q→R→Z 的名称及三盘一致的 189 GB 可用 / 932 GB，本地与 UNC 均可继续导航。未实测跨机器 SMB 断线。三个系统查询同时长时间阻塞仍会延后其他映射盘的容量补齐。
