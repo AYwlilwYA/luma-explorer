@@ -4247,7 +4247,11 @@ mod win_app {
         if paths.iter().any(|p|crate::state::portable_path(&p.to_string_lossy())){
             if ctx.state.conflict_dialog.open || ctx.guarded_action.is_some() || !paths.iter().all(|p|crate::state::portable_path(&p.to_string_lossy())){return;}
             let message=format!("将从设备永久删除 {} 个项目，文件夹中的内容也会删除，不能通过回收站恢复。",paths.len());
-            ctx.guarded_action=Some(WorkerCmd::Portable{paths,dest:None,owner:ctx.hwnd.0 as isize});
+            let Some(task) = ctx.state.device_task.begin(paths.len(), true) else {
+                set_toast(ctx, "设备操作尚未结束，可从「更多」查看或取消");
+                return;
+            };
+            ctx.guarded_action=Some(WorkerCmd::Portable{paths,dest:None,owner:ctx.hwnd.0 as isize,task});
             ctx.state.clear_input_focus();
             ctx.state.open_popup(ActivePopup::ConflictModal);
             ctx.state.conflict_dialog.open_guarded("从便携设备删除？",message,"永久删除");
@@ -5624,8 +5628,12 @@ mod win_app {
         }
         if crate::state::portable_path(&dest_dir.to_string_lossy())||sources.iter().any(|p|crate::state::portable_path(&p.to_string_lossy())){
             if is_move {set_toast(ctx,"便携设备仅支持复制，源项目会保留");return false;}
-            ctx.engine.send(WorkerCmd::Portable{paths:sources,dest:Some(dest_dir),owner:ctx.hwnd.0 as isize});
-            set_toast(ctx,"正在请求设备复制…");return true;
+            let Some(task) = ctx.state.device_task.begin(sources.len(), false) else {
+                set_toast(ctx, "设备操作尚未结束，可从「更多」查看或取消");
+                return false;
+            };
+            ctx.engine.send(WorkerCmd::Portable{paths:sources,dest:Some(dest_dir),owner:ctx.hwnd.0 as isize,task});
+            set_toast(ctx,"正在核对设备项目，可从「更多」取消复制");return true;
         }
         if let Some((file,prefix))=zip_target(&dest_dir){
             if is_move{set_toast(ctx,"ZIP 只接受复制，请用 Ctrl+C 或按住 Ctrl 拖动");return false}
@@ -6304,7 +6312,7 @@ mod win_app {
                     }
                     if let Some(cmd)=ctx.guarded_action.take() && choice==luma_ui::DialogHit::Confirm{
                         if matches!(cmd,WorkerCmd::CommitZipEdit(_)){ctx.zip_busy=true;}
-                        let msg=if matches!(cmd,WorkerCmd::Portable{..}){"正在请求设备删除…"}else{"正在更新 ZIP…"};
+                        let msg=if matches!(cmd,WorkerCmd::Portable{..}){"正在核对设备项目，可从「更多」取消删除"}else{"正在更新 ZIP…"};
                         ctx.engine.send(cmd);
                         set_toast(ctx,msg);
                     }
@@ -12923,8 +12931,14 @@ URL=https://
                         Ok(root) if root.is_dir()=>open_files_window(ctx,root.to_string_lossy().into_owned()),
                         _=>set_toast(ctx,"还没有 ZIP 编辑副本"),
                     },
+                    "portable_cancel" => {
+                        if let Some(task) = ctx.state.menu_device.as_ref().and_then(|t| t.upgrade()) {
+                            task.stop();
+                            set_toast(ctx, "已请求取消，正在处理的项目可能仍会完成");
+                        } else { set_toast(ctx, "设备操作已结束"); }
+                    }
                     "cloud_cancel" => {
-                        if let Some(task)=ctx.state.cloud_task.0.upgrade(){
+                        if let Some(task) = ctx.state.menu_cloud.as_ref().and_then(|t| t.upgrade()) {
                             task.cancel();
                             set_toast(ctx,"正在取消云文件操作…");
                         }else{set_toast(ctx,"云文件操作已结束");}

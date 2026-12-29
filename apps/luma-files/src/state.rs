@@ -2416,6 +2416,9 @@ pub struct LumaFilesState {
     pub batch_progress: Option<BatchProgressUi>,
     pub conflicts: std::collections::VecDeque<ConflictPromptUi>,
     pub transfer_history: crate::transfer_report::History,
+    pub menu_device: Option<std::sync::Weak<crate::transfer_report::DeviceTask>>,
+    pub menu_cloud: Option<std::sync::Weak<crate::cloud::Task>>,
+    pub device_task: crate::transfer_report::DeviceSlot,
     pub cloud_task: crate::cloud::Active,
     pub conflict_dialog: luma_ui::LumaDialog,
     pub indexing_warming_hint: bool,
@@ -2636,6 +2639,9 @@ impl LumaFilesState {
             batch_progress: None,
             conflicts: Default::default(),
             transfer_history: Default::default(),
+            menu_device: None,
+            menu_cloud: None,
+            device_task: Default::default(),
             cloud_task: Default::default(),
             conflict_dialog: Default::default(),
             indexing_warming_hint: false,
@@ -3076,7 +3082,16 @@ impl LumaFilesState {
         active || self.submenu_anim.active
     }
 
+    // 菜单按行命中，任务结束后保留禁用行，不把点击转交下一批。
+    fn capture_transfer_actions(&mut self, popup: &ActivePopup) {
+        if *popup == ActivePopup::MoreMenu {
+            self.menu_device = self.device_task.active().as_ref().map(std::sync::Arc::downgrade);
+            self.menu_cloud = self.cloud_task.0.upgrade().as_ref().map(std::sync::Arc::downgrade);
+        }
+    }
+
     pub fn open_popup(&mut self, popup: ActivePopup) {
+        self.capture_transfer_actions(&popup);
         if popup==ActivePopup::QuickLookModal && self.active_popup!=popup {self.page_view=Default::default();}
         if popup.uses_panel_motion() {
             if self.active_popup != popup { self.ctx_menu_anim.active = false; }
@@ -3100,6 +3115,7 @@ impl LumaFilesState {
     /// Opens an animated dropdown/context menu anchored at `(origin_x, origin_y)` (DIP),
     /// starting the smooth open spring (`ctx_menu_anim`) for scale + opacity reveal.
     pub fn open_animated_popup(&mut self, popup: ActivePopup, origin_x: f32, origin_y: f32) {
+        self.capture_transfer_actions(&popup);
         self.reset_submenu();
         self.closing_ctx_menu = false;
         self.closing_quicklook = false;

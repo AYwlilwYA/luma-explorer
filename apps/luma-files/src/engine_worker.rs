@@ -242,7 +242,7 @@ pub mod win {
             new_name: String,
             pane: PaneId,
         },
-        Portable { paths:Vec<PathBuf>,dest:Option<PathBuf>,owner:isize },
+        Portable { paths:Vec<PathBuf>,dest:Option<PathBuf>,owner:isize,task:Arc<crate::transfer_report::DeviceTask> },
         ShareCandidates(u64,usize),
         ReadShares { id:u64, path:PathBuf },
         EditShare { id:u64, path:PathBuf, change:crate::sharing::Change },
@@ -6716,14 +6716,16 @@ pub mod win {
                         }
                     }
                 }
-                Ok(WorkerCmd::Portable{paths,dest,owner})=>{
+                Ok(WorkerCmd::Portable{paths,dest,owner,task})=>{
                     let (reader,queue)=(browser.clone(),events.clone());
                     let _=std::thread::Builder::new().name("luma-portable".into()).spawn(move||{
                         let deleting=dest.is_none();
                         let changed = portable::changed_directories(&paths, dest.as_deref());
-                        let report=portable::run(&reader,paths,dest,owner);
+                        let report=portable::run(&reader,paths,dest,owner,&task);
+                        let cancel_requested = task.cancelled();
+                        drop(task);
                         let complete=report.outcomes.iter().all(|r|*r==crate::transfer_report::Outcome::Complete);
-                        tracing::debug!(target:"luma_files::portable",deleting,complete,count=report.sources.len(),"设备操作");
+                        tracing::debug!(target:"luma_files::portable",deleting,complete,cancel_requested,count=report.sources.len(),"设备操作");
                         let suffix=if complete{""}else{" · 查看最近操作记录"};
                         let msg=format!("{}：{}{}{}",report.verb,report.summary,report.reason.as_ref().map(|r|format!(" · {r}")).unwrap_or_default(),suffix);
                         let attempted = report.outcomes.iter().any(|o| !matches!(o, crate::transfer_report::Outcome::Pending));

@@ -4483,8 +4483,19 @@ pub mod win {
                         ("断开网络驱动器的连接".into(), "disconnect_drive", false, true),
                         ("属性".into(), "properties", true, true),
                     ];
-                    if let Some(task)=state.cloud_task.0.upgrade(){
-                        items.insert(0,(task.progress(),"cloud_cancel",false,!task.cancelled()));
+                    if let Some(slot) = &state.menu_device {
+                        let row = match slot.upgrade() {
+                            Some(task) => (task.progress(), "portable_cancel", false, !task.cancelled()),
+                            None => ("设备操作已结束".into(), "portable_cancel", false, false),
+                        };
+                        items.insert(0, row);
+                    }
+                    if let Some(slot) = &state.menu_cloud {
+                        let row = match slot.upgrade() {
+                            Some(task) => (task.progress(), "cloud_cancel", false, !task.cancelled()),
+                            None => ("云文件操作已结束".into(), "cloud_cancel", false, false),
+                        };
+                        items.insert(0, row);
                     }
                     let pane=state.current_tab().active();
                     if let Some(index)=crate::state::gallery_page(&pane.current_path) {
@@ -6325,6 +6336,27 @@ mod d2d_recovery_tests {
                 }
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn device_cancel_menu_keeps_row_and_original_task() {
+        use super::win::{FilesRenderer, HitTarget};
+        use crate::state::{ActivePopup, LumaFilesState};
+        let mut st = LumaFilesState::new(r"C:\Users\Demo".into());
+        let task = st.device_task.begin(2, false).unwrap();
+        st.open_animated_popup(ActivePopup::MoreMenu, 944., 114.);
+        let (menu, actions, _) = FilesRenderer::floating_model(&st);
+        let pos = actions.iter().position(|a| *a == HitTarget::MoreAction("portable_cancel")).unwrap();
+        assert!(!menu.rows[pos].disabled);
+        drop(task);
+        let next = st.device_task.begin(1, true).unwrap();
+        let (menu, after, _) = FilesRenderer::floating_model(&st);
+        assert_eq!(actions, after);
+        assert!(menu.rows[pos].disabled);
+        assert!(st.menu_device.as_ref().unwrap().upgrade().is_none());
+        st.open_popup(ActivePopup::MoreMenu);
+        assert!(std::sync::Arc::ptr_eq(&st.menu_device.unwrap().upgrade().unwrap(), &next));
     }
 
     #[cfg(windows)]

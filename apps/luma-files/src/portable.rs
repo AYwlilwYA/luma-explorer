@@ -209,6 +209,7 @@ pub(super) fn run(
     paths: Vec<PathBuf>,
     dest: Option<PathBuf>,
     owner: isize,
+    task: &crate::transfer_report::DeviceTask,
 ) -> Arc<crate::transfer_report::Report> {
     use crate::transfer_report::{Outcome, Report};
     use file_engine::shell::PortableOutcome;
@@ -223,7 +224,7 @@ pub(super) fn run(
     } else {
         "设备删除"
     };
-    let (outcomes, reason) = match perform(browser, &paths, dest, owner) {
+    let (outcomes, reason) = match perform(browser, &paths, dest, owner, task) {
         Ok(batch) => {
             let reason = interruption_reason(&batch, verb);
             let outcomes = batch
@@ -289,8 +290,10 @@ fn perform(
     paths: &[PathBuf],
     dest: Option<PathBuf>,
     owner: isize,
+    task: &crate::transfer_report::DeviceTask,
 ) -> Result<file_engine::shell::PortableBatch, String> {
     let resolve = |path: PathBuf, is_source: bool| -> Result<ShellLocation, String> {
+        if task.cancelled() { return Err("核对已取消，未向设备提交操作".into()); }
         if path.is_absolute() {
             return Ok(ShellLocation::Path(path));
         }
@@ -305,12 +308,21 @@ fn perform(
         let request = browser
             .portable_entry(loc.clone())
             .map_err(|_| "无法查询设备项目")?;
-        let Some(fresh) = request
-            .wait(Duration::from_secs(12))
-            .map_err(|_| "设备已断开或项目已移除")?
-        else {
-            request.cancel();
-            return Err("设备响应超时，请检查连接并解锁设备".into());
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        let fresh = loop {
+            if task.cancelled() {
+                request.cancel();
+                return Err("核对已取消，未向设备提交操作".into());
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                request.cancel();
+                return Err("设备响应超时，请检查连接并解锁设备".into());
+            }
+            if let Some(fresh) = request.wait(left.min(Duration::from_millis(60)))
+                .map_err(|_| "设备已断开或项目已移除")? {
+                break fresh;
+            }
         };
         if fresh.item != item.entry.item
             || fresh.display_name != item.entry.display_name
@@ -323,10 +335,16 @@ fn perform(
     };
     let sources = paths
         .iter()
-        .map(|p| resolve(p.clone(), true))
+        .map(|p| {
+            let source = resolve(p.clone(), true)?;
+            task.checked();
+            Ok::<_, String>(source)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let to = dest.map(|d| resolve(d, false)).transpose()?;
-    file_engine::shell::portable_batch(&sources, to.as_ref(), HWND(owner as _))
+    if task.cancelled() { return Err("核对已取消，未向设备提交操作".into()); }
+    task.dispatch();
+    file_engine::shell::portable_batch_cancellable(&sources, to.as_ref(), HWND(owner as _), task.cancel.clone())
         .map_err(|e| friendly_error(&e))
 }
 pub(super) fn open(path: &str) -> Result<(), Error> {
@@ -369,6 +387,8 @@ fn guest_device_root_reopens_after_navigation() {
 #[test]
 fn expired_device_batch_never_reaches_shell() {
     let browser = Browser::start().unwrap();
+    let mut slot = crate::transfer_report::DeviceSlot::default();
+    let task = slot.begin(2, true).unwrap();
     let r = run(
         &browser,
         vec![
@@ -377,12 +397,23 @@ fn expired_device_batch_never_reaches_shell() {
         ],
         None,
         0,
+        &task,
     );
     assert!(r.summary.contains("未开始 2"));
     assert!(r.text().contains("会话已过期"));
     assert!(!r.text().contains("shell:Devices/"));
 }
 
+#[test]
+fn cancelled_device_batch_does_not_resolve_sources_or_send_delete() {
+    let browser = Browser::start().unwrap();
+    let mut slot = crate::transfer_report::DeviceSlot::default();
+    let task = slot.begin(1, true).unwrap();
+    task.stop();
+    let r = run(&browser, vec!["shell:Devices/invalid".into()], None, 0, &task);
+    assert_eq!(r.outcomes, [crate::transfer_report::Outcome::Pending]);
+    assert!(r.reason.as_deref().unwrap().contains("未向设备提交"));
+}
 #[test]
 fn forged_device_keys_are_never_parsed() {
     for key in [

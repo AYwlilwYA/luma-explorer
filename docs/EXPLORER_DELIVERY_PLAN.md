@@ -855,3 +855,7 @@
 ### 110. 第五批 · 按传输回执选中未完成源项
 - 回退点 rollback/reselect110。在源目录用 Ctrl+Shift+J 打开当前窗口记录，F 筛选当前任务未完成项，S 或“选中源项”跨分页选择当前窗格内匹配的可见源路径。保留搜索、标签和折叠分组，首项滚入视野并联动预览。零匹配保留原选区与报告，部分匹配提示数量。设备按本次会话键匹配，导出仍用可读路径。只做选择，不自动复制、覆盖、移动或删除。原路径的文件若已被替换，仍需人工核对。日志 luma_files::results reselect_visible 仅记数量。
 - crates/luma-ui/src/dialog.rs 的 ReportSelect 使用共用按压、悬浮、焦点、开合及报告切换动效，apps/luma-ui-studio/src/main.rs 与 apps/luma-files/src/main.rs 接入。guestlab/select110.cmd，vm-out/select110/run.log 有 14 个对话框、12 个文件、1 个接管状态测试通过，2 忽略。UI Studio short.png、select.png 与文件管理器 incomplete.png、picked.png。真实复制 a.txt 成功、b.txt 冲突取消，选择后 Ctrl+C 仅回读源 b.txt，预览 source，目标 b.txt 内容仍为 existing，c.txt 未误选。设备键为单测，未接手机或跨机网络。已 Stop、Reset、Status。
+
+### 111. 第五批 · 取消设备传输
+- 在文件管理器的更多菜单查看本窗口设备批次进度并取消。设备和云文件命令在开菜单时绑定原任务，结束后保留禁用行，避免误点下一批。沿用 luma-ui 的 file_menu，renderer.rs 编排，state.rs 保存弱引用，main.rs 派发。transfer_report.rs 持有取消信号，portable.rs 检查来源，file-engine 的 portable_transfer.rs 在 Windows 逐项复制与删除前复核。已经执行的项目不回滚，在途项目仍可能完成。日志 luma_files::portable 记录 cancel_requested。
+- 固定客机运行 guestlab/device111.cmd，见 vm-out/device111/run.log。四组分别通过 3、1、16、1 项。Windows Shell 临时目录两项复制取消第二项后仅 one.txt（7 字节）。覆盖旧菜单禁用、新批次隔离、取消后不派发删除。设备根枚举为 0，未验证实体手机、断线或实际设备删除。已关机复位。

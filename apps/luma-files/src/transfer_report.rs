@@ -1,6 +1,55 @@
 use luma_ui::{LumaDialog, dialog::ReportTone};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+#[derive(Debug)]
+pub(crate) struct DeviceTask {
+    pub cancel: Arc<AtomicBool>,
+    deleting: bool,
+    total: usize,
+    checked: AtomicUsize,
+    dispatched: AtomicBool,
+}
+
+impl DeviceTask {
+    pub fn cancelled(&self) -> bool { self.cancel.load(Ordering::Acquire) }
+    pub fn stop(&self) { self.cancel.store(true, Ordering::Release); }
+    pub fn checked(&self) { self.checked.fetch_add(1, Ordering::Relaxed); }
+    pub fn dispatch(&self) { self.dispatched.store(true, Ordering::Release); }
+    pub fn progress(&self) -> String {
+        let action = if self.deleting { "设备删除" } else { "设备复制" };
+        if self.cancelled() { return format!("{action} · 正在取消"); }
+        if self.dispatched.load(Ordering::Acquire) {
+            return format!("取消{action} · {} 项", self.total);
+        }
+        format!("取消{action} · 核对 {}/{}", self.checked.load(Ordering::Relaxed), self.total)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DeviceSlot(std::sync::Weak<DeviceTask>);
+
+impl DeviceSlot {
+    pub fn active(&self) -> Option<Arc<DeviceTask>> { self.0.upgrade() }
+
+    pub fn begin(&mut self, total: usize, deleting: bool) -> Option<Arc<DeviceTask>> {
+        if self.active().is_some() || total == 0 { return None; }
+        let task = Arc::new(DeviceTask {
+            cancel: Arc::new(AtomicBool::new(false)), total, deleting,
+            checked: AtomicUsize::new(0), dispatched: AtomicBool::new(false),
+        });
+        self.0 = Arc::downgrade(&task);
+        Some(task)
+    }
+}
+
+impl Drop for DeviceSlot {
+    fn drop(&mut self) {
+        if let Some(task) = self.active() { task.stop(); }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Complete,
@@ -378,6 +427,24 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn device_cancel_holds_slot_until_worker_returns() {
+        let mut slot = DeviceSlot::default();
+        assert!(slot.begin(0, false).is_none());
+        let first = slot.begin(3, false).unwrap();
+        first.checked();
+        assert!(first.progress().contains("1/3"));
+        first.dispatch();
+        assert!(first.progress().contains("取消设备复制"));
+        first.stop();
+        assert!(first.progress().contains("正在取消"));
+        assert!(slot.begin(1, true).is_none());
+        drop(first);
+        let second = slot.begin(1, true).unwrap();
+        assert!(!second.cancelled() && second.progress().contains("设备删除"));
+        drop(slot);
+        assert!(second.cancelled());
+    }
     #[test]
     fn interrupted_worker_keeps_receipts_and_only_marks_inflight_unknown() {
         let receipts = Receipts::default();

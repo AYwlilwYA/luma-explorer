@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{HRESULT, Ref, implement};
 
@@ -48,7 +48,15 @@ impl Receipt {
 }
 
 #[implement(IFileOperationProgressSink)]
-struct Sink(Arc<Mutex<Receipt>>);
+struct Sink(Arc<Mutex<Receipt>>, Arc<AtomicBool>);
+
+impl Sink {
+    fn proceed(&self) -> windows_core::Result<()> {
+        if !self.1.load(Ordering::Acquire) { return Ok(()); }
+        if let Ok(mut receipt) = self.0.lock() { receipt.record(COPYENGINE_E_USER_CANCELLED); }
+        Err(windows_core::Error::from_hresult(COPYENGINE_E_USER_CANCELLED))
+    }
+}
 
 #[allow(non_snake_case, unused_variables)]
 impl IFileOperationProgressSink_Impl for Sink_Impl {
@@ -103,7 +111,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         psidestinationfolder: Ref<'_, IShellItem>,
         psznewname: &PCWSTR,
     ) -> windows_core::Result<()> {
-        Ok(())
+        self.proceed()
     }
     fn PostCopyItem(
         &self,
@@ -124,7 +132,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         dwflags: u32,
         psiitem: Ref<'_, IShellItem>,
     ) -> windows_core::Result<()> {
-        Ok(())
+        self.proceed()
     }
     fn PostDeleteItem(
         &self,
@@ -219,6 +227,15 @@ pub fn portable_batch(
     dest: Option<&ShellLocation>,
     owner: HWND,
 ) -> Result<PortableBatch, Error> {
+    portable_batch_cancellable(items, dest, owner, Arc::new(AtomicBool::new(false)))
+}
+
+pub fn portable_batch_cancellable(
+    items: &[ShellLocation],
+    dest: Option<&ShellLocation>,
+    owner: HWND,
+    cancel: Arc<AtomicBool>,
+) -> Result<PortableBatch, Error> {
     if items.is_empty()
         || items.iter().any(|src| match src {
             ShellLocation::Item(_) => false,
@@ -229,6 +246,7 @@ pub fn portable_batch(
     {
         return Err(Error::InvalidInput);
     }
+    if cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
     let _sta = Sta::enter()?;
     let folder = dest.map(item_at).transpose()?;
     if let (Some(ShellLocation::Item(_)), Some(to)) = (dest, &folder) {
@@ -240,6 +258,7 @@ pub fn portable_batch(
     let sources = items
         .iter()
         .map(|src| {
+            if cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
             let item = item_at(src)?;
             if matches!(src, ShellLocation::Item(_)) && describe(&item)?.file_system_path.is_some()
             {
@@ -248,7 +267,7 @@ pub fn portable_batch(
             Ok(item)
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    execute(&sources, folder.as_ref(), owner, FOFX_EARLYFAILURE)
+    execute(&sources, folder.as_ref(), owner, FOFX_EARLYFAILURE, cancel)
 }
 
 fn execute(
@@ -256,6 +275,7 @@ fn execute(
     folder: Option<&IShellItem>,
     owner: HWND,
     flags: FILEOPERATION_FLAGS,
+    cancel: Arc<AtomicBool>,
 ) -> Result<PortableBatch, Error> {
     let op: IFileOperation =
         unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }
@@ -267,8 +287,9 @@ fn execute(
         }
         op.SetOperationFlags(flags).map_err(browse_error)?;
         for item in items {
+            if cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
             let slot = Arc::new(Mutex::new(Receipt::default()));
-            let sink: IFileOperationProgressSink = Sink(slot.clone()).into();
+            let sink: IFileOperationProgressSink = Sink(slot.clone(), cancel.clone()).into();
             if let Some(to) = folder {
                 op.CopyItem(item, to, PCWSTR::null(), &sink)
                     .map_err(browse_error)?;
@@ -278,6 +299,7 @@ fn execute(
             results.push((slot, sink));
         }
         // 即使整批被取消，也保留 Windows 已明确回报的逐项结果。
+        if cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
         let result = op.PerformOperations();
         let aborted = op.GetAnyOperationsAborted();
         let outcomes = results
@@ -317,6 +339,20 @@ pub fn portable_operation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancellation_only_stops_new_work_and_preserves_prior_errors() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let receipt = Arc::new(Mutex::new(Receipt::default()));
+        let sink = Sink(receipt.clone(), flag.clone());
+        assert!(sink.proceed().is_ok());
+        flag.store(true, Ordering::Release);
+        assert_eq!(sink.proceed().unwrap_err().code(), COPYENGINE_E_USER_CANCELLED);
+        assert_eq!(receipt.lock().unwrap().outcome(), PortableOutcome::Cancelled);
+        receipt.lock().unwrap().record(HRESULT::from_win32(5));
+        assert!(sink.proceed().is_err());
+        assert_eq!(receipt.lock().unwrap().outcome(), PortableOutcome::Failed(0x80070005));
+    }
+
     #[test]
     fn interrupted_batch_preserves_partial_evidence() {
         use PortableOutcome::*;
@@ -368,6 +404,7 @@ mod tests {
             Some(&folder),
             HWND::default(),
             FOF_NO_UI | FOFX_EARLYFAILURE,
+            Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
         assert_eq!(results.interruption, None);
@@ -375,6 +412,25 @@ mod tests {
         for name in ["one.txt", "二 号.txt"] {
             assert_eq!(std::fs::read_to_string(dest.join(name)).unwrap(), name);
         }
+
+        // 入队后取消第二项，真实 Shell 在执行前回调，第一项应保留。
+        let stopped = root.join("stop");
+        std::fs::create_dir(&stopped).unwrap();
+        let to = item_at(&ShellLocation::Path(stopped.clone())).unwrap();
+        let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let slot = Arc::new(Mutex::new(Receipt::default()));
+        let sink: IFileOperationProgressSink = Sink(slot.clone(), cancel.clone()).into();
+        unsafe {
+            op.SetOperationFlags(FOF_NO_UI | FOFX_EARLYFAILURE).unwrap();
+            op.CopyItem(&items[0], &to, PCWSTR::null(), None).unwrap();
+            op.CopyItem(&items[1], &to, PCWSTR::null(), &sink).unwrap();
+            cancel.store(true, Ordering::Release);
+            let _ = op.PerformOperations();
+        }
+        assert_eq!(slot.lock().unwrap().outcome(), PortableOutcome::Cancelled);
+        assert_eq!(std::fs::read_to_string(stopped.join("one.txt")).unwrap(), "one.txt");
+        assert!(!stopped.join("二 号.txt").exists());
 
         // 第二项独占，核对先前完成项未被整批错误覆盖。
         use std::os::windows::fs::OpenOptionsExt;
@@ -391,6 +447,7 @@ mod tests {
             Some(&folder),
             HWND::default(),
             FOF_NO_UI | FOFX_EARLYFAILURE,
+            Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
         println!("partial={results:?}");
