@@ -41,3 +41,7 @@ pub const PRINTERS: usize = SAVED_WIFI + 1;
 pub const ABOUT: usize = PRINTERS + 1;
 pub const STATS: usize = ABOUT + 1;
 pub const DESKTOP_MODE: usize = STATS + 1;
+pub const UPDATE_STATUS: usize = DESKTOP_MODE + 1;
+pub const UPDATE_HISTORY: usize = UPDATE_STATUS + 1;
+pub const LAST_ROUTE: usize = UPDATE_HISTORY;
+pub const PAGE_QUERY: &str = "LumaShell.SettingsPageVisible.v1";

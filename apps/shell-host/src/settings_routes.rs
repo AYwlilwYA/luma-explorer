@@ -46,7 +46,6 @@ pub fn uri(target: &str) -> Option<usize> {
         "ms-settings:dateandtime" | "ms-settings:regionlanguage" => page::TIME,
         "ms-settings:easeofaccess" => page::ACCESS,
         "ms-settings:privacy" => page::PRIVACY,
-        "ms-settings:windowsupdate" => page::UPDATE,
         _ => suite_apps::settings_page(&canonical)?,
     };
     Some(id)
@@ -114,7 +113,8 @@ mod tests {
             ("dateandtime", page::TIME),
             ("privacy", page::PRIVACY),
             ("easeofaccess", page::ACCESS),
-            ("windowsupdate", page::UPDATE),
+            ("windowsupdate", page::UPDATE_STATUS),
+            ("windowsupdate-history", page::UPDATE_HISTORY),
         ] {
             let path = format!("MS-SETTINGS:{uri_name}");
             assert_eq!(

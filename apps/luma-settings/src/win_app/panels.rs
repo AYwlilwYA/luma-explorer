@@ -93,6 +93,8 @@ impl Row {
                 communication: Action::Change(c.id.clone(), 2, None),
             },
             Ok(_) if c.max <= c.min => Widget::Info,
+            Ok(_) if c.id == windows_pages::updates::CHECK =>
+                Widget::Button("检查更新", Action::Change(c.id.clone(), 1, None)),
             Ok(v) if c.min == 0 && c.max == 1 => Widget::Toggle(
                 *v != 0,
                 Action::Change(c.id.clone(), i32::from(*v == 0), None),
@@ -1528,7 +1530,10 @@ impl AppState {
                     self.data.personal = d.personal;
                     self.data.appearance = d.appearance;
                 }
-                UPDATE => self.data.windows = d.windows,
+                UPDATE => {
+                    self.data.windows = d.windows;
+                    windows_pages::updates::merge_check(&mut self.data.windows);
+                }
                 0 => {
                     self.data.power = d.power;
                     self.data.plans = d.plans;
@@ -1609,7 +1614,27 @@ impl AppState {
             _ => None,
         })
     }
+    pub(super) fn update_progress(&mut self) {
+        let busy = windows_pages::updates::merge_check(&mut self.data.windows);
+        if !busy {
+            unsafe { let _ = KillTimer(Some(self.hwnd), ID_UPDATE_TIMER); }
+        }
+        if !busy || self.page == Page::UpdateStatus || !self.search.text.is_empty() {
+            self.rebuild();
+            self.render();
+        }
+    }
+
     pub(super) fn execute_action(&mut self, action: Action) {
+        if matches!(&action, Action::Change(id, ..) if id == windows_pages::updates::CHECK) {
+            if unsafe { SetTimer(Some(self.hwnd), ID_UPDATE_TIMER, 1000, None) } == 0 {
+                self.report(Err("无法跟踪更新检查，请重试".into()));
+                return;
+            }
+            if let Err(e) = windows_pages::updates::trigger_com_check() { self.report(Err(e)); }
+            self.update_progress();
+            return;
+        }
         if !matches!(action,Action::Scroll) { self.defaults.field.set_focused(false); }
         if let Action::Defaults(event) = &action {
             if self.page != Page::Defaults || !self.search.text.trim().is_empty()
@@ -1990,6 +2015,16 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_check_is_a_command_and_cannot_repeat_while_running() {
+        let id = windows_pages::updates::CHECK;
+        let ready = Control::adjust(id, "check", "", Ok(0), 1, 1);
+        let row = Row::control(UPDATE, &ready);
+        assert_eq!(row.page, Page::UpdateStatus);
+        assert!(matches!(row.widget, Widget::Button(_, Action::Change(..))));
+        let pending = Row::control(UPDATE, &Control::info(id, "checking", ""));
+        assert!(pending.action_ref().is_none());
+    }
     #[test]
     fn empty_search_focus_never_activates_or_adjusts_controls() {
         for q in ["", " ", "　"] {

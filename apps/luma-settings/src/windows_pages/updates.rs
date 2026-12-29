@@ -157,7 +157,7 @@ use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Default)]
 struct ComUpdateState {
-    checking: bool,
+    started: Option<std::time::Instant>,
     summary: Option<String>,
     items: Vec<(String, bool)>,
 }
@@ -167,7 +167,7 @@ fn com_state() -> &'static Mutex<ComUpdateState> {
     STATE.get_or_init(|| Mutex::new(ComUpdateState::default()))
 }
 
-fn run_com_update_search() -> Result<Vec<(String, bool)>, String> {
+fn run_com_update_search() -> Result<(i32, Vec<(String, bool)>), String> {
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize,
@@ -193,9 +193,13 @@ fn run_com_update_search() -> Result<Vec<(String, bool)>, String> {
     let criteria = BSTR::from("IsInstalled=0 and IsHidden=0");
     let result = unsafe { searcher.Search(&criteria) }
         .map_err(|e| format!("更新检查失败 (0x{:08X})", e.code().0 as u32))?;
+    let code = unsafe { result.ResultCode() }.map_err(|_| "无法确认更新检查结果".to_string())?;
+    if code != windows::Win32::System::UpdateAgent::orcSucceeded {
+        return Err(format!("更新检查未完整完成（状态 {}），请重试", code.0));
+    }
     let updates = unsafe { result.Updates() }
         .map_err(|e| format!("无法读取更新列表 (0x{:08X})", e.code().0 as u32))?;
-    let count = unsafe { updates.Count() }.unwrap_or(0).max(0);
+    let count = unsafe { updates.Count() }.map_err(|_| "无法读取更新数量".to_string())?.max(0);
     let mut found = Vec::new();
     for i in 0..count.min(20) {
         if let Ok(item) = unsafe { updates.get_Item(i) } {
@@ -208,66 +212,62 @@ fn run_com_update_search() -> Result<Vec<(String, bool)>, String> {
             found.push((title, optional));
         }
     }
-    Ok(found)
+    Ok((count, found))
 }
 
-pub(super) fn trigger_com_check() -> Result<i32, String> {
-    {
+pub(crate) const CHECK: &str = "sys/update/com_check";
+
+pub(crate) fn trigger_com_check() -> Result<(), String> {
+    let mut st = com_state().lock().unwrap_or_else(|e| e.into_inner());
+    if st.started.is_some() { return Ok(()); }
+    std::thread::Builder::new().name("luma-wu-com".into()).spawn(|| {
+        let result = std::panic::catch_unwind(run_com_update_search)
+            .unwrap_or_else(|_| Err("检查中断，请重试".into()));
         let mut st = com_state().lock().unwrap_or_else(|e| e.into_inner());
-        if st.checking {
-            return Ok(1);
-        }
-        st.checking = true;
-        st.summary = Some("正在通过 Windows Update COM 检查可用更新…".into());
-    }
-    let _ = std::thread::Builder::new()
-        .name("luma-wu-com".into())
-        .spawn(|| {
-            let res = run_com_update_search();
-            let mut st = com_state().lock().unwrap_or_else(|e| e.into_inner());
-            st.checking = false;
-            match res {
-                Ok(items) => {
-                    if items.is_empty() {
-                        st.summary = Some("系统已是最新（未发现待安装更新）".into());
-                    } else {
-                        let opt_cnt = items.iter().filter(|(_, opt)| *opt).count();
-                        st.summary = Some(if opt_cnt > 0 {
-                            format!("发现 {} 项可用更新（其中 {} 项为可选更新）", items.len(), opt_cnt)
-                        } else {
-                            format!("发现 {} 项可用更新", items.len())
-                        });
-                    }
-                    st.items = items;
-                }
-                Err(msg) => {
-                    st.summary = Some(msg);
-                    st.items.clear();
-                }
+        st.started = None;
+        st.summary = Some(match result {
+            Ok((total, items)) => {
+                st.items = items;
+                if total == 0 { "未发现待安装更新".into() }
+                else if total as usize > st.items.len() {
+                    format!("发现 {total} 项更新，列出其中 {} 项", st.items.len())
+                } else { format!("发现 {total} 项可用更新") }
             }
+            Err(msg) => msg,
         });
-    Ok(1)
+    }).map_err(|_| "无法启动更新检查，请重试".to_string())?;
+    st.started = Some(std::time::Instant::now());
+    st.items.clear();
+    Ok(())
+}
+
+fn check_rows(st: &ComUpdateState) -> Vec<Control> {
+    let mut rows = vec![if let Some(start) = st.started {
+        Control::info(CHECK, "正在检查 Windows 更新", &format!("已用 {} 秒  ·  可以离开此页，检查将在后台继续", start.elapsed().as_secs()))
+    } else {
+        Control::adjust(CHECK, "Windows 更新", st.summary.as_deref()
+            .unwrap_or("查找可用更新，不会自动下载或安装"), Ok(0), 1, 1)
+    }];
+    for (idx, (title, optional)) in st.items.iter().enumerate() {
+        rows.push(Control::info(&format!("sys/update/item_{idx}"), title,
+            if *optional { "可选更新" } else { "可用更新" }));
+    }
+    rows
+}
+
+// 只合并内存中的检查结果，不在界面线程重新查询注册表和事件日志。
+pub(crate) fn merge_check(rows: &mut Vec<Control>) -> bool {
+    let st = com_state().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(pos) = rows.iter().position(|c| c.id == CHECK) {
+        let end = pos + 1 + rows[pos+1..].iter().take_while(|c| c.id.starts_with("sys/update/item_")).count();
+        rows.splice(pos..end, check_rows(&st));
+    }
+    st.started.is_some()
 }
 
 pub(super) fn append(rows: &mut Vec<Control>) {
     let st = com_state().lock().unwrap_or_else(|e| e.into_inner()).clone();
-    rows.push(Control::adjust(
-        "sys/update/com_check",
-        "检查 Windows 更新",
-        st.summary
-            .as_deref()
-            .unwrap_or("通过本机 Windows Update COM 接口实时检查待安装更新"),
-        Ok(i32::from(st.checking)),
-        1,
-        1,
-    ));
-    for (idx, (title, optional)) in st.items.iter().enumerate() {
-        rows.push(Control::info(
-            &format!("sys/update/item_{idx}"),
-            title,
-            if *optional { "可选更新  ·  通过 Windows Update COM 检出" } else { "重要更新  ·  通过 Windows Update COM 检出" },
-        ));
-    }
+    rows.extend(check_rows(&st));
     rows.push(Control::info("sys/update/reboot", "重启状态", reboot()));
     if let (Some(start), Some(end)) = (hours(w!("ActiveHoursStart")), hours(w!("ActiveHoursEnd"))) {
         rows.push(Control::info(
@@ -293,7 +293,7 @@ pub(super) fn append(rows: &mut Vec<Control>) {
     rows.push(Control::info(
         "sys/update/source",
         "数据来源",
-        "本机 Windows 更新日志，可能包含应用更新。未联网检查更新。",
+        "安装记录来自本机 Windows 更新日志，可能包含应用更新。",
     ));
     rows.append(&mut history);
 }
@@ -301,6 +301,19 @@ pub(super) fn append(rows: &mut Vec<Control>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn check_progress_has_no_action_and_finishes_with_results() {
+        let mut state = ComUpdateState::default();
+        assert_eq!(check_rows(&state)[0].max, 1);
+        state.started = Some(std::time::Instant::now());
+        let pending = check_rows(&state);
+        assert_eq!(pending[0].max, pending[0].min);
+        state.started = None;
+        state.items.push(("sample".into(), true));
+        let done = check_rows(&state);
+        assert_eq!(done.len(), 2);
+        assert_eq!(done[1].detail, "可选更新");
+    }
     #[test]
     fn event_titles_and_results() {
         let xml = r#"<EventID>19</EventID><TimeCreated SystemTime='2026-12-15T11:32:00Z'/><Data Name='updateTitle'>A &amp; B</Data>"#;

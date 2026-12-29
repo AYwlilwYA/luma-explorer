@@ -8,7 +8,7 @@ use windows::core as windows_core;
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 #[path = "windows_pages/updates.rs"]
-mod updates;
+pub(crate) mod updates;
 
 type Spi = SYSTEM_PARAMETERS_INFO_ACTION;
 struct OptionSpec {
@@ -107,9 +107,6 @@ fn key_flags<const N: usize>(key: Spi) -> Result<[u32; N], String> {
 }
 
 pub fn write(id: &str, v: i32) -> Result<i32, String> {
-    if id == "sys/update/com_check" {
-        return updates::trigger_com_check();
-    }
     let spec = OPTIONS.iter().find(|s| s.id == id).ok_or("不支持此设置")?;
     if !matches!(v, 0 | 1) {
         return Err("无效开关值".into());

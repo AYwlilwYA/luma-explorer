@@ -837,3 +837,8 @@
 ### 106. 第五批 · 设置备用启动取消与冷启动协议对照
 - Luma 设置在备用激活每次派发前复核前台窗口和本进程，切走后取消未派发请求。LUMA_SETTINGS_TRACE=1 可查看 root_activation_cancelled。已派发的系统操作无法撤回。回退点 rollback/protocol106。
 - Win10 17763 固定客机运行 guestlab/proto106.cmd 和 proto106c.cmd。相同测试程序直接对 ms-settings:display 调用 ActivateForProtocol。退出 Explorer 后 vm-out/proto106/protocol.err 在激活阶段 292ms 返回 0x87B20C15，未启动设置，测试失败。正常桌面 vm-out/proto106c/result.png 确认显示页，激活 1841ms，窗口验证通过。settings.log 6 通过，1 忽略。保留仅客机显式运行的测试，不在产品增加该重试。尚未解决无 Explorer 冷启动，未验 Win11。
+
+### 107. 第五批 · 通知直达 Luma 设置并核对目标页
+- 回退点 rollback/notification107。通知、开始菜单、壳层链接共用 settings_routes::uri。更新状态与历史分别走 39、40，显式系统按钮保留 Windows 入口。通知后台通过注册窗口消息核对目标页、前台、可见性和遮挡状态，未确认走既有通知失败反馈。需同步升级 shell-host 与 luma-settings，旧版无法应答。沿用通知打开结果日志。未映射的系统协议仍依赖系统。
+- 固定 Win10 客机 guestlab/pages107.cmd，vm-out/pages107/run.log 13 项常规通过。退出 Explorer 后，guest_update_notification_pages 从通知目标解析到 Pending::launch 依次确认状态、历史、状态，pages.err 三次确认，now.png 为最后页面，关闭窗口后重定向日志才返回，report.log 收尾进程数为 0。没有真实系统推送或 PID 连续性证据。未覆盖原生 UWP 冷启动。
+- 后续将一次性检查改用 crates/luma-ui/src/control_panel.rs 的 PanelWidget::Button 和 Info，调用点 win_app/panels.rs Row::control 与 view.rs。后台查询期间显示秒数，回写结果不走开关校验。检查不安装更新。补充 update_check_is_a_command 与 check_progress 用例。后续版 release 与 test --no-run 编译通过，UnrealEditor 运行，按钮、检查结果及新版回归待客机复测。

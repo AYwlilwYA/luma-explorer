@@ -200,16 +200,50 @@ impl Pending {
         Some(Self { id, banner, result, deadline, _live: live })
     }
 
-    pub fn luma_settings(id:(u64,u64),banner:bool)->Option<Self>{
-        Self::spawn(id,banner,|_, _|{
-            let exe=shell_core::suite_apps::SuiteApp::Settings.installed_path().ok_or("settings_missing")?;
-            let page=shell_core::suite_apps::settings_page("ms-settings:").ok_or("settings_route")?;
+    pub fn luma_settings(id: (u64, u64), banner: bool) -> Option<Self> {
+        Self::settings_page(id, banner, shell_protocol::settings_page::HOME)
+    }
+
+    fn settings_page(id: (u64, u64), banner: bool, page: usize) -> Option<Self> {
+        use windows::{core::{HSTRING, PCWSTR, w}, Win32::{
+            Foundation::{LPARAM, WPARAM}, UI::WindowsAndMessaging::*,
+        }};
+        let intent = crate::launch_placement::NotificationIntent::capture();
+        Self::spawn(id, banner, move |deadline, live| {
+            let exe = shell_core::suite_apps::SuiteApp::Settings.installed_path().ok_or("settings_missing")?;
+            let query = unsafe { RegisterWindowMessageW(&HSTRING::from(shell_protocol::settings_page::PAGE_QUERY)) };
+            if query == 0 { return Err("settings_query"); }
+            let current = || live.strong_count() != 0 && std::time::Instant::now() < deadline;
+            if !current() || !intent.unchanged() { return Err("superseded"); }
             crate::launch_placement::spawn(std::process::Command::new(exe).arg("--tab").arg(page.to_string()))
-                .map_err(|_|"settings_launch_failed")
+                .map_err(|_| "settings_launch_failed")?;
+            // 单实例转发会让新进程立即退出，向实际前台窗口核对目标页。
+            while current() {
+                unsafe {
+                    if let Ok(hwnd) = FindWindowW(w!("LumaSettingsWindowClassV2"), PCWSTR::null())
+                        && GetForegroundWindow() == hwnd && IsWindowVisible(hwnd).as_bool()
+                        && !IsIconic(hwnd).as_bool()
+                    {
+                        let mut active = 0;
+                        if SendMessageTimeoutW(hwnd, query, WPARAM(page), LPARAM(0),
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 100, Some(&mut active)).0 != 0
+                            && active == 1 && GetForegroundWindow() == hwnd && current()
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err("settings_not_visible")
         })
     }
 
     pub fn launch(id: (u64, u64), banner: bool, target: String) -> Option<Self> {
+        if let Some(page) = crate::settings_routes::uri(&target)
+        {
+            return Self::settings_page(id, banner, page);
+        }
         if platform_win32::apps_index::packaged_id(&target).is_some() {
             let intent = crate::launch_placement::NotificationIntent::capture();
             return Self::spawn(id, banner, move |deadline, live| {
@@ -258,6 +292,26 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "固定客机验证更新通知冷启动与复用切页"]
+    fn guest_update_notification_pages() {
+        assert_eq!(std::env::var("LUMA_RESUME_LAB").as_deref(), Ok("activate50"));
+        for uri in [None, Some("ms-settings:windowsupdate-history"), Some("ms-settings:windowsupdate")] {
+            let Target::Direct(path) = target("Windows.SystemToast.WindowsUpdate", uri) else { panic!() };
+            let job = Pending::launch((7, 1), true, path.clone()).unwrap();
+            loop {
+                if let Some(result) = job.poll() {
+                    assert_eq!(result, OpenOutcome::Opened, "{path}");
+                    eprintln!("confirmed {path}");
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn replaced_card_cancels_waiting_package_without_dispatch() {

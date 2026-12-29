@@ -103,7 +103,7 @@ where
                 .and_then(|v| v.parse::<usize>().ok())
         };
         if let Some(idx) = value {
-            return if idx <= shell_protocol::settings_page::DESKTOP_MODE {
+            return if idx <= shell_protocol::settings_page::LAST_ROUTE {
                 idx
             } else {
                 TAB_COUNT - 1
@@ -214,6 +214,7 @@ mod win_app {
     const WM_MOUSELEAVE: u32 = 0x02A3;
 
     const ID_LIVE_TIMER: usize = 5;
+    const ID_UPDATE_TIMER: usize = 0x7190;
     const ID_CARET_TIMER: usize = 3;
     const ID_STATUS_TIMER: usize = 4;
     #[derive(Debug, Clone, PartialEq)]
@@ -851,6 +852,18 @@ mod win_app {
         lparam: LPARAM,
     ) -> LRESULT {
         use luma_ui::touch::{self, Mode};
+        static PAGE_QUERY: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        if msg >= 0xc000 && msg == *PAGE_QUERY.get_or_init(|| unsafe {
+            RegisterWindowMessageW(&windows::core::HSTRING::from(shell_protocol::settings_page::PAGE_QUERY))
+        }) {
+            let active = wparam.0 <= shell_protocol::settings_page::LAST_ROUTE && APP.with(|cell| {
+                let Ok(state) = cell.try_borrow() else { return false; };
+                state.as_ref().is_some_and(|app| app.page == Page::entry(wparam.0)
+                    && app.search.text.is_empty() && app.picker.is_none()
+                    && !app.popup.panel.visible() && !app.search_menu.is_visible())
+            });
+            return LRESULT(active as isize);
+        }
         let mode = touch::target_point(hwnd, msg, wparam).and_then(|((x, y), scale)| {
             APP.with(|cell| {
                 let guard = cell.try_borrow().ok()?;
@@ -1100,6 +1113,13 @@ mod win_app {
                     {
                         app.poll_wireless();
                     }
+                });
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == ID_UPDATE_TIMER => {
+                APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(app) = guard.as_mut() { app.update_progress(); }
                 });
                 return LRESULT(0);
             }
@@ -1826,6 +1846,8 @@ mod tests {
         assert_eq!(parse_initial_tab_arg(["--tab=36"]), shell_protocol::settings_page::ABOUT);
         assert_eq!(parse_initial_tab_arg(["--apps"]), shell_protocol::settings_page::APPS);
         assert_eq!(parse_initial_tab_arg(["--desktop-mode"]), shell_protocol::settings_page::DESKTOP_MODE);
+        assert_eq!(parse_initial_tab_arg(["--tab=39"]), shell_protocol::settings_page::UPDATE_STATUS);
+        assert_eq!(parse_initial_tab_arg(["--tab=40"]), shell_protocol::settings_page::UPDATE_HISTORY);
         assert_eq!(parse_initial_tab_arg(["--tab=38"]), shell_protocol::settings_page::DESKTOP_MODE);
         assert_eq!(parse_initial_tab_arg(["--tab=37"]), shell_protocol::settings_page::STATS);
         assert_eq!(parse_initial_tab_arg(["--tab=5"]), 5);

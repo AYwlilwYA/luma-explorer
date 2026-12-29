@@ -493,7 +493,7 @@ impl NotificationIntent {
         }
     }
 
-    fn unchanged(self) -> bool {
+    pub(crate) fn unchanged(self) -> bool {
         self.generation == LATEST.load(Ordering::Relaxed)
             && self.click == platform_win32::last_lbutton_down_ms()
     }
@@ -898,7 +898,7 @@ pub(crate) fn open(path: &str) {
 
 pub(crate) fn open_url_or_path(path: &str) {
     if path == "ms-screenclip:" && crate::pure_shortcuts::capture_region() { return; }
-    if let Some(page) = shell_core::suite_apps::settings_page(path) {
+    if let Some(page) = crate::settings_routes::uri(path) {
         if let Some(exe) = SuiteApp::Settings.installed_path()
             && spawn(Command::new(exe).arg("--tab").arg(page.to_string())).is_ok() { return; }
     }

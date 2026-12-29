@@ -116,6 +116,8 @@ impl Page {
             route::ABOUT => About,
             route::STATS => Stats,
             route::DESKTOP_MODE => DesktopMode,
+            route::UPDATE_STATUS => UpdateStatus,
+            route::UPDATE_HISTORY => UpdateHistory,
             route::MOUSE => Pointer,
             route::KEYBOARD => Keyboard,
             route::DOCK => Bar,
@@ -1033,7 +1035,9 @@ mod tests {
     }
     #[test]
     fn entry_routes_reach_home() {
-        for n in 0..=route::DESKTOP_MODE {
+        assert_eq!(Page::entry(route::UPDATE_STATUS), Page::UpdateStatus);
+        assert_eq!(Page::entry(route::UPDATE_HISTORY), Page::UpdateHistory);
+        for n in 0..=route::LAST_ROUTE {
             let page = Page::entry(n);
             if n <= HOME {
                 assert_eq!(page.tab(), n);

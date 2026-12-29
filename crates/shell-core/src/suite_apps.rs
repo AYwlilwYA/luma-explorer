@@ -37,6 +37,8 @@ pub fn settings_page(uri: &str) -> Option<usize> {
     use shell_protocol::settings_page as page;
     let route = match uri {
         "ms-settings:" => page::HOME,
+        "ms-settings:windowsupdate" => page::UPDATE_STATUS,
+        "ms-settings:windowsupdate-history" => page::UPDATE_HISTORY,
         "ms-settings:display" => page::DISPLAY,
         "ms-settings:sound" => page::SOUND,
         "ms-settings:apps-volume" => page::MIXER,
@@ -113,6 +115,8 @@ mod tests {
     fn unsupported_settings_keep_their_original_target() {
         for (uri, id) in [
             ("", 8),
+            ("windowsupdate", 39),
+            ("windowsupdate-history", 40),
             ("display", 10),
             ("sound", 9),
             ("taskbar", 21),
@@ -131,7 +135,7 @@ mod tests {
             assert_eq!(settings_page(&format!("ms-settings:{uri}")), Some(id));
         }
         for uri in [
-            "ms-settings:windowsupdate",
+            "ms-settings:windowsdefender",
             "ms-settings:display-advancedgraphics",
             "ms-settings:privacy-microphone",
         ] {
