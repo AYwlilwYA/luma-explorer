@@ -168,6 +168,8 @@ fn builtin_anchor(verb: &str, label: &str) -> Option<&'static str> {
         "rename" | "重命名" => "rename",
         "delete" | "删除" => "delete",
         "properties" | "属性" => "properties",
+        "pintohome" | "unpinfromhome" | "pin to quick access" | "unpin from quick access"
+            | "固定到快速访问" | "从快速访问取消固定" | "从快速访问中取消固定" => "pin_quick",
         "opennewtab" | "open in new tab" | "在新标签页中打开" => "open_new_tab",
         "runas" | "run as administrator" | "以管理员身份运行" => "run_as_admin",
         "openinterminal" | "open in terminal" | "在终端中打开" => "open_in_terminal",
@@ -425,6 +427,8 @@ fn builtin_label_verbs(label: &str) -> Option<&'static [&'static str]> {
         "删除" | "delete" => &["delete"],
         "重命名" | "rename" => &["rename"],
         "属性" | "properties" => &["properties"],
+        "固定到快速访问" | "pin to quick access" => &["pintohome"],
+        "从快速访问取消固定" | "从快速访问中取消固定" | "unpin from quick access" => &["unpinfromhome"],
         "发送到" | "send to" => &["sendto"],
         "在终端中打开" | "open in terminal" => &["openinterminal"],
         "复制文件地址" | "复制文件路径" | "复制路径" | "copy as path" => &["copyaspath","copypath"],
@@ -5346,6 +5350,11 @@ mod tests {
         assert!(is_duplicate_builtin_live_label("复制文件路径", "copypath"));
         assert!(is_duplicate_builtin_live_label("复制文件路径", "copyaspath"));
         assert!(!is_duplicate_builtin_live_label("复制文件路径", "custom.tool.path"));
+        assert_eq!(builtin_anchor("pintohome", "固定到快速访问"), Some("pin_quick"));
+        assert_eq!(builtin_anchor("", "Unpin from Quick access"), Some("pin_quick"));
+        assert_eq!(builtin_anchor("vendor.pin", "固定到快速访问"), None);
+        assert!(is_duplicate_builtin_live_label("固定到快速访问", ""));
+        assert!(!is_duplicate_builtin_live_label("固定到快速访问", "vendor.pin"));
         assert!(is_builtin_or_noisy_verb("CopyPath"));
         assert!(is_builtin_or_noisy_verb("CopyAsPath"));
         assert!(is_builtin_or_noisy_verb("Open"));

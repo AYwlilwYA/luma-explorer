@@ -30,6 +30,9 @@ pub enum LumaIcon {
     PreviewPane,
     MoreDots,
     // Filesystem
+    Cloud,
+    CloudKeep,
+    CloudDownload,
     ThisPc,
     Folder,
     Drive,
@@ -737,6 +740,28 @@ pub mod d2d {
                     stroke_rr(target, brush, cx - h * 0.68, cy - h * 0.58, cx + h * 0.68, cy + h * 0.28, 2.2, sw);
                     line(target, brush, cx, cy + h * 0.28, cx, cy + h * 0.60, sw);
                     line(target, brush, cx - h * 0.38, cy + h * 0.60, cx + h * 0.38, cy + h * 0.60, sw);
+                }
+                LumaIcon::Cloud | LumaIcon::CloudKeep | LumaIcon::CloudDownload => {
+                    let u = s / 20.;
+                    let pen = (s * 0.08).clamp(1.0, 1.8);
+                    arc_rt(target, brush, cx - 5.*u, cy + u, 3.5*u, 1.57, 4.71, pen);
+                    arc_rt(target, brush, cx, cy - 1.5*u, 5.*u, 3.33, 6.18, pen);
+                    arc_rt(target, brush, cx + 5.*u, cy + 1.25*u, 3.25*u, -1.57, 1.57, pen);
+                    if icon == LumaIcon::Cloud {
+                        line(target, brush, cx - 5.*u, cy + 4.5*u, cx + 5.*u, cy + 4.5*u, pen);
+                    } else {
+                        line(target, brush, cx - 5.*u, cy + 4.5*u, cx - 4.*u, cy + 4.5*u, pen);
+                        line(target, brush, cx + 4.*u, cy + 4.5*u, cx + 5.*u, cy + 4.5*u, pen);
+                        if icon == LumaIcon::CloudKeep {
+                            line(target, brush, cx - 3.*u, cy + 1.5*u, cx - u, cy + 4.*u, pen);
+                            line(target, brush, cx - u, cy + 4.*u, cx + 3.5*u, cy - 1.5*u, pen);
+                        } else {
+                            line(target, brush, cx, cy - 1.5*u, cx, cy + 7.*u, pen);
+                            for side in [-1., 1.] {
+                                line(target, brush, cx, cy + 7.*u, cx + side * 3.*u, cy + 4.*u, pen);
+                            }
+                        }
+                    }
                 }
                 LumaIcon::Folder => {
                     let back = Rgba::new(color.r * 0.78, color.g * 0.82, color.b * 0.92, color.a);

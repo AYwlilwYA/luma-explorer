@@ -4209,7 +4209,13 @@ pub mod win {
                 let mut my = meta_top + 4.0;
                 self.draw_text(&row.name, &self.font_ui_bold, l + 12.0, my, r - 12.0, my + 22.0, text_main);
                 my += 22.0;
-                self.draw_text(&format!("类型：{}", row.file_type), &self.font_small, l + 12.0, my, r - 12.0, my + 18.0, text_dim);
+                if let (Some(status), Some(canvas)) = (row.cloud, &self.menu_canvas) {
+                    canvas.draw_document_availability(
+                        luma_ui::RectF::new(l + 12., my, r - l - 24., 18.),
+                        &row.file_type, status.label(), status.icon(), &crate::appearance::palette());
+                } else {
+                    self.draw_text(&format!("类型：{}", row.file_type), &self.font_small, l + 12.0, my, r - 12.0, my + 18.0, text_dim);
+                }
                 my += 18.0;
                 self.draw_text(&format!("大小：{}", row.size_display), &self.font_small, l + 12.0, my, r - 12.0, my + 18.0, text_dim);
                 my += 18.0;
@@ -4313,6 +4319,9 @@ pub mod win {
                     HitTarget::CtxAction("open_new_tab") => (Some(LumaIcon::Plus), ""),
                     HitTarget::CtxAction("open") => (None, "↗"),
                     HitTarget::CtxAction("open_with") => (None, "⌘"),
+                    HitTarget::CtxAction("cloud_keep" | "cloud_keep_tree") => (Some(LumaIcon::CloudKeep), ""),
+                    HitTarget::CtxAction("cloud_release" | "cloud_release_tree") => (Some(LumaIcon::Cloud), ""),
+                    HitTarget::CtxAction("cloud_download") => (Some(LumaIcon::CloudDownload), ""),
                     HitTarget::CtxAction("pin_quick" | "set_alias") => (None, "★"),
                     HitTarget::CtxAction("set_wallpaper") => (None, "▣"),
                     HitTarget::CtxAction("properties") => (None, "ⓘ"),

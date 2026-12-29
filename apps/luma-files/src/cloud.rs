@@ -61,6 +61,15 @@ impl Status {
             (true, false, false) => "本机可用",
         }
     }
+    pub fn icon(self) -> luma_ui::LumaIcon {
+        if self.pinned && self.synced && (self.directory || !self.remote) {
+            luma_ui::LumaIcon::CloudKeep
+        } else if self.pinned && self.remote {
+            luma_ui::LumaIcon::CloudDownload
+        } else {
+            luma_ui::LumaIcon::Cloud
+        }
+    }
     pub fn remote(self) -> bool {
         self.remote
     }
@@ -908,6 +917,23 @@ fn cloud_guest_roundtrip() {
         let file=folder_handle(path).unwrap();
         read_kind(HANDLE(file.as_raw_handle()),is_folder).unwrap().1
     };
+    // 客机界面用例通过真实菜单操作这个临时目录，回读目录和子文件分别核对。
+    if std::env::var_os("LUMA_CLOUD_GUI").is_some() {
+        let lab = dir.parent().unwrap();
+        let start = std::time::Instant::now();
+        let mut previous = None;
+        while start.elapsed() < std::time::Duration::from_secs(160) {
+            let pair = (pinned(&folder, true).0, pinned(&child, false).0);
+            if previous != Some(pair) {
+                std::fs::write(lab.join("pins.txt"), format!("{} {}", pair.0, pair.1)).unwrap();
+                println!("observed {pair:?}");
+                previous = Some(pair);
+            }
+            if lab.join("finish.txt").exists() { return; }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("cloud GUI fixture timeout");
+    }
     let task=Task::new(Action::KeepTree,1);
     assert!(prepare_folder(&path,&task).is_err());
     assert!(prepare_folder(&dir,&task).is_err());

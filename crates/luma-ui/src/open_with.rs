@@ -346,6 +346,21 @@ pub fn preview_actions(rect: RectF) -> [RectF; 2] {
 
 #[cfg(windows)]
 impl crate::LumaCanvas {
+    /// 窄窗先保留云状态，文件类型使用余下的宽度。
+    pub fn draw_document_availability(&self, rect: RectF, kind: &str, status: &str,
+        icon: crate::LumaIcon, p: &crate::LumaPalette) {
+        use crate::TextStyle::Caption;
+        let width = (self.measure_text_width(status, Caption).ceil() + 24.).min(rect.w);
+        let left = (rect.w - width - 8.).max(0.);
+        let mut x = rect.x;
+        if left >= 48. {
+            self.draw_text_vcenter(kind, RectF::new(x, rect.y, left, rect.h), Caption, p.text_secondary);
+            x += left + 8.;
+        }
+        self.draw_luma_icon(icon, x + 8., rect.y + rect.h * 0.5, 17., p.accent);
+        self.draw_text_vcenter(status, RectF::new(x + 21., rect.y, (width - 21.).max(0.), rect.h), Caption, p.text_primary);
+    }
+
     pub fn draw_document_actions(&self, rect: RectF, p: &crate::LumaPalette,
         interaction: impl Fn(RectF) -> (f32, bool)) -> [RectF; 2] {
         let areas = preview_actions(rect);

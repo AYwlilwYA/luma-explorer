@@ -876,3 +876,7 @@
 - 单个真实云目录在 menu_model.rs 提供“保留文件夹及其内容”和“取消保留文件夹及其内容”。main.rs 通过 engine_worker.rs 的 CloudFolderReady 接收核对结果，复核标签、窗格和选中路径。复用 crates/luma-ui/src/dialog.rs 的 LumaDialog::open_guarded、取消焦点与动效，明确递归范围和中止影响。cloud.rs 确认前、执行前核对卷号和 128 位文件 ID，仅对原目录句柄请求递归，遇错停止，取消不回滚。策略提交不代表全目录已下载或已释放。state.rs 仅对打开的关联目录安排刷新，搜索页不重载。日志 luma_files::cloud 记录阶段和错误码。
 - 回退点 rollback/cloud115。接口依据 https://learn.microsoft.com/en-us/windows/win32/api/cfapi/nf-cfapi-cfsetpinstate 。首轮 vm-out/cf115 中 8 项通过，刷新测试漏设导航结束，受控目录未禁用按需枚举导致创建报 0x8007017C。调整夹具，复测入口 guestlab/cf115b.cmd。未覆盖实际云盘账户。
 - cf115b 初次运行中旧的单文件下载测试遇到 CfExecute 回调结果与文件就绪先后不定，已改成单独等回调（最多 2 秒）。最终 guestlab/cf115c.cmd 在 17763 客机同次启动内运行 3 次独立进程，每次 9 项及 1 项临时 NTFS 提供程序测试通过。vm-out/cf115c/run1.log 至 run3.log 均记录目录与子文件固定值同为 1，取消保留后同为 2，同名替换拒绝。包含执行前取消、导航期间延迟刷新与正常页刷新。尚未实测确认框视觉、执行中取消、多层异步下载和真实账户空间释放。已 Stop、Reset、Status。
+
+### 116 云文件夹菜单和预览状态
+- 窄窗预览优先显示云状态。crates/luma-ui/src/open_with.rs 的 draw_document_availability 和 icons.rs 云图标由 apps/luma-files/src/renderer.rs 调用。shell_ext.rs 过滤快速访问系统重复项，保留有独立动词的同名扩展。
+- 回退点 rollback/cloud116。Win10 17763 客机 guestlab/cf116b.cmd，vm-out/cf116b/tests.log 三项通过，trace.log 受控 Cloud Files 提供程序通过。report.log 与 menu、s1 至 s5 截图核对默认回车取消、Tab 确认保留、鼠标取消保留，父子策略由 0/0 到 1/1 再到 2/2。未验证真实云账户或滚动区以下的菜单条目。已关机复位。
