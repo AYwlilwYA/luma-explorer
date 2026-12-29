@@ -346,6 +346,40 @@ pub fn preview_actions(rect: RectF) -> [RectF; 2] {
 
 #[cfg(windows)]
 impl crate::LumaCanvas {
+    /// 列表保留类型，窄列只用图标提示云状态，避免截断状态文字。
+    pub fn draw_document_type_cell(&self, rect: RectF, kind: &str, status: &str,
+        icon: crate::LumaIcon, p: &crate::LumaPalette) {
+        use crate::TextStyle::Caption;
+        if rect.w < 16. { return; }
+        let inset = if rect.w < 80. { 2. } else { 8. };
+        let gap = if rect.w < 80. { 17. } else { 20. };
+        self.draw_luma_icon(icon, rect.x + inset + 7., rect.y + rect.h * 0.5, 14., p.accent);
+        let available = rect.w - inset - gap - 3.;
+        if available < 12. { return; }
+        let text = RectF::new(rect.x + inset + gap, rect.y, available, rect.h);
+        if available >= 72. {
+            let combined = format!("{kind} · {status}");
+            if self.measure_text_width(&combined, Caption).ceil() + 2. <= available {
+                self.draw_text_vcenter(&combined, text, Caption, p.text_secondary);
+                return;
+            }
+        }
+        if self.measure_text_width(kind, Caption).ceil() <= available {
+            self.draw_text_vcenter(kind, text, Caption, p.text_secondary);
+        } else {
+            let mut short = String::with_capacity(32);
+            for c in kind.chars().take(32) {
+                short.push(c);
+                short.push('…');
+                let fits = self.measure_text_width(&short, Caption).ceil() <= available;
+                short.pop();
+                if !fits { short.pop(); break; }
+            }
+            short.push('…');
+            self.draw_text_vcenter(&short, text, Caption, p.text_secondary);
+        }
+    }
+
     /// 窄窗先保留云状态，文件类型使用余下的宽度。
     pub fn draw_document_availability(&self, rect: RectF, kind: &str, status: &str,
         icon: crate::LumaIcon, p: &crate::LumaPalette) {

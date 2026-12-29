@@ -880,3 +880,8 @@
 ### 116 云文件夹菜单和预览状态
 - 窄窗预览优先显示云状态。crates/luma-ui/src/open_with.rs 的 draw_document_availability 和 icons.rs 云图标由 apps/luma-files/src/renderer.rs 调用。shell_ext.rs 过滤快速访问系统重复项，保留有独立动词的同名扩展。
 - 回退点 rollback/cloud116。Win10 17763 客机 guestlab/cf116b.cmd，vm-out/cf116b/tests.log 三项通过，trace.log 受控 Cloud Files 提供程序通过。report.log 与 menu、s1 至 s5 截图核对默认回车取消、Tab 确认保留、鼠标取消保留，父子策略由 0/0 到 1/1 再到 2/2。未验证真实云账户或滚动区以下的菜单条目。已关机复位。
+
+### 117 保留策略和云内容可用性分开显示
+- apps/luma-files/src/cloud.rs 目录枚举和句柄读回都区分默认、保留、明确取消保留。不同步时优先提示尚未同步。文件按实际可用性展示，目录只表达保留策略。继续沿用 luma_files::cloud 操作日志。
+- crates/luma-ui/src/open_with.rs 提供 draw_document_type_cell，apps/luma-files/src/renderer.rs 详情类型列调用。窄列保留图标和类型，宽度足够才出现完整状态。双击调整列宽预留图标空间。
+- 回退点 rollback/cloud117。固定客机入口 guestlab/cf117.cmd，证据目录 vm-out/cf117。检查默认、保留及取消保留，F5、关闭并重开后核对目录标签，核对父子策略值。cf117/batch.log 10 项通过，另行运行隔离提供程序 1 项通过。首次窄列裁字已修，guestlab/cf117b.cmd 复测 vm-out/cf117b/report.log DONE，refresh3.png 与 wide.png 核对窄列和拖宽后的类型与状态。父子策略一致，重开后仍正确。客机已关机复位。真实云账户未验。

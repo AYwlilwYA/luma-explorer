@@ -14,10 +14,17 @@ use windows::Win32::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retention {
+    Default,
+    Keep,
+    Unpinned,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Status {
     pub directory: bool,
     remote: bool,
-    pinned: bool,
+    retention: Retention,
     synced: bool,
 }
 
@@ -40,20 +47,30 @@ pub fn classify(attrs: u32, tag: u32) -> Option<Status> {
                 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0)
             != 0
             || flags.contains(CF_PLACEHOLDER_STATE_PARTIAL),
-        pinned: attrs & FILE_ATTRIBUTE_PINNED.0 != 0,
+        retention: match attrs & (FILE_ATTRIBUTE_PINNED.0 | FILE_ATTRIBUTE_UNPINNED.0) {
+            v if v == FILE_ATTRIBUTE_PINNED.0 => Retention::Keep,
+            v if v == FILE_ATTRIBUTE_UNPINNED.0 => Retention::Unpinned,
+            _ => Retention::Default,
+        },
         synced: flags.contains(CF_PLACEHOLDER_STATE_IN_SYNC),
     })
 }
 impl Status {
+    fn pinned(self) -> bool {
+        self.retention == Retention::Keep
+    }
+
     pub fn label(self) -> &'static str {
         if self.directory {
-            return match (self.synced, self.pinned) {
+            // 目录策略无法证明子文件已下载或已释放。
+            return match (self.synced, self.retention) {
                 (false, _) => "文件夹尚未同步",
-                (true, true) => "已设置文件夹保留",
-                (true, false) => "云文件夹",
+                (true, Retention::Keep) => "已设置文件夹保留",
+                (true, Retention::Unpinned) => "文件夹未固定",
+                (true, Retention::Default) => "云文件夹",
             };
         }
-        match (self.synced, self.pinned, self.remote) {
+        match (self.synced, self.pinned(), self.remote) {
             (false, _, _) => "尚未同步",
             (true, true, true) => "等待下载",
             (true, true, false) => "始终保留在本机",
@@ -62,9 +79,9 @@ impl Status {
         }
     }
     pub fn icon(self) -> luma_ui::LumaIcon {
-        if self.pinned && self.synced && (self.directory || !self.remote) {
+        if self.pinned() && self.synced && (self.directory || !self.remote) {
             luma_ui::LumaIcon::CloudKeep
-        } else if self.pinned && self.remote {
+        } else if self.synced && self.pinned() && self.remote {
             luma_ui::LumaIcon::CloudDownload
         } else {
             luma_ui::LumaIcon::Cloud
@@ -75,9 +92,9 @@ impl Status {
     }
     fn allowed(self, keep: bool) -> bool {
         if keep {
-            !self.pinned
+            !self.pinned()
         } else {
-            self.synced && (self.pinned || !self.remote)
+            self.synced && (self.pinned() || !self.remote)
         }
     }
 }
@@ -240,7 +257,11 @@ fn read_kind(handle: HANDLE, folder: bool) -> Result<(Status, CF_PIN_STATE), &'s
         return Err("同步应用已排除此文件");
     }
     status.synced = basic.InSyncState == CF_IN_SYNC_STATE_IN_SYNC;
-    status.pinned = basic.PinState == CF_PIN_STATE_PINNED;
+    status.retention = match basic.PinState {
+        CF_PIN_STATE_PINNED => Retention::Keep,
+        CF_PIN_STATE_UNPINNED => Retention::Unpinned,
+        _ => Retention::Default,
+    };
     Ok((status, basic.PinState))
 }
 // 异步下载只改变内容可用性，保留同步应用的长期固定策略。
@@ -294,7 +315,7 @@ fn wait_cloud(handle: HANDLE, task: &Task, submit: impl FnOnce(*mut windows::Win
 fn released(status: Status, info: &CF_PLACEHOLDER_STANDARD_INFO) -> bool {
     status.remote
         && status.synced
-        && !status.pinned
+        && !status.pinned()
         && info.PinState == CF_PIN_STATE_UNPINNED
         && info.InSyncState == CF_IN_SYNC_STATE_IN_SYNC
         && info.OnDiskDataSize == 0
@@ -572,7 +593,7 @@ mod tests {
             directory: false,
             remote: true,
             synced: true,
-            pinned: false,
+            retention: Retention::Default,
         };
         let mut info = CF_PLACEHOLDER_STANDARD_INFO {
             PinState: CF_PIN_STATE_UNPINNED,
@@ -623,11 +644,31 @@ mod tests {
         assert!(report.summary.contains("未开始 2"));
     }
     #[test]
+    fn folder_retention_is_independent_of_residency() {
+        let attrs = FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0;
+        for (bits, expected, text) in [
+            (0, Retention::Default, "云文件夹"),
+            (FILE_ATTRIBUTE_PINNED.0, Retention::Keep, "已设置文件夹保留"),
+            (FILE_ATTRIBUTE_UNPINNED.0, Retention::Unpinned, "文件夹未固定"),
+        ] {
+            let mut status = classify(attrs | bits, 0x9000001a).unwrap();
+            assert_eq!(status.retention, expected);
+            status.synced = true;
+            for remote in [true, false] {
+                status.remote = remote;
+                assert_eq!(status.label(), text);
+            }
+            status.synced = false;
+            assert_eq!(status.label(), "文件夹尚未同步");
+        }
+    }
+
+    #[test]
     fn states() {
         let local = Status {
             directory: false,
             remote: false,
-            pinned: false,
+            retention: Retention::Default,
             synced: true,
         };
         assert!(local.allowed(true) && local.allowed(false));
@@ -647,7 +688,7 @@ mod tests {
         );
         let downloading = Status {
             remote: true,
-            pinned: true,
+            retention: Retention::Keep,
             ..local
         };
         assert_eq!(downloading.label(), "等待下载");
@@ -856,7 +897,7 @@ fn cloud_guest_roundtrip() {
     assert_eq!(result, Ok(Outcome::Complete));
     wait_for_delivery();
     let state = observe();
-    assert!(!state.remote() && !state.pinned && state.synced);
+    assert!(!state.remote() && !state.pinned() && state.synced);
     assert!(std::fs::read(&path).unwrap().as_slice() == DATA);
 
     // 单次“保留”必须能在仅响应取数请求的提供程序上落地，不能靠测试读取触发。
@@ -881,7 +922,7 @@ fn cloud_guest_roundtrip() {
     assert_eq!(report.outcomes, vec![Outcome::Complete]);
     assert_eq!(updates.len(), 1);
     let returned = updates[&keep_path];
-    assert!(returned.synced && returned.pinned && !returned.remote());
+    assert!(returned.synced && returned.pinned() && !returned.remote());
     let result = report.outcomes[0];
     let count = FETCHES.load(Ordering::SeqCst);
     println!("keep={result:?} fetch_delta={} reported_local=true", count - previous);
@@ -949,6 +990,8 @@ fn cloud_guest_roundtrip() {
         println!("tree={action:?} result={:?} root={:?} child={:?}",report.outcomes,pinned(&folder,true),pinned(&child,false));
         assert_eq!(report.outcomes,[Outcome::Complete]);
         assert!(observed[&folder].directory);
+        let label = if action == Action::KeepTree { "已设置文件夹保留" } else { "文件夹未固定" };
+        assert_eq!(observed[&folder].label(), label);
         assert_eq!(pinned(&folder,true),expected);
         assert_eq!(pinned(&child,false),expected);
     }
