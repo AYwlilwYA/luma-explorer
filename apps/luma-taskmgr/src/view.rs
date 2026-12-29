@@ -330,8 +330,8 @@ impl Default for View {
             NavRailItem::new("boot", "启动应用", LumaIcon::Forward),
             NavRailItem::new("user", "用户", LumaIcon::ControlCenter),
             NavRailItem::new("detl", "详细信息", LumaIcon::MoreDots),
-            NavRailItem::new("svcs", "服务", LumaIcon::Settings),
-            NavRailItem::new("sets", "设置", LumaIcon::DualPane),
+            NavRailItem::new("svcs", "服务", LumaIcon::ControlCenter),
+            NavRailItem::new("sets", "设置", LumaIcon::Settings),
         ];
         let mut nav_rail = LumaNavRail::new(nav_items);
         nav_rail.expanded = true;
@@ -545,63 +545,32 @@ impl View {
             _ => 2,
         };
         LumaSettingList::new(vec![
-            LumaSettingItem::segmented(
-                "theme",
-                "应用主题",
-                "与 LumaShell 全局设计语言保持一致",
-                vec!["深色".into(), "浅色".into()],
-                if s.dark { 0 } else { 1 },
-            ),
-            LumaSettingItem::segmented(
-                "speed",
-                "实时更新速度",
-                "调整性能采样与进程列表刷新频率",
-                vec!["高 (0.5s)".into(), "正常 (1s)".into(), "低 (2s)".into()],
-                speed_idx,
-            ),
-            LumaSettingItem::segmented(
-                "default_page",
-                "默认起始页",
-                "打开任务管理器时自动定位的功能页",
+            LumaSettingItem::segmented("theme", "主题", "选择任务管理器的外观",
+                vec!["跟随 Luma".into(), "浅色".into(), "深色".into()],
+                if s.follow_theme { 0 } else if s.dark { 2 } else { 1 })
+                .decorated("外观与动效", LumaIcon::FocusMoon),
+            LumaSettingItem::segmented("motion", "动效", "控制页面切换与滚动动画",
+                vec!["减弱".into(), "标准".into(), "流畅".into()], s.motion_mode.min(2))
+                .decorated("", LumaIcon::ControlCenter),
+            LumaSettingItem::segmented("default_page", "起始页", "下次启动时打开",
                 vec!["进程".into(), "性能".into(), "详细信息".into(), "服务".into()],
-                match s.default_page {
-                    1 => 1,
-                    5 => 2,
-                    6 => 3,
-                    _ => 0,
-                },
-            ),
-            LumaSettingItem::toggle(
-                "group_by_type",
-                "进程按类型分组",
-                "将进程归类为「应用」、「后台进程」与「Windows 进程」",
-                s.group_by_type,
-            ),
-            LumaSettingItem::toggle(
-                "always_on_top",
-                "置于顶层",
-                "始终将任务管理器窗口显示在其他窗口之上",
-                s.always_on_top,
-            ),
-            LumaSettingItem::toggle(
-                "hide_min",
-                "最小化时隐藏",
-                "最小化后保持后台低开销或收起",
-                s.hide_when_minimized,
-            ),
-            LumaSettingItem::segmented(
-                "motion",
-                "动效与过渡",
-                "调节页面切换、弹簧滚动与提示动画强度（自动响应系统减弱动效）",
-                vec!["减弱".into(), "标准".into(), "流畅".into()],
-                s.motion_mode.min(2),
-            ),
+                match s.default_page { 1 => 1, 5 => 2, 6 => 3, _ => 0 })
+                .decorated("启动与更新", LumaIcon::ViewGrid),
+            LumaSettingItem::segmented("speed", "更新间隔", "间隔越长，采样开销越低",
+                vec!["0.5 秒".into(), "1 秒".into(), "2 秒".into()], speed_idx)
+                .decorated("", LumaIcon::Refresh),
+            LumaSettingItem::toggle("group_by_type", "按类型分组", "分开显示应用、后台进程和系统进程", s.group_by_type)
+                .decorated("进程与窗口", LumaIcon::Sort),
+            LumaSettingItem::toggle("always_on_top", "窗口置顶", "让任务管理器保持在其他窗口上方", s.always_on_top)
+                .decorated("", LumaIcon::Up),
+            LumaSettingItem::toggle("hide_min", "最小化到托盘", "点击托盘图标恢复窗口", s.hide_when_minimized)
+                .decorated("", LumaIcon::ShowDesktop),
         ])
     }
 
     pub fn sync_settings_ui(&mut self) {
-        self.setting_list = Self::build_setting_list(&self.settings);
         set_global_motion_level(self.settings.motion_mode as u8);
+        self.setting_list.sync(Self::build_setting_list(&self.settings));
     }
 
     pub fn switch_page(&mut self, page: TaskmgrPage) {
@@ -1951,7 +1920,8 @@ impl View {
     }
 
     pub fn animating(&self) -> bool {
-        self.table.list.is_animating()
+        (self.page == TaskmgrPage::Settings && self.setting_list.animating())
+            || self.table.list.is_animating()
             || self.perf_sidebar_scroll.is_animating()
             || self.perf_detail_scroll.is_animating()
             || self.list_overscroll.is_animating()
@@ -1976,6 +1946,7 @@ impl View {
     pub fn step(&mut self, dt: f32) -> bool {
         let mut active = false;
         active |= self.table.list.tick(dt);
+        if self.page == TaskmgrPage::Settings { active |= self.setting_list.tick(dt); }
         active |= self.perf_sidebar_scroll.spring.step(dt);
         active |= self.perf_detail_scroll.spring.step(dt);
         active |= self.list_overscroll.step(dt);
@@ -2018,6 +1989,9 @@ impl View {
                 self.sheet_overscroll.push_impulse(over);
             }
             return true;
+        }
+        if self.page == TaskmgrPage::Settings {
+            return !self.dialog.is_visible() && self.setting_list.wheel(delta);
         }
         if self.page == TaskmgrPage::Performance {
             if self.cursor.is_some_and(|(mx, my)| self.perf_detail_rect.contains(mx, my)) {
@@ -2074,6 +2048,7 @@ impl View {
     }
 
     pub fn cancel(&mut self) {
+        self.setting_list.release();
         self.dialog.cancel_pointer();
         self.pressed = None;
         self.pressed_key = None;
@@ -2089,6 +2064,7 @@ impl View {
 
     pub fn hover(&mut self, p: Option<(f32, f32)>) {
         self.cursor = p;
+        if self.page == TaskmgrPage::Settings && self.setting_list.pointer(p, false) { return; }
         if let Some((mx, my)) = p {
             if let Some(lv) = self.active_list_mut() {
                 if lv.update_column_resize(mx)
@@ -2121,6 +2097,10 @@ impl View {
             self.pressed = None;
             self.pressed_key = None;
             self.dialog.press(R::new(0., 0., self.last_w, self.last_h), p.0, p.1);
+            return;
+        }
+        if self.page == TaskmgrPage::Settings && self.setting_list.pointer(Some(p), true) {
+            self.pressed = None;
             return;
         }
         let hit = self
@@ -2206,6 +2186,7 @@ impl View {
     }
 
     pub fn release(&mut self, p: (f32, f32)) -> Option<Action> {
+        self.setting_list.release();
         self.ripples.release_all();
         if self.dialog.is_visible() {
             // 与绘制共用对话框的命中和按下状态，松开时只处理同一按钮。
@@ -2319,9 +2300,12 @@ impl View {
         let content_w = (w - content_x - 10.0).max(260.0);
         let content_r = R::new(content_x, body_top, content_w, body_h);
 
-        self.draw_toolbar_strip(c, &p, R::new(content_x, body_top, content_w, 38.0));
-
-        let page_top = body_top + 46.0;
+        let page_top = if self.page == TaskmgrPage::Settings {
+            body_top
+        } else {
+            self.draw_toolbar_strip(c, &p, R::new(content_x, body_top, content_w, 38.0));
+            body_top + 46.
+        };
         let page_h = (content_r.bottom() - page_top).max(120.0);
         let offset_y = self.page_transition.offset_y();
         let page_alpha = self.page_transition.opacity();
@@ -3312,7 +3296,7 @@ impl View {
     }
 
     fn draw_settings_page(&mut self, c: &LumaCanvas, p: &LumaPalette, rect: R, alpha: f32) {
-        let sh = c.draw_setting_list(rect, &self.setting_list, self.cursor, p, alpha);
+        let sh = c.draw_setting_list(rect, &mut self.setting_list, self.cursor, p, alpha);
         for hit in sh {
             self.hits.push((hit.rect, Action::SettingClick(hit.item_idx, hit.option_idx)));
         }
@@ -3530,5 +3514,79 @@ mod tests {
         assert!(v.search.focused);
         assert!(v.luma_menu.open);
         assert_eq!(v.menu_action_from_id("search_tf:paste"), Some(Action::SearchTextOp(2)));
+    }
+}
+
+
+#[cfg(test)]
+mod settings_render {
+    use super::*;
+    use windows::Win32::{Graphics::{Direct2D::{Common::*, *}, DirectWrite::*,
+        Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, Imaging::*}, System::Com::*};
+
+    #[test]
+    fn settings_responsive_controls() -> windows::core::Result<()> {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            let result = frames();
+            CoUninitialize();
+            result
+        }
+    }
+
+    fn frames() -> windows::core::Result<()> {
+        unsafe {
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            for (w, h, dpi, dark) in [(1100u32,800u32,96f32,true),(840,660,120.,false)] {
+                let bitmap = wic.CreateBitmap(w,h,&GUID_WICPixelFormat32bppPBGRA,WICBitmapCacheOnLoad)?;
+                let props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    pixelFormat: D2D1_PIXEL_FORMAT { format:DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode:D2D1_ALPHA_MODE_PREMULTIPLIED },
+                    dpiX:dpi, dpiY:dpi, ..Default::default()
+                };
+                let target = factory.CreateWicBitmapRenderTarget(&bitmap,&props)?;
+                let mut c = LumaCanvas::from_render_target(factory.clone(),write.clone(),target)?;
+                let mut v = View::default();
+                v.dark = dark;
+                v.switch_page(TaskmgrPage::Settings);
+                let mut render = |v: &mut View, tag: &str| -> windows::core::Result<()> {
+                    c.begin_draw(palette(dark).window_bg);
+                    v.draw(&mut c, w as f32*96./dpi, h as f32*96./dpi);
+                    c.end_draw()?;
+                    if let Some(out) = std::env::var_os("LUMA_TM_FRAMES") {
+                        let mut bytes = vec![0; (w*h*4) as usize];
+                        bitmap.CopyPixels(std::ptr::null(),w*4,&mut bytes)?;
+                        std::fs::write(std::path::PathBuf::from(out).join(format!("{w}-{h}-{tag}.bgra")),bytes).unwrap();
+                    }
+                    Ok(())
+                };
+                for _ in 0..120 { v.step(1./60.); }
+                render(&mut v, "initial")?;
+                let point = |view: &View, i, opt| {
+                    let r = view.hits.iter().find(|(_,a)| *a == Action::SettingClick(i,opt)).unwrap().0;
+                    (r.x+r.w*0.5, r.y+r.h*0.5)
+                };
+                let pt = point(&v,0,2);
+                v.hover(Some(pt));
+                v.press(pt);
+                assert_eq!(v.release(pt),Some(Action::SettingClick(0,2)));
+                v.settings.follow_theme=false;
+                v.settings.dark=true;
+                v.sync_settings_ui();
+                for _ in 0..4 { v.step(1./60.); }
+                render(&mut v,"moving")?;
+                if !dark { assert!(v.wheel(-1000.)); }
+                for _ in 0..120 { v.step(1./60.); }
+                render(&mut v,"bottom")?;
+                let pt = point(&v,6,0);
+                v.press(pt);
+                assert_eq!(v.release(pt),Some(Action::SettingClick(6,0)));
+                assert!(dark || !v.hits.iter().any(|(_,a)| *a == Action::SettingClick(0,2)));
+            }
+            Ok(())
+        }
     }
 }

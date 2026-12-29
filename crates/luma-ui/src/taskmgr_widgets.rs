@@ -130,6 +130,8 @@ pub enum LumaSettingKind {
 
 #[derive(Debug, Clone)]
 pub struct LumaSettingItem {
+    pub section: String,
+    pub icon: crate::LumaIcon,
     pub id: String,
     pub title: String,
     pub subtitle: String,
@@ -137,8 +139,23 @@ pub struct LumaSettingItem {
 }
 
 impl LumaSettingItem {
+    pub fn decorated(mut self, section: &str, icon: crate::LumaIcon) -> Self {
+        self.section = section.to_owned();
+        self.icon = icon;
+        self
+    }
+
+    fn index(&self) -> usize {
+        match self.kind {
+            LumaSettingKind::Segmented { selected, .. } => selected,
+            LumaSettingKind::Toggle(on) => on as usize,
+            _ => 0,
+        }
+    }
+
     pub fn toggle(id: impl Into<String>, title: impl Into<String>, subtitle: impl Into<String>, on: bool) -> Self {
         Self {
+            section: String::new(), icon: crate::LumaIcon::Settings,
             id: id.into(),
             title: title.into(),
             subtitle: subtitle.into(),
@@ -154,6 +171,7 @@ impl LumaSettingItem {
         selected: usize,
     ) -> Self {
         Self {
+            section: String::new(), icon: crate::LumaIcon::Settings,
             id: id.into(),
             title: title.into(),
             subtitle: subtitle.into(),
@@ -168,6 +186,7 @@ impl LumaSettingItem {
         button_label: impl Into<String>,
     ) -> Self {
         Self {
+            section: String::new(), icon: crate::LumaIcon::Settings,
             id: id.into(),
             title: title.into(),
             subtitle: subtitle.into(),
@@ -183,34 +202,141 @@ pub struct LumaSettingHit {
     pub option_idx: usize,
 }
 
+#[derive(Debug, Clone)]
+struct RowMotion {
+    indicator: crate::SlideIndicator,
+    toggle: crate::ToggleSpring,
+    hover: crate::SpringValue,
+    press: crate::SpringValue,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LumaSettingList {
     pub items: Vec<LumaSettingItem>,
-    pub hovered_item: Option<usize>,
+    rows: Vec<RowMotion>,
+    scroll: crate::SpringScroll,
+    bar: crate::ScrollBar,
+    viewport: RectF,
+    focus: Option<usize>,
 }
 
 impl LumaSettingList {
     pub fn new(items: Vec<LumaSettingItem>) -> Self {
-        Self {
-            items,
-            hovered_item: None,
+        let rows = items.iter().map(|item| RowMotion {
+            indicator: crate::SlideIndicator::new(item.index() as f32, 1.),
+            toggle: crate::ToggleSpring::new(item.index() != 0),
+            hover: crate::SpringValue::snappy(0.),
+            press: crate::SpringValue::snappy(0.),
+        }).collect();
+        Self { items, rows, ..Self::default() }
+    }
+
+    pub fn sync(&mut self, other: Self) {
+        if !self.items.iter().map(|r| &r.id).eq(other.items.iter().map(|r| &r.id)) {
+            *self = other;
+            return;
+        }
+        self.items = other.items;
+        for (row, item) in self.rows.iter_mut().zip(&self.items) {
+            row.indicator.set_target(item.index() as f32, 1.);
+            row.toggle.sync(item.index() != 0);
         }
     }
 
-    pub fn row_rect(&self, bounds: RectF, idx: usize) -> RectF {
-        let row_h = 64.0;
-        let gap = 8.0;
-        RectF::new(bounds.x, bounds.y + idx as f32 * (row_h + gap), bounds.w, row_h)
+    pub fn tick(&mut self, dt: f32) -> bool {
+        let mut active = self.scroll.tick(dt) | self.bar.tick(dt);
+        for r in &mut self.rows {
+            active |= r.hover.step(dt) | r.press.step(dt) | r.indicator.tick(dt) | r.toggle.tick(dt);
+        }
+        active
+    }
+
+    pub fn animating(&self) -> bool {
+        self.scroll.is_animating() || self.bar.is_animating() || self.rows.iter().any(|r|
+            !r.hover.is_settled() || !r.press.is_settled() || r.indicator.is_animating() || !r.toggle.thumb.is_settled())
+    }
+
+    fn layout(&self, bounds: RectF) -> (Vec<RectF>, f32) {
+        let width = (bounds.w - 32.).clamp(1., 924.);
+        let x = bounds.x + (bounds.w - width) * 0.5;
+        let mut y = 4.;
+        let mut rows = Vec::new();
+        for (i, item) in self.items.iter().enumerate() {
+            if !item.section.is_empty() { y += if i == 0 { 34. } else { 46. }; }
+            let stacked = matches!(item.kind, LumaSettingKind::Segmented { .. }) && width < 594.;
+            let h = if stacked { 110. } else { 72. };
+            rows.push(RectF::new(x, bounds.y + y - self.scroll.offset(), width, h));
+            y += h + 4.;
+        }
+        (rows, y + 8.)
+    }
+
+    fn metrics(&self) -> crate::ScrollMetrics {
+        crate::ScrollMetrics::vertical(self.viewport, self.scroll.max_scroll, self.scroll.offset())
+    }
+
+    pub fn wheel(&mut self, delta: f32) -> bool {
+        let old = self.scroll.target();
+        self.scroll.scroll_by(-delta);
+        old != self.scroll.target()
+    }
+
+    pub fn pointer(&mut self, pos: Option<(f32, f32)>, down: bool) -> bool {
+        let m = self.metrics();
+        let Some((x,y)) = pos else { self.bar.leave(); return false };
+        if down { self.focus = None; }
+        let offset = if down { self.bar.press(m,x,y) } else { self.bar.move_to(m,x,y) };
+        if let Some(s) = offset { self.scroll.jump_to(s); return true; }
+        if down {
+            let (layout, _) = self.layout(self.viewport);
+            for (r, rect) in self.rows.iter_mut().zip(layout) {
+                if rect.contains(x,y) && self.viewport.contains(x,y) { r.press.set_target(1.); }
+            }
+        }
+        false
+    }
+
+    pub fn release(&mut self) {
+        self.bar.release();
+        for row in &mut self.rows { row.press.set_target(0.); }
+    }
+
+    pub fn move_focus(&mut self, backwards: bool) {
+        let n = self.items.len();
+        if n == 0 { return; }
+        let i = match self.focus {
+            Some(i) if backwards => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+            None if backwards => n - 1,
+            None => 0,
+        };
+        self.focus = Some(i);
+        let rect = self.layout(self.viewport).0[i];
+        let delta = (rect.y - self.viewport.y - 4.).min(0.) + (rect.bottom() + 4. - self.viewport.bottom()).max(0.);
+        self.scroll.jump_to(self.scroll.offset() + delta);
+    }
+
+    pub fn choose(&mut self, step: i32) -> Option<(usize, usize)> {
+        if self.focus.is_none() { self.move_focus(false); }
+        let i = self.focus?;
+        match &self.items[i].kind {
+            LumaSettingKind::Segmented { options, selected } if !options.is_empty() => {
+                Some((i, (*selected as i32 + step).clamp(0, options.len() as i32 - 1) as usize))
+            }
+            _ if step == 0 => Some((i, 0)),
+            _ => None,
+        }
     }
 
     pub fn control_rect(&self, row: RectF, kind: &LumaSettingKind) -> RectF {
         match kind {
-            LumaSettingKind::Toggle(_) => RectF::new(row.right() - 56.0, row.y + (row.h - 22.0) * 0.5, 42.0, 22.0),
+            LumaSettingKind::Toggle(_) => RectF::new(row.right()-64., row.y+24., 46., 24.),
+            LumaSettingKind::Segmented { .. } if row.h > 90. => RectF::new(row.x+14., row.bottom()-45., row.w-28., 34.),
             LumaSettingKind::Segmented { options, .. } => {
-                let w = (options.len() as f32 * 76.0).clamp(140.0, (row.w * 0.52).max(140.0));
-                RectF::new(row.right() - w - 14.0, row.y + (row.h - 30.0) * 0.5, w, 30.0)
+                let w = (options.len() as f32 * 82.).min(row.w * 0.53);
+                RectF::new(row.right()-w-16., row.y+19., w, 34.)
             }
-            LumaSettingKind::Action(_) => RectF::new(row.right() - 124.0, row.y + (row.h - 30.0) * 0.5, 110.0, 30.0),
+            LumaSettingKind::Action(_) => RectF::new(row.right()-124., row.y+20., 110., 32.),
         }
     }
 }
@@ -318,70 +444,67 @@ pub mod d2d {
         }
 
         pub fn draw_setting_list(
-            &self,
-            bounds: RectF,
-            list: &LumaSettingList,
-            cursor: Option<(f32, f32)>,
-            palette: &LumaPalette,
-            alpha: f32,
+            &self, bounds: RectF, list: &mut LumaSettingList, cursor: Option<(f32, f32)>,
+            palette: &LumaPalette, alpha: f32,
         ) -> Vec<LumaSettingHit> {
             let mut hits = Vec::new();
+            list.viewport = bounds;
+            let (_, height) = list.layout(bounds);
+            list.scroll.set_max_scroll(height - bounds.h);
+            let (layout, _) = list.layout(bounds);
+            let metrics = list.metrics();
+            list.bar.set_hover_from_cursor(metrics, cursor);
+            self.push_clip(bounds);
             for (i, item) in list.items.iter().enumerate() {
-                let row = list.row_rect(bounds, i);
-                if row.bottom() > bounds.bottom() + 4.0 {
-                    break;
-                }
-                let hov_row = cursor.is_some_and(|(mx, my)| row.contains(mx, my));
-                self.draw_card_rounded(row, 10.0, palette, if hov_row { 1.0 } else { 0.0 }, 0.0, alpha);
-
+                let row = layout[i];
                 let ctrl = list.control_rect(row, &item.kind);
-                let text_w = (ctrl.x - row.x - 24.0).max(80.0);
-                self.draw_text(
-                    &item.title,
-                    RectF::new(row.x + 14.0, row.y + 12.0, text_w, 20.0),
-                    TextStyle::BodyBold,
-                    palette.text_primary.mul_alpha(alpha),
-                );
-                self.draw_text(
-                    &item.subtitle,
-                    RectF::new(row.x + 14.0, row.y + 34.0, text_w, 18.0),
-                    TextStyle::Caption,
-                    palette.text_muted.mul_alpha(alpha),
-                );
-
+                let r = &mut list.rows[i];
+                let hover = cursor.is_some_and(|(x,y)| bounds.contains(x,y) && row.contains(x,y));
+                r.hover.set_target(if hover {1.} else {0.});
+                if row.bottom() < bounds.y || row.y - 36. > bounds.bottom() { continue; }
+                if !item.section.is_empty() {
+                    self.draw_text(&item.section, RectF::new(row.x+8., row.y-32., row.w-16., 26.),
+                        TextStyle::BodyBold, palette.text_primary.mul_alpha(alpha));
+                }
+                self.draw_flat_feedback(row, 10., palette, crate::flat_app::Feedback::new(r.hover.value, r.press.value), alpha);
+                self.draw_borderless_proximity_glow(row, 10., palette, r.hover.value, alpha);
+                if list.focus == Some(i) { self.stroke_rounded(row,10.,1.5,palette.accent.mul_alpha(alpha)); }
+                self.draw_luma_icon(item.icon, row.x+28., row.y+35., 20., palette.accent.mul_alpha(alpha));
+                let right = if row.h > 90. { row.right() } else { ctrl.x };
+                let text_w = (right-row.x-64.).max(1.);
+                self.draw_text(&item.title, RectF::new(row.x+52., row.y+13., text_w, 21.),
+                    TextStyle::BodyBold, palette.text_primary.mul_alpha(alpha));
+                self.draw_text(&item.subtitle, RectF::new(row.x+52., row.y+37., text_w, 19.),
+                    TextStyle::Caption, palette.text_muted.mul_alpha(alpha));
+                let mut hit = |rect: RectF, option_idx| {
+                    let y = rect.y.max(bounds.y);
+                    let h = rect.bottom().min(bounds.bottom()) - y;
+                    if h > 0. {
+                        hits.push(LumaSettingHit { rect: RectF::new(rect.x, y, rect.w, h), item_idx:i, option_idx });
+                    }
+                };
                 match &item.kind {
-                    LumaSettingKind::Toggle(on) => {
-                        let hov = cursor.is_some_and(|(mx, my)| ctrl.contains(mx, my));
-                        self.draw_toggle(ctrl, palette, if *on { 1.0 } else { 0.0 }, 0.0, if hov { 1.0 } else { 0.0 }, alpha);
-                        hits.push(LumaSettingHit {
-                            rect: ctrl,
-                            item_idx: i,
-                            option_idx: 0,
-                        });
+                    LumaSettingKind::Toggle(_) => {
+                        self.draw_toggle(ctrl, palette, r.toggle.raw_value(), r.toggle.stretch(), r.hover.value, alpha);
+                        hit(row, 0);
                     }
                     LumaSettingKind::Segmented { options, selected } => {
-                        let refs: Vec<&str> = options.iter().map(String::as_str).collect();
-                        let ind = crate::motion::SlideIndicator::new(*selected as f32, 1.0);
-                        let seg_rects = self.draw_segmented_control(ctrl, 6.0, &refs, *selected, &ind, palette, alpha);
-                        for (oi, sr) in seg_rects.into_iter().enumerate() {
-                            hits.push(LumaSettingHit {
-                                rect: sr,
-                                item_idx: i,
-                                option_idx: oi,
-                            });
+                        let refs: Vec<_> = options.iter().map(String::as_str).collect();
+                        for (oi, rect) in self.draw_segmented_control(ctrl, 7., &refs, *selected, &r.indicator, palette, alpha).into_iter().enumerate() {
+                            if cursor.is_some_and(|(x,y)| rect.contains(x,y)) && oi != *selected {
+                                self.draw_flat_feedback(rect,6.,palette,crate::flat_app::Feedback::new(r.hover.value,r.press.value),alpha);
+                            }
+                            hit(rect, oi);
                         }
                     }
                     LumaSettingKind::Action(label) => {
-                        let hov = cursor.is_some_and(|(mx, my)| ctrl.contains(mx, my));
-                        self.draw_button_rounded(ctrl, 7.0, label, ButtonTone::Secondary, palette, if hov { 1.0 } else { 0.0 }, 0.0, alpha);
-                        hits.push(LumaSettingHit {
-                            rect: ctrl,
-                            item_idx: i,
-                            option_idx: 0,
-                        });
+                        self.draw_button_rounded(ctrl, 7., label, ButtonTone::Secondary, palette, r.hover.value, r.press.value, alpha);
+                        hit(ctrl, 0);
                     }
                 }
             }
+            list.bar.draw(self, metrics, palette.text_muted.mul_alpha(alpha));
+            self.pop_clip();
             hits
         }
     }

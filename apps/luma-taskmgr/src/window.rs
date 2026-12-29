@@ -1,5 +1,5 @@
 use super::{
-    model::{Sample, TaskmgrPage},
+    model::{Sample, TaskmgrPage, TaskmgrSettings},
     sample::{
         EndError, Sampler, analyze_wait_chain, create_dump_file, disconnect_session,
         end_confirmed, execute_end_plan, get_process_affinity, list_startup_apps, logoff_session,
@@ -48,6 +48,23 @@ use windows::{
     },
     core::{BOOL, PCWSTR, w},
 };
+
+const TRAY_EVENT: u32 = WM_APP + 74;
+const TO_TRAY: u32 = WM_APP + 75;
+
+fn tray_icon(h: HWND, add: bool) -> bool {
+    use windows::Win32::UI::Shell::*;
+    let mut icon = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: h, uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: TRAY_EVENT,
+        hIcon: luma_ui::application_icon().unwrap_or_default(),
+        ..Default::default()
+    };
+    let tip = wide("Luma 任务管理器");
+    icon.szTip[..tip.len()].copy_from_slice(&tip);
+    unsafe { Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &icon).as_bool() }
+}
 
 const DATA: u32 = WM_APP + 71;
 const DETAIL: u32 = WM_APP + 72;
@@ -140,7 +157,9 @@ impl App {
             .map_err(|_| windows::core::Error::from(E_FAIL))?;
 
         let mut view = View::default();
-        let initial_dark = resolve_global_dark_mode();
+        view.settings = load_preferences();
+        let initial_dark = if view.settings.follow_theme { resolve_global_dark_mode() } else { view.settings.dark };
+        view.interval = view.settings.interval_ms;
         view.dark = initial_dark;
         view.settings.dark = initial_dark;
         view.sync_settings_ui();
@@ -152,6 +171,7 @@ impl App {
             view.services_loaded = true;
         }
 
+        view.switch_page(TaskmgrPage::ALL[view.settings.default_page]);
         Ok(Self {
             view,
             reader: None,
@@ -271,7 +291,7 @@ impl App {
             self.stop(h);
             return;
         }
-        let target = if self.view.paused { 16 } else { 16 };
+        let target = luma_ui::motion::FramePacer::timer_interval_ms();
         if self.frame_interval != target {
             self.frame_interval = target;
             self.last.get_or_insert_with(Instant::now);
@@ -296,8 +316,9 @@ impl App {
         let dt = self
             .last
             .replace(now)
-            .map_or(0.016, |t| (now - t).as_secs_f32().clamp(0.001, 0.05));
-        let mut need_redraw = self.view.step(dt);
+            .map_or(0.016, |t| (now - t).as_secs_f32().clamp(0.001, 0.025));
+        let was_active = self.view.animating();
+        let mut need_redraw = self.view.step(dt) || was_active;
         if let Some(c) = &self.canvas {
             if c.poll_ready_icons() {
                 need_redraw = true;
@@ -347,7 +368,7 @@ impl App {
         unsafe {
             let _ = EndPaint(h, &ps);
         }
-        if pending_icons {
+        if pending_icons || self.view.animating() {
             self.animate(h);
         }
     }
@@ -517,6 +538,25 @@ impl App {
             };
         }
 
+        if self.view.page == TaskmgrPage::Settings && !ctrl && !self.view.luma_menu.is_visible() {
+            let list = &mut self.view.setting_list;
+            match key {
+                VK_TAB | VK_UP | VK_DOWN => {
+                    list.move_focus(key == VK_UP || (key == VK_TAB && shift));
+                    return None;
+                }
+                VK_LEFT | VK_RIGHT | VK_SPACE | VK_RETURN => {
+                    if repeat && matches!(key, VK_SPACE | VK_RETURN) { return None; }
+                    let step = if key == VK_LEFT { -1 } else if key == VK_RIGHT { 1 } else { 0 };
+                    return list.choose(step).map(|(i,o)| Action::SettingClick(i,o));
+                }
+                VK_HOME | VK_END | VK_PRIOR | VK_NEXT => {
+                    list.wheel(match key { VK_HOME => 1e6, VK_END => -1e6, VK_PRIOR => 300., _ => -300. });
+                    return None;
+                }
+                _ => {}
+            }
+        }
         if self.view.search.focused {
             if key == VK_ESCAPE {
                 if self.view.search.text.is_empty() {
@@ -734,6 +774,7 @@ fn resolve_global_dark_mode() -> bool {
 fn sync_global_theme(h: HWND) {
     let dark = resolve_global_dark_mode();
     let changed = with_app(|a| {
+        if !a.view.settings.follow_theme { return false; }
         let diff = a.view.dark != dark || a.view.settings.dark != dark;
         a.view.dark = dark;
         a.view.settings.dark = dark;
@@ -755,6 +796,48 @@ fn set_topmost(h: HWND, topmost: bool) {
     }
 }
 
+
+fn parse_preferences(text: &str) -> TaskmgrSettings {
+    let mut s = TaskmgrSettings::default();
+    for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
+        match (key, value) {
+            ("theme", "light" | "dark") => { s.follow_theme = false; s.dark = value == "dark"; }
+            ("interval", "500" | "1000" | "2000") => s.interval_ms = value.parse().unwrap_or(1000),
+            ("page", "0" | "1" | "5" | "6") => s.default_page = value.parse().unwrap_or(0),
+            ("motion", "0" | "1" | "2") => s.motion_mode = value.parse().unwrap_or(2),
+            ("group", "true" | "false") => s.group_by_type = value == "true",
+            ("top", "true" | "false") => s.always_on_top = value == "true",
+            ("tray", "true" | "false") => s.hide_when_minimized = value == "true",
+            _ => {}
+        }
+    }
+    s
+}
+
+fn preferences(s: &TaskmgrSettings) -> String {
+    let theme = if s.follow_theme { "auto" } else if s.dark { "dark" } else { "light" };
+    format!("theme={theme}\ninterval={}\npage={}\nmotion={}\ngroup={}\ntop={}\ntray={}\n",
+        s.interval_ms, s.default_page, s.motion_mode, s.group_by_type, s.always_on_top, s.hide_when_minimized)
+}
+
+fn load_preferences() -> TaskmgrSettings {
+    column_prefs_path().and_then(|p| std::fs::read_to_string(p.with_file_name("taskmgr.cfg")).ok())
+        .map(|text| parse_preferences(&text)).unwrap_or_default()
+}
+
+fn save_preferences(view: &mut View) {
+    let save = || -> std::io::Result<()> {
+        let path = column_prefs_path().ok_or(std::io::ErrorKind::NotFound)?.with_file_name("taskmgr.cfg");
+        if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&temp, preferences(&view.settings))?;
+        std::fs::rename(temp, path)
+    };
+    if let Err(e) = save() {
+        tracing::warn!(kind=?e.kind(), "taskmgr preferences save failed");
+        view.push_toast("无法保存设置", "本次运行仍然有效", ToastTone::Warning);
+    }
+}
 
 fn column_prefs_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
@@ -1066,9 +1149,11 @@ fn act(h: HWND, action: Action) {
         }
         Action::Theme => {
             let dark = with_app(|a| {
+                a.view.settings.follow_theme = false;
                 a.view.dark = !a.view.dark;
                 a.view.settings.dark = a.view.dark;
                 a.view.sync_settings_ui();
+                save_preferences(&mut a.view);
                 a.view.dark
             });
             theme(h, dark);
@@ -1220,6 +1305,7 @@ fn act(h: HWND, action: Action) {
                 a.view.table.tree.active = false;
             }
             a.view.sync_settings_ui();
+            save_preferences(&mut a.view);
             a.view.rebuild_active_page_rows();
         }),
         Action::GroupExpand(row_idx) => with_app(|a| {
@@ -1727,46 +1813,36 @@ fn act(h: HWND, action: Action) {
         }
         Action::SettingClick(item_idx, opt_idx) => {
             with_app(|a| {
-                match item_idx {
-                    0 => {
-                        a.view.settings.dark = opt_idx == 0;
-                        a.view.dark = a.view.settings.dark;
+                let Some(item) = a.view.setting_list.items.get(item_idx) else { return; };
+                match item.id.as_str() {
+                    "theme" => {
+                        a.view.settings.follow_theme = opt_idx == 0;
+                        a.view.dark = if opt_idx == 0 { resolve_global_dark_mode() } else { opt_idx == 2 };
+                        a.view.settings.dark = a.view.dark;
                         theme(h, a.view.dark);
                     }
-                    1 => {
-                        a.view.settings.interval_ms = match opt_idx {
-                            0 => 500,
-                            1 => 1000,
-                            _ => 2000,
-                        };
+                    "speed" => {
+                        a.view.settings.interval_ms = [500,1000,2000][opt_idx.min(2)];
                         a.view.interval = a.view.settings.interval_ms;
                         a.schedule(h);
                     }
-                    2 => {
-                        a.view.settings.default_page = match opt_idx {
-                            1 => 1,
-                            2 => 5,
-                            3 => 6,
-                            _ => 0,
-                        };
-                    }
-                    3 => {
+                    "default_page" => a.view.settings.default_page = [0,1,5,6][opt_idx.min(3)],
+                    "group_by_type" => {
                         a.view.settings.group_by_type = !a.view.settings.group_by_type;
+                        if a.view.settings.group_by_type { a.view.table.tree.active = false; }
                         a.view.rebuild_active_page_rows();
                     }
-                    4 => {
+                    "always_on_top" => {
                         a.view.settings.always_on_top = !a.view.settings.always_on_top;
                         set_topmost(h, a.view.settings.always_on_top);
                     }
-                    5 => {
-                        a.view.settings.hide_when_minimized = !a.view.settings.hide_when_minimized;
-                    }
-                    6 => {
-                        a.view.settings.motion_mode = opt_idx.min(2);
-                    }
-                    _ => {}
+                    "hide_min" => a.view.settings.hide_when_minimized = !a.view.settings.hide_when_minimized,
+                    "motion" => a.view.settings.motion_mode = opt_idx.min(2),
+                    _ => return,
                 }
+                tracing::debug!(item=item_idx, option=opt_idx, "taskmgr preference");
                 a.view.sync_settings_ui();
+                save_preferences(&mut a.view);
             });
         }
         Action::DialogConfirm => {
@@ -1918,6 +1994,21 @@ extern "system" fn wnd(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if let Some(result) = touch::handle(h, msg, wp, lp, mode) { return result; }
     unsafe {
         match msg {
+            TO_TRAY => {
+                if IsIconic(h).as_bool() && IsWindowVisible(h).as_bool()
+                    && with_app(|a| a.view.settings.hide_when_minimized) {
+                    if tray_icon(h, true) {
+                        let _ = ShowWindow(h, SW_HIDE);
+                    } else {
+                        tracing::warn!("taskmgr tray unavailable, retaining minimized window");
+                    }
+                }
+            }
+            TRAY_EVENT if wp.0 == 1 && matches!(lp.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP | 0x400 | 0x401) => {
+                tray_icon(h, false);
+                let _ = ShowWindow(h, SW_RESTORE);
+                let _ = SetForegroundWindow(h);
+            }
             WM_NCCALCSIZE => {
                 if wp.0 != 0 {
                     if IsZoomed(h).as_bool() {
@@ -2015,6 +2106,9 @@ extern "system" fn wnd(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 with_app(|a| {
                     a.minimized = min;
                     if min {
+                        if a.view.settings.hide_when_minimized {
+                            let _ = PostMessageW(Some(h), TO_TRAY, WPARAM(0), LPARAM(0));
+                        }
                         a.stop(h);
                         let _ = KillTimer(Some(h), AUTO);
                     } else {
@@ -2363,6 +2457,7 @@ extern "system" fn wnd(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_CHAR => with_app(|a| a.input(wp.0 as u16)),
             WM_IME_CHAR => with_app(|a| a.input(wp.0 as u16)),
             WM_DESTROY => {
+                if with_app(|a| a.view.settings.hide_when_minimized) { tray_icon(h, false); }
                 for id in [AUTO, ANIM] {
                     let _ = KillTimer(Some(h), id);
                 }
@@ -2374,6 +2469,11 @@ extern "system" fn wnd(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if luma_ui::theme::colors_changed(msg) {
                     with_app(|a| a.invalidate(h));
                     return LRESULT(0);
+                }
+                if msg >= 0xC000 && msg == RegisterWindowMessageW(w!("TaskbarCreated")) && !IsWindowVisible(h).as_bool()
+                    && IsIconic(h).as_bool() && with_app(|a| a.view.settings.hide_when_minimized)
+                    && !tray_icon(h, true) {
+                    let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
                 }
                 let reload_msg = reload_shell_config_msg();
                 if reload_msg != 0 && msg == reload_msg {
@@ -2454,6 +2554,7 @@ pub fn run() -> windows::core::Result<()> {
         );
         let app = App::new(hwnd)?;
         theme(hwnd, app.view.dark);
+        if app.view.settings.always_on_top { set_topmost(hwnd,true); }
         app.schedule(hwnd);
         APP.with(|a| *a.borrow_mut() = Some(app));
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -2475,6 +2576,18 @@ pub fn run() -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferences_round_trip_and_ignore_invalid_values() {
+        let data = "theme=light\npage=5\nmotion=0\ninterval=2000\ngroup=false\ntop=true\ntray=true\n";
+        let s = parse_preferences(data);
+        assert!(!s.follow_theme && !s.dark && s.always_on_top && s.hide_when_minimized);
+        assert_eq!(preferences(&parse_preferences(&preferences(&s))), preferences(&s));
+        assert_eq!(s.default_page,5);
+        let s = parse_preferences("theme=old\npage=999\nmotion=4\ninterval=0\n");
+        assert!(s.follow_theme && s.group_by_type);
+        assert_eq!((s.default_page,s.interval_ms,s.motion_mode),(0,1000,2));
+    }
 
     #[test]
     fn parses_shell_config_theme_mode_values() {

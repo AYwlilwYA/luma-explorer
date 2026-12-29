@@ -745,6 +745,7 @@ pub struct AppHistoryEntry {
 
 #[derive(Debug, Clone)]
 pub struct TaskmgrSettings {
+    pub follow_theme: bool,
     pub dark: bool,
     pub interval_ms: u32,
     pub paused: bool,
@@ -758,6 +759,7 @@ pub struct TaskmgrSettings {
 impl Default for TaskmgrSettings {
     fn default() -> Self {
         Self {
+            follow_theme: true,
             dark: true,
             interval_ms: 1000,
             paused: false,

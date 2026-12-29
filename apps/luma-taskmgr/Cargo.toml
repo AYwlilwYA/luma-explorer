@@ -43,3 +43,7 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
 ]
+
+[target.'cfg(windows)'.dev-dependencies.windows]
+workspace = true
+features = ["Win32_Graphics_Imaging", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite"]
