@@ -107,6 +107,15 @@ fn reason(hr: u32) -> &'static str {
     }
 }
 
+fn activation_reason(hr: u32, host: platform_win32::takeover::AppHost) -> &'static str {
+    use platform_win32::takeover::AppHost;
+    match (hr, host) {
+        (0x87B20C15 | 0x80270257, AppHost::Unsupported) => "当前 Windows 版本未适配完全接管的应用兼容服务",
+        (0x87B20C15 | 0x80270257, AppHost::Stopped) => "应用兼容服务未运行，请查看桌面接管设置",
+        _ => reason(hr),
+    }
+}
+
 pub(crate) fn apply(
     cards: &mut Vec<WindowsNotificationItem>,
     event: Outcome,
@@ -118,10 +127,11 @@ pub(crate) fn apply(
     let family = event.id.split_once('!').map_or("", |p| p.0);
     let fallback = family.rsplit_once('_').map_or(family, |p| p.0);
     let title = name.filter(|s| !s.trim().is_empty()).unwrap_or(fallback);
+    let detail = activation_reason(hr, crate::uwp_session::status());
     let body = if is_settings(&event.id) {
-        format!("{}（0x{hr:08X}）", reason(hr))
+        format!("{detail}（0x{hr:08X}）")
     } else {
-        format!("{}（0x{hr:08X}）\n点击重试", reason(hr))
+        format!("{detail}（0x{hr:08X}）\n点击重试")
     };
     let item = WindowsNotificationItem {
         id: key,
@@ -160,6 +170,15 @@ mod tests {
         assert!(retry_path(&cards, n.id, n.content_hash + 1, &n.source_id).is_none());
         apply(&mut cards, result(1, None), None);
         assert!(retry_path(&cards, n.id, n.content_hash, &n.source_id).is_none());
+    }
+    #[test]
+    fn host_errors_do_not_mask_registration_or_permission_errors() {
+        use platform_win32::takeover::AppHost;
+        for hr in [0x80070005, 0x80040154, 0x800705B4] {
+            assert_eq!(activation_reason(hr, AppHost::Unsupported), reason(hr));
+        }
+        assert!(activation_reason(0x87B20C15, AppHost::Unsupported).contains("未适配"));
+        assert_eq!(activation_reason(0x87B20C15, AppHost::Ready), reason(0x87B20C15));
     }
     #[test]
     fn settings_only() {

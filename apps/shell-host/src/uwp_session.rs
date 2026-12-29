@@ -1,5 +1,6 @@
 //! 纯壳的窗口宿主。监护句柄只由当前桌面进程持有。
 mod lifecycle;
+use platform_win32::takeover::AppHost;
 use std::{
     io::{Read, Write},
     os::windows::{
@@ -30,6 +31,20 @@ pub const FLAG: &str = "--uwp-session";
 const START: &[u8; 8] = b"LUMA-U01";
 
 static ACTIVE: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+
+static INACTIVE: Mutex<AppHost> = Mutex::new(AppHost::Unknown);
+
+fn inactive(state: AppHost) {
+    *INACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = state;
+}
+
+pub(crate) fn status() -> AppHost {
+    match active() {
+        Some((pid, _)) if pid != 0 && ready_for(pid) => AppHost::Ready,
+        Some(_) => AppHost::Starting,
+        None => *INACTIVE.lock().unwrap_or_else(|e| e.into_inner()),
+    }
+}
 
 fn active() -> Option<(u32, Instant)> {
     *ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
@@ -193,7 +208,13 @@ pub struct Supervisor {
 
 impl Supervisor {
     pub fn start(pure: bool) -> Option<Self> {
-        if !pure || owner() != 0 || platform_win32::shell_launcher::active() {
+        if !pure { return None; }
+        if platform_win32::shell_launcher::active() {
+            inactive(AppHost::Managed);
+            return None;
+        }
+        inactive(AppHost::Stopped);
+        if owner() != 0 {
             return None;
         }
         let (stop, quit) = mpsc::channel();
@@ -337,6 +358,10 @@ impl Session {
 
     fn check(&mut self) -> bool {
         if let Ok(Some(status)) = self.child.try_wait() {
+            if !self.registered && status.code() == Some(4) {
+                inactive(AppHost::Unsupported);
+                log("unsupported_image");
+            }
             log(&format!("exit status={:?}", status.code()));
             return false;
         }

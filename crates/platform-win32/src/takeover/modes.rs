@@ -14,6 +14,7 @@ pub enum DesktopMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopStatus {
     pub current: DesktopMode,
+    pub app_host: AppHost,
     pub next: DesktopMode,
     pub blocked: Option<String>,
 }
@@ -96,7 +97,13 @@ fn blocked(base: &Path, plan: Plan) -> Option<String> {
 
 fn status(base: &Path) -> Result<DesktopStatus> {
     let plan = Plan::read(base)?;
-    Ok(DesktopStatus { current: current(base), next: plan.next(), blocked: blocked(base, plan) })
+    let session = session_window(base);
+    let current = current_mode(session.map(|(_, _, mode)| mode));
+    let app_host = match session {
+        Some((hwnd, tid, mode @ (FULL | ONCE))) => read_app_host(base, hwnd, tid, mode),
+        _ => AppHost::Unknown,
+    };
+    Ok(DesktopStatus { current, app_host, next: plan.next(), blocked: blocked(base, plan) })
 }
 
 pub fn desktop_status() -> Result<DesktopStatus> {

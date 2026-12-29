@@ -62,6 +62,10 @@ pub fn mark_session(hwnd: HWND, trial: bool, pure: bool) -> windows::core::Resul
 }
 
 fn session(base: &Path) -> Option<(u32, usize)> {
+    session_window(base).map(|(_, tid, mode)| (tid, mode))
+}
+
+fn session_window(base: &Path) -> Option<(HWND, u32, usize)> {
     // 广播窗口是隐藏工具窗，按窗口类枚举并核实本安装身份。
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> windows::core::BOOL {
         let mut name = [0u16; 64];
@@ -73,7 +77,7 @@ fn session(base: &Path) -> Option<(u32, usize)> {
     }
     let mut windows = Vec::<HWND>::new();
     unsafe { EnumWindows(Some(collect), LPARAM((&mut windows as *mut Vec<HWND>) as isize)) }.ok()?;
-    windows.into_iter().find_map(|hwnd| owned_session(base, hwnd))
+    windows.into_iter().find_map(|hwnd| owned_session(base, hwnd).map(|(tid, mode)| (hwnd, tid, mode)))
 }
 
 fn owned_session(base: &Path, hwnd: HWND) -> Option<(u32, usize)> {
@@ -96,6 +100,42 @@ fn owned_session(base: &Path, hwnd: HWND) -> Option<(u32, usize)> {
         (path == base.join("shell-host.exe") && tid != 0
             && GetWindowThreadProcessId(hwnd, Some(&mut current)) == tid && current == pid
             && GetPropW(hwnd, w!("Luma.Session.Kind")).0 as usize == mode).then_some((tid, mode))
+    }
+}
+
+// 仅用于设置页状态显示，不能作为登录或接管的授权依据。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum AppHost {
+    Unknown = 0,
+    Starting = 1,
+    Ready = 2,
+    Unsupported = 3,
+    Stopped = 4,
+    Managed = 5,
+}
+
+pub fn app_host_query() -> u32 {
+    static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("Luma.Session.AppHost.v1")) })
+}
+
+fn read_app_host(base: &Path, hwnd: HWND, tid: u32, mode: usize) -> AppHost {
+    let msg = app_host_query();
+    let mut status = 0;
+    if msg == 0 || unsafe {
+        SendMessageTimeoutW(hwnd, msg, WPARAM(0), LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 120, Some(&mut status))
+    }.0 == 0 || owned_session(base, hwnd) != Some((tid, mode)) {
+        return AppHost::Unknown;
+    }
+    match status {
+        1 => AppHost::Starting,
+        2 => AppHost::Ready,
+        3 => AppHost::Unsupported,
+        4 => AppHost::Stopped,
+        5 => AppHost::Managed,
+        _ => AppHost::Unknown,
     }
 }
 

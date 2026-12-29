@@ -19658,6 +19658,9 @@ fn run_windows_host() {
         lparam: LPARAM,
     ) -> LRESULT {
         ffi_guard(LRESULT(0), || unsafe {
+            if msg >= 0xc000 && msg == platform_win32::takeover::app_host_query() {
+                return LRESULT(crate::uwp_session::status() as isize);
+            }
             let sh_msg = SHELLHOOK_MSG.load(Ordering::Relaxed);
             if sh_msg != 0 && msg == sh_msg {
                 static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -1,6 +1,6 @@
 //! 系统接管页面仅发送单项变更，后台回读后才展示结果。
 use super::*;
-use platform_win32::takeover::{self as api, DesktopMode as Mode, DesktopStatus};
+use platform_win32::takeover::{self as api, AppHost, DesktopMode as Mode, DesktopStatus};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
@@ -273,6 +273,18 @@ impl State {
                 }
             }
         }
+        if let Some(d) = status.filter(|d| independent(d.current)) {
+            let (label, detail, warning) = match d.app_host {
+                AppHost::Starting => ("正在启动", "兼容服务尚未就绪，请稍后刷新。", false),
+                AppHost::Ready => ("已就绪", "兼容服务已响应，具体应用仍需单独验证。", false),
+                AppHost::Unsupported => ("版本不匹配", "当前 Windows 版本未适配，商店、计算器等可能无法启动。", false),
+                AppHost::Stopped => ("未运行", "兼容服务未启动或已退出，部分应用可能无法打开。", false),
+                AppHost::Managed => ("由系统管理", "当前使用 Windows 自带的桌面启动服务。", false),
+                AppHost::Unknown => ("未确认", "桌面未返回兼容状态，请稍后刷新。", true),
+            };
+            push(format!("应用兼容服务 · {label}"), detail.into(),
+                if warning { Widget::Warning } else { Widget::Info });
+        }
         for (mode, title, detail, button) in [
             (Mode::Native, "原生桌面", "恢复 Windows 桌面和任务栏，关闭混合自启。", "恢复原生"),
             (Mode::Hybrid, "混合桌面", "保留 Explorer，立即启用 Luma 并随登录启动。", "启用混合"),
@@ -452,7 +464,7 @@ mod tests {
         }
     }
     fn desktop(current: Mode, next: Mode) -> DesktopStatus {
-        DesktopStatus { current, next, blocked: None }
+        DesktopStatus { current, next, app_host: AppHost::Unknown, blocked: None }
     }
     #[test]
     fn login_belongs_to_desktop_and_never_overrides_full_sessions() {
@@ -462,13 +474,27 @@ mod tests {
                 let on = next == Mode::Hybrid;
                 let state = State { desktop:Some(Ok(d.clone())), login: Some(Ok(on)), ..Default::default() };
                 let rows = state.desktop_rows();
-                assert_eq!(rows.len(), 6);
+                assert_eq!(rows.len(), if independent(current) { 7 } else { 6 });
                 assert!(rows[0].title.contains(name(current)));
                 assert!(rows[1].title.contains(name(next)));
                 assert_eq!(rows[1].action(), login_available(&d).then_some(Action::SetTakeover(4,!on)));
                 assert!(rows.iter().all(|r| r.action().is_none() || r.guarded()));
                 assert!(state.rows().iter().all(|r| !matches!(r.action(), Some(Action::SetTakeover(4, _)))));
             }
+        }
+    }
+    #[test]
+    fn host_diagnostics_are_read_only_and_follow_current_session() {
+        for (host, label) in [(AppHost::Unsupported, "版本不匹配"), (AppHost::Stopped, "未运行"),
+            (AppHost::Unknown, "未确认"), (AppHost::Ready, "已就绪"),
+            (AppHost::Managed, "由系统管理"), (AppHost::Starting, "正在启动")] {
+            let mut d = desktop(Mode::Full, Mode::Native);
+            d.app_host = host;
+            let state = State { desktop: Some(Ok(d)), ..Default::default() };
+            let rows = state.desktop_rows();
+            assert!(rows[2].title.contains(label) && rows[2].action().is_none());
+            assert_eq!(matches!(&rows[2].widget, Widget::Warning), host == AppHost::Unknown);
+            assert_eq!(rows[3].action(), Some(Action::SetDesktop(Mode::Native)));
         }
     }
     #[test]
