@@ -1766,7 +1766,7 @@ pub fn render_luma_control_center_edit(
             canvas,
             palette,
             w,
-            h,
+            l.height,
             &edit.sliders,
             edit.sound.0,
             edit.sound.1,
@@ -1804,7 +1804,7 @@ pub fn render_luma_control_center_edit(
                 a,
             );
         };
-        button(add, ControlCenterAction::EditGallery, "＋", false);
+        button(add, ControlCenterAction::EditGallery, if edit.nav.gallery{"−"}else{"＋"}, edit.nav.gallery);
         button(
             done,
             ControlCenterAction::EditApply,
@@ -1882,6 +1882,32 @@ pub fn render_luma_control_center_edit(
             canvas.stroke_rounded(r.inset(1.0, 1.0), b, 2.0, palette.accent.mul_alpha(a));
         }
         canvas.pop_clip();
+        if let Some(g)=layout.gallery{
+            let area=RectF::new(1.,l.height+4.,w-2.,(h-l.height-5.).max(0.));
+            canvas.draw_flyout_glass_shell(area,14.,palette,a);
+            let full=layout.grid>=12;
+            let title=if full{"已满 · 请先移除磁贴"}else if edit.cc_pool_items.is_empty(){"已添加全部控件"}else{"添加控件"};
+            canvas.draw_text(title,RectF::new(16.,area.y+6.,w-32.,22.),TextStyle::Body,palette.text_primary.mul_alpha(a));
+            canvas.push_clip(g.view);
+            for (i,(id,_,label)) in edit.cc_pool_items.iter().enumerate(){
+                let r=g.cell(i);
+                if r.bottom()<=g.view.y || r.y>=g.view.bottom(){continue}
+                let hovered=hovered_action==ControlCenterAction::EditCcPoolItem(i);
+                let t=smooth_hover(12,600+i as u32,hovered && !full);
+                let alpha=if full {a*0.45}else{a};
+                let bg=palette.card_bg.lerp(palette.card_hover,t);
+                canvas.fill_rounded(r,9.,bg.mul_alpha(alpha));
+                canvas.draw_proximity_reveal(r,9.,palette,alpha,false);
+                draw_shell_tile_icon(canvas,id,r.x+r.w*0.5,r.y+22.,21.,palette.accent.mul_alpha(alpha));
+                canvas.draw_text_centered(label,RectF::new(r.x+1.,r.y+40.,r.w-2.,20.),TextStyle::Caption,palette.text_primary.mul_alpha(alpha));
+                if edit.nav.focus==Some(ControlCenterAction::EditCcPoolItem(i)){canvas.stroke_rounded(r,9.,1.5,palette.accent.mul_alpha(a));}
+            }
+            if g.max>0.{
+                let thumb=(g.view.h*g.view.h/(g.max+g.view.h)).max(16.).min(g.view.h);
+                canvas.fill_rounded(RectF::new(w-11.,g.view.y+(g.view.h-thumb)*g.offset/g.max,3.,thumb),1.5,palette.text_secondary.mul_alpha(a*0.65));
+            }
+            canvas.pop_clip();
+        }
         return;
     }
     let shell = popup_ink::edit_shell(w, h, p, et);

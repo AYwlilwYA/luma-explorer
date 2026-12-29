@@ -432,7 +432,7 @@ pub struct ControlCenterEditVisual {
 impl ControlCenterEditVisual {
     pub fn layout(&self, w: f32, h: f32) -> EditLayout {
         self.live
-            .map(|l| EditLayout::inplace(l, self.nav.unlocked))
+            .map(|l| EditLayout::inplace(l, self.nav.unlocked).with_gallery(h,self.cc_pool_items.len(),&self.nav))
             .unwrap_or_else(|| {
                 EditLayout::new(
                     w,
@@ -555,7 +555,7 @@ mod navigation;
 pub mod popup_ink;
 #[cfg(windows)]
 pub mod volume;
-pub use navigation::{CenterNav, CenterPage, EditLayout, KeyAction};
+pub use navigation::{Gallery, CenterNav, CenterPage, EditLayout, KeyAction};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ControlLayout {

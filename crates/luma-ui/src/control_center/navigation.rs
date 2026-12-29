@@ -10,6 +10,7 @@ pub struct CenterNav {
     pub editing: bool,
     pub unlocked: bool,
     pub gallery: bool,
+    pub gallery_scroll: SpringValue,
     pub positions: Vec<(String, f32, f32)>,
     pub focus: Option<A>,
     pub bar: LumaScrollBar,
@@ -27,6 +28,7 @@ impl Default for CenterNav {
             editing: false,
             unlocked: false,
             gallery: false,
+            gallery_scroll: SpringValue::scroll(0.),
             positions: vec![],
             focus: None,
             bar: Default::default(),
@@ -51,6 +53,7 @@ pub struct CenterPage {
     pub max: f32,
     pub offset: f32,
     targets: Vec<Target>,
+    gallery: Option<Gallery>,
 }
 
 fn in_body(a: A) -> bool {
@@ -80,7 +83,11 @@ impl CenterPage {
             .iter()
             .copied()
             .filter_map(|(a, mut r, b)| {
-                if in_body(a) {
+                if let Some(g)=self.gallery && matches!(a,A::EditCcPoolItem(_)){
+                    let bottom=r.bottom().min(g.view.bottom());
+                    r.y=r.y.max(g.view.y);
+                    r.h=bottom-r.y;
+                }else if in_body(a) {
                     let end = r.bottom().min(self.view.bottom());
                     r.y = r.y.max(self.view.y);
                     r.h = end - r.y;
@@ -114,7 +121,7 @@ impl CenterNav {
         }
     }
     pub fn step(&mut self, dt: f32) -> bool {
-        self.position.step(dt) | self.rubber.step(dt) | self.bar.tick(dt)
+        self.position.step(dt) | self.rubber.step(dt) | self.bar.tick(dt) | self.gallery_scroll.step(dt)
     }
     pub fn wheel(&mut self, p: &CenterPage, delta: f32) -> bool {
         if p.max <= 0.0 {
@@ -156,6 +163,11 @@ impl CenterNav {
     fn select(&mut self, p: &CenterPage, t: Target) {
         let (a, r, _) = t;
         self.focus = Some(a);
+        if let Some(g)=p.gallery && matches!(a,A::EditCcPoolItem(_)){
+            let dy=(r.y-g.view.y).min(0.)+(r.bottom()-g.view.bottom()).max(0.);
+            self.gallery_scroll.snap((g.offset+dy).clamp(0.,g.max));
+            return;
+        }
         if !in_body(a) {
             return;
         }
@@ -271,14 +283,37 @@ impl ControlLayout {
             view: self.viewport(),
             max: self.max_scroll,
             offset: self.scroll,
+            gallery: None,
             targets,
         }
     }
 }
 
+#[derive(Clone,Copy,Debug)]
+pub struct Gallery {
+ pub view:RectF,
+ pub offset:f32,
+ pub max:f32,
+ pub cols:usize,
+}
+impl Gallery{
+ pub fn main_height(total:f32)->f32{(total/1.5).max(136.).min(total)}
+ pub fn new(w:f32,total:f32,count:usize,scroll:f32)->Self{
+   let y=Self::main_height(total);
+   let view=RectF::new(8.,y+34.,w-16.,(total-y-42.).max(0.));
+   let cols=ControlLayout::quick_columns(w);
+   let max=(count.div_ceil(cols) as f32*76.-view.h).max(0.);
+   Self{view,cols,max,offset:scroll.clamp(0.,max)}
+ }
+ pub fn cell(self,i:usize)->RectF{
+    let pitch=(self.view.w-6.)/self.cols as f32;
+    RectF::new(self.view.x+4.+pitch*(i%self.cols) as f32,self.view.y+3.+76.*(i/self.cols) as f32-self.offset,pitch-8.,68.)
+ }
+}
 #[derive(Clone, Copy)]
 pub struct EditLayout {
     pub live: Option<ControlLayout>,
+    pub gallery:Option<Gallery>,
     pub unlocked: bool,
     pub view: RectF,
     pub max: f32,
@@ -297,6 +332,7 @@ impl EditLayout {
         let view = RectF::new(0.0, 68.0, w, (h - 116.0).max(0.0));
         let mut layout = Self {
             live: None,
+            gallery:None,
             unlocked: false,
             view,
             grid,
@@ -336,6 +372,13 @@ impl EditLayout {
         ];
         edit
     }
+    pub fn with_gallery(mut self,total:f32,pool:usize,nav:&CenterNav)->Self{
+        if nav.gallery && let Some(l)=self.live{
+            self.pool=pool;
+            self.gallery=Some(Gallery::new(l.width,total,pool,nav.gallery_scroll.value));
+        }
+        self
+    }
     pub fn locks(self) -> Vec<Target> {
         let Some(l) = self.live else { return vec![] };
         let mut v = vec![(
@@ -373,6 +416,7 @@ impl EditLayout {
     }
     pub fn cell(self, i: usize, pool: bool) -> RectF {
         if let Some(l) = self.live {
+            if pool && let Some(g)=self.gallery{return g.cell(i)}
             return l.tile(i);
         }
         let col_w = ((self.view.w - 20.0) / self.cols as f32 - 8.0).max(1.0);
@@ -430,6 +474,7 @@ impl EditLayout {
             view: self.view,
             max: self.max,
             offset: self.offset,
+            gallery:self.gallery,
             targets,
         }
     }
@@ -448,6 +493,28 @@ impl EditLayout {
 mod tests {
     use super::*;
 
+    #[test]
+    fn gallery_preserves_live_geometry_and_scroll(){
+        for bottom in [false,true]{
+            let mut nav=CenterNav::default();
+            nav.sizes[0]=2;
+            let live=ControlLayout::new(372.,420.,8,2,false,bottom).with_nav(&nav);
+            nav.gallery=true;
+            let mut e=EditLayout::inplace(live,false).with_gallery(630.,19,&nav);
+            assert_eq!(Gallery::main_height(630.),420.);
+            assert_eq!(e.cell(0,false).w,live.tile(0).w);
+            assert!(e.cell(0,false).w>150.);
+            let first=e.cell(0,true);
+            assert!(first.y>=420.);
+            assert_eq!(e.hit(first.x+5.,first.y+5.).unwrap().0,A::EditCcPoolItem(0));
+            nav.focus=Some(A::EditCcPoolItem(18));
+            nav.reveal(&e.page());
+            assert_eq!(nav.offset(live.max_scroll),0.);
+            e=e.with_gallery(630.,19,&nav);
+            assert!(e.page().focus_rect(nav.focus).is_some());
+            assert_eq!(e.cell(0,false).y,live.tile(0).y);
+        }
+    }
     #[test]
     fn keyboard_never_changes_devices_outside_focused_slider() {
         let mut nav = CenterNav::default();
