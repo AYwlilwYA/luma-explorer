@@ -61,6 +61,7 @@ pub(crate) struct Report {
     pub reason: Option<String>,
     pub summary: String,
     incomplete: Vec<usize>,
+    source_keys: Option<Vec<PathBuf>>,
 }
 
 pub(super) fn device_failure(code: u32) -> String {
@@ -133,7 +134,14 @@ impl Report {
             reason,
             summary,
             incomplete,
+            source_keys: None,
         }
+    }
+
+    // 设备目录使用会话令牌定位，显示路径只用于阅读和导出。
+    pub fn with_source_keys(mut self, paths: Vec<PathBuf>) -> Self {
+        self.source_keys = Some(paths);
+        self
     }
 
     fn outcome(&self, i: usize) -> Outcome {
@@ -274,6 +282,13 @@ impl History {
             r.text()
         }
     }
+    pub fn unfinished_sources(&self) -> std::collections::HashSet<&std::path::Path> {
+        if !self.active() || self.filtered.is_none() { return Default::default(); }
+        let report = self.current().0;
+        let keys = report.source_keys.as_deref().unwrap_or(report.sources.as_slice());
+        report.incomplete.iter().filter_map(|&i| keys.get(i).map(PathBuf::as_path)).collect()
+    }
+
     pub fn toggle_filter(&mut self, dialog: &mut LumaDialog) {
         if !self.active() || self.current().0.incomplete.is_empty() {
             return;
@@ -339,7 +354,7 @@ impl History {
             .collect();
         let title = format!("{}记录  #{}    ·    {} / {}", r.verb, r.id, page + 1, total);
         let note = r.reason.as_deref().unwrap_or(if filtered {
-            "仅列出本次未完成的项目，复制时包含所有筛选页"
+            "S 选中当前窗格内未完成的源项    ·    Ctrl+C 复制全部筛选页"
         } else if r.incomplete.is_empty() {
             "Ctrl+C 复制本次明细"
         } else {
@@ -431,6 +446,25 @@ mod tests {
             ],
             Some("出错".into()),
         ))
+    }
+    #[test]
+    fn reselect_uses_frozen_unfinished_device_keys_across_pages() {
+        let mut history = History::default();
+        let keys: Vec<_> = (0..9).map(|n| PathBuf::from(format!("shell:Devices/{n}"))).collect();
+        let report = Arc::try_unwrap(sample(1)).ok().unwrap().with_source_keys(keys.clone());
+        history.push(Arc::new(report));
+        history.open(300.);
+        assert!(history.unfinished_sources().is_empty());
+        let mut dialog = LumaDialog::default();
+        history.toggle_filter(&mut dialog);
+        history.show(&mut dialog, 1);
+        history.push(sample(2));
+        let wanted = history.unfinished_sources();
+        assert_eq!(wanted.len(), 8);
+        assert!(!wanted.contains(keys[0].as_path()));
+        assert!(wanted.contains(keys[8].as_path()));
+        history.close();
+        assert!(history.unfinished_sources().is_empty());
     }
     #[test]
     fn reports_count_selected_items_and_preserve_unstarted_paths() {

@@ -6334,6 +6334,28 @@ mod win_app {
                         let ok = copy_text_to_clipboard(hwnd, &ctx.state.transfer_history.text());
                         dialog.confirm_label = if ok { "已复制" } else { "复制失败" }.into();
                     }
+                    DialogHit::ReportSelect => {
+                        let (count, total) = ctx.state.select_unfinished_sources();
+                        tracing::debug!(target:"luma_files::results", count, total, "reselect_visible");
+                        if count == 0 {
+                            let msg = &mut ctx.state.conflict_dialog.message;
+                            msg.truncate(msg.match_indices('\n').nth(1).map_or(msg.len(), |(i,_)| i));
+                            msg.push_str("\n当前窗格没有匹配项，请打开源目录或检查筛选条件");
+                        } else {
+                            ctx.state.transfer_history.close();
+                            ctx.state.conflict_dialog.close();
+                            ctx.state.active_popup = ActivePopup::None;
+                            ctx.state.input_focus = InputFocus::None;
+                            let ti = ctx.state.active_tab_idx;
+                            let side = ctx.state.current_tab().active_pane;
+                            if let Some(path) = ctx.state.current_tab().active().primary_selected.clone() {
+                                ensure_path_visible_in_pane(ctx, ti, side, &path);
+                            }
+                            trigger_preview_for_primary(ctx);
+                            set_toast(ctx, format!("已选中 {count} / {total} 个未完成源项，请核对后操作"));
+                            maybe_show_delete_report(ctx);
+                        }
+                    }
                     DialogHit::ReportFilter => ctx.state.transfer_history.toggle_filter(dialog),
                     DialogHit::Skip | DialogHit::Replace => {
                         ctx.state.transfer_history.show(dialog, if choice == DialogHit::Skip { -1 } else { 1 });

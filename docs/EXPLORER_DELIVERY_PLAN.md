@@ -851,3 +851,7 @@
 - 回退点 rollback/host109。桌面进程保留兼容宿主未就绪就退出的原因。桌面接管页后台核实本安装广播窗口，查询前后均检查身份，等待上限 120ms，未响应和旧版本显示未确认。兼容状态只作提示，不改变模式、权限或登录设置。激活失败通知保留错误码，不覆盖应用注册错误和拒绝访问。已有 uwp_session 日志新增 unsupported_image。设置使用 win_app/takeover.rs 的 desktop_rows 与 luma-ui/src/takeover_cards.rs 信息卡。
 - 107/108 复测见 vm-out/frames108。4 项设置用例、29 项启动相关用例通过，5 忽略。原生设置预先启动再退出 Explorer，warm.err 8 轮最小化还原 261–286ms；通知激活约 100ms。Luma 设置三次 39、40、39 均 PID 4736 窗口 131380，tab39_5036.png 确认检查按钮，tab40_5024.png 确认历史。没有联网检查或验证真实商店、计算器。
 - 109 见 vm-out/host109。首次缺守护程序未启动，补齐后 11 项壳层、6 项设置用例通过、1 忽略。17763 退出 Explorer，Luma 纯壳参数启动后兼容服务退出码 4，原生设置 0x87B20C15。cold.png 确认版本提示，备用入口进入 Luma，host.png 读到版本不匹配。截图也暴露警告卡重复显示无法读取，随后改成仅未知状态使用该样式。未验证真实 Winlogon 与 Win11，不能据此宣称解决原生激活。客机已关机复位。
+
+### 110. 第五批 · 按传输回执选中未完成源项
+- 回退点 rollback/reselect110。在源目录用 Ctrl+Shift+J 打开当前窗口记录，F 筛选当前任务未完成项，S 或“选中源项”跨分页选择当前窗格内匹配的可见源路径。保留搜索、标签和折叠分组，首项滚入视野并联动预览。零匹配保留原选区与报告，部分匹配提示数量。设备按本次会话键匹配，导出仍用可读路径。只做选择，不自动复制、覆盖、移动或删除。原路径的文件若已被替换，仍需人工核对。日志 luma_files::results reselect_visible 仅记数量。
+- crates/luma-ui/src/dialog.rs 的 ReportSelect 使用共用按压、悬浮、焦点、开合及报告切换动效，apps/luma-ui-studio/src/main.rs 与 apps/luma-files/src/main.rs 接入。guestlab/select110.cmd，vm-out/select110/run.log 有 14 个对话框、12 个文件、1 个接管状态测试通过，2 忽略。UI Studio short.png、select.png 与文件管理器 incomplete.png、picked.png。真实复制 a.txt 成功、b.txt 冲突取消，选择后 Ctrl+C 仅回读源 b.txt，预览 source，目标 b.txt 内容仍为 existing，c.txt 未误选。设备键为单测，未接手机或跨机网络。已 Stop、Reset、Status。

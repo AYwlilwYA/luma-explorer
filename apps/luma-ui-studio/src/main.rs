@@ -1487,6 +1487,12 @@ mod win_app {
         // 演示只反馈选择结果。
         fn finish_dialog(&mut self, hit: DialogHit) {
             if let Some(filtered) = self.demo_dialog.report_filtered() {
+                if hit == DialogHit::ReportSelect {
+                    self.demo_toast_stack.push("选中源项", "演示仅选取当前窗格中可见的未完成项", ToastTone::Success, None, 3.5);
+                    self.demo_dialog.close();
+                    self.dirty = true;
+                    return;
+                }
                 if hit == DialogHit::ReportFilter {
                     self.show_report_sample(!filtered);
                     return;

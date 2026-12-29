@@ -223,7 +223,7 @@ pub(super) fn run(
     } else {
         "设备删除"
     };
-    let (outcomes, reason) = match perform(browser, paths, dest, owner) {
+    let (outcomes, reason) = match perform(browser, &paths, dest, owner) {
         Ok(batch) => {
             let reason = interruption_reason(&batch, verb);
             let outcomes = batch
@@ -248,7 +248,7 @@ pub(super) fn run(
         sources,
         outcomes,
         reason,
-    ))
+    ).with_source_keys(paths))
 }
 
 fn interruption_reason(batch: &file_engine::shell::PortableBatch, verb: &str) -> Option<String> {
@@ -286,7 +286,7 @@ fn interrupted_device_batch_guidance() {
 
 fn perform(
     browser: &Browser,
-    paths: Vec<PathBuf>,
+    paths: &[PathBuf],
     dest: Option<PathBuf>,
     owner: isize,
 ) -> Result<file_engine::shell::PortableBatch, String> {
@@ -322,8 +322,8 @@ fn perform(
         Ok(loc)
     };
     let sources = paths
-        .into_iter()
-        .map(|p| resolve(p, true))
+        .iter()
+        .map(|p| resolve(p.clone(), true))
         .collect::<Result<Vec<_>, _>>()?;
     let to = dest.map(|d| resolve(d, false)).transpose()?;
     file_engine::shell::portable_batch(&sources, to.as_ref(), HWND(owner as _))

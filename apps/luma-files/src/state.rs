@@ -3640,6 +3640,38 @@ impl LumaFilesState {
     }
 
     // 限制操作对象为当前视图中未折叠的选中行。
+    pub fn select_unfinished_sources(&mut self) -> (usize, usize) {
+        let wanted = self.transfer_history.unfinished_sources();
+        let total = wanted.len();
+        if total == 0 { return (0, 0); }
+        let pane = self.current_tab().active();
+        let layout = self.row_layout(pane, self.pane_view(pane));
+        let mut first = None;
+        let mut selected = HashSet::new();
+        let mut visit = |i: usize| {
+            let path = &pane.entries[i].full_path;
+            if wanted.contains(path.as_path()) && let Some(text) = path.to_str() {
+                if first.is_none() { first = Some((i, text.to_owned())); }
+                selected.insert(text.to_owned());
+            }
+        };
+        if layout.group != GroupByField::None && layout.device_sections.is_none() {
+            for (_, item) in &layout.grouped {
+                if let DisplayItem::Row(i) = item { visit(*i); }
+            }
+        } else {
+            for pos in 0..layout.count() { visit(layout.original(pos)); }
+        }
+        let Some((i, primary)) = first else { return (0, total); };
+        let count = selected.len();
+        let pane = self.current_tab_mut().active_mut();
+        pane.selected_paths = selected;
+        pane.primary_selected = Some(primary);
+        pane.selection_anchor = layout.position(i);
+        self.kb_focus_idx = pane.selection_anchor;
+        (count, total)
+    }
+
     pub fn selection_for_action(&self, pane: &PaneState) -> Vec<PathBuf> {
         let style = self.pane_view(pane);
         if self.collapsed_groups.is_empty() {
@@ -4558,6 +4590,30 @@ mod tests {
         assert!(p.pending_select.is_none());
     }
 
+    #[test]
+    fn unfinished_selection_obeys_groups_and_preserves_selection_on_no_match() {
+        use crate::transfer_report::{Outcome, Report};
+        let mut st = LumaFilesState::new("test".into());
+        st.group_by = GroupByField::Name;
+        st.default_view = ViewStyle::Details;
+        st.current_tab_mut().left.entries = ["a","y","z"].map(|n| mk_row(n,false,0,0,None)).to_vec();
+        let paths = st.current_tab().left.entries.iter().map(|r| r.full_path.clone()).collect();
+        let report = Report::new(7,"复制","target".into(), std::sync::Arc::new(paths),
+            vec![Outcome::Failed, Outcome::Complete, Outcome::Pending], None);
+        st.transfer_history.push(std::sync::Arc::new(report));
+        st.transfer_history.open(420.);
+        st.transfer_history.toggle_filter(&mut st.conflict_dialog);
+        st.collapsed_groups.insert("A - H".into());
+        st.invalidate_layouts();
+        assert_eq!(st.select_unfinished_sources(), (1,2));
+        let p = &st.current_tab().left;
+        assert_eq!(p.primary_selected.as_deref(), Some(r"F:\test\z"));
+        assert_eq!(p.selected_paths.len(), 1);
+        st.current_tab_mut().left.search_query = "y".into();
+        st.invalidate_layouts();
+        assert_eq!(st.select_unfinished_sources(), (0,2));
+        assert_eq!(st.current_tab().left.primary_selected.as_deref(), Some(r"F:\test\z"));
+    }
     #[test]
     fn grouped_layout_tracks_collapsed_rows_and_invalidates() {
         let mut st = LumaFilesState::new("test".into());
