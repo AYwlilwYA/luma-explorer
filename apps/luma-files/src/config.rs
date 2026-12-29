@@ -57,7 +57,7 @@ impl Default for ContextMenuConfig {
             show_new_tab: true,
             show_sendto: true,
             show_tags_row: true,
-            extension_layout: "bottom".into(),
+            extension_layout: "system".into(),
             extension_anchors: Default::default(),
             extension_order: Vec::new(),
             item_order: vec![
@@ -582,7 +582,7 @@ mod tests {
     #[test]
     fn extension_layout_survives_other_menu_edits() {
         let legacy: ContextMenuConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy.extension_layout, "bottom");
+        assert_eq!(legacy.extension_layout, "system");
         update_context_menu(|c| {
             c.extension_layout = "custom".into();
             c.extension_order.push("menu:file:verb:zip".into());

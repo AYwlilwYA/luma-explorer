@@ -128,6 +128,15 @@ struct ClassicOrder {
 
 impl ClassicOrder {
     fn anchor(&mut self, entries: &mut [ShellExtEntry], anchor: &str) {
+        // 目标类型不同会隐藏内置命令，保留后续相邻命令作备选。
+        if anchor!="bottom" {
+            for entry in &mut entries[..self.first] {
+                let pos=&mut entry.placement;
+                if pos.anchor!=anchor && !pos.next_anchors.iter().any(|v|v==anchor) {
+                    pos.next_anchors.push(anchor.to_owned());
+                }
+            }
+        }
         for entry in &mut entries[self.first..] {
             entry.placement.anchor = anchor.to_owned();
         }
@@ -189,8 +198,9 @@ fn bind_classic_source(item: &mut ShellExtEntry, found: &[ShellExtEntry]) {
     item.id.clone_from(&source.id);
     item.scope = source.scope;
     item.placement.app.clone_from(&source.placement.app);
-    if item.placement.anchor.is_empty() {
+    if !source.placement.anchor.is_empty() {
         item.placement.anchor.clone_from(&source.placement.anchor);
+        item.placement.next_anchors.clear();
     }
     item.placement.before |= source.placement.before;
     item.placement.after |= source.placement.after;
@@ -948,8 +958,8 @@ pub const LIVE_CTX_TTL_EMPTY_SECS: u64 = 3;
 const LIVE_CTX_MAX_ENTRIES: usize = 256;
 
 /// Named pipe and single-instance mutex for the on-demand persistent Shell helper.
-pub const SHELL_HELPER_PIPE_NAME: &str = r"\\.\pipe\luma-shell-ext-helper-v2";
-pub const SHELL_HELPER_MUTEX_NAME: &str = r"Local\LumaShellExtHelperV2";
+pub const SHELL_HELPER_PIPE_NAME: &str = r"\\.\pipe\luma-shell-ext-helper-v3";
+pub const SHELL_HELPER_MUTEX_NAME: &str = r"Local\LumaShellExtHelperV3";
 // 预热和实际点击使用独立进程，各自保持一个 COM STA。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueryLane { Warm, Click }
@@ -961,13 +971,13 @@ impl QueryLane {
     fn pipe(self) -> &'static str {
         match self {
             Self::Click => SHELL_HELPER_PIPE_NAME,
-            Self::Warm => r"\\.\pipe\luma-shell-ext-helper-warm-v2",
+            Self::Warm => r"\\.\pipe\luma-shell-ext-helper-warm-v3",
         }
     }
     fn mutex(self) -> &'static str {
         match self {
             Self::Click => SHELL_HELPER_MUTEX_NAME,
-            Self::Warm => r"Local\LumaShellExtHelperWarmV2",
+            Self::Warm => r"Local\LumaShellExtHelperWarmV3",
         }
     }
     fn command(self) -> &'static str {
@@ -993,6 +1003,7 @@ pub enum ShellHelperRequest {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ShellHelperResponse {
     Pong,
+    Classic { items: Vec<ShellExtEntry> },
     Items { items: Vec<ShellExtEntry> },
     Ok,
     Error { message: String },
@@ -1333,7 +1344,7 @@ pub fn is_bucket_cached_for_path(target_path: &str, is_dir: bool) -> bool {
     };
     guard
         .get(&bucket_key)
-        .is_some_and(|(ts, items)| ts.elapsed().as_secs() < 90 && is_live_ctx_entry_fresh(ts.elapsed().as_secs(), items.is_empty()))
+        .is_some_and(|(ts, items)| is_live_ctx_entry_fresh(ts.elapsed().as_secs(), items.is_empty()))
 }
 
 /// Returns `true` if the exact path is already cached at the current epoch.
@@ -1402,7 +1413,15 @@ fn valid_template(entry: &ShellExtEntry, target: &str) -> bool {
 }
 
 pub fn menu_snapshot(paths: &[String], dirs: &[bool], template: bool, extended: bool) -> (Option<Vec<ShellExtEntry>>, bool) {
-    cached_selection_for(paths, dirs, template, if extended { 3 } else { 0 })
+    let flags = if extended { 3 } else { 0 };
+    let snapshot = cached_selection_for(paths, dirs, template, flags);
+    if !snapshot.1 && let Some(key) = selection_key_with_modifiers(paths, dirs, current_live_ctx_epoch(), flags)
+        && let Ok(cache) = live_ctx_cache().lock()
+        && let Some((ts, items)) = cache.get(&format!("stage:{key}"))
+        && ts.elapsed().as_secs() < 6 && snapshot.0.as_ref().is_none_or(|rows|rows.len()<=items.len()) {
+        return (Some(items.clone()), false);
+    }
+    snapshot
 }
 
 fn cached_selection_for(paths: &[String], dirs: &[bool], template: bool, modifiers: u8) -> (Option<Vec<ShellExtEntry>>, bool) {
@@ -1421,7 +1440,7 @@ fn cached_selection_for(paths: &[String], dirs: &[bool], template: bool, modifie
     }
     let bucket = type_bucket_key_for_path_at_epoch(&paths[0], dirs[0], epoch);
     let Some((ts, entries)) = guard.get(&bucket) else { return (None, false); };
-    if ts.elapsed().as_secs() >= 90 { guard.remove(&bucket); return (None, false); }
+    if !is_live_ctx_entry_fresh(ts.elapsed().as_secs(), entries.is_empty()) { guard.remove(&bucket); return (None, false); }
     let items = entries.clone();
     drop(guard);
     let built = materialize_bucket_entries(&items, &paths[0]);
@@ -1499,6 +1518,7 @@ fn store_live_ctx_cache_with_modifiers(
             return false;
         }
         let now = std::time::Instant::now();
+        guard.remove(&format!("stage:{exact_key}"));
         insert_cache_bounded(&mut guard, exact_key, exact, now);
         if !bucket_items.is_empty() && !bucket_key.is_empty() {
             insert_cache_bounded(&mut guard, bucket_key, bucket_items, now);
@@ -1673,23 +1693,25 @@ pub fn cancel_hover_prewarm() {
 }
 
 // 悬停时只检查精确键并提交后台查询。
-pub fn fire_hover_prewarm_if_ready() {
+pub fn fire_hover_prewarm_if_ready() -> bool {
     #[cfg(windows)]
     {
         let task = {
             let Ok(mut ctrl) = hover_prewarm_controller().lock() else {
-                return;
+                return false;
             };
             let Some((path, is_dir)) = ctrl.pending_target.clone() else {
-                return;
+                return false;
             };
-            let exact_cached = get_cached_live_context_menu_items_for_selection(&[path], &[is_dir]).is_some();
+            if ctrl.pending_since.is_some_and(|t|t.elapsed().as_millis()<HOVER_PREWARM_DEBOUNCE_MS as u128) {return true;}
+            let exact_cached = cached_selection_for(&[path], &[is_dir], false, 0).1;
             ctrl.take_ready_task(std::time::Instant::now(), false, exact_cached, true)
         };
         if let Some((task_gen, path, is_dir)) = task {
             win_reg::dispatch_single_flight_hover_prewarm(task_gen, path, is_dir);
         }
     }
+    false
 }
 
 pub fn is_drive_root(path: &str) -> bool {
@@ -1717,6 +1739,12 @@ struct SelectionJob {
     priority: u8,
 }
 
+impl SelectionJob {
+    fn wait_key(&self) -> String {
+        if self.priority < 2 { format!("warm:{}", self.key) } else { self.key.clone() }
+    }
+}
+
 impl CtxScheduler {
     fn claim_lane(&mut self, lane: QueryLane) -> bool {
         if self.active_workers[lane as usize] ||
@@ -1729,7 +1757,14 @@ impl CtxScheduler {
 
     fn take_next(&mut self, lane: QueryLane) -> Option<SelectionJob> {
         if let Some(i) = self.queue.iter().position(|j| QueryLane::for_priority(j.priority) == lane) {
-            return self.queue.remove(i);
+            let job = self.queue.remove(i)?;
+            if lane == QueryLane::Warm {
+                // 预热开始后释放排队占位，前台点击可独立查询同一选区。
+                if let Some(waiters) = self.waiters.remove(&job.key) {
+                    self.waiters.insert(format!("warm:{}", job.key), waiters);
+                }
+            }
+            return Some(job);
         }
         self.active_workers[lane as usize] = false;
         None
@@ -1738,13 +1773,14 @@ impl CtxScheduler {
     fn cancel_lane(&mut self, lane: QueryLane) -> Vec<(isize, u32, u64)> {
         let mut cancelled = Vec::new();
         while let Some(job) = self.take_next(lane) {
-            cancelled.extend(self.waiters.remove(&job.key).unwrap_or_default());
+            cancelled.extend(self.waiters.remove(&job.wait_key()).unwrap_or_default());
         }
         cancelled
     }
 
     fn queue_selection(&mut self, job: SelectionJob, notify: Option<(isize, u32, u64)>) -> bool {
         if job.epoch != self.epoch { return false; }
+        if job.priority < 2 && self.waiters.contains_key(&job.wait_key()) { return true; }
         if let Some(waiters) = self.waiters.get_mut(&job.key) {
             if let Some(target) = notify {
                 waiters.retain(|prev| (prev.0, prev.1) != (target.0, target.1));
@@ -1814,7 +1850,32 @@ fn enqueue_selection(paths: Vec<String>, dirs: Vec<bool>, priority: u8, notify: 
             let started = std::time::Instant::now();
             let mut publish = None;
             let extended = extended_verbs(job.modifiers);
-            let fetched = win_reg::query_via_persistent_helper(lane, &job.paths, extended, 2500);
+            let fetched = win_reg::query_stream(lane, &job.paths, extended, 6000, |items| {
+                if job.epoch != current_live_ctx_epoch() { return; }
+                tracing::debug!(target: "luma_files::menu", ?lane, count = items.len(),
+                    classic_us = started.elapsed().as_micros() as u64, "menu classic ready");
+                let portable=if job.paths.len()==1 && !extended {
+                    let mut rows=templatize_bucket_entries(&items,&job.paths[0]);
+                    retain_entries(&mut rows, |entry|valid_template(entry,&job.paths[0]));
+                    rows
+                } else {vec![]};
+                if let Ok(mut cache) = live_ctx_cache().lock() {
+                    let now=std::time::Instant::now();
+                    if job.paths.len()==1 && !extended {
+                        let key=type_bucket_key_for_path_at_epoch(&job.paths[0],job.dirs[0],job.epoch);
+                        if !portable.is_empty() && cache.get(&key).is_none_or(|(_,old)|old.len()<portable.len()) {
+                            insert_cache_bounded(&mut cache,key,portable,now);
+                        }
+                    }
+                    let key = format!("stage:{}", job.key);
+                    if cache.get(&key).is_none_or(|(_,old)|old.len()<=items.len()) {
+                        insert_cache_bounded(&mut cache,key,items,now);
+                    }
+                }
+                let waiting = ctx_scheduler().lock().unwrap_or_else(|e| e.into_inner())
+                    .waiters.get(&job.key).cloned().unwrap_or_default();
+                win_reg::notify_ctx_waiters(&waiting);
+            });
             tracing::debug!(
                 target: "luma_files::menu",
                 source = "shell-helper",
@@ -1836,7 +1897,7 @@ fn enqueue_selection(paths: Vec<String>, dirs: Vec<bool>, priority: u8, notify: 
                 publish = Some(items);
             }
             let waiters = ctx_scheduler().lock().unwrap_or_else(|e| e.into_inner())
-                .waiters.remove(&job.key).unwrap_or_default();
+                .waiters.remove(&job.wait_key()).unwrap_or_default();
             win_reg::notify_ctx_waiters(&waiters);
             if let Some(items) = publish {
                 tracing::debug!(target: "luma_files::menu", priority = job.priority, count = items.len(), elapsed_ms = started.elapsed().as_millis() as u64, "menu cached");
@@ -1867,23 +1928,7 @@ fn same_parent(paths: &[String]) -> bool {
 }
 
 #[cfg(windows)]
-const PHOTO_PRINT: &str = "icom:0:打印\u{1f}print";
-
-#[cfg(windows)]
-pub fn seed_photo_print(items: &mut Vec<ShellExtEntry>, paths: &[String], dirs: &[bool]) {
-    if !(1..=64).contains(&paths.len()) || paths.len()!=dirs.len() || dirs.contains(&true)
-        || !same_parent(paths) || !paths.iter().all(|p| std::path::Path::new(p).is_absolute() && is_photo_path(p)) {
-        return;
-    }
-    items.retain(|item| !print_command(&item.command));
-    items.insert(0, ShellExtEntry {
-        id: "icom:打印".into(), label: "打印".into(), command: PHOTO_PRINT.into(),
-        scope: ShellExtScope::File, placement: Default::default(), icon_bgra: None, sub_items: vec![],
-    });
-}
-
-#[cfg(windows)]
-pub fn print_command(command: &str) -> bool {
+fn print_command(command: &str) -> bool {
     let (base, verb) = command.split_once('\u{1f}').unwrap_or((command, ""));
     let Some(label) = base.strip_prefix("icom:0:") else { return false };
     verb.eq_ignore_ascii_case("print") || (verb.is_empty() && matches!(
@@ -1912,7 +1957,7 @@ fn print_refusal(command: &str, paths: &[String]) -> Option<&'static str> {
     }
     if paths.len() > 1 {
         let any_photo = paths.iter().any(|p| is_photo_path(p));
-        let all_photo = paths.iter().all(|p| is_photo_path(p));
+        let all_photo = paths.iter().all(|p| is_photo_path(p) && std::path::Path::new(p).is_file());
         if any_photo && !all_photo {
             return Some("图片与其他类型混合选择时不支持批量打印，请只选择图片");
         }
@@ -2017,8 +2062,12 @@ pub fn prefetch_directory_shell_ext_async(
         win_reg::sync_registry_signature_epoch(false);
         let epoch = current_live_ctx_epoch();
         let mut types = HashSet::new();
-        if let Some(dir) = sample_subdir {
-            enqueue_selection(vec![dir], vec![true], 0, None, false);
+        // 目录切换时清掉尚未开始的旧样本，不影响点击或悬停查询。
+        {
+            let mut q = ctx_scheduler().lock().unwrap_or_else(|e| e.into_inner());
+            let stale:Vec<_>=q.queue.iter().filter(|j|j.priority==0).map(|j|j.key.clone()).collect();
+            q.queue.retain(|j|j.priority!=0);
+            for key in stale { q.waiters.remove(&key); }
         }
         for path in sample_files {
             if epoch != current_live_ctx_epoch() { return; }
@@ -2026,6 +2075,9 @@ pub fn prefetch_directory_shell_ext_async(
             if !bucket.is_empty() && types.insert(bucket) && !is_bucket_cached_for_path(&path, false) {
                 enqueue_selection(vec![path], vec![false], 0, None, false);
             }
+        }
+        if let Some(dir) = sample_subdir && !is_bucket_cached_for_path(&dir,true) {
+            enqueue_selection(vec![dir],vec![true],0,None,false);
         }
     });
     }
@@ -3003,14 +3055,26 @@ mod win_reg {
         }
     }
 
+    // 仅显式诊断时写入耗时，不记录文件名、动词和扩展标识。
+    fn phase(name: &str, start: std::time::Instant, index:u32) {
+        if let Some(path)=std::env::var_os("LUMA_MENU_TIMINGS") {
+            use std::io::Write;
+            if let Ok(mut log)=std::fs::OpenOptions::new().append(true).create(true).open(path) {
+                let _=writeln!(log,"{} {} {}",name,index,start.elapsed().as_micros());
+            }
+        }
+    }
+
     fn collect_classic_menu(
         ctx: &windows::Win32::UI::Shell::IContextMenu,
         menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
         seen: &mut HashSet<String>,
         out: &mut Vec<ShellExtEntry>,
+        ready: impl FnOnce(&mut Vec<ShellExtEntry>),
     ) {
         use windows::Win32::UI::WindowsAndMessaging::*;
         let started = std::time::Instant::now();
+        let mut children = Vec::new();
         let mut order = ClassicOrder::default();
         let mut duplicate_dropped = 0usize;
         let mut disabled_dropped = 0usize;
@@ -3024,7 +3088,9 @@ mod win_reg {
                 order.pending = true;
                 continue;
             }
+            let check=std::time::Instant::now();
             let suffix = command_with_verb(ctx, info.wID, String::new());
+            if check.elapsed().as_millis()>2 {phase("verb",check,pos);}
             let verb = suffix.trim_start_matches('\u{1f}');
             if let Some(anchor) = builtin_anchor(verb, &clean) {
                 order.anchor(out, anchor);
@@ -3046,16 +3112,36 @@ mod win_reg {
             }
             let norm = clean.to_ascii_lowercase();
             let has_sub = !info.hSubMenu.0.is_null();
+            if has_sub { children.push((out.len(),info.hSubMenu,pos,clean.clone())); }
+            let icon_start=std::time::Instant::now();
+            let icon_bgra = if is_valid_menu_hbitmap_raw(info.hbmpItem.0 as isize) {
+                unsafe { hbitmap_to_premul_bgra(info.hbmpItem) }
+            } else { None }.or_else(|| fallback_icon_for_live_label(&clean));
+            if icon_start.elapsed().as_millis()>2 {phase("icon",icon_start,pos);}
+            out.push(ShellExtEntry {
+                placement: order.take(out.len()),
+                id: format!("icom:{norm}"),
+                label: if has_sub { format!("{clean} ▸") } else { clean.clone() },
+                command: format!("icom:{}:{clean}{suffix}", u8::from(has_sub)),
+                scope: ShellExtScope::FileExt,
+                icon_bgra,
+                sub_items: Vec::new(),
+            });
+        }
+        order.finish(out);
+        ready(out);
+        for (index,child,pos,clean) in children {
             let mut sub_items = Vec::new();
-            if has_sub {
-                unsafe { init_context_submenu(ctx, info.hSubMenu, pos) };
+            {
+                let sub_start=std::time::Instant::now();
+                unsafe { init_context_submenu(ctx, child, pos) };
                 let mut pending = false;
                 let mut path = Vec::new();
                 let mut level_seen = HashSet::new();
                 unsafe {
                     collect_classic_submenu(
                         ctx,
-                        info.hSubMenu,
+                        child,
                         &clean,
                         &mut path,
                         1,
@@ -3067,22 +3153,11 @@ mod win_reg {
                         &mut disabled_dropped,
                     );
                 }
+                phase("sub",sub_start,pos);
                 sub_total += sub_items.len();
+                out[index].sub_items = sub_items;
             }
-            let icon_bgra = if is_valid_menu_hbitmap_raw(info.hbmpItem.0 as isize) {
-                unsafe { hbitmap_to_premul_bgra(info.hbmpItem) }
-            } else { None }.or_else(|| fallback_icon_for_live_label(&clean));
-            out.push(ShellExtEntry {
-                placement: order.take(out.len()),
-                id: format!("icom:{norm}"),
-                label: if has_sub { format!("{clean} ▸") } else { clean.clone() },
-                command: format!("icom:{}:{clean}{suffix}", u8::from(has_sub)),
-                scope: ShellExtScope::FileExt,
-                icon_bgra,
-                sub_items,
-            });
         }
-        order.finish(out);
         tracing::debug!(
             target: "luma_files::menu",
             source = "shell-classic",
@@ -3114,6 +3189,11 @@ mod win_reg {
         command: Option<&str>,
         extended: bool,
     ) -> (Vec<ShellExtEntry>, i32) {
+        visit_stream(paths, command, extended, |_| {})
+    }
+
+    fn visit_stream(paths: &[String], command: Option<&str>, extended: bool, mut classic: impl FnMut(Vec<ShellExtEntry>)) -> (Vec<ShellExtEntry>, i32) {
+        let begin=std::time::Instant::now();
         let mut status = 2;
         if !same_parent(paths) { return (Vec::new(), status); }
         use std::ffi::c_void;
@@ -3169,14 +3249,10 @@ mod win_reg {
                 && child_pidls.len() == paths.len()
             {
                 let owner = windows::Win32::Foundation::HWND::default();
-                // 图片向导只需要选区数据，避免再次枚举第三方菜单。
-                if command == Some(super::PHOTO_PRINT) && paths.len() <= 64 && photo_selection(paths) {
-                    status = folder.GetUIObjectOf::<windows::Win32::System::Com::IDataObject>(
-                        owner, &child_pidls, None,
-                    ).and_then(|data| show_photo_printer(&data)).map_or_else(|err| err.code().0, |_| 0);
-                } else if let Ok(ctx) = folder.GetUIObjectOf::<IContextMenu>(owner, &child_pidls, None)
+                if let Ok(ctx) = folder.GetUIObjectOf::<IContextMenu>(owner, &child_pidls, None)
                     && let Ok(hmenu) = CreatePopupMenu()
                 {
+                    phase("object",begin,0);
                     if ctx
                         .QueryContextMenu(hmenu, 0, 1, 0x7FFF, query_flags)
                         .is_ok()
@@ -3191,8 +3267,17 @@ mod win_reg {
                             });
                         }
                         if command.is_none() {
-                            collect_classic_menu(&ctx, hmenu, &mut seen_labels, &mut out);
-                            bind_registered_sources(&mut out, paths);
+                            phase("query",begin,0);
+                            collect_classic_menu(&ctx, hmenu, &mut seen_labels, &mut out, |items| {
+                                bind_registered_sources(items, paths);
+                                let roots:Vec<_> = items.iter().filter(|item| !item.command.starts_with("icom:1:")).cloned().collect();
+                                phase("root",begin,0);
+                                if !roots.is_empty() { classic(roots); }
+                            });
+                            phase("walk",begin,0);
+                            if paths.len()==1 && out.iter().any(|row|!row.sub_items.is_empty()) {
+                                classic(out.clone());
+                            }
                         }
                     }
                     let _ = DestroyMenu(hmenu);
@@ -3201,6 +3286,7 @@ mod win_reg {
 
             // 打包命令的执行入口只接收单个目标，Shift 只增加经典扩展动词。
             if command.is_none() && paths.len() == 1 && child_pidls.len() == 1 {
+                phase("publish",begin,0);
                 query_packaged_explorer_commands_in_com(&paths[0], &mut seen_labels, &mut out);
             }
             for pidl in full_pidls {
@@ -3407,6 +3493,7 @@ mod win_reg {
         lane: QueryLane,
         req: &ShellHelperRequest,
         timeout_ms: u64,
+        mut on_classic: impl FnMut(Vec<ShellExtEntry>),
     ) -> Option<ShellHelperResponse> {
         use std::time::{Duration, Instant};
         use windows::Win32::Foundation::{
@@ -3468,8 +3555,12 @@ mod win_reg {
                     .and_then(|mut line| {
                         line.push('\n');
                         pipe_write_all(handle, line.as_bytes()).ok()?;
-                        let reply = pipe_read_line(handle, 8 * 1024 * 1024).ok()?;
-                        serde_json::from_str::<ShellHelperResponse>(reply.trim()).ok()
+                        loop {
+                            let reply = pipe_read_line(handle, 8 * 1024 * 1024).ok()?;
+                            let part = serde_json::from_str::<ShellHelperResponse>(reply.trim()).ok()?;
+                            if !matches!(part, ShellHelperResponse::Classic { .. }) { return Some(part); }
+                            tx.send(part).ok()?;
+                        }
                     });
                 unsafe {
                     let _ = CloseHandle(handle);
@@ -3479,8 +3570,12 @@ mod win_reg {
                 }
             });
 
-        let wait = deadline.saturating_duration_since(Instant::now());
-        rx.recv_timeout(wait).ok()
+        loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()? {
+                ShellHelperResponse::Classic { items } => on_classic(items),
+                result => return Some(result),
+            }
+        }
     }
 
     /// Queries the on-demand persistent named-pipe helper with a strict bounded timeout.
@@ -3491,15 +3586,18 @@ mod win_reg {
         extended: bool,
         timeout_ms: u64,
     ) -> Option<Vec<ShellExtEntry>> {
-        if paths.is_empty() {
-            return Some(Vec::new());
-        }
+        query_stream(lane, paths, extended, timeout_ms, |_| {})
+    }
+
+    pub(super) fn query_stream(lane: QueryLane, paths: &[String], extended: bool, timeout_ms: u64,
+        on_classic: impl FnMut(Vec<ShellExtEntry>)) -> Option<Vec<ShellExtEntry>> {
+        if paths.is_empty() { return Some(vec![]); }
         match exchange_with_persistent_helper(
             lane,
             &ShellHelperRequest::Query {
                 paths: paths.to_vec(), extended,
             },
-            timeout_ms,
+            timeout_ms, on_classic,
         ) {
             Some(ShellHelperResponse::Items { items }) => Some(items),
             _ => None,
@@ -3544,6 +3642,11 @@ mod win_reg {
             return 0;
         }
 
+        // 后台读包清单，首个右键不承担冷扫描。
+        let _ = std::thread::Builder::new().name("luma-menu-manifests".into()).spawn(|| {
+            set_current_thread_below_normal();
+            let _ = discover_packaged_explorer_commands();
+        });
         // Dedicated single COM STA worker thread so COM handlers stay warm in one apartment.
         type StaJob = (ShellHelperRequest, std::sync::mpsc::SyncSender<ShellHelperResponse>);
         let (sta_tx, sta_rx) = std::sync::mpsc::channel::<StaJob>();
@@ -3556,7 +3659,9 @@ mod win_reg {
                     let resp = match req {
                         ShellHelperRequest::Ping => ShellHelperResponse::Pong,
                         ShellHelperRequest::Query { paths, extended } => {
-                            let items = visit_selection(&paths, None, extended).0;
+                            let items = visit_stream(&paths, None, extended, |items| {
+                                let _ = reply.send(ShellHelperResponse::Classic { items });
+                            }).0;
                             ShellHelperResponse::Items { items }
                         }
                         ShellHelperRequest::Warmup { paths } => {
@@ -3652,7 +3757,17 @@ mod win_reg {
                             Ok(req) => {
                                 let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
                                 if sta_tx.send((req, rtx)).is_ok() {
-                                    rrx.recv_timeout(Duration::from_millis(4000)).unwrap_or_else(|_| {
+                                    let mut result = rrx.recv_timeout(Duration::from_millis(4000));
+                                    while let Ok(part @ ShellHelperResponse::Classic { .. }) = &result {
+                                        if let Ok(mut line) = serde_json::to_vec(part) {
+                                            line.push(b'\n');
+                                            let _ = pipe_write_all_overlapped(pipe, ev_handle, &line, 2000);
+                                            // 字节管道的两帧不能在一次读取中合并。
+                                            unsafe { let _ = FlushFileBuffers(pipe); }
+                                        }
+                                        result = rrx.recv_timeout(Duration::from_millis(4000));
+                                    }
+                                    result.unwrap_or_else(|_| {
                                         ShellHelperResponse::Error {
                                             message: "helper STA query timeout".into(),
                                         }
@@ -3707,7 +3822,7 @@ mod win_reg {
     }
 
     pub(super) fn warm_helper() {
-        let _ = exchange_with_persistent_helper(QueryLane::Click, &ShellHelperRequest::Ping, 2500);
+        let _ = exchange_with_persistent_helper(QueryLane::Click, &ShellHelperRequest::Ping, 2500, |_| {});
     }
 
     pub(super) fn notify_ctx_waiters(waiters: &[(isize, u32, u64)]) {
@@ -5546,7 +5661,10 @@ mod tests {
         assert!(q.claim_lane(Warm));
         let slow = q.take_next(Warm).unwrap();
         assert!(q.queue_selection(job("slow", 2), Some((1, 2, 3))));
-        assert!(!q.claim_lane(Click));
+        assert!(q.claim_lane(Click));
+        assert_eq!(q.take_next(Click).unwrap().key, "slow");
+        assert!(q.take_next(Click).is_none());
+        assert!(q.waiters[&slow.wait_key()].is_empty());
         assert!(q.queue_selection(job("next", 1), None));
         assert!(q.queue_selection(job("click", 2), Some((4, 5, 6))));
         assert!(q.claim_lane(Click));
@@ -5560,6 +5678,42 @@ mod tests {
         assert_eq!(q.take_next(Warm).unwrap().key, "next");
         assert!(q.take_next(Warm).is_none());
         assert_eq!(q.active_workers, [false; 2]);
+    }
+
+    #[test]
+    fn menu_stream_stages_do_not_claim_exact_hits() {
+        let sample=std::env::var("LUMA_MENU_SAMPLE_REPLY").ok();
+        let items=if let Some(file)=sample {
+            let resp:ShellHelperResponse=serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            let ShellHelperResponse::Items{items}=resp else { panic!("incomplete response") };
+            items
+        } else {
+            vec![ShellExtEntry {placement:MenuPlacement::default(), id:"icom:demo".into(),label:"Demo".into(),
+                command:"icom:0:Demo\u{1f}demo".into(),scope:ShellExtScope::FileExt,icon_bgra:None,sub_items:vec![]}]
+        };
+        let epoch=current_live_ctx_epoch();
+        let paths=vec![r"F:\fixtures\overview.png".to_owned()];
+        let key=selection_key(&paths,&[false],epoch).unwrap();
+        let mut cache=live_ctx_cache().lock().unwrap();
+        insert_cache_bounded(&mut cache,format!("stage:{key}"),items.clone(),std::time::Instant::now());
+        drop(cache);
+        let (partial,exact)=menu_snapshot(&paths,&[false],false,false);
+        assert!(!exact && partial.is_some());
+        assert!(menu_snapshot(&paths,&[false],false,true).0.is_none());
+        assert!(store_live_ctx_cache_for_selection_at_epoch(&paths,&[false],epoch,&items));
+        let other=[r"F:\fixtures\neighbor.png".to_string()];
+        let start=std::time::Instant::now();
+        let (template,hit)=menu_snapshot(&other,&[false],true,false);
+        let elapsed=start.elapsed().as_micros();
+        assert!(!hit);
+        let rows=template.unwrap();
+        let t=std::time::Instant::now();
+        let (exact,hit)=menu_snapshot(&paths,&[false],true,false);
+        let exact_us=t.elapsed().as_micros();
+        assert!(hit);
+        assert_eq!(exact.unwrap().len(),items.len());
+        eprintln!("snapshot exact_us={exact_us} template_us={elapsed} total={} reusable={} print_in_template={}",items.len(),rows.len(),rows.iter().any(|r|print_command(&r.command)));
+        invalidate_live_context_menu_cache();
     }
 
     #[cfg(windows)]
@@ -6268,20 +6422,6 @@ mod b4_print_policy_tests {
         assert_eq!(win_reg::classic_menu_flags(false) & CMF_EXTENDEDVERBS, 0);
         assert_ne!(win_reg::classic_menu_flags(true) & CMF_EXTENDEDVERBS, 0);
         assert_ne!(win_reg::classic_menu_flags(false) & windows::Win32::UI::Shell::CMF_EXPLORE, 0);
-    }
-
-    #[test]
-    fn photo_cold_first_frame_print() {
-        let mut items = vec![];
-        let photos = vec![r"C:\album\a.jpg".into(), r"C:\album\b.PNG".into()];
-        for _ in 0..2 { seed_photo_print(&mut items, &photos, &[false,false]); }
-        assert_eq!(items.len(),1);
-        assert!(print_command(&items[0].command));
-        items.clear();
-        seed_photo_print(&mut items, &photos, &[true,false]);
-        seed_photo_print(&mut items, &[r"C:\album\a.jpg".into(),r"D:\b.png".into()], &[false,false]);
-        seed_photo_print(&mut items, &["archive://a.jpg".into()], &[false]);
-        assert!(items.is_empty());
     }
 
     #[test]

@@ -32,6 +32,7 @@ fn verb_placement(position: &str, flags: u32, before: bool, after: bool) -> shel
     };
     shell_protocol::menu_policy::MenuPlacement {
         anchor: anchor.into(),
+        next_anchors: vec![],
         before: before || flags & 0x20 != 0,
         after: after || flags & 0x40 != 0,
         app: None,

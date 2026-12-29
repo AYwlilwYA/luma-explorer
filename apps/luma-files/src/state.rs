@@ -2935,7 +2935,15 @@ impl LumaFilesState {
         self.menu_initial_count
     }
 
-    // 按首帧项目编排，异步补齐只增加尾行。
+    pub fn merge_live_extensions(&mut self, scope: &str, items: Vec<ShellExtEntry>, unlocked: bool) -> usize {
+        let added = self.append_menu_extensions(scope, items);
+        // 未交互时按 Shell 锚点编排，已有指针或键盘目标后不挪动热区。
+        if unlocked && self.ctx_menu_cfg.extension_layout != "bottom" {
+            self.menu_initial_count = self.menu_placement.len();
+        }
+        added
+    }
+
     pub fn arranged_menu(&self, builtins: &[(&str, bool)]) -> (Vec<(bool, usize, bool)>, usize) {
         let visible = if self.ctx_menu_cfg.load_shell_extensions { self.menu_placement.as_slice() } else { &[] };
         let fixed = self.menu_initial_count.min(visible.len());
@@ -2964,7 +2972,7 @@ impl LumaFilesState {
         let mut carry = false;
         for mut item in items {
             if self.active_ext_verbs.iter().chain(&self.menu_group_sources).chain(&unique)
-                .any(|e| same_action(e, &item) || (crate::shell_ext::print_command(&item.command) && crate::shell_ext::print_command(&e.command))) {
+                .any(|e| same_action(e, &item)) {
                 carry |= item.placement.before || item.placement.after;
                 continue;
             }
@@ -5361,29 +5369,6 @@ mod tests {
     }
 
     #[test]
-    fn photo_first_frame_has_one_executable_print_after_late_extension() {
-        let mut st = LumaFilesState::new(r"F:\fixtures".into());
-        let path = r"F:\fixtures\photo.png".to_owned();
-        st.current_tab_mut().left.selected_paths.insert(path.clone());
-        st.current_tab_mut().left.primary_selected = Some(path.clone());
-        st.ctx_menu_target_path = Some(path.clone());
-        st.active_popup = ActivePopup::ContextMenu { x: 2, y: 3, pane: PaneId::Left, submenu: None };
-        let mut items = vec![];
-        crate::shell_ext::seed_photo_print(&mut items, &[path], &[false]);
-        let command = items[0].command.clone();
-        let mut late = items[0].clone();
-        late.command = "icom:0:Print(P)\u{1f}print".into();
-        late.label = "Print(P)".into();
-        st.begin_menu_extensions("file",items);
-        for _ in 0..2 {
-            let menu = crate::menu_model::build_item_menu(&st, PaneId::Left, None);
-            assert!(st.menu_has_command(&command));
-            assert_eq!(menu.commands.iter().filter(|item| item.label == "打印" && item.enabled).count(),1);
-            assert_eq!(st.append_menu_extensions("file", vec![late.clone()]),0);
-        }
-    }
-
-    #[test]
     fn image_verb_is_only_replaced_when_the_builtin_is_present() {
         let mut st = LumaFilesState::new(r"F:\fixtures".into());
         let path = r"F:\fixtures\photo.png".to_string();
@@ -5428,11 +5413,14 @@ mod tests {
         let (first, fixed) = st.arranged_menu(&builtins);
         assert_eq!(first, [(false,0,false),(true,0,true),(false,1,false)]);
         assert_eq!(st.append_menu_extensions("file", pair.clone()), 0);
-        st.append_menu_extensions("file", vec![item("late","top")]);
+        st.merge_live_extensions("file", vec![item("late","top")], false);
         let (next, count) = st.arranged_menu(&builtins);
         assert_eq!(fixed, count);
         assert_eq!(&next[..fixed], &first);
         assert_eq!(next[fixed], (true,1,false));
+        st.begin_menu_extensions("file", vec![]);
+        st.merge_live_extensions("file", pair.clone(), true);
+        assert_eq!(st.arranged_menu(&builtins).0, first);
         st.ctx_menu_cfg.extension_layout = "custom".into();
         st.ctx_menu_cfg.extension_anchors.insert("menu:file:print".into(), "top".into());
         assert_eq!(st.begin_menu_extensions("file", pair.clone()), 2);

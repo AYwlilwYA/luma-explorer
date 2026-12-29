@@ -3,7 +3,7 @@ use shell_protocol::menu_policy::MenuOption;
 use std::collections::{BTreeMap, HashMap};
 
 const MODES: [(&str, &str); 3] = [
-    ("统一置底", "bottom"), ("系统顺序", "system"), ("自定义", "custom"),
+    ("统一置底", "bottom"), ("扩展声明位置", "system"), ("自定义", "custom"),
 ];
 const FILE: &[(&str, &str)] = &[
     ("open", "打开"), ("open_with", "打开方式"), ("open_new_tab", "在新标签页打开"),
@@ -19,7 +19,10 @@ const BACKGROUND: &[(&str, &str)] = &[
     ("settings", "设置"),
 ];
 
-#[derive(Default)]
+impl Default for Layout {
+    fn default() -> Self { Self { mode: 1, order: vec![], anchors: BTreeMap::new(), items: vec![] } }
+}
+
 pub(super) struct Layout {
     mode: usize,
     order: Vec<String>,
@@ -61,7 +64,7 @@ fn label(key: &str) -> String {
 impl Layout {
     pub fn read(menu: Option<&Value>) -> Self {
         let Some(m) = menu else { return Self::default(); };
-        let mode = MODES.iter().position(|&(_, key)| m["extension_layout"].as_str() == Some(key)).unwrap_or(0);
+        let mode = MODES.iter().position(|&(_, key)| m["extension_layout"].as_str() == Some(key)).unwrap_or(1);
         Self {
             mode,
             anchors: serde_json::from_value(m["extension_anchors"].clone()).unwrap_or_default(),
@@ -101,7 +104,7 @@ impl Layout {
     pub fn mode_row(&self) -> Row {
         let detail = [
             "所有一级扩展统一放在内置命令之后",
-            "遵循系统顺序，未提供位置的扩展放在末尾",
+            "遵循扩展声明位置，未提供位置的扩展放在末尾",
             "选择扩展的插入位置，调整同一位置的先后顺序",
         ][self.mode];
         Row::new(5, "扩展排序", detail, Widget::Choices(self.mode,
@@ -272,7 +275,7 @@ mod tests {
     #[test]
     fn menu_modes_keep_switches_and_show_only_root_arrangement() {
         let options = catalog();
-        for (value, index) in [("unknown", 0), ("bottom", 0), ("system", 1), ("custom", 2)] {
+        for (value, index) in [("unknown", 1), ("bottom", 0), ("system", 1), ("custom", 2)] {
             let menu = json!({"extension_layout": value});
             let layout = Layout::read(Some(&menu));
             let Widget::Choices(active, choices) = layout.mode_row().widget else { panic!() };
@@ -284,7 +287,7 @@ mod tests {
             assert_eq!(rows.iter().filter(|r| matches!(r.action_ref(),
                 Some(Action::Visit(Page::ExtensionOrder(..))))).count(), if index == 2 { 4 } else { 0 });
         }
-        assert_eq!(Layout::read(None).mode, 0);
+        assert_eq!(Layout::read(None).mode, 1);
         let page = Page::ExtensionOrder(options[0].0.id(), "扩展".into());
         assert_eq!(page.parent(), Some(Page::Menu));
     }

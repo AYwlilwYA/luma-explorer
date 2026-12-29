@@ -134,6 +134,7 @@ pub struct MenuPlacement {
     pub before: bool,
     pub after: bool,
     pub anchor: String,
+    pub next_anchors: Vec<String>,
     pub app: Option<(String, String)>,
 }
 
@@ -167,7 +168,10 @@ pub fn arrange_menu(
         let slot = match anchor {
             "top" => 0,
             "" | "bottom" => builtins.len(),
-            key => builtins.iter().position(|row| row.0 == key).unwrap_or(builtins.len()),
+            key => builtins.iter().position(|row| row.0 == key)
+                .or_else(|| if custom { None } else {
+                    pos.next_anchors.iter().find_map(|next| builtins.iter().position(|row| row.0 == next))
+                }).unwrap_or(builtins.len()),
         };
         slots[slot].push(i);
     }
@@ -210,6 +214,14 @@ mod placement_tests {
             (false,2,false),(true,3,true),(true,2,false)]);
         assert_eq!(arrange_menu(&commands, &exts, "unknown", &[], &anchors),
             arrange_menu(&commands, &exts, "bottom", &[], &empty));
+    }
+
+    #[test]
+    fn menu_hidden_anchor_uses_next_visible_shell_neighbor() {
+        let extensions=[("a".into(),MenuPlacement{anchor:"run_as_admin".into(),
+            next_anchors:vec!["open_with".into(),"sendto".into()],..Default::default()})];
+        let rows=arrange_menu(&[("open",false),("sendto",false)],&extensions,"system",&[],&HashMap::new());
+        assert_eq!(rows,[(false,0,false),(true,0,false),(false,1,false)]);
     }
 
     #[test]

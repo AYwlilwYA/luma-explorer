@@ -3099,13 +3099,22 @@ mod win_app {
             tracing::debug!(target: "luma_files::menu", session, discard = "target_changed", elapsed_us = req.started.elapsed().as_micros() as u64, "files menu tail");
             return;
         }
-        let Some(items) = crate::shell_ext::menu_snapshot(&req.paths, &req.dirs, false, req.extended_verbs).0
+        let (reply, complete) = crate::shell_ext::menu_snapshot(&req.paths, &req.dirs, false, req.extended_verbs);
+        req.awaiting = !complete;
+        let Some(items) = reply
             else {
                 tracing::debug!(target: "luma_files::menu", session, discard = "cache_miss", elapsed_us = req.started.elapsed().as_micros() as u64, "files menu tail");
                 return;
             };
         let scope = crate::shell_ext::menu_scope(&req.paths, &req.dirs);
-        let added = ctx.state.append_menu_extensions(scope, items);
+        let unlocked = ctx.floating_ctx_hover == (-1., -1.) && ctx.floating_ctx_pressed.is_none()
+            && ctx.menu_focus.is_none() && ctx.state.current_submenu().is_none()
+            && !ctx.floating_menu_bars.dragging();
+        let added = if complete && unlocked && !items.is_empty() {
+            ctx.state.begin_menu_extensions(scope, items)
+        } else {
+            ctx.state.merge_live_extensions(scope, items, unlocked)
+        };
         tracing::debug!(target: "luma_files::menu", session, added, elapsed_us = req.started.elapsed().as_micros() as u64, "files menu tail");
     }
 
@@ -3172,8 +3181,6 @@ mod win_app {
                 _ => cat.file.clone(),
             }
         });
-        let mut items = items;
-        crate::shell_ext::seed_photo_print(&mut items, &paths, &dirs);
         let count = ctx.state.begin_menu_extensions(scope, items);
         tracing::debug!(exact, count, elapsed_us = started.elapsed().as_micros() as u64, "files menu initial");
         if !exact {
@@ -7182,7 +7189,9 @@ mod win_app {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_HOVER_PREWARM);
                     }
-                    crate::shell_ext::fire_hover_prewarm_if_ready();
+                    if crate::shell_ext::fire_hover_prewarm_if_ready() {
+                        unsafe { let _ = SetTimer(Some(hwnd), TIMER_HOVER_PREWARM, 10, None); }
+                    }
                     return LRESULT(0);
                 }
                 if tid == TIMER_OLE_DRAG_CAPSULE {
