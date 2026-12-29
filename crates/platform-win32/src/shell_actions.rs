@@ -164,12 +164,35 @@ pub fn open_project_folder(dir: &str) {
     });
 }
 
+/// 设置窗口可以长期存在，禁止继承启动者的管道和其他可继承句柄。
+pub fn start_settings_page(page: usize) -> std::io::Result<(u32, std::os::windows::io::OwnedHandle, std::path::PathBuf)> {
+    use std::os::windows::{ffi::OsStrExt, io::{FromRawHandle, OwnedHandle}};
+    use windows::Win32::System::Threading::{
+        CreateProcessW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+    let app = shell_core::suite_apps::SuiteApp::Settings;
+    let exe = app.installed_path()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, app.filename()))?;
+    let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let mut command: Vec<u16> = format!("{} --tab {page}", app.filename()).encode_utf16().chain([0]).collect();
+    let startup = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+    let mut process = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessW(PCWSTR(path.as_ptr()), Some(PWSTR(command.as_mut_ptr())), None, None,
+            false, CREATE_NO_WINDOW, None, PCWSTR::null(), &startup, &mut process)
+            .map_err(std::io::Error::other)?;
+        drop(OwnedHandle::from_raw_handle(process.hThread.0));
+        Ok((process.dwProcessId, OwnedHandle::from_raw_handle(process.hProcess.0), exe))
+    }
+}
+
 /// Opens a URL or file/directory path with the default Windows handler asynchronously on the background STA worker.
 pub fn open_url_or_path(target: &str) {
     let owned = target.to_string();
     run_bg_shell(move || {
         if let Some(page) = shell_core::suite_apps::settings_page(&owned)
-            && shell_core::suite_apps::SuiteApp::Settings.launch(&["--tab", &page.to_string()]).is_ok()
+            && start_settings_page(page).is_ok()
         {
             return;
         }

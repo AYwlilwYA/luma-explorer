@@ -907,3 +907,10 @@
 - crates/platform-win32/src/takeover.rs 状态值 6 对应响应超时。设置页 win_app/takeover.rs 的 desktop_rows 仍使用 luma-ui/src/takeover_cards.rs 信息与警告组件。激活通知区分超时与版本不匹配，不覆盖权限错误。无登录策略和支持版本变化。
 
 - 17763 客机首轮 host122 发现普通超时误归因为版本不兼容，已恢复原错误语义。vm-out/host122b/unit.log 21 通过、1 子夹具忽略，settings.log 6 通过。消息窗口测试使用真实窗口属性和模拟时间，未验证匹配系统上的实际休眠恢复。report.log 记录 Explorer 退出、原生设置冷启动失败，cold.png 显示 0x87B20C15。检测到 UnrealEditor，立即 Stop、Reset、Status，未完成备用按钮与设置截图。后续检查发现 Warning 卡额外标注“无法读取”，已改用 Info，编译通过，待 guestlab/host122c.cmd 复核。
+
+### 123 无 Explorer 时直接打开已有设置页
+- 122 补测 vm-out/host122c：壳层 21 通过 1 子夹具忽略，设置 6 通过。客机无 Explorer 时 Windows 设置仍未启动；通知备用按钮打开 Luma 设置，host.png 确认接管页只显示“版本不匹配”，report.log 为 FALLBACK_ONLY。
+- 回退点 rollback/routes123。shell-core 的 suite_apps::settings_page 为 about、printers、network-wifisettings、connecteddevices、personalization 精确路由到现有页面，沿用 luma-settings 的导航、页面动效和单实例。显式系统入口、带参链接和无对应页的 Windows 功能保持原行为。通知仅接受校验过的设置 URI，验证实际前台目标页。platform-win32 的 start_settings_page 通过指定同目录可执行文件与数字页面编号启动，禁止继承句柄。壳层 spawn_settings 继续跟随鼠标所在屏。沿用 settings_route 和通知打开结果日志。
+- guestlab/pages123.cmd 在 17763 客机退出 Explorer 后验证 36、35、34、6、3、36，vm-out/pages123/report.log 均为 PID 3996、HWND 131358，无 SystemSettings。页面截图确认打印机和已保存网络，客机 WLAN 服务未运行，未测试真实连接。首轮重定向输出在关闭设置后才读完，后续用 pages123b 加入窗口仍响应时读完管道的断言。
+
+- pages123b 中仅将标准流设为空仍触发 stdio held open。改用 CreateProcessW 显式关闭句柄继承，保留启动进程身份和定位规则。壳、设置、文件管理器 release 联合构建通过。guestlab/pages123c.cmd 已备好，UnrealEditor 运行中，待验证最终启动路径、管道关闭与切页。

@@ -113,6 +113,11 @@ mod tests {
             ("dateandtime", page::TIME),
             ("privacy", page::PRIVACY),
             ("easeofaccess", page::ACCESS),
+            ("about", page::ABOUT),
+            ("printers", page::PRINTERS),
+            ("network-wifisettings", page::SAVED_WIFI),
+            ("connecteddevices", page::DEVICES),
+            ("personalization", page::PERSONALIZATION),
             ("windowsupdate", page::UPDATE_STATUS),
             ("windowsupdate-history", page::UPDATE_HISTORY),
         ] {

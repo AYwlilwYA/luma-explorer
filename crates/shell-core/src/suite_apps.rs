@@ -35,6 +35,14 @@ impl SuiteApp {
 
 pub fn settings_page(uri: &str) -> Option<usize> {
     use shell_protocol::settings_page as page;
+    if !uri.get(..12).is_some_and(|s| s.eq_ignore_ascii_case("ms-settings:")) {
+        return None;
+    }
+    let normalized;
+    let uri = if uri.bytes().any(|b| b.is_ascii_uppercase()) {
+        normalized = uri.to_ascii_lowercase();
+        normalized.as_str()
+    } else { uri };
     let route = match uri {
         "ms-settings:" => page::HOME,
         "ms-settings:windowsupdate" => page::UPDATE_STATUS,
@@ -48,7 +56,12 @@ pub fn settings_page(uri: &str) -> Option<usize> {
         "ms-settings:taskbar" => page::DOCK,
         "ms-settings:mousetouchpad" => page::MOUSE,
         "ms-settings:easeofaccess-keyboard" => page::KEYBOARD,
-        "ms-settings:network-status" | "ms-settings:network" => 7,
+        "ms-settings:network-status" | "ms-settings:network" => page::NETWORK,
+        "ms-settings:about" => page::ABOUT,
+        "ms-settings:printers" => page::PRINTERS,
+        "ms-settings:network-wifisettings" => page::SAVED_WIFI,
+        "ms-settings:connecteddevices" => page::DEVICES,
+        "ms-settings:personalization" => page::PERSONALIZATION,
         "ms-settings:network-proxy" => page::PROXY,
         "ms-settings:bluetooth" => page::BLUETOOTH,
         "ms-settings:network-wifi" => page::WIFI,
@@ -131,10 +144,18 @@ mod tests {
             ("easeofaccess-keyboard", 20),
             ("network", 7),
             ("network-status", 7),
+            ("about", 36),
+            ("printers", 35),
+            ("network-wifisettings", 34),
+            ("connecteddevices", 6),
+            ("personalization", 3),
         ] {
             assert_eq!(settings_page(&format!("ms-settings:{uri}")), Some(id));
+            assert_eq!(settings_page(&format!("MS-SETTINGS:{uri}")), Some(id));
         }
         for uri in [
+            "ms-settings:printers?device=1",
+            "ms-settings:network-wifisettings#profile",
             "ms-settings:windowsdefender",
             "ms-settings:display-advancedgraphics",
             "ms-settings:privacy-microphone",

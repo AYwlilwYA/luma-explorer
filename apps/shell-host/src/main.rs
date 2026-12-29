@@ -8314,8 +8314,7 @@ fn run_windows_host() {
         }
 
         fn spawn_luma_settings_exe(initial_tab: usize) -> bool {
-            let launched = shell_core::suite_apps::SuiteApp::Settings.installed_path().is_some_and(|exe|
-                launch_placement::spawn(std::process::Command::new(exe).arg("--tab").arg(initial_tab.to_string())).is_ok());
+            let launched = launch_placement::spawn_settings(initial_tab).is_ok();
             log_input_event("settings",&format!("settings_route page={initial_tab} launched={launched}"));
             launched
         }

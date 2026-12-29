@@ -6503,8 +6503,7 @@ pub mod win {
                                 }
                             }
                             "computer_properties" => {
-                                let page = shell_protocol::settings_page::ABOUT.to_string();
-                                if shell_core::suite_apps::SuiteApp::Settings.launch(&["--tab", &page]).is_err()
+                                if platform_win32::shell_actions::start_settings_page(shell_protocol::settings_page::ABOUT).is_err()
                                     && ShellExecuteW(None, w!("open"), w!("ms-settings:about"), None, None, SW_SHOWNORMAL).0 as isize <= 32
                                 {
                                     emit(&events, hwnd_raw, WorkerEvent::Toast("无法打开关于本机".into()));

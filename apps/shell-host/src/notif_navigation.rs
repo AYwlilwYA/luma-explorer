@@ -13,7 +13,8 @@ fn valid_uri(uri: &str) -> bool {
         let host = address.split(['/', '?', '#']).next().unwrap_or_default();
         return !host.is_empty() && !host.contains('@');
     }
-    if let Some(page) = uri.strip_prefix("ms-settings:") {
+    if uri.get(..12).is_some_and(|scheme| scheme.eq_ignore_ascii_case("ms-settings:")) {
+        let page = &uri[12..];
         return page.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     }
     uri.strip_prefix("mailto:").is_some_and(|mail| {
@@ -210,13 +211,13 @@ impl Pending {
         }};
         let intent = crate::launch_placement::NotificationIntent::capture();
         Self::spawn(id, banner, move |deadline, live| {
-            let exe = shell_core::suite_apps::SuiteApp::Settings.installed_path().ok_or("settings_missing")?;
             let query = unsafe { RegisterWindowMessageW(&HSTRING::from(shell_protocol::settings_page::PAGE_QUERY)) };
             if query == 0 { return Err("settings_query"); }
             let current = || live.strong_count() != 0 && std::time::Instant::now() < deadline;
             if !current() || !intent.unchanged() { return Err("superseded"); }
-            crate::launch_placement::spawn(std::process::Command::new(exe).arg("--tab").arg(page.to_string()))
-                .map_err(|_| "settings_launch_failed")?;
+            crate::launch_placement::spawn_settings(page).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound { "settings_missing" } else { "settings_launch_failed" }
+            })?;
             // 单实例转发会让新进程立即退出，向实际前台窗口核对目标页。
             while current() {
                 unsafe {
@@ -292,6 +293,40 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn settings_links_preserve_validated_targets() {
+        assert_eq!(target("System", Some("MS-SETTINGS:printers")), Target::Direct("MS-SETTINGS:printers".into()));
+        for path in ["MS-SETTINGS:printers?device=1", "ms-settings:about#x", "ms-settings:about/other"] {
+            assert_eq!(target("System", Some(path)), Target::Unknown);
+        }
+    }
+
+    #[cfg(windows)]
+    fn confirm_settings_page(path: String) {
+        let job = Pending::launch((7, 1), true, path.clone()).unwrap();
+        loop {
+            if let Some(result) = job.poll() {
+                assert_eq!(result, OpenOutcome::Opened, "{path}");
+                eprintln!("confirmed {path}");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "固定客机验证已保存网络、打印机与系统信息的冷启动及切页"]
+    fn guest_local_settings_pages() {
+        assert_eq!(std::env::var("LUMA_RESUME_LAB").as_deref(), Ok("activate50"));
+        for uri in ["ms-settings:about", "MS-SETTINGS:printers", "ms-settings:network-wifisettings",
+                    "ms-settings:connecteddevices", "ms-settings:personalization", "ms-settings:about"] {
+            let Target::Direct(path) = target("System", Some(uri)) else { panic!() };
+            confirm_settings_page(path);
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "固定客机验证更新通知冷启动与复用切页"]
@@ -299,16 +334,7 @@ mod tests {
         assert_eq!(std::env::var("LUMA_RESUME_LAB").as_deref(), Ok("activate50"));
         for uri in [None, Some("ms-settings:windowsupdate-history"), Some("ms-settings:windowsupdate")] {
             let Target::Direct(path) = target("Windows.SystemToast.WindowsUpdate", uri) else { panic!() };
-            let job = Pending::launch((7, 1), true, path.clone()).unwrap();
-            loop {
-                if let Some(result) = job.poll() {
-                    assert_eq!(result, OpenOutcome::Opened, "{path}");
-                    eprintln!("confirmed {path}");
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1200));
+            confirm_settings_page(path);
         }
     }
 

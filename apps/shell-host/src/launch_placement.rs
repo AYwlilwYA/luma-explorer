@@ -327,6 +327,18 @@ fn follow(origin: Option<Origin>, child: Child, image: Option<String>) {
     }
 }
 
+pub(crate) fn spawn_settings(page: usize) -> std::io::Result<()> {
+    let origin = Origin::capture();
+    let (pid, handle, exe) = platform_win32::shell_actions::start_settings_page(page)?;
+    if let Some(origin) = origin {
+        let _ = std::thread::Builder::new().name("luma-launch-follow".into()).spawn(move || {
+            let fresh = origin.started_process(HANDLE(handle.as_raw_handle()));
+            track(origin, pid, exe.to_str().filter(|s| local_exe(s)).map(str::to_owned), false, fresh);
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<()> {
     let origin = Origin::capture();
     let child = cmd.spawn()?;
@@ -926,8 +938,7 @@ pub(crate) fn open(path: &str) {
 pub(crate) fn open_url_or_path(path: &str) {
     if path == "ms-screenclip:" && crate::pure_shortcuts::capture_region() { return; }
     if let Some(page) = crate::settings_routes::uri(path) {
-        if let Some(exe) = SuiteApp::Settings.installed_path()
-            && spawn(Command::new(exe).arg("--tab").arg(page.to_string())).is_ok() { return; }
+        if spawn_settings(page).is_ok() { return; }
     }
     open(path);
 }
