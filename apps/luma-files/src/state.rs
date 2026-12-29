@@ -2964,7 +2964,7 @@ impl LumaFilesState {
         let mut carry = false;
         for mut item in items {
             if self.active_ext_verbs.iter().chain(&self.menu_group_sources).chain(&unique)
-                .any(|e| same_action(e, &item)) {
+                .any(|e| same_action(e, &item) || (crate::shell_ext::print_command(&item.command) && crate::shell_ext::print_command(&e.command))) {
                 carry |= item.placement.before || item.placement.after;
                 continue;
             }
@@ -5358,6 +5358,29 @@ mod tests {
         p.selected_paths.insert(r"F:\test\c".to_owned());
         assert!(st.menu_selection(None).is_none());
         assert!(!st.menu_targets_match(9, tab, pane, request, &paths));
+    }
+
+    #[test]
+    fn photo_first_frame_has_one_executable_print_after_late_extension() {
+        let mut st = LumaFilesState::new(r"F:\fixtures".into());
+        let path = r"F:\fixtures\photo.png".to_owned();
+        st.current_tab_mut().left.selected_paths.insert(path.clone());
+        st.current_tab_mut().left.primary_selected = Some(path.clone());
+        st.ctx_menu_target_path = Some(path.clone());
+        st.active_popup = ActivePopup::ContextMenu { x: 2, y: 3, pane: PaneId::Left, submenu: None };
+        let mut items = vec![];
+        crate::shell_ext::seed_photo_print(&mut items, &[path], &[false]);
+        let command = items[0].command.clone();
+        let mut late = items[0].clone();
+        late.command = "icom:0:Print(P)\u{1f}print".into();
+        late.label = "Print(P)".into();
+        st.begin_menu_extensions("file",items);
+        for _ in 0..2 {
+            let menu = crate::menu_model::build_item_menu(&st, PaneId::Left, None);
+            assert!(st.menu_has_command(&command));
+            assert_eq!(menu.commands.iter().filter(|item| item.label == "打印" && item.enabled).count(),1);
+            assert_eq!(st.append_menu_extensions("file", vec![late.clone()]),0);
+        }
     }
 
     #[test]

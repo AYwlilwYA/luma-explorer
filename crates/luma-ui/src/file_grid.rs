@@ -265,17 +265,14 @@ impl FileGrid {
         if !thumbnail && crate::current_motion_budget().allows_physics_transform {
             picture.y += pressed - tile.hover * 1.5 * (1. - pressed);
         }
-        let mut image_hit = picture;
+        // 位图按比例留白时，右键仍覆盖图标的布局槽，且悬停位移不会挪走热区。
+        let image_hit = self.image_rect(cell);
         if let Some((bmp, alpha)) = tile.bitmap {
             let sz = unsafe { bmp.GetPixelSize() };
             if let Some(dst) = fit_bitmap(picture, sz.width, sz.height, tile.icon_scale) {
-                image_hit = dst;
                 c.draw_bitmap(bmp, dst, alpha);
             }
         } else {
-            let size = picture.w.min(88.);
-            image_hit = RectF::new(picture.x + (picture.w - size) / 2.,
-                picture.y + (picture.h - size) / 2., size, size);
             draw_icon(
                 &c.target,
                 &c.brush,

@@ -976,7 +976,7 @@ impl QueryLane {
 }
 /// Helper automatically exits cleanly after 75s idle (within 60-90s window) releasing all COM DLLs.
 pub const SHELL_HELPER_IDLE_EXIT_SECS: u64 = 75;
-pub const HOVER_PREWARM_DEBOUNCE_MS: u64 = 65;
+pub const HOVER_PREWARM_DEBOUNCE_MS: u64 = 40;
 
 /// JSON-line IPC request sent to `--shell-helper serve` over the named pipe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1867,7 +1867,23 @@ fn same_parent(paths: &[String]) -> bool {
 }
 
 #[cfg(windows)]
-fn print_command(command: &str) -> bool {
+const PHOTO_PRINT: &str = "icom:0:打印\u{1f}print";
+
+#[cfg(windows)]
+pub fn seed_photo_print(items: &mut Vec<ShellExtEntry>, paths: &[String], dirs: &[bool]) {
+    if !(1..=64).contains(&paths.len()) || paths.len()!=dirs.len() || dirs.contains(&true)
+        || !same_parent(paths) || !paths.iter().all(|p| std::path::Path::new(p).is_absolute() && is_photo_path(p)) {
+        return;
+    }
+    items.retain(|item| !print_command(&item.command));
+    items.insert(0, ShellExtEntry {
+        id: "icom:打印".into(), label: "打印".into(), command: PHOTO_PRINT.into(),
+        scope: ShellExtScope::File, placement: Default::default(), icon_bgra: None, sub_items: vec![],
+    });
+}
+
+#[cfg(windows)]
+pub fn print_command(command: &str) -> bool {
     let (base, verb) = command.split_once('\u{1f}').unwrap_or((command, ""));
     let Some(label) = base.strip_prefix("icom:0:") else { return false };
     verb.eq_ignore_ascii_case("print") || (verb.is_empty() && matches!(
@@ -1896,7 +1912,7 @@ fn print_refusal(command: &str, paths: &[String]) -> Option<&'static str> {
     }
     if paths.len() > 1 {
         let any_photo = paths.iter().any(|p| is_photo_path(p));
-        let all_photo = paths.iter().all(|p| is_photo_path(p) && std::path::Path::new(p).is_file());
+        let all_photo = paths.iter().all(|p| is_photo_path(p));
         if any_photo && !all_photo {
             return Some("图片与其他类型混合选择时不支持批量打印，请只选择图片");
         }
@@ -3153,7 +3169,12 @@ mod win_reg {
                 && child_pidls.len() == paths.len()
             {
                 let owner = windows::Win32::Foundation::HWND::default();
-                if let Ok(ctx) = folder.GetUIObjectOf::<IContextMenu>(owner, &child_pidls, None)
+                // 图片向导只需要选区数据，避免再次枚举第三方菜单。
+                if command == Some(super::PHOTO_PRINT) && paths.len() <= 64 && photo_selection(paths) {
+                    status = folder.GetUIObjectOf::<windows::Win32::System::Com::IDataObject>(
+                        owner, &child_pidls, None,
+                    ).and_then(|data| show_photo_printer(&data)).map_or_else(|err| err.code().0, |_| 0);
+                } else if let Ok(ctx) = folder.GetUIObjectOf::<IContextMenu>(owner, &child_pidls, None)
                     && let Ok(hmenu) = CreatePopupMenu()
                 {
                     if ctx
@@ -6247,6 +6268,20 @@ mod b4_print_policy_tests {
         assert_eq!(win_reg::classic_menu_flags(false) & CMF_EXTENDEDVERBS, 0);
         assert_ne!(win_reg::classic_menu_flags(true) & CMF_EXTENDEDVERBS, 0);
         assert_ne!(win_reg::classic_menu_flags(false) & windows::Win32::UI::Shell::CMF_EXPLORE, 0);
+    }
+
+    #[test]
+    fn photo_cold_first_frame_print() {
+        let mut items = vec![];
+        let photos = vec![r"C:\album\a.jpg".into(), r"C:\album\b.PNG".into()];
+        for _ in 0..2 { seed_photo_print(&mut items, &photos, &[false,false]); }
+        assert_eq!(items.len(),1);
+        assert!(print_command(&items[0].command));
+        items.clear();
+        seed_photo_print(&mut items, &photos, &[true,false]);
+        seed_photo_print(&mut items, &[r"C:\album\a.jpg".into(),r"D:\b.png".into()], &[false,false]);
+        seed_photo_print(&mut items, &["archive://a.jpg".into()], &[false]);
+        assert!(items.is_empty());
     }
 
     #[test]

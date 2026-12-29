@@ -3172,6 +3172,8 @@ mod win_app {
                 _ => cat.file.clone(),
             }
         });
+        let mut items = items;
+        crate::shell_ext::seed_photo_print(&mut items, &paths, &dirs);
         let count = ctx.state.begin_menu_extensions(scope, items);
         tracing::debug!(exact, count, elapsed_us = started.elapsed().as_micros() as u64, "files menu initial");
         if !exact {
@@ -6923,9 +6925,9 @@ mod win_app {
                 APP.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
                         finish_menu(ctx, wparam.0 as u64);
+                        if ctx.state.floating_anchor().is_some() { sync_floating_ctx_menu(ctx); }
                     }
                 });
-                repaint(hwnd);
                 LRESULT(0)
             }
             crate::image_queue::WM_IMAGES_READY => {
@@ -7341,6 +7343,7 @@ mod win_app {
                     let mut still_active = false;
                     let mut advanced = false;
                     let mut overlay_only = false;
+                    let mut overlay_drawn = false;
                     APP.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut() && let Some(ctx) = guard.as_mut() {
                             advanced = true;
@@ -7401,9 +7404,11 @@ mod win_app {
                             if ctx.state.closing_ctx_menu && !ctx_act {
                                 ctx.state.complete_ctx_menu_close();
                                 sync_floating_ctx_menu(ctx);
+                                overlay_drawn = true;
                             } else if was_animating || ctx_act || sub_act || bar_act {
                                 overlay_only = !still_active && !was_hint && ctx.floating_origin.is_some();
                                 sync_floating_ctx_menu(ctx);
+                                overlay_drawn = true;
                                 still_active = true;
                             }
                             if hint_act {
@@ -7427,7 +7432,11 @@ mod win_app {
                             MOTION_INTERVAL.set((0, 0));
                         }
                     }
-                    if !overlay_only { repaint(hwnd); }
+                    // 菜单和列表同帧都有动画时，浮层只提交一次。
+                    if !overlay_only {
+                        if overlay_drawn { unsafe { let _ = InvalidateRect(Some(hwnd), None, false); } }
+                        else { repaint(hwnd); }
+                    }
                     return LRESULT(0);
                 }
                 unsafe {
