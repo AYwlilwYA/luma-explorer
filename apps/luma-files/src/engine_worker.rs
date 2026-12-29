@@ -4843,6 +4843,7 @@ pub mod win {
 
     mod drive_probe { include!("drive_probe.rs"); }
     pub use drive_probe::DriveTarget;
+    pub(crate) use drive_probe::helper_exit as drive_helper_exit;
 
     fn start_places_worker(probes: drive_probe::Queue, browser: Browser, events: Arc<Mutex<Vec<WorkerEvent>>>, hwnd_raw: isize) -> mpsc::SyncSender<()> {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -5318,7 +5319,7 @@ pub mod win {
                                 cloud: None,
                                 cloud_placeholder: false,
                                 tag: None,
-                                drive_used_ratio: Some(used_ratio),
+                                drive_used_ratio: (used_ratio >= 0.).then_some(used_ratio),
                             }
                         })
                         .collect();

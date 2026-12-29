@@ -44,6 +44,9 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
+    if let Some(code) = engine_worker::win::drive_helper_exit() {
+        std::process::exit(code);
+    }
     if let Some(code) = registered_preview::helper_exit() {
         std::process::exit(code);
     }

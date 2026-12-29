@@ -919,3 +919,7 @@
 - 123 补验 vm-out/pages123c，退出 Explorer 后本地设置 36→35→34→6→3→36 复用 PID 508、HWND 131362，窗口存活时 7 ms 读完管道。合计 15 passed，3 ignored。未测试 Win11 原生设置冷启动。
 - 回退点 rollback/drives124。apps/luma-files/src/drive_probe.rs 将已识别的共享盘符先显示为网络驱动器，三条独立线程按盘符合并查询。engine_worker.rs 分别发布侧栏与此电脑的初始内容，main.rs 按目标窗格、请求和 state.rs 侧栏代次原位补齐。日志 RUST_LOG=luma_files::network=debug 记录耗时，不记录路径。
 - 固定 Win10 客机执行 guestlab/map124.cmd 后同一会话执行 map124b.cmd。初次共享路径直接运行测试无输出，改为复制到客机校验再执行。100 次刷新合并单测通过，vm-out/map124b/drives.png 可见 Q→R→Z 的名称及三盘一致的 189 GB 可用 / 932 GB，本地与 UNC 均可继续导航。未实测跨机器 SMB 断线。三个系统查询同时长时间阻塞仍会延后其他映射盘的容量补齐。
+
+### 125 映射盘容量探测超时与刷新
+- 回退点 rollback/drives125。apps/luma-files/src/drive_probe.rs 在三个后台槽位中以当前程序的 --luma-network-volume 单盘符入口隔离网络提供程序。main.rs 在普通窗口启动前分流。每次启动后限时 4 秒，排队时间另计。查询失败、容量不可用、超时均保留盘符和 F5 重试提示。engine_worker.rs 将未知容量作为 None，沿用 renderer.rs 的 render_pane 和 crates/luma-ui/src/device_grid.rs 的 Cell::draw，避免显示空的容量条。RUST_LOG=luma_files::network=debug 记录结果和时长。
+- Win10 固定客机 guestlab/map125.cmd，vm-out/map125/tests.log 中三项通过，独立睡眠夹具由超时用例调用，短时限 400ms。fil_mapped.log 初始三个查询 627–720ms，进入此电脑 137–239ms，F5 后 179–229ms，均在子进程正常退出后解析成功。refresh.png 三盘容量一致，report.log 切至本地与 UNC 后 DONE。同名进程总数含其他用途，不能当作探测进程数量。尚未验证真实 SMB 掉线及超时画面。客机已 Stop、Reset、Status 关机。
