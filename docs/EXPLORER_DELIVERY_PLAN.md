@@ -859,3 +859,7 @@
 ### 111. 第五批 · 取消设备传输
 - 在文件管理器的更多菜单查看本窗口设备批次进度并取消。设备和云文件命令在开菜单时绑定原任务，结束后保留禁用行，避免误点下一批。沿用 luma-ui 的 file_menu，renderer.rs 编排，state.rs 保存弱引用，main.rs 派发。transfer_report.rs 持有取消信号，portable.rs 检查来源，file-engine 的 portable_transfer.rs 在 Windows 逐项复制与删除前复核。已经执行的项目不回滚，在途项目仍可能完成。日志 luma_files::portable 记录 cancel_requested。
 - 固定客机运行 guestlab/device111.cmd，见 vm-out/device111/run.log。四组分别通过 3、1、16、1 项。Windows Shell 临时目录两项复制取消第二项后仅 one.txt（7 字节）。覆盖旧菜单禁用、新批次隔离、取消后不派发删除。设备根枚举为 0，未验证实体手机、断线或实际设备删除。已关机复位。
+
+### 112. 第五批 · 设备传输核对失败定位
+- file-engine 的 portable_transfer.rs 区分来源序号、目标目录和整批准备错误。luma-files 的 portable.rs 和 transfer_report.rs 将第一个核对失败的源项标为失败，其余未开始，目标错误与取消不归咎源项。沿用 luma-ui 报告列表、失败色和复制筛选结果。luma_files::portable 的 source_check_failed 仅记序号与数量。执行阶段仍使用 Shell 逐项回执。
+- 固定客机运行 guestlab/device112.cmd，vm-out/device112/run.log 四组通过 3、1、17、1 项。过期令牌验证整批未提交，中间来源与取消用构造的错误验证，Windows Shell 临时文件实测第二项占用保留第一项成功。未连接真实 MTP，未实测设备拔出。虚幻引擎重启后已 Stop、Reset、Status 确认关机复位。

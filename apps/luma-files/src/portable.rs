@@ -240,7 +240,7 @@ pub(super) fn run(
                 .collect::<Vec<_>>();
             (outcomes, reason)
         }
-        Err(msg) => (vec![Outcome::Pending; sources.len()], Some(msg)),
+        Err(failure) => failure.report(sources.len()),
     };
     Arc::new(Report::new(
         id,
@@ -285,13 +285,50 @@ fn interrupted_device_batch_guidance() {
     assert!(interruption_reason(&b, "设备复制").is_none());
 }
 
+#[derive(Debug)]
+enum CheckFailure {
+    Source(usize, String),
+    Destination(String),
+    Batch(String),
+}
+
+impl CheckFailure {
+    fn report(self, count: usize) -> (Vec<crate::transfer_report::Outcome>, Option<String>) {
+        use crate::transfer_report::Outcome;
+        let mut outcomes = vec![Outcome::Pending; count];
+        let reason = match self {
+            Self::Source(i, why) => {
+                tracing::debug!(target:"luma_files::portable", index=i, count, "source_check_failed");
+                outcomes[i] = Outcome::Failed;
+                format!("第 {} 项核对失败，{why} · 整批未提交", i + 1)
+            }
+            Self::Destination(why) => format!("目标目录不可用，{why} · 整批未提交"),
+            Self::Batch(why) => why,
+        };
+        (outcomes, Some(reason))
+    }
+}
+
+impl From<file_engine::shell::PreparationError> for CheckFailure {
+    fn from(err: file_engine::shell::PreparationError) -> Self {
+        use file_engine::shell::PreparationError::*;
+        match err {
+            Source(_, Error::Cancelled) | Destination(Error::Cancelled) | Batch(Error::Cancelled) =>
+                Self::Batch("核对已取消，未向设备提交操作".into()),
+            Source(i, e) => Self::Source(i, friendly_error(&e)),
+            Destination(e) => Self::Destination(friendly_error(&e)),
+            Batch(e) => Self::Batch(friendly_error(&e)),
+        }
+    }
+}
+
 fn perform(
     browser: &Browser,
     paths: &[PathBuf],
     dest: Option<PathBuf>,
     owner: isize,
     task: &crate::transfer_report::DeviceTask,
-) -> Result<file_engine::shell::PortableBatch, String> {
+) -> Result<file_engine::shell::PortableBatch, CheckFailure> {
     let resolve = |path: PathBuf, is_source: bool| -> Result<ShellLocation, String> {
         if task.cancelled() { return Err("核对已取消，未向设备提交操作".into()); }
         if path.is_absolute() {
@@ -335,17 +372,22 @@ fn perform(
     };
     let sources = paths
         .iter()
-        .map(|p| {
-            let source = resolve(p.clone(), true)?;
+        .enumerate()
+        .map(|(i, p)| {
+            let source = resolve(p.clone(), true).map_err(|why| {
+                if task.cancelled() { CheckFailure::Batch(why) } else { CheckFailure::Source(i, why) }
+            })?;
             task.checked();
-            Ok::<_, String>(source)
+            Ok::<_, CheckFailure>(source)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let to = dest.map(|d| resolve(d, false)).transpose()?;
-    if task.cancelled() { return Err("核对已取消，未向设备提交操作".into()); }
+    let to = dest.map(|d| resolve(d, false)).transpose().map_err(|why| {
+        if task.cancelled() { CheckFailure::Batch(why) } else { CheckFailure::Destination(why) }
+    })?;
+    if task.cancelled() { return Err(CheckFailure::Batch("核对已取消，未向设备提交操作".into())); }
     task.dispatch();
-    file_engine::shell::portable_batch_cancellable(&sources, to.as_ref(), HWND(owner as _), task.cancel.clone())
-        .map_err(|e| friendly_error(&e))
+    file_engine::shell::prepare_portable_batch(&sources, to.as_ref(), HWND(owner as _), task.cancel.clone())
+        .map_err(CheckFailure::from)
 }
 pub(super) fn open(path: &str) -> Result<(), Error> {
     let dev = lookup(path).ok_or(Error::NotFound)?;
@@ -399,8 +441,28 @@ fn expired_device_batch_never_reaches_shell() {
         0,
         &task,
     );
-    assert!(r.summary.contains("未开始 2"));
+    assert!(r.summary.contains("失败 1") && r.summary.contains("未开始 1"));
+    assert!(r.text().contains("第 1 项核对失败"));
     assert!(r.text().contains("会话已过期"));
+    assert!(!r.text().contains("shell:Devices/"));
+}
+
+#[test]
+fn preparation_failure_marks_only_the_offending_source() {
+    use crate::transfer_report::Outcome::{Failed, Pending};
+    use file_engine::shell::PreparationError;
+    let (rows, why) = CheckFailure::from(PreparationError::Source(1, Error::NotFound)).report(3);
+    assert_eq!(rows, [Pending, Failed, Pending]);
+    assert!(why.unwrap().contains("第 2 项核对失败"));
+    let (rows, why) = CheckFailure::from(PreparationError::Source(1, Error::Cancelled)).report(3);
+    assert_eq!(rows, [Pending; 3]);
+    assert!(why.unwrap().contains("已取消"));
+    let browser = Browser::start().unwrap();
+    let mut slot = crate::transfer_report::DeviceSlot::default();
+    let task = slot.begin(1, false).unwrap();
+    let r = run(&browser, vec![r"C:\sample.txt".into()], Some("shell:Devices/expired".into()), 0, &task);
+    assert_eq!(r.outcomes, [Pending]);
+    assert!(r.text().contains("目标目录不可用"));
     assert!(!r.text().contains("shell:Devices/"));
 }
 

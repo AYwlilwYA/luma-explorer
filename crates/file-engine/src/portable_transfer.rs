@@ -236,6 +236,29 @@ pub fn portable_batch_cancellable(
     owner: HWND,
     cancel: Arc<AtomicBool>,
 ) -> Result<PortableBatch, Error> {
+    prepare_portable_batch(items, dest, owner, cancel).map_err(|err| match err {
+        PreparationError::Source(_, e) | PreparationError::Destination(e) | PreparationError::Batch(e) => e,
+    })
+}
+
+// 仅报告 PerformOperations 前的失败。执行后的部分成功由逐项回执表示。
+#[derive(Debug)]
+pub enum PreparationError {
+    Source(usize, Error),
+    Destination(Error),
+    Batch(Error),
+}
+
+impl From<Error> for PreparationError {
+    fn from(error: Error) -> Self { Self::Batch(error) }
+}
+
+pub fn prepare_portable_batch(
+    items: &[ShellLocation],
+    dest: Option<&ShellLocation>,
+    owner: HWND,
+    cancel: Arc<AtomicBool>,
+) -> Result<PortableBatch, PreparationError> {
     if items.is_empty()
         || items.iter().any(|src| match src {
             ShellLocation::Item(_) => false,
@@ -244,29 +267,31 @@ pub fn portable_batch_cancellable(
         })
         || matches!(dest, Some(ShellLocation::Root(_)))
     {
-        return Err(Error::InvalidInput);
+        return Err(Error::InvalidInput.into());
     }
-    if cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+    if cancel.load(Ordering::Acquire) { return Err(Error::Cancelled.into()); }
     let _sta = Sta::enter()?;
-    let folder = dest.map(item_at).transpose()?;
+    let folder = dest.map(item_at).transpose().map_err(PreparationError::Destination)?;
     if let (Some(ShellLocation::Item(_)), Some(to)) = (dest, &folder) {
-        let info = describe(to)?;
+        let info = describe(to).map_err(PreparationError::Destination)?;
         if !info.is_directory || info.file_system_path.is_some() {
-            return Err(Error::InvalidInput);
+            return Err(PreparationError::Destination(Error::NotDirectory));
         }
     }
     let sources = items
         .iter()
-        .map(|src| {
-            if cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
-            let item = item_at(src)?;
-            if matches!(src, ShellLocation::Item(_)) && describe(&item)?.file_system_path.is_some()
+        .enumerate()
+        .map(|(index, src)| {
+            if cancel.load(Ordering::Acquire) { return Err(Error::Cancelled.into()); }
+            let at_source = |e| PreparationError::Source(index, e);
+            let item = item_at(src).map_err(at_source)?;
+            if matches!(src, ShellLocation::Item(_)) && describe(&item).map_err(at_source)?.file_system_path.is_some()
             {
-                return Err(Error::InvalidInput);
+                return Err(at_source(Error::InvalidInput));
             }
             Ok(item)
         })
-        .collect::<Result<Vec<_>, Error>>()?;
+        .collect::<Result<Vec<_>, PreparationError>>()?;
     execute(&sources, folder.as_ref(), owner, FOFX_EARLYFAILURE, cancel)
 }
 
@@ -276,7 +301,7 @@ fn execute(
     owner: HWND,
     flags: FILEOPERATION_FLAGS,
     cancel: Arc<AtomicBool>,
-) -> Result<PortableBatch, Error> {
+) -> Result<PortableBatch, PreparationError> {
     let op: IFileOperation =
         unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) }
             .map_err(browse_error)?;
@@ -286,20 +311,20 @@ fn execute(
             op.SetOwnerWindow(owner).map_err(browse_error)?;
         }
         op.SetOperationFlags(flags).map_err(browse_error)?;
-        for item in items {
-            if cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+        for (index, item) in items.iter().enumerate() {
+            if cancel.load(Ordering::Acquire) { return Err(Error::Cancelled.into()); }
             let slot = Arc::new(Mutex::new(Receipt::default()));
             let sink: IFileOperationProgressSink = Sink(slot.clone(), cancel.clone()).into();
             if let Some(to) = folder {
                 op.CopyItem(item, to, PCWSTR::null(), &sink)
-                    .map_err(browse_error)?;
+                    .map_err(|e| PreparationError::Source(index, browse_error(e)))?;
             } else {
-                op.DeleteItem(item, &sink).map_err(browse_error)?;
+                op.DeleteItem(item, &sink).map_err(|e| PreparationError::Source(index, browse_error(e)))?;
             }
             results.push((slot, sink));
         }
         // 即使整批被取消，也保留 Windows 已明确回报的逐项结果。
-        if cancel.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+        if cancel.load(Ordering::Acquire) { return Err(Error::Cancelled.into()); }
         let result = op.PerformOperations();
         let aborted = op.GetAnyOperationsAborted();
         let outcomes = results

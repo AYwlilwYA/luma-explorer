@@ -110,6 +110,7 @@ pub(crate) struct Report {
     pub reason: Option<String>,
     pub summary: String,
     incomplete: Vec<usize>,
+    failed_check: bool,
     source_keys: Option<Vec<PathBuf>>,
 }
 
@@ -174,6 +175,7 @@ impl Report {
         .collect::<Vec<_>>()
         .join("  ·  ");
         tracing::debug!(target:"luma_files::results", id, ?counts, "finished");
+        let failed_check = verb.starts_with("设备") && outcomes.contains(&Outcome::Failed);
         Self {
             id,
             verb,
@@ -183,6 +185,7 @@ impl Report {
             reason,
             summary,
             incomplete,
+            failed_check,
             source_keys: None,
         }
     }
@@ -211,6 +214,8 @@ impl Report {
                 .reason
                 .clone()
                 .unwrap_or_else(|| "操作中断，请核对已写入内容".into()),
+            Outcome::Pending if self.failed_check =>
+                "本批核对未通过，此项未执行".into(),
             Outcome::Pending => self
                 .reason
                 .clone()
