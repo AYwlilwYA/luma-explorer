@@ -821,3 +821,7 @@
 - portable::changed_directories 复制取目标，删除取进程内设备枚举记录的父目录，整批未开始不刷新。PortableChanged 与 portable_refresh_jobs 只刷新当前窗口匹配的标签和窗格，跳过搜索与隐藏右栏。加载或两栏交接中按请求号及路径合并等待项。存储层为空提示解锁并允许文件传输，普通空目录仍按空目录显示。沿用原列表和状态栏，已有内容刷新报错时保留并提示 F5。luma_files::portable 记录目录和窗格数量。
 - 回退点 rollback/portable102。首轮 vm-out/dev102/run.log 11 通过、2 失败、2 忽略，随后脚本停止。两项测试默认 pending_navigation 为真、默认左右栏同路径，和用例预期不符。修改初始化并增加等待断言后 release 测试程序编译通过。因 Unreal Editor 再次运行，已停机复位，guestlab/dev102b.cmd 待复测，证据目录 vm-out/dev102b。设备父目录用受控 Shell 样本，不证明真实手机解锁、断线和重连。
 - 复测结果 f580ad4。固定客机 guestlab/dev102b.cmd，vm-out/dev102b/run.log 与 partial.log、pages.log。13 项通过，2 项隔离用例在第二组与另 2 项共享测试一起运行，4 项均通过。覆盖后台窗格更新、跳过搜索、双栏交接后合并刷新、设备存储为空与普通空目录、父目录去重。父目录测试由本地 Shell 项目模拟设备目录层级，未接实体手机。
+
+### 103. 第五批 · 云文件操作后保留搜索与选择
+- cloud::apply_observed 在工作线程用原文件句柄核验状态，失败或取消后同样尝试读回。perform 每项结束时检查距上批时间，满 350ms 或任务结束批量发布有效结果。CloudChanged 由 LumaFilesState::apply_cloud_updates 在当前窗口各栏匹配完整路径，更新状态与占位标记。沿用原列表、文件类型和详情呈现，不再重新导航两栏。luma_files::cloud 记录回读和变更数量，不含路径。
+- 回退点 rollback/cloud103。固定 Win10 客机 guestlab/cloud103.cmd，vm-out/cloud103/run.log 常规 7 项及单跑隔离 NTFS 云占位测试 1 项通过。状态测试覆盖后台同路径、异盘同名、重复更新、搜索请求号、选区和滚动位置。受控提供程序记录 keep=Complete fetch_delta=1 reported_local=true，读回 8192 字节未再次下载。未验证真实供应商账户和桌面 GUI。状态读取失败时保留原标记，依赖提供程序后续通知或手动刷新。

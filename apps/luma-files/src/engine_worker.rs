@@ -428,6 +428,7 @@ pub mod win {
         },
         RefreshPane(PaneId),
         PortableChanged(std::collections::HashSet<String>),
+        CloudChanged(crate::cloud::Updates),
         UndoSummary(Option<String>, Option<String>),
         CrossVolumeBackupsLoaded(Vec<CrossVolumeBackupUi>),
         DirSizeResolved {
@@ -6736,13 +6737,14 @@ pub mod win {
                 Ok(WorkerCmd::CloudAction{task,paths})=>{
                     let queue=events.clone();
                     if std::thread::Builder::new().name("luma-cloud".into()).spawn(move||{
-                        let report=crate::cloud::perform(paths,&task);
+                        let report=crate::cloud::perform(paths, &task, |updates| {
+                            emit(&queue, hwnd_raw, WorkerEvent::CloudChanged(updates));
+                        });
                         let msg=format!("{} · {}{} · 查看最近操作记录",report.verb,report.summary,
                             report.reason.as_ref().map_or(String::new(),|r|format!(" · {r}")));
                         drop(task);
                         emit(&queue,hwnd_raw,WorkerEvent::TransferReport(report));
                         emit(&queue,hwnd_raw,WorkerEvent::Toast(msg));
-                        for side in [PaneId::Left,PaneId::Right] {emit(&queue,hwnd_raw,WorkerEvent::RefreshPane(side));}
                     }).is_err(){emit(&events,hwnd_raw,WorkerEvent::Toast("无法启动云文件操作".into()));}
                 }
                 Ok(WorkerCmd::DeviceAction{action,path,owner})=>{

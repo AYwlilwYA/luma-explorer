@@ -8081,6 +8081,10 @@ mod win_app {
                                         }
                                     }
                                 }
+                                WorkerEvent::CloudChanged(updates) => {
+                                    let changed = ctx.state.apply_cloud_updates(&updates);
+                                    tracing::debug!(target:"luma_files::cloud", observed=updates.len(), changed, "原位更新云文件状态");
+                                }
                                 WorkerEvent::PortableChanged(changed) => {
                                     let jobs = ctx.state.portable_refresh_jobs(&changed);
                                     tracing::debug!(target:"luma_files::portable", dirs=changed.len(), panes=jobs.len(), "更新设备操作涉及的目录");

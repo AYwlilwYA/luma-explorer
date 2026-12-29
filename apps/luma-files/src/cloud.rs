@@ -324,7 +324,12 @@ fn finish_keep(handle: HANDLE, status: Status, task: &Task) -> Outcome {
     })
 }
 
+#[cfg(test)]
 fn apply(path: &Path, task: &Task) -> Result<Outcome, &'static str> {
+    apply_observed(path, task, |_| {})
+}
+
+fn apply_observed(path: &Path, task: &Task, observed: impl FnOnce(Status)) -> Result<Outcome, &'static str> {
     let keep = task.action == Action::Keep;
     let download = task.action == Action::Download;
     if !path.is_absolute() {
@@ -347,6 +352,17 @@ fn apply(path: &Path, task: &Task) -> Result<Outcome, &'static str> {
             )
         })?;
     let handle = HANDLE(f.as_raw_handle());
+    let result = apply_handle(handle, task);
+    // 从原句柄回读，失败或中止时也可能已经改变保留策略。
+    if let Ok((status, _)) = read_status(handle) {
+        observed(status);
+    }
+    result
+}
+
+fn apply_handle(handle: HANDLE, task: &Task) -> Result<Outcome, &'static str> {
+    let keep = task.action == Action::Keep;
+    let download = task.action == Action::Download;
     let (before, old_pin) = read_status(handle)?;
     if task.cancelled() {
         return Ok(Outcome::Stopped);
@@ -399,7 +415,11 @@ fn apply(path: &Path, task: &Task) -> Result<Outcome, &'static str> {
     })
 }
 
-pub fn perform(paths: Vec<PathBuf>, task: &Task) -> Arc<Report> {
+pub type Updates = std::collections::HashMap<PathBuf, Status>;
+
+pub fn perform(paths: Vec<PathBuf>, task: &Task, mut publish: impl FnMut(Updates)) -> Arc<Report> {
+    let mut updates = Updates::new();
+    let mut sent = std::time::Instant::now();
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let mut outcomes = Vec::with_capacity(paths.len());
     let mut first = None;
@@ -407,13 +427,20 @@ pub fn perform(paths: Vec<PathBuf>, task: &Task) -> Arc<Report> {
         if task.cancelled() {
             break;
         }
-        let outcome = apply(path, task).unwrap_or_else(|msg| {
+        let outcome = apply_observed(path, task, |status| {
+            updates.insert(path.clone(), status);
+        }).unwrap_or_else(|msg| {
             first.get_or_insert(msg);
             Outcome::CloudError(msg)
         });
         outcomes.push(outcome);
         task.finished.store(outcomes.len(), Ordering::Relaxed);
+        if !updates.is_empty() && sent.elapsed() >= std::time::Duration::from_millis(350) {
+            publish(std::mem::take(&mut updates));
+            sent = std::time::Instant::now();
+        }
     }
+    if !updates.is_empty() { publish(updates); }
     let destination = match task.action {
         Action::Keep => "云盘保留策略",
         Action::Release => "云盘同步应用",
@@ -489,7 +516,7 @@ mod tests {
         let owner = Active(Arc::downgrade(&task));
         drop(owner);
         assert!(task.cancelled());
-        let report = perform(vec![PathBuf::from("first"), PathBuf::from("second")], &task);
+        let report = perform(vec![PathBuf::from("first"), PathBuf::from("second")], &task, |_| panic!("unstarted items must not publish"));
         assert!(report.outcomes.is_empty());
         assert!(report.summary.contains("未开始 2"));
     }
@@ -738,10 +765,15 @@ fn cloud_guest_roundtrip() {
     let keep_path = dir.join("keep.bin");
     let previous = FETCHES.load(Ordering::SeqCst);
     SENT.store(false, Ordering::SeqCst);
-    let result = apply(&keep_path, &Task::new(Action::Keep, 1));
+    let mut updates = Updates::new();
+    let report = perform(vec![keep_path.clone()], &Task::new(Action::Keep, 1), |batch| updates.extend(batch));
+    assert_eq!(report.outcomes, vec![Outcome::Complete]);
+    assert_eq!(updates.len(), 1);
+    let returned = updates[&keep_path];
+    assert!(returned.synced && returned.pinned && !returned.remote());
+    let result = report.outcomes[0];
     let count = FETCHES.load(Ordering::SeqCst);
-    println!("keep={result:?} fetch_delta={}", count - previous);
-    assert_eq!(result, Ok(Outcome::Complete));
+    println!("keep={result:?} fetch_delta={} reported_local=true", count - previous);
     assert!(count > previous && SENT.load(Ordering::SeqCst));
     assert_eq!(apply(&keep_path, &Task::new(Action::Keep, 1)), Ok(Outcome::Skipped));
     assert_eq!(std::fs::read(&keep_path).unwrap().as_slice(), DATA);

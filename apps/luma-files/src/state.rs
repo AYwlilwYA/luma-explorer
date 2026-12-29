@@ -3844,6 +3844,24 @@ impl LumaFilesState {
         timed_out
     }
 
+    pub fn apply_cloud_updates(&mut self, updates: &crate::cloud::Updates) -> usize {
+        let mut changed = 0;
+        for tab in &mut self.tabs {
+            for pane in [&mut tab.left, &mut tab.right] {
+                for row in &mut pane.entries {
+                    if row.is_dir { continue; }
+                    let Some(&status) = updates.get(&row.full_path) else { continue };
+                    if row.cloud != Some(status) || row.cloud_placeholder != status.remote() {
+                        row.cloud = Some(status);
+                        row.cloud_placeholder = status.remote();
+                        changed += 1;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     pub fn portable_refresh_jobs(&mut self, changed: &HashSet<String>) -> Vec<(u64, PaneId, String)> {
         let mut jobs = Vec::new();
         for tab in &mut self.tabs {
@@ -4348,6 +4366,36 @@ mod tests {
             drive_used_ratio: None,
             tag,
         }
+    }
+
+    #[test]
+    fn cloud_readback_updates_exact_rows_without_resetting_search_or_selection() {
+        let mut s = LumaFilesState::new(r"C:\Photos".into());
+        let mut row = mk_row("same.jpg", false, 21, 1, None);
+        row.full_path = r"C:\Photos\same.jpg".into();
+        let path = row.full_path.clone();
+        let status = crate::cloud::classify(0x400400,0x9000001a).unwrap();
+        let updates = crate::cloud::Updates::from([(path.clone(), status)]);
+        let mut other = row.clone();
+        other.full_path = r"D:\Photos\same.jpg".into();
+        s.tabs.push(TabState::new(51, "shell:Home", "shell:Gallery", true));
+        s.tabs[1].right.entries = vec![row.clone(), other];
+        let p = &mut s.tabs[0].left;
+        p.search_active = true;
+        p.search_query = "same".into();
+        p.scroll_y = 142.;
+        p.active_request_id = 76;
+        p.entries.push(row);
+        p.selected_paths.insert(path.to_string_lossy().into_owned());
+        assert_eq!(s.apply_cloud_updates(&updates), 2);
+        assert_eq!(s.apply_cloud_updates(&updates), 0);
+        let p = &s.tabs[0].left;
+        assert!(p.search_active && p.search_query == "same" && p.scroll_y == 142.);
+        assert_eq!(p.active_request_id, 76);
+        assert!(p.selected_paths.contains(path.to_str().unwrap()));
+        assert!(p.entries[0].cloud_placeholder && p.entries[0].cloud == Some(status));
+        assert_eq!(s.tabs[1].right.entries[0].cloud, Some(status));
+        assert_eq!(s.tabs[1].right.entries[1].cloud, None);
     }
 
     #[test]
