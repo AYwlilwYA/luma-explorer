@@ -4606,8 +4606,12 @@ mod win_app {
     fn refresh_registered_preview(ctx: &mut AppContext) {
         if !preview_visible(&ctx.state) {
             ctx.engine.registered.cancel();
+            if matches!(ctx.state.preview, PreviewContentUi::Loading) {
+                ctx.state.advance_preview();
+                ctx.state.preview = PreviewContentUi::Empty;
+            }
         } else if matches!(ctx.state.preview, PreviewContentUi::Empty)
-            && ctx.state.current_tab().active().primary_selected.as_deref().is_some_and(|p| ctx.state.details_mode || crate::state::is_archive_virtual_path(p))
+            && ctx.state.current_tab().active().primary_selected.is_some()
         {
             request_primary_preview(ctx);
         } else if ctx.state.registered_preview.is_none()
@@ -4651,7 +4655,7 @@ mod win_app {
         ctx.state.advance_preview();
         ctx.state.preview_pdf_page = 0;
         ctx.state.reset_preview_view();
-        if ctx.state.details_mode && !preview_visible(&ctx.state) {
+        if !preview_visible(&ctx.state) {
             ctx.state.preview = PreviewContentUi::Empty;
             return;
         }
@@ -4664,10 +4668,6 @@ mod win_app {
                     .map(|row| format!("{}\n{}\n{}", row.name, row.file_type, row.size_display))
                     .unwrap_or_else(|| format!("驱动器 {sel}"));
                 ctx.state.preview = PreviewContentUi::Text { text, truncated: false };
-                return;
-            }
-            if crate::state::is_archive_virtual_path(&sel) && !preview_visible(&ctx.state) {
-                ctx.state.preview = PreviewContentUi::Empty;
                 return;
             }
             let archive_folder = crate::state::is_archive_virtual_path(&sel)

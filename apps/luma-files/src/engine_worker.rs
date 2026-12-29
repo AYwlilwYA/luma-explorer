@@ -4928,20 +4928,7 @@ pub mod win {
     }
 
     // 过期时释放 Request，触发引擎的协作取消。
-    fn wait_preview<T>(request: file_engine::Request<T>, epoch: &std::sync::atomic::AtomicU64,
-        generation: u64, timeout: Duration) -> Result<Option<T>, Error> {
-        let start = std::time::Instant::now();
-        loop {
-            if epoch.load(std::sync::atomic::Ordering::Acquire) != generation {
-                tracing::debug!(target:"luma_files::pages",generation,"取消旧预览");
-                return Err(Error::Cancelled);
-            }
-            let remaining = timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() { return Ok(None); }
-            let value = request.wait(remaining.min(Duration::from_millis(24)))?;
-            if value.is_some() { return Ok(value); }
-        }
-    }
+    mod preview_job { include!("preview_job.rs"); }
 
     fn worker_loop(
         rx: Receiver<WorkerCmd>,
@@ -5052,6 +5039,7 @@ pub mod win {
             }
         }
         let prefetch_cache = std::cell::RefCell::new(PrefetchDirCache::new());
+        let mut previews = preview_job::Queue::default();
         let places_tx = start_places_worker(browser.clone(), events.clone(), hwnd_raw);
         let is_pane_gen_stale = |tab_id: u64, pane: PaneId, req_gen: u64| -> bool {
             if req_gen == 0 {
@@ -5563,7 +5551,10 @@ pub mod win {
                 }
                 true
             });
-            let poll_ms = if !shares.borrow().is_empty() || !devices.borrow().is_empty() {
+            if let Some(event) = previews.poll() {
+                emit(&events, hwnd_raw, event);
+            }
+            let poll_ms = if previews.pending() || !shares.borrow().is_empty() || !devices.borrow().is_empty() {
                 16
             } else if !active_searches.is_empty() || !building_drives.is_empty() {
                 60
@@ -6057,204 +6048,8 @@ pub mod win {
                     pdf_page,
                     max_edge,
                 }) => {
-                    let stale = || epoch.load(std::sync::atomic::Ordering::Acquire) != req_gen;
-                    if stale() { continue; }
-                    let mut _cache = None;
-                    let path = if let Some((archive, member)) = crate::state::parse_archive_virtual_path(&path.to_string_lossy()) {
-                        if archive_folder {
-                            let preview = match super::list_archive_virtual_dir(&archive, &member) {
-                                Ok(rows) => {
-                                    let folder_count = rows.iter().filter(|row| row.is_dir).count();
-                                    PreviewContentUi::Folder {
-                                        folder_count,
-                                        file_count: rows.len() - folder_count,
-                                        partial:false,
-                                        preview_entries: rows.into_iter().take(22).map(|row| (row.name, row.is_dir)).collect(),
-                                    }
-                                }
-                                Err(message) => PreviewContentUi::Unavailable(message),
-                            };
-                            emit(&events, hwnd_raw, WorkerEvent::PreviewReady { req_gen, preview });
-                            continue;
-                        }
-                        match super::extract_archive_member_to_new_cache(&archive, &member, "preview") {
-                            Ok((real, dir)) => {
-                                _cache = Some(super::PreviewCache(dir));
-                                real
-                            }
-                            Err(message) => {
-                                emit(&events, hwnd_raw, WorkerEvent::PreviewReady {req_gen,
-                                    preview: PreviewContentUi::Unavailable(message)});
-                                continue;
-                            }
-                        }
-                    } else {path};
-                    if stale() { continue; }
-                    if path.is_dir() {
-                        let mut folder_count = 0usize;
-                        let mut file_count = 0usize;
-                        let mut preview_entries: Vec<(String, bool)> = Vec::new();
-                        let mut partial=false;
-                        match std::fs::read_dir(&path) {
-                            Err(e)=>{
-                                emit(&events,hwnd_raw,WorkerEvent::PreviewReady{req_gen,
-                                    preview:PreviewContentUi::Unavailable(format!("无法读取文件夹 · {e}"))});
-                                continue;
-                            }
-                            Ok(rd)=>for (index,item) in rd.take(5001).enumerate() {
-                                if stale() { break; }
-                                if index==5000 { partial=true; break; }
-                                let Ok(entry)=item else{partial=true;continue};
-                                let Ok(kind)=entry.file_type() else{partial=true;continue};
-                                let is_d = kind.is_dir();
-                                if is_d {
-                                    folder_count += 1;
-                                } else {
-                                    file_count += 1;
-                                }
-                                if preview_entries.len() < 40 {
-                                    preview_entries.push((
-                                        entry.file_name().to_string_lossy().into_owned(),
-                                        is_d,
-                                    ));
-                                }
-                            }
-                        }
-                        if stale() {continue;}
-                        preview_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
-                        preview_entries.truncate(22);
-                        emit(
-                            &events,
-                            hwnd_raw,
-                            WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Folder {
-                                folder_count,
-                                file_count,
-                                partial,
-                                preview_entries,
-                            } },
-                        );
-                        continue;
-                    }
-                    let extension = path.extension().and_then(|v| v.to_str()).unwrap_or_default().to_owned();
-                    let target = match browser
-                        .resolve_file_target(path)
-                        .and_then(|r| wait_preview(r, &epoch, req_gen, Duration::from_secs(2)))
-                    {
-                        Ok(Some(t)) => t,
-                        _ if stale() => continue,
-                        _ => {
-                            emit(
-                                &events,
-                                hwnd_raw,
-                                WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Unavailable(
-                                    "无法读取该文件预览。".to_string(),
-                                ) },
-                            );
-                            continue;
-                        }
-                    };
-                    match browser
-                        .preview(target, PreviewOptions { max_edge, pdf_page })
-                        .and_then(|r| wait_preview(r, &epoch, req_gen, Duration::from_secs(5)))
-                    {
-                        _ if stale() => continue,
-                        Ok(Some(Preview::Text { text, truncated })) => {
-                            emit(
-                                &events,
-                                hwnd_raw,
-                                WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Text { text, truncated } },
-                            );
-                        }
-                        Ok(Some(Preview::Table {
-                            sheet, sheet_index, sheet_count,
-                            rows,
-                            truncated,
-                        })) => {
-                            emit(
-                                &events,
-                                hwnd_raw,
-                                WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Table {
-                                    sheet, sheet_index, sheet_count,
-                                    rows:std::sync::Arc::new(rows),
-                                    truncated,
-                                } },
-                            );
-                        }
-                        Ok(Some(Preview::Archive {
-                            entries,
-                            total_entries,
-                        })) => {
-                            let names = entries.into_iter().take(24).map(|e| e.name).collect();
-                            emit(
-                                &events,
-                                hwnd_raw,
-                                WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Archive {
-                                    entries: names,
-                                    total_entries,
-                                } },
-                            );
-                        }
-                        Ok(Some(Preview::Media { mime_type, size })) => {
-                            emit(
-                                &events,
-                                hwnd_raw,
-                                WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Media {
-                                    mime_type: mime_type.to_string(),
-                                    size_bytes: size,
-                                } },
-                            );
-                        }
-                        Ok(Some(Preview::Png {
-                            width,
-                            height,
-                            bytes,
-                            embedded_thumbnail,
-                            pdf_page_count,
-                        })) => {
-                            emit(
-                                &events,
-                                hwnd_raw,
-                                WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Image {
-                                    width,
-                                    height,
-                                    png_bytes: bytes,
-                                    embedded_thumbnail,
-                                    pdf_page,
-                                    pdf_page_count,
-                                } },
-                            );
-                        }
-                        Err(e) => {
-                            let raw_msg = friendly_error(&e);
-                            let photoshop = extension.eq_ignore_ascii_case("psd") || extension.eq_ignore_ascii_case("psb");
-                            let msg = if photoshop && matches!(e, Error::InvalidRecord) {
-                                "无法读取 Photoshop 文档，文件可能已损坏或未保存完整。".to_string()
-                            } else if photoshop && matches!(e, Error::PreviewTooLarge) {
-                                "合并画面超出预览上限，且没有可用的缩略图。请使用“打开方式”查看。".to_string()
-                            } else if matches!(e, Error::PreviewUnavailable) {
-                                file_engine::preview::preview_unavailable_hint(&extension).to_owned()
-                            } else if matches!(e, Error::Unsupported)
-                                || raw_msg.contains("占位符")
-                                || raw_msg.contains("虚拟位置")
-                            {
-                                "不支持预览该文件".to_string()
-                            } else {
-                                raw_msg
-                            };
-                            emit(
-                                &events,
-                                hwnd_raw,
-                                WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Unavailable(msg) },
-                            );
-                        }
-                        Ok(None) => emit(
-                            &events,
-                            hwnd_raw,
-                            WorkerEvent::PreviewReady { req_gen, preview: PreviewContentUi::Unavailable(
-                                "生成预览超时，请重试或使用默认应用打开。".into(),
-                            ) },
-                        ),
-                    }
+                    if epoch.load(std::sync::atomic::Ordering::Acquire) != req_gen { continue; }
+                    previews.start(browser.clone(), epoch, req_gen, archive_folder, path, pdf_page, max_edge);
                 }
                 Ok(WorkerCmd::NewFolder { tab_id, pane, parent_dir, name }) => {
                     let create = || -> Result<PathBuf, String> {

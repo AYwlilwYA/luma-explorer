@@ -113,7 +113,7 @@ impl Browser {
         if !(1..=MAX_EDGE).contains(&options.max_edge) {
             return Err(Error::InvalidInput);
         }
-        self.submit_preview(move |cancel| {
+        self.submit_preview(target.preview_on_share(), move |cancel| {
             let (path, file) = target.open_preview()?;
             let extension = path
                 .extension()

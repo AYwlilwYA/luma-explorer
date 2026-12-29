@@ -863,3 +863,7 @@
 ### 112. 第五批 · 设备传输核对失败定位
 - file-engine 的 portable_transfer.rs 区分来源序号、目标目录和整批准备错误。luma-files 的 portable.rs 和 transfer_report.rs 将第一个核对失败的源项标为失败，其余未开始，目标错误与取消不归咎源项。沿用 luma-ui 报告列表、失败色和复制筛选结果。luma_files::portable 的 source_check_failed 仅记序号与数量。执行阶段仍使用 Shell 逐项回执。
 - 固定客机运行 guestlab/device112.cmd，vm-out/device112/run.log 四组通过 3、1、17、1 项。过期令牌验证整批未提交，中间来源与取消用构造的错误验证，Windows Shell 临时文件实测第二项占用保留第一项成功。未连接真实 MTP，未实测设备拔出。虚幻引擎重启后已 Stop、Reset、Status 确认关机复位。
+
+### 113. 第五批 · 共享预览与目录切换分离
+- apps/luma-files 的 engine_worker.rs 改为轮询 preview_job.rs。目录读取、归档成员提取、文件解析等待离开命令循环。本地和网络各最多两个并发读取，只有当前选区可继续排队或回显，12 秒超时丢弃结果。阻塞中的系统调用可能继续占用本类名额。file-engine 的 browse.rs、operations.rs 和 preview.rs 按目标目录把共享解码与本地解码、共享浏览分开。main.rs 在预览窗格与速览都不可见时停止发起预览，重新打开按当前选区读取。沿用原预览呈现与动效。日志 luma_files::pages 的 preview_timeout、preview_finished 只记代次、类型、排队和耗时。
+- 回退点 rollback/preview113。固定客机运行 guestlab/p113.cmd，vm-out/p113/run.log 4+4+1 通过。两条模拟网络读取阻塞，100 个待处理请求被替换或超时，旧结果不回显；两条解码阻塞时本地解码与网络目录请求均能返回。实读 VMware 共享目录、共享文本、本地文本、再读共享文本依次 9、15、5、20 ms（工作队列测量，非界面帧延迟）。未测真实 SMB 断线、隐藏窗格与速览 GUI、归档慢盘。客机已关机复位。

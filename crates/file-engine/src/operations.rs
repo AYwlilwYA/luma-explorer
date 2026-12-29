@@ -41,6 +41,10 @@ impl Target {
         verify_child(&self.folder, &self.name, &self.item)
     }
 
+    pub(crate) fn preview_on_share(&self) -> bool {
+        crate::browse::Browser::is_share_path(self.folder.path())
+    }
+
     pub(crate) fn open_preview(&self) -> Result<(PathBuf, std::fs::File), Error> {
         use std::os::windows::io::FromRawHandle;
         use windows::Win32::Foundation::GENERIC_READ;

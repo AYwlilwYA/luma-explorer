@@ -190,6 +190,31 @@ mod share_queue_tests {
     }
 
     #[test]
+    fn stalled_share_decoders_leave_preview_and_directory_queues_free() {
+        let b = Browser::start().unwrap();
+        let (started, ready) = mpsc::channel();
+        let mut locks = Vec::new();
+        for _ in 0..2 {
+            let (tx, rx) = mpsc::channel::<()>();
+            let signal = started.clone();
+            let task = b.submit_preview(true, move |_| {
+                signal.send(()).unwrap();
+                let _ = rx.recv_timeout(Duration::from_secs(12));
+                Ok(())
+            }).unwrap();
+            locks.push((tx, task));
+        }
+        for _ in 0..2 { ready.recv_timeout(Duration::from_secs(3)).unwrap(); }
+        let local = b.submit_preview(false, |_| Ok(12)).unwrap();
+        let dir = b.submit_inner(b.browse_queue(true).unwrap(), "directory", true, |_| Ok(34)).unwrap();
+        assert_eq!(local.wait(Duration::from_secs(2)).unwrap(), Some(12));
+        assert_eq!(dir.wait(Duration::from_secs(2)).unwrap(), Some(34));
+        drop(locks);
+        let retry = b.submit_preview(true, |_| Ok(56)).unwrap();
+        assert_eq!(retry.wait(Duration::from_secs(2)).unwrap(), Some(56));
+    }
+
+    #[test]
     fn stalled_devices_leave_local_and_network_queues_free() {
         let b = Browser::start().unwrap();
         assert!(b.devices.get().is_none());
@@ -267,6 +292,7 @@ pub struct Browser {
     searches: Arc<std::sync::OnceLock<Option<SyncSender<Job>>>>,
     mutations: SyncSender<Job>,
     previews: SyncSender<Job>,
+    share_previews: Arc<std::sync::OnceLock<Option<SyncSender<Job>>>>,
     snapshots: Arc<Mutex<VecDeque<Snapshot>>>,
     watchers: Arc<AtomicUsize>,
 }
@@ -353,6 +379,7 @@ impl Browser {
             searches: Arc::default(),
             mutations,
             previews,
+            share_previews: Arc::default(),
             snapshots: Arc::default(),
             watchers: Arc::default(),
             sizes: None,
@@ -593,9 +620,16 @@ impl Browser {
 
     pub(crate) fn submit_preview<T: Send + 'static>(
         &self,
+        remote: bool,
         run: impl FnOnce(&AtomicBool) -> Result<T, Error> + Send + 'static,
     ) -> Result<Request<T>, Error> {
-        self.submit_inner(&self.previews, "preview", true, move |cancel| run(cancel))
+        let queue = if remote {
+            self.share_previews.get_or_init(|| Self::read_pool("share-preview", 4).ok())
+                .as_ref().ok_or(Error::Busy)?
+        } else {
+            &self.previews
+        };
+        self.submit_inner(queue, "preview", true, move |cancel| run(cancel))
     }
 
     pub(crate) fn submit_launch<T: Send + 'static>(
