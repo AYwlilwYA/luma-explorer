@@ -211,9 +211,9 @@ impl Pending {
 
     pub fn launch(id: (u64, u64), banner: bool, target: String) -> Option<Self> {
         if platform_win32::apps_index::packaged_id(&target).is_some() {
-            let host = crate::uwp_session::generation();
+            let intent = crate::launch_placement::NotificationIntent::capture();
             return Self::spawn(id, banner, move |deadline, live| {
-                crate::launch_placement::notification_package(&target, host, deadline, live)
+                crate::launch_placement::notification_package(&target, intent, deadline, live)
             });
         }
         if target.starts_with(r"shell:AppsFolder\") {
@@ -270,7 +270,7 @@ mod tests {
             ready.send(()).unwrap();
             gate.recv_timeout(Duration::from_secs(3)).unwrap();
             let outcome = crate::launch_placement::notification_package(
-                r"shell:AppsFolder\Luma.NotPresent_123456789abcd!App", None, deadline, live,
+                r"shell:AppsFolder\Luma.NotPresent_123456789abcd!App", crate::launch_placement::NotificationIntent::capture(), deadline, live,
             );
             result.send(outcome).unwrap();
             outcome
@@ -286,7 +286,7 @@ mod tests {
     fn expired_notification_and_invalid_package_cannot_launch() {
         let live = std::sync::Arc::new(());
         let result = crate::launch_placement::notification_package(
-            "", None, std::time::Instant::now(), std::sync::Arc::downgrade(&live),
+            "", crate::launch_placement::NotificationIntent::capture(), std::time::Instant::now(), std::sync::Arc::downgrade(&live),
         );
         assert_eq!(result, Err("host_unavailable"));
         assert!(Pending::launch((1, 2), true, r"shell:AppsFolder\bad id".into()).is_none());

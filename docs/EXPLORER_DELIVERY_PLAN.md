@@ -829,3 +829,7 @@
 ### 104. 第五批 · 打包应用激活后重新点击
 - launch_placement::confirm_launch 与 pending::Ticket::follow_latest 在前台检查期间识别新请求，锁内只核对代次和点击信息，锁外等待窗口。再次明确点设置可还原已有窗口，商店和计算器继续按系统派发结果确认，不重复派发 COM。沿用 app_activate 日志 retry_existing_settings 与原提示。
 - 回退点 rollback/activate104。Win10 17763 默认桌面 guestlab/act104.cmd，vm-out/act104/run.log 常规 28 项通过，另分别运行通知冷启、热启和首页、显示页还原。两页各 8 次最小化还原，另测还原后撤销及模拟请求合并，resume.err 和 display.err 均记录 confirmation_retry_same_frame=true。restored.png 显示页，定向客机回车后 interactive.png 夜间模式设置。未调整设置。客机缺计算器包，未覆盖真实商店与 Win11 接管。UE 再启动已停机复位，guestlab/warm104.cmd 待测无 Explorer 下已打开的设置。
+
+### 105. 第五批 · 无 Explorer 还原已运行的 Windows 设置
+- 通知 Pending::launch 捕获桌面宿主代次、启动序号与点击时间。notification_package 对无页面参数的设置先尝试 restore_before，原窗口已恢复则无需系统再次激活。通知过期、点击被替代或还原未确认不再补发。页面 URI 保留原路由。沿用通知交互动效与 app_activate 日志 notification_settings_reused。
+- 回退点 rollback/notice105。固定 Win10 17763 客机 guestlab/act105.cmd，vm-out/act105/run.log 有 28 项常规通过。Explorer 存在时先冷启设置，control.err 8 次还原，随后 report.log 确认 explorer_exit_ok=True shell=0x0 explorer=False，warm.err 8 次还原。两组均验证旧点击失效、通知还原同一外框和合并点击。无 Explorer 后独立通知入口 notice.log 约 101ms，notice.err 记录复用。after.png、tab2.png、interactive.png 展示还原后客机键盘从首页进入系统显示页。未变更设置。此对照没有启动 Luma 桌面进程，不能说明纯壳登录后的首次激活、Win11、商店和计算器已通过。

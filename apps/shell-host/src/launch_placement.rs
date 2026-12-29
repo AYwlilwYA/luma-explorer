@@ -477,20 +477,63 @@ fn dispatch_package(
     } else { activate(None) }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct NotificationIntent {
+    host: Option<Instant>,
+    generation: u64,
+    click: u32,
+}
+
+impl NotificationIntent {
+    pub(crate) fn capture() -> Self {
+        Self {
+            host: crate::uwp_session::generation(),
+            generation: LATEST.load(Ordering::Relaxed),
+            click: platform_win32::last_lbutton_down_ms(),
+        }
+    }
+
+    fn unchanged(self) -> bool {
+        self.generation == LATEST.load(Ordering::Relaxed)
+            && self.click == platform_win32::last_lbutton_down_ms()
+    }
+}
+
 // 通知使用自己的超时和失败反馈，避免再弹一条启动失败通知。
 pub(crate) fn notification_package(
     target: &str,
-    host: Option<Instant>,
+    intent: NotificationIntent,
     deadline: Instant,
     live: std::sync::Weak<()>,
 ) -> Result<(), &'static str> {
+    let host = intent.host;
     let current = move || live.strong_count() != 0 && Instant::now() < deadline
         && crate::uwp_session::generation() == host;
-    if !current() || host.is_some_and(|epoch| !crate::uwp_session::await_ready_while(epoch, &current)) {
+    if !current() { return Err("host_unavailable"); }
+    let settings = platform_win32::apps_index::packaged_id(target).is_some_and(crate::activation::is_settings);
+    let valid = current.clone();
+    let may_start = move || valid() && (!settings || intent.unchanged());
+    if settings {
+        if !may_start() { return Err("superseded"); }
+        let until = deadline.min(Instant::now() + Duration::from_millis(900));
+        match restore_before(target, None, Some(until), &may_start) {
+            Resume::Ready => {
+                log_input_event("app_activate", "stage=notification_settings_reused");
+                #[cfg(test)]
+                eprintln!("notification_settings_reused");
+                return Ok(());
+            }
+            Resume::Superseded => return Err("superseded"),
+            Resume::Unconfirmed => return Err("window_unconfirmed"),
+            Resume::Missing => {}
+        }
+    }
+    if host.is_some_and(|epoch| !crate::uwp_session::await_ready_while(epoch, &may_start)) {
         return Err("host_unavailable");
     }
+    if !may_start() { return Err("superseded"); }
     let remaining = || deadline.saturating_duration_since(Instant::now());
-    let pid = dispatch_package(target, host, Some(remaining().min(Duration::from_secs(8))), current.clone())
+    let pid = dispatch_package(target, host, Some(remaining().min(Duration::from_secs(8))), may_start)
         .map_err(|hr| match hr.code().0 as u32 {
             0x800705B4 => "timeout",
             0x800703E5 => "launch_pending",
@@ -730,6 +773,23 @@ fn resume_guest_settings() {
     assert_eq!(unsafe { GetForegroundWindow() }, hwnd);
     assert!(!unsafe { IsIconic(hwnd).as_bool() });
     eprintln!("confirmation_retry_same_frame={confirmed}");
+    unsafe { let _ = ShowWindowAsync(hwnd, SW_MINIMIZE); }
+    for _ in 0..40 {
+        if unsafe { IsIconic(hwnd).as_bool() } { break; }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(unsafe { IsIconic(hwnd).as_bool() });
+    let intent = NotificationIntent::capture();
+    let live = std::sync::Arc::new(());
+    let expired = NotificationIntent { click: intent.click.wrapping_sub(1), ..intent };
+    let notify = |input| notification_package(settings, input, Instant::now() + Duration::from_secs(5),
+        std::sync::Arc::downgrade(&live));
+    assert_eq!(notify(expired), Err("superseded"));
+    assert!(unsafe { IsIconic(hwnd).as_bool() });
+    assert_eq!(notify(intent), Ok(()));
+    assert_eq!(unsafe { GetForegroundWindow() }, hwnd);
+    assert!(!unsafe { IsIconic(hwnd).as_bool() });
+    eprintln!("notice_superseded_then_restored=true");
     eprintln!("calculator_registered={:?}", platform_win32::apps_index::calculator_registered());
 }
 
