@@ -1568,6 +1568,19 @@ impl PaneState {
         self.loading_started_at = Some(std::time::Instant::now());
     }
 
+    pub fn partial_listing(&self) -> bool {
+        self.error_message.is_some() && !self.entries.is_empty()
+    }
+
+    pub fn finish_listing_page(&mut self, done: bool, error: Option<String>) {
+        self.error_message = error;
+        if done {
+            self.finish_loading();
+        } else {
+            self.start_loading();
+        }
+    }
+
     pub fn finish_loading(&mut self) {
         self.loading = false;
         self.loading_started_at = None;
@@ -1587,7 +1600,7 @@ impl PaneState {
                 self.loading = false;
                 self.loading_started_at = None;
                 self.pending_navigation = false;
-                if self.entries.is_empty() && self.error_message.is_none() {
+                if self.error_message.is_none() && (self.entries.is_empty() || !self.search_active) {
                     self.error_message =
                         Some("目录加载超时，请重试或检查路径是否可访问。".to_string());
                 }
@@ -4270,6 +4283,26 @@ mod tests {
             drive_used_ratio: None,
             tag,
         }
+    }
+
+    #[test]
+    fn partial_listing_keeps_rows_and_retry_clears_failure() {
+        let mut pane = PaneState::new(r"\\server\share");
+        pane.entries.push(mk_row("first.txt", false, 7, 0, None));
+        pane.finish_listing_page(false, None);
+        assert!(pane.loading && !pane.partial_listing());
+        assert!(pane.check_loading_timeout(std::time::Instant::now() + PANE_LOADING_TIMEOUT, PANE_LOADING_TIMEOUT));
+        assert!(pane.partial_listing());
+        pane.finish_listing_page(false, None);
+        assert!(pane.loading && !pane.partial_listing());
+        pane.finish_listing_page(true, Some("连接已断开".into()));
+        assert!(pane.partial_listing() && !pane.loading);
+        assert_eq!(pane.entries[0].name, "first.txt");
+        pane.finish_listing_page(true, None);
+        assert!(!pane.partial_listing() && pane.error_message.is_none());
+        pane.entries.clear();
+        pane.finish_listing_page(true, Some("无法连接".into()));
+        assert!(!pane.partial_listing());
     }
 
     #[test]

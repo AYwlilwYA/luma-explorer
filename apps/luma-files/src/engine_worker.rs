@@ -353,6 +353,7 @@ pub mod win {
             path: String,
             entries: Vec<FileRow>,
             done: bool,
+            error: Option<String>,
         },
         PropertySummaryReady(crate::property_summary::PropertySummary),
         PropertiesAclLoaded {
@@ -5487,6 +5488,7 @@ pub mod win {
                                         path: resolved_str.clone(),
                                         entries: more_rows,
                                         done: cur.is_none(),
+                                        error: None,
                                     },
                                 );
                             }
@@ -5494,9 +5496,8 @@ pub mod win {
                                 if !is_pane_gen_stale(tab_id, pane, req_gen) {
                                     emit(events, hwnd_raw, WorkerEvent::PanePageAppended {
                                         tab_id, req_gen, pane, path: resolved_str.clone(),
-                                        entries: Vec::new(), done: true,
+                                        entries: Vec::new(), done: true, error: Some("后续目录页加载失败".into()),
                                     });
-                                    emit(events, hwnd_raw, WorkerEvent::Toast("后续目录页加载失败，请刷新重试".into()));
                                 }
                                 break;
                             }

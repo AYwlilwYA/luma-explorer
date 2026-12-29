@@ -2922,7 +2922,9 @@ pub mod win {
             }
             let visible_cnt = state.row_layout(active_pane, state.pane_view(active_pane)).count();
             let sel_cnt = active_pane.selected_paths.len();
-            let mut status_left = if active_pane.loading && visible_cnt == 0 {
+            let mut status_left = if active_pane.partial_listing() {
+                format!("未加载完整 · F5 重试 · 已显示 {visible_cnt} 项")
+            } else if active_pane.loading && visible_cnt == 0 {
                 if active_pane.current_path.eq_ignore_ascii_case("shell:RecycleBinFolder") {
                     "正在加载回收站…".to_string()
                 } else {
@@ -2983,7 +2985,7 @@ pub mod win {
                     foot_t + 23.0,
                     (width * 0.65).min(footer_end),
                     height - 3.0,
-                    text_dim,
+                    if active_pane.partial_listing() { crate::appearance::palette().danger.to_d2d() } else { text_dim },
                 );
             }
 
@@ -3211,7 +3213,7 @@ pub mod win {
             }
 
             // Error state (wrapped cleanly so nothing clips horizontally!)
-            if let Some(err) = &pane.error_message {
+            if let Some(err) = &pane.error_message && pane.entries.is_empty() {
                 self.fill_rr(l + 16.0, cur_y + 18.0, r - 16.0, cur_y + 88.0, 8.0, rgba(0.95, 0.35, 0.40, 0.14));
                 self.stroke_rr(l + 16.0, cur_y + 18.0, r - 16.0, cur_y + 88.0, 8.0, rgba(0.95, 0.35, 0.40, 0.35));
                 self.draw_text(

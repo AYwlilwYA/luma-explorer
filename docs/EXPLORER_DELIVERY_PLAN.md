@@ -808,3 +808,7 @@
 ### 99. 第五批 · 地址栏映射盘与本地访问隔离
 - engine_worker::start_address_probe 通过 reserve_address_slot 复用 Browser::is_share_path 对解析后的路径分流。网络与本地各限四个未返回调用，AddressSlot 析构释放。沿用地址栏原有等待、取消和重试反馈。luma_files::address 在并发满时记录远程标记，不含路径。
 - 回退点 rollback/address99。固定客机 guestlab/addr99.cmd，vm-out/addr99/run.log。真实 VMware 共享映射校验文件后受控占用四个网络名额，UNC 与映射盘均拒绝额外请求，本地可执行文件仍返回 Open，释放后两类共享均可再申请。该项单跑通过，地址回归另五项通过。未模拟真实 SMB 断网，未启动目标程序。
+
+### 100. 第五批 · 目录分页中断与跨窗交接
+- 后续页错误随 PanePageAppended 按标签、窗格、请求、路径校验，只有当前窗格提示。PaneState::finish_listing_page 在末页前保持加载中，已有行时保留内容，活动窗格原状态栏提示未加载完整和 F5 重试。沿用 luma-ui 原有列表、提示及动效，无新增控件。错误状态交给 restore_delivery 与 Snapshot::restore 拒绝成功交接。日志 luma_files::network 记录请求和窗格，不含路径。
+- 回退点 rollback/partial100。Win10 客机 guestlab/part100.cmd，vm-out/part100/run.log。交接、超时、部分加载状态 6 项和共享 2 项通过。真实 VMware 共享读取首批 40 行后直接调用 Load::fail 模拟后续页失败，事件只到原右窗格，保留 40 行且不套用原滚动位置。独立取消重开读回 40+25 项。未实测 SMB 物理断网、跨窗拖动、状态栏视觉与 F5 点击链路。

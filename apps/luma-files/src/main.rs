@@ -7360,6 +7360,7 @@ mod win_app {
                                     path,
                                     mut entries,
                                     done,
+                                    error,
                                 } => {
                                     let target_tab_idx = if tab_id == 0 {
                                         Some(ctx.state.active_tab_idx)
@@ -7380,6 +7381,7 @@ mod win_app {
                                             let p = ctx.state.tabs[ti].pane_mut(pane);
                                             p.invalidate_layout();
                                             p.entries.extend(entries);
+                                            p.finish_listing_page(done, error);
                                             if done {
                                                 let mut merged = std::mem::take(&mut p.entries);
                                                 p.active_template = detect_folder_template(&p.current_path, &merged);
@@ -7394,9 +7396,16 @@ mod win_app {
                                                 {
                                                     let pm = ctx.state.tabs[ti].pane_mut(pane);
                                                     pm.entries = merged;
-                                                    pm.finish_loading();
+                                                    pm.apply_property_sort();
                                                 }
+                                                let failed = ctx.state.tabs[ti].pane(pane).error_message.clone();
                                                 finish_listing(ctx, ti, pane);
+                                                if let Some(reason) = failed {
+                                                    tracing::debug!(target:"luma_files::network", req_gen, ?pane, "后续页未完成");
+                                                    if ti == ctx.state.active_tab_idx && pane == ctx.state.tabs[ti].active_pane {
+                                                        set_toast(ctx, format!("目录未完整加载。{reason}"));
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -7591,8 +7600,7 @@ mod win_app {
                                     p.current_path = path;
                                     p.entries = entries;
                                     p.apply_property_sort();
-                                    p.finish_loading();
-                                    p.error_message = error;
+                                    p.finish_listing_page(done, error);
                                     p.active_template = detected_tpl;
                                     if changed {
                                         p.scroll_y = 0.0;

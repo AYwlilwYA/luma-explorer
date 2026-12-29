@@ -10,6 +10,49 @@ mod tests {
     use super::*;
     #[test]
     #[ignore = "VMware shared folder fixture"]
+    fn guest_share_interruption_is_scoped_to_the_failed_page() {
+        let path = std::env::var("LUMA_GUEST_SHARE").unwrap();
+        assert!(path.starts_with(r"\\vmware-host\Shared Folders\Luma\"));
+        let browser = Browser::start().unwrap();
+        let key = (81, PaneId::Right);
+        let mut load = Load::start(&browser, 37, &path, None, ListOptions::default()).unwrap();
+        let mut next = 1;
+        let (mut locations, mut watches) = (HashMap::new(), HashMap::new());
+        let events = std::cell::RefCell::new(vec![]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !load.appended {
+            assert!(Instant::now() < deadline);
+            assert!(load.poll(key, &browser, &mut next, &mut locations, &mut watches,
+                |e| events.borrow_mut().push(e)));
+            std::thread::yield_now();
+        }
+        load.fail(key, "断线".into(), |e| events.borrow_mut().push(e));
+        let mut events = events.into_inner().into_iter();
+        let mut pane = crate::state::PaneState::new(path);
+        let mut source = crate::state::PaneState::new(&pane.current_path);
+        source.scroll_y = 120.;
+        crate::handoff::Snapshot::capture(&source).queue(&mut pane);
+        match events.next().unwrap() {
+            WorkerEvent::PaneLoaded { entries, done: false, error: None, .. } => pane.entries = entries,
+            _ => panic!("missing first page"),
+        }
+        match events.next().unwrap() {
+            WorkerEvent::PanePageAppended { tab_id: 81, req_gen: 37, pane: PaneId::Right,
+                done: true, error: Some(reason), entries, .. } => {
+                assert!(entries.is_empty());
+                pane.finish_listing_page(true, Some(reason));
+            }
+            _ => panic!("missing scoped interruption"),
+        }
+        assert!(events.next().is_none());
+        crate::handoff::Snapshot::restore(&mut pane);
+        assert!(pane.partial_listing());
+        assert_eq!(pane.scroll_y, 0.);
+        assert_eq!(pane.entries.len(), 40);
+    }
+
+    #[test]
+    #[ignore = "VMware shared folder fixture"]
     fn guest_share_pages_are_complete_after_cancel_and_retry() {
         let path = std::env::var("LUMA_GUEST_SHARE").unwrap();
         assert!(path.starts_with(r"\\vmware-host\Shared Folders\Luma\"));
@@ -58,6 +101,7 @@ mod tests {
                     req_gen: 2,
                     entries,
                     done: true,
+                    error: None,
                     ..
                 } => entries,
                 other => panic!("unexpected share event: {other:?}"),
@@ -121,10 +165,8 @@ impl Load {
                 path,
                 entries: vec![],
                 done: true,
+                error: Some(message),
             });
-            send(WorkerEvent::Toast(format!(
-                "共享目录只加载了部分内容。{message}"
-            )));
         } else {
             send(WorkerEvent::PaneLoaded {
                 tab_id,
@@ -188,6 +230,7 @@ impl Load {
                             path,
                             entries,
                             done,
+                            error: None,
                         });
                     } else {
                         locations.insert(key, loc.clone());
