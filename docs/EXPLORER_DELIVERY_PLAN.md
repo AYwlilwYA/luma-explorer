@@ -789,3 +789,9 @@
 - 基线 a7af1f5。vm-out/act91/report.log 记录 Explorer 已退出，系统桌面句柄与接收最小化消息的窗口相同。shell-input.log 记录宿主退出码 2、原生设置激活失败 0x87B20C15。cold.png 显示重试及打开 Luma 设置。旧版退出码无法区分作业、管道或桌面归属，不能据此判定唯一根因。
 - 子进程收到管道信号后才检查作业，再检查桌面归属。输入日志 uwp_session 分别记录 startup_pipe_invalid、startup_no_job、startup_owner。最小化接收窗口延后登记到宿主就绪或退出，由原有消息循环检查，接管关闭可取消。minimize 的 taskman_deferred 记录登记前后句柄。
 - shell-host release 构建及测试编译通过。客机已关机还原，UE 运行期间未重新启动。待通过 guestlab/act91.cmd 验证启动管道、登记顺序、Dock 点击和失败回退，结果目录 vm-out/act92。仅 Win11 匹配组件启用原生宿主。Win10 客机回退成功也不能算原生设置启动通过。
+- 复测 vm-out/act92。首次脚本未取得子进程退出码，改为直接读取 Process 后重跑，宿主 6 项通过，管道夹具由父测试调用。退出 Explorer 后桌面归属为空，兼容宿主退出码 4（不支持的系统文件组合）。随后 taskman_deferred 记录桌面句柄从空变为 Luma 广播窗口。原生设置仍报 0x87B20C15，点击通知的备用入口，前台进程及 fallback.png 确认进入 Luma 设置。FALLBACK_ONLY，不计原生激活通过。已关机复位。
+
+### 93–96. 第五批 · 设置快速最小化后还原
+- 基线 f669f16。act93 首页第六次还原，前台外框相同但内容不响应。act94 在同一会话再探测，内容窗口与外框均可见却无父子关系，通知激活等待 6 秒仍无法确认。屏幕上看到首页不能说明控件可操作。
+- launch_placement 在已核实的设置窗口最小化后，最多等待 160 ms 让内容移出外框，再复核身份并还原。取得焦点后只被动检查最多 3 秒。仅没有可还原窗口时进入常规启动。旧请求失效或已获得焦点后切走不再补发启动。pending::Ticket::settle 处理还原期间合并的新点击，沿用 app_activate 输入日志，记录 restore_handoff、restore_content_ready、restore_unconfirmed、restore_superseded。
+- guestlab/act96.cmd，固定 Win10 原生桌面。vm-out/act96/run.log 记录 26 项通过、3 项单独调用，通知冷启和热启通过。首页与显示页各 8 次原窗还原通过，耗时约 228–377 ms。两页均另测还原后撤销请求（以 IsIconic 状态变化模拟撤销），日志 cancel_after_restore=Superseded。最终内容父句柄与外框一致，restored.png 显示正确的显示页，定向客机回车后 detail.png 显示夜间模式设置页，未调整设置。没有覆盖真人切窗、混合 DPI 或 Win11 独立登录。

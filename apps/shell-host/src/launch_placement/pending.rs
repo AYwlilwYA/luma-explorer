@@ -17,6 +17,7 @@ impl<T> Default for Requests<T> {
     }
 }
 pub(super) struct Ticket<'a, T> {
+    finished: bool,
     requests: &'a Requests<T>,
     key: String,
     started: Instant,
@@ -56,6 +57,7 @@ impl<T> Requests<T> {
             },
         );
         Some(Ticket {
+            finished: false,
             requests: self,
             key,
             started: now,
@@ -64,10 +66,31 @@ impl<T> Requests<T> {
     }
 }
 impl<T> Ticket<'_, T> {
-    pub(super) fn finish(self) -> Option<T> {
+    // 完成当前尝试与读取合并的新点击必须在同一把锁内，避免吞掉刚到的重试。
+    pub(super) fn settle(&mut self, same: impl FnOnce(&T) -> bool) -> Option<Result<(), T>>
+    where
+        T: Clone,
+    {
+        if self.finished { return None; }
+        let mut map = self.requests.0.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get(&self.key)?;
+        if entry.started != self.started || entry.epoch != self.epoch {
+            return None;
+        }
+        if !same(&entry.latest) {
+            return Some(Err(entry.latest.clone()));
+        }
+        map.remove(&self.key);
+        self.finished = true;
+        Some(Ok(()))
+    }
+
+    pub(super) fn finish(mut self) -> Option<T> {
         self.take()
     }
-    fn take(&self) -> Option<T> {
+    fn take(&mut self) -> Option<T> {
+        if self.finished { return None; }
+        self.finished = true;
         let mut map = self.requests.0.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.get(&self.key)?;
         if entry.started != self.started || entry.epoch != self.epoch {
@@ -210,6 +233,22 @@ mod tests {
         assert!(q.begin("a", 3, next).is_none());
         assert_eq!(new.finish(), Some(3));
     }
+    #[test]
+    fn retry_arriving_during_restore_is_not_swallowed() {
+        let q = Requests::default();
+        let now = Instant::now();
+        let mut first = q.at("Settings", 1, now, None).unwrap();
+        assert!(q.begin("settings", 2, None).is_none());
+        assert_eq!(first.settle(|v| *v == 1), Some(Err(2)));
+        assert!(q.begin("settings", 3, None).is_none());
+        assert_eq!(first.settle(|v| *v == 2), Some(Err(3)));
+        assert_eq!(first.settle(|v| *v == 3), Some(Ok(())));
+        let fresh = q.at("settings", 4, now, None).unwrap();
+        assert_eq!(first.settle(|_| true), None);
+        drop(first);
+        assert_eq!(fresh.finish(), Some(4));
+    }
+
     #[test]
     fn same_app_tracks_last_click_and_other_apps_do_not_wait() {
         let q = Requests::default();

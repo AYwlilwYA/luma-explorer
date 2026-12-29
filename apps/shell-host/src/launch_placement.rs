@@ -348,7 +348,19 @@ fn can_resume(hr: u32, elapsed: Duration, generation: u64, click: u32) -> bool {
         && click == platform_win32::last_lbutton_down_ms()
 }
 
-fn resume_package(path: &str, origin: Option<&Origin>, current: impl Fn() -> bool) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resume {
+    Missing,
+    Ready,
+    Superseded,
+    Unconfirmed,
+}
+
+fn resume_package(path: &str, origin: Option<&Origin>, current: impl Fn() -> bool) -> Resume {
+    restore_before(path, origin, None, current)
+}
+
+fn restore_before(path: &str, origin: Option<&Origin>, deadline: Option<Instant>, current: impl Fn() -> bool) -> Resume {
     use platform_win32::icon_extract::matches_package_window;
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
         if unsafe { IsWindowVisible(hwnd) }.as_bool() {
@@ -358,19 +370,32 @@ fn resume_package(path: &str, origin: Option<&Origin>, current: impl Fn() -> boo
     }
     let mut windows = Vec::<HWND>::new();
     if unsafe { EnumWindows(Some(collect), LPARAM((&mut windows as *mut Vec<HWND>) as isize)) }.is_err() {
-        return false;
+        return Resume::Missing;
     }
+    let may_activate = || current() && deadline.is_none_or(|end| Instant::now() < end);
     for hwnd in windows {
-        if !current() { break; }
+        if !may_activate() { break; }
         let owner = read_window_pid_tid(hwnd);
         if !eligible(hwnd) { continue; }
+        if presentation::settling_settings(hwnd, path) {
+            let handoff = Instant::now();
+            while handoff.elapsed() < Duration::from_millis(160)
+                && presentation::settling_settings(hwnd, path)
+            {
+                if !may_activate() { return Resume::Superseded; }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            log_input_event("app_activate", &format!("stage=restore_handoff ms={}", handoff.elapsed().as_millis()));
+            #[cfg(test)]
+            eprintln!("restore_handoff ms={}", handoff.elapsed().as_millis());
+        }
         let detached = !matches_package_window(hwnd, owner.0, path);
         if detached && !presentation::detached_settings(hwnd, path) { continue; }
         // 避免先把无响应或仅剩框架的后台窗口拉到前台。
         if !unsafe { IsIconic(hwnd).as_bool() } && !presentation::ready_now(hwnd, path) { continue; }
-        if !current() || read_window_pid_tid(hwnd) != owner { return false; }
+        if !may_activate() || read_window_pid_tid(hwnd) != owner { return Resume::Missing; }
         if detached {
-            if !presentation::detached_settings(hwnd, path) || !current() { return false; }
+            if !presentation::detached_settings(hwnd, path) || !may_activate() { return Resume::Missing; }
             log_input_event("app_activate", "stage=restore_detached_settings");
             #[cfg(test)]
             eprintln!("restore_detached_settings");
@@ -381,37 +406,52 @@ fn resume_package(path: &str, origin: Option<&Origin>, current: impl Fn() -> boo
         }
         // 前台切换异步完成，只有实际还原并获得焦点才撤销失败提示。
         let restoring = Instant::now();
+        let mut had_focus = false;
         while restoring.elapsed() < Duration::from_millis(750) {
-            if !current() || read_window_pid_tid(hwnd) != owner { return false; }
+            if !current() { return Resume::Superseded; }
+            if read_window_pid_tid(hwnd) != owner { return Resume::Unconfirmed; }
+            if unsafe { GetForegroundWindow() } == hwnd {
+                had_focus = true;
+            } else if had_focus {
+                return Resume::Superseded;
+            }
             let focused = || current() && read_window_pid_tid(hwnd) == owner
                 && unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() };
-            if focused()
-                && matches_package_window(hwnd, owner.0, path)
-                && (!presentation::needs_check(path)
-                    || presentation::wait(path, None, Duration::from_millis(750).saturating_sub(restoring.elapsed()), &focused))
-                && focused()
-            {
+            if focused() {
+                // 外框已在前台，只被动等待内容重新挂接。切走立即停止，不再激活。
+                let ready = if presentation::needs_check(path) {
+                    presentation::wait(path, None, Duration::from_secs(3), &focused)
+                } else {
+                    matches_package_window(hwnd, owner.0, path)
+                };
+                if !focused() { return Resume::Superseded; }
+                if !ready { break; }
+                if restoring.elapsed() >= Duration::from_millis(750) {
+                    log_input_event("app_activate", &format!("stage=restore_content_ready ms={}", restoring.elapsed().as_millis()));
+                }
                 if let Some(origin) = origin.filter(|o| o.valid() && o.monitor().is_some()) {
                     let _ = move_to_monitor(hwnd, origin.monitor);
                 }
-                return true;
+                return Resume::Ready;
             }
             std::thread::sleep(Duration::from_millis(15));
         }
         log_input_event("app_activate", "stage=restore_unconfirmed");
-        break;
+        return Resume::Unconfirmed;
     }
-    false
+    Resume::Missing
 }
 
 // 仅无参数的系统设置入口可复用当前页面，带页面的 URI 和多实例应用仍交给系统。
-fn resume_settings(path: &str, origin: Option<&Origin>, start: Instant, generation: u64, click: u32) -> bool {
-    platform_win32::apps_index::packaged_id(path).is_some_and(crate::activation::is_settings)
-        && resume_package(path, origin, || {
-            start.elapsed() < Duration::from_millis(900)
-                && generation == LATEST.load(Ordering::Relaxed)
-                && click == platform_win32::last_lbutton_down_ms()
-        })
+fn resume_settings(path: &str, origin: Option<&Origin>, start: Instant, generation: u64, click: u32) -> Resume {
+    if !platform_win32::apps_index::packaged_id(path).is_some_and(crate::activation::is_settings) {
+        return Resume::Missing;
+    }
+    let current = || generation == LATEST.load(Ordering::Relaxed)
+        && click == platform_win32::last_lbutton_down_ms();
+    if !current() { return Resume::Superseded; }
+    let outcome = restore_before(path, origin, Some(start + Duration::from_millis(900)), current);
+    if current() { outcome } else { Resume::Superseded }
 }
 
 fn dispatch_package(
@@ -473,7 +513,7 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
     let start = Instant::now();
     let host = crate::uwp_session::generation();
     let guarded = host.is_some() || presentation::needs_check(&target);
-    let request = if guarded {
+    let mut request = if guarded {
         let Some(ticket) = REQUESTS.begin(path, (origin.clone(), generation, click), host) else {
             log_input_event("app_activate", "stage=coalesced");
             return;
@@ -495,9 +535,27 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
                 return;
             }
         }
-        if resume_settings(&target, origin.as_ref(), start, generation, click) {
-            log_input_event("app_activate", "stage=settings_reused");
-            crate::activation::report(&target, None);
+        let (mut origin, mut generation, mut click, mut start) = (origin, generation, click, start);
+        while let Some(ticket) = request.as_mut() {
+            let outcome = resume_settings(&target, origin.as_ref(), start, generation, click);
+            if outcome == Resume::Missing { break; }
+            match ticket.settle(|(_, g, c)| (*g, *c) == (generation, click)) {
+                None => return,
+                Some(Err((next, g, c))) => {
+                    (origin, generation, click, start) = (next, g, c, Instant::now());
+                    continue;
+                }
+                Some(Ok(())) => {}
+            }
+            match outcome {
+                Resume::Ready => {
+                    log_input_event("app_activate", "stage=settings_reused");
+                    crate::activation::report(&target, None);
+                }
+                Resume::Unconfirmed => crate::activation::report(&target, Some(0x800705B4)),
+                Resume::Superseded => log_input_event("app_activate", "stage=restore_superseded"),
+                Resume::Missing => unreachable!(),
+            }
             return;
         }
         if host.is_some_and(|generation| !crate::uwp_session::await_ready(generation)) {
@@ -539,10 +597,19 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
         let hr = result.as_ref().err().map(|e| e.code().0 as u32);
         if let Some(code) = hr {
             let current = || can_resume(code, start.elapsed(), generation, click);
-            if current() && resume_package(&target, origin.as_ref(), current) {
-                log_input_event("app_activate", "stage=resumed");
-                crate::activation::report(&target, None);
-                return;
+            if current() {
+                match resume_package(&target, origin.as_ref(), current) {
+                    Resume::Ready => {
+                        log_input_event("app_activate", "stage=resumed");
+                        crate::activation::report(&target, None);
+                        return;
+                    }
+                    Resume::Superseded => {
+                        log_input_event("app_activate", "stage=restore_superseded");
+                        return;
+                    }
+                    _ => {}
+                }
             }
             log_input_event("app_activate", &format!("stage=failed hr=0x{code:08X}"));
         }
@@ -562,8 +629,8 @@ fn io_hr(error: std::io::Error) -> u32 {
 fn resume_guest_settings() {
     assert_eq!(std::env::var("LUMA_RESUME_LAB").as_deref(), Ok("activate50"));
     let settings = r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
-    assert!(!resume_package(r"shell:AppsFolder\Luma.None_abcdefghijklm!Missing", None, || true));
-    assert!(resume_package(settings, None, || true));
+    assert_eq!(resume_package(r"shell:AppsFolder\Luma.None_abcdefghijklm!Missing", None, || true), Resume::Missing);
+    assert_eq!(resume_package(settings, None, || true), Resume::Ready);
     let hwnd = unsafe { GetForegroundWindow() };
     assert!(presentation::wait(settings,None,Duration::from_secs(2), || true));
     assert!(!presentation::wait(settings,Some(u32::MAX),Duration::from_millis(200), || true));
@@ -578,23 +645,34 @@ fn resume_guest_settings() {
         assert!(unsafe { IsIconic(hwnd).as_bool() });
         assert!(!presentation::ready_now(hwnd, settings));
         assert!(!presentation::detached_settings(hwnd, CALCULATOR));
-        assert!(!resume_package(settings, None, || false));
+        assert_eq!(resume_package(settings, None, || false), Resume::Missing);
         let generation = LATEST.load(Ordering::Relaxed);
         let click = platform_win32::last_lbutton_down_ms();
-        assert!(!resume_settings(CALCULATOR, None, Instant::now(), generation, click));
-        assert!(!resume_settings(settings, None, Instant::now(), generation.wrapping_add(1), click));
-        assert!(!resume_settings(settings, None, Instant::now(), generation, click.wrapping_add(1)));
+        assert_eq!(resume_settings(CALCULATOR, None, Instant::now(), generation, click), Resume::Missing);
+        assert_eq!(resume_settings(settings, None, Instant::now(), generation.wrapping_add(1), click), Resume::Superseded);
+        assert_eq!(resume_settings(settings, None, Instant::now(), generation, click.wrapping_add(1)), Resume::Superseded);
         assert!(unsafe { IsIconic(hwnd).as_bool() });
         let start = Instant::now();
         let resumed = std::thread::spawn(move || resume_settings(settings, None, start, generation, click)).join().unwrap();
-        eprintln!("resumed={resumed} elapsed={:?} foreground={:?} expected={hwnd:?} iconic={} ready={} current_click={} current_generation={}",
+        eprintln!("resumed={resumed:?} elapsed={:?} foreground={:?} expected={hwnd:?} iconic={} ready={} current_click={} current_generation={}",
             start.elapsed(),unsafe { GetForegroundWindow() }, unsafe { IsIconic(hwnd).as_bool() },
             presentation::ready_now(hwnd,settings), click == platform_win32::last_lbutton_down_ms(), generation == LATEST.load(Ordering::Relaxed));
-        assert!(resumed);
+        assert_eq!(resumed, Resume::Ready);
         assert!(presentation::ready_now(hwnd, settings));
         eprintln!("settings warm resume {:?}", start.elapsed());
         assert_eq!(unsafe { GetForegroundWindow() }, hwnd);
     }
+    // 还原真正生效后撤销请求，不能将用户切走误判为需要冷启动。
+    unsafe { let _ = ShowWindowAsync(hwnd, SW_MINIMIZE); }
+    for _ in 0..40 {
+        if unsafe { IsIconic(hwnd).as_bool() } { break; }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(unsafe { IsIconic(hwnd).as_bool() });
+    let cancelled = resume_package(settings, None, || unsafe { IsIconic(hwnd).as_bool() });
+    assert_eq!(cancelled, Resume::Superseded);
+    assert!(presentation::wait(settings, None, Duration::from_secs(2), || true));
+    eprintln!("cancel_after_restore={cancelled:?}");
     eprintln!("calculator_registered={:?}", platform_win32::apps_index::calculator_registered());
 }
 

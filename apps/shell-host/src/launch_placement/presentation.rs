@@ -61,6 +61,23 @@ pub(super) fn detached_settings(frame: HWND, target: &str) -> bool {
         && matches_package_window(body, saved.content.0, target)
 }
 
+// IsIconic 会先于 CoreWindow 脱离生效。仅在已确认的同一设置窗口上等待交接。
+pub(super) fn settling_settings(frame: HWND, target: &str) -> bool {
+    if !platform_win32::apps_index::packaged_id(target).is_some_and(crate::activation::is_settings)
+        || !unsafe { IsIconic(frame).as_bool() }
+    {
+        return false;
+    }
+    let Some(saved) = *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return false;
+    };
+    let body = HWND(saved.body as _);
+    saved.frame == frame.0 as isize
+        && read_window_pid_tid(frame) == saved.owner
+        && read_window_pid_tid(body) == saved.content
+        && unsafe { IsChild(frame, body) }.as_bool()
+}
+
 fn responsive(hwnd: HWND) -> bool {
     let mut rect = RECT::default();
     unsafe {
