@@ -25,7 +25,7 @@ struct Slot {
 impl Default for Slot {
     fn default() -> Self {
         Self {
-            hover: SpringValue::hover_wave(0.0),
+            hover: SpringValue { stiffness: 1050., damping: 36., ..SpringValue::hover_wave(0.) },
             age: None,
             lift: 0.0,
         }
@@ -36,7 +36,7 @@ impl Slot {
     fn step(&mut self, dt: f32) -> bool {
         let previous = self.lift;
         let moving = self.hover.step_with_level(dt, 2);
-        self.lift = self.hover.value;
+        self.lift = self.hover.value.clamp(0., 1.16);
         if let Some(age) = self.age {
             let next = age + dt;
             self.age = (next < RISE + RELEASE).then_some(next);
@@ -45,7 +45,7 @@ impl Slot {
             } else {
                 (1.0 - (next - RISE) / RELEASE).max(0.0)
             };
-            self.lift = self.lift.max(0.82 * t * t * (3.0 - 2.0 * t));
+            self.lift = self.lift.max(1.08 * t * t * (3.0 - 2.0 * t));
         }
         moving || self.age.is_some() || self.lift != previous
     }

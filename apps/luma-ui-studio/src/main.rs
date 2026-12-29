@@ -1159,7 +1159,7 @@ mod win_app {
                 clock_elapsed: 0.0,
                 list_view_rect: RectF::default(),
                 dock_group_expanded: false,
-                dock_group_presence: SpringValue::entrance(0.0),
+                dock_group_presence: luma_ui::edge_shelf::dock_spring(0.0),
                 toast: "已启用 VSync 顺滑循环与三层裁切淡白涟漪".to_string(),
             };
             st.sync_spring_params();
@@ -3362,6 +3362,9 @@ mod win_app {
                 {
                     if width >= 4.0 && presences[i] >= 0.04 {
                         hover_lifts[i] = self.dock_hover.lift(live);
+                        if matches!(i, 2 | 3) {
+                            hover_lifts[i] = hover_lifts[i].max(luma_ui::edge_shelf::dock_entry_lift(self.dock_group_presence.value));
+                        }
                         live += 1;
                     }
                 }

@@ -990,12 +990,14 @@ fn run_windows_host() {
         };
         // 入场时只显示落在本屏内的部分，避免从下方显示器顶部穿出。
         let visible = dock.host_monitor.bounds.bottom - dock.screen_rect.top;
-        let desired = if visible < dock.screen_rect.height() {
+        let desired = if visible < dock.screen_rect.height() || dock.dwell_scale < 1. {
             let top = match desired {
                 DockRegionState::CapsuleClip {top,..} => top,
                 DockRegionState::Full => 0,
             };
-            DockRegionState::CapsuleClip { w:dock.screen_rect.width(), h:visible.max(top), top }
+            let top = top + ((dock.screen_rect.height() - top) as f32 * (1. - dock.dwell_scale)).round() as i32;
+            let w = (dock.screen_rect.width() as f32 * dock.dwell_scale).round() as i32;
+            DockRegionState::CapsuleClip { w, h:visible.max(top), top }
         } else { desired };
         if dock.region_state != desired {
             dock.region_state = desired;
@@ -1029,6 +1031,7 @@ fn run_windows_host() {
         tracking_leave: bool,
         dodged: bool,
         host_maximized: bool,
+        dwell_scale: f32,
         compact_progress: f32,
         compact_bounds: Option<(i32, i32)>,
         base_y: i32,
@@ -1077,16 +1080,16 @@ fn run_windows_host() {
                 tracking_leave: false,
                 dodged: false,
                 host_maximized: false,
-                compact_progress: 0.0, compact_bounds: None,
+                dwell_scale: 1., compact_progress: 0.0, compact_bounds: None,
                 base_y: 0,
-                slide_y_spring: SpringValue::entrance(0.0),
+                slide_y_spring: luma_ui::edge_shelf::dock_spring(0.0),
                 win_reveal: false,
                 anim_hiding: false,
                 scroll_offset: 0,
                 hover_motion: Default::default(),
-                width_spring: SpringValue::bouncy(sec_rect.width() as f32),
-                pos_x_spring: SpringValue::smooth(sec_rect.left as f32),
-                height_spring: SpringValue::smooth(sec_rect.height() as f32),
+                width_spring: luma_ui::edge_shelf::dock_spring(sec_rect.width() as f32),
+                pos_x_spring: luma_ui::edge_shelf::dock_spring(sec_rect.left as f32),
+                height_spring: luma_ui::edge_shelf::dock_spring(sec_rect.height() as f32),
                 overflow_left: 0,
                 overflow_right: 0,
                 rendered_ids: Vec::new(),
@@ -1118,6 +1121,7 @@ fn run_windows_host() {
     }
 
     fn hit_test_dock_rendered_idx(dock: &DockInstance, x_dip: f32, is_compact: bool) -> Option<usize> {
+        let x_dip = x_dip / dock.dwell_scale;
         let canvas_w_dip = dock.surface.width_px as f32 * 96.0 / dock.surface.dpi.max(96.0);
         if is_compact && !dock.slot_anims.is_empty() {
             let presences: Vec<f32> = dock
@@ -2237,7 +2241,7 @@ fn run_windows_host() {
                 dragged_pinned_moved: false,
                 pressed_tray_item: None,
                 edge: Default::default(),
-                compact: SpringValue::smooth(0.0),
+                compact: luma_ui::edge_shelf::dock_spring(0.0),
                 last_island_region: std::cell::Cell::new(None),
                 cached_layout: std::cell::RefCell::new((0, 0, 0.0, Vec::new())),
                 ripples: {
@@ -2357,16 +2361,16 @@ fn run_windows_host() {
                 tracking_leave: false,
                 dodged: false,
                 host_maximized: false,
-                compact_progress: 0.0, compact_bounds: None,
+                dwell_scale: 1., compact_progress: 0.0, compact_bounds: None,
                 base_y: 0,
-                slide_y_spring: SpringValue::entrance(0.0),
+                slide_y_spring: luma_ui::edge_shelf::dock_spring(0.0),
                 win_reveal: false,
                 anim_hiding: false,
                 scroll_offset: 0,
                 hover_motion: Default::default(),
-                width_spring: SpringValue::bouncy(w as f32),
-                pos_x_spring: SpringValue::smooth(screen_rect.left as f32),
-                height_spring: SpringValue::smooth(screen_rect.height() as f32),
+                width_spring: luma_ui::edge_shelf::dock_spring(w as f32),
+                pos_x_spring: luma_ui::edge_shelf::dock_spring(screen_rect.left as f32),
+                height_spring: luma_ui::edge_shelf::dock_spring(screen_rect.height() as f32),
                 overflow_left: 0,
                 overflow_right: 0,
                 rendered_ids: Vec::new(),
@@ -2807,7 +2811,7 @@ fn run_windows_host() {
             surface,
             base_rect: Rect::default(),
             screen_rect: Rect::default(),
-            slide_y_spring: SpringValue::entrance(0.0),
+            slide_y_spring: luma_ui::edge_shelf::dock_spring(0.0),
             visible: false,
             hiding: false,
         })
@@ -2926,11 +2930,11 @@ fn run_windows_host() {
             tracking_leave: false,
             flyout: {
                 let mut f = luma_ui::FlyoutContainer::new(luma_ui::FlyoutDirection::Up, dw, dh);
-                f.set_spring_params(340.0, 32.0);
+                f.open_spring = luma_ui::edge_shelf::dock_spring(0.);
                 f
             },
             pos_x_spring: SpringValue::glide(0.0),
-            highlight_x_spring: SpringValue::snappy(DOCK_PREVIEW_PAD_DIP),
+            highlight_x_spring: luma_ui::edge_shelf::dock_spring(DOCK_PREVIEW_PAD_DIP),
             highlight_alpha_spring: SpringValue::snappy(0.0),
             base_y: 0,
             source_dock_idx: 0,
@@ -4247,7 +4251,7 @@ fn run_windows_host() {
             dock.screen_rect = Rect::default();
             dock.slide_y_spring.snap(0.);
             self.dwell_motion = Default::default();
-            self.dwell_motion.advance(0., luma_ui::effective_motion_level()!=0);
+            self.dwell_motion.advance(0., luma_ui::effective_motion_level() >= 2);
             self.dwell_anchor = x;
             let hwnd = dock.hwnd;
             self.docks.push(dock);
@@ -4264,7 +4268,7 @@ fn run_windows_host() {
             }
             set_bar_window_visible(hwnd, true);
             self.ensure_anim_running();
-            log_input_event("dock", &format!("dwell open corridor={} dpi={}",right-left,host.dpi));
+            log_input_event("dock", &format!("dwell open corridor={} dpi={} rise_push_ms=480 close_ms=320",right-left,host.dpi));
         }
 
         fn recycle_dwell_dock(&mut self) {
@@ -4282,7 +4286,7 @@ fn run_windows_host() {
             self.emerged_primary = Some(EmergedPrimaryDock {
                 hwnd: dock.hwnd, surface: dock.surface,
                 base_rect: Rect::default(), screen_rect: Rect::default(),
-                slide_y_spring: SpringValue::entrance(0.), visible: false, hiding: false,
+                slide_y_spring: luma_ui::edge_shelf::dock_spring(0.), visible: false, hiding: false,
             });
             self.secondary_dwell = Default::default();
             self.update_edge_timer();
@@ -4300,19 +4304,25 @@ fn run_windows_host() {
                 d.host_monitor.id == main.host_monitor.id) else { return false };
             let margin = (DOCK_MARGIN_BOTTOM_DIP * main.host_monitor.dpi as f32 / 96.).round() as i32;
             let distance = main.screen_rect.height() + margin;
-            let positions = row.positions(main.screen_rect.width(), local.screen_rect.width(),
+            let (positions, scale) = row.frame(main.screen_rect.width(), local.screen_rect.width(),
                 distance, self.dwell_motion.phase);
             let headroom = self.config.dock_style != DockStyle::DetailedPill || self.config.topbar_bottom;
             for (index, (left, dy)) in [(b, positions[1]), (a, positions[0])] {
                 let d = &mut self.docks[index];
                 let (w, h) = (d.screen_rect.width(), d.screen_rect.height());
                 let top = d.host_monitor.bounds.bottom - h - margin + dy;
-                if d.screen_rect.left == left && d.screen_rect.top == top { continue; }
+                let scale = if index == a { scale } else { 1. };
+                let changed = d.dwell_scale != scale;
+                if changed {
+                    if self.gpu.set_dwell_scale(&mut d.surface, scale).is_err() { return false; }
+                    d.dwell_scale = scale;
+                }
+                if !changed && d.screen_rect.left == left && d.screen_rect.top == top { continue; }
                 d.hover_motion.break_path();
                 d.pos_x_spring.snap(left as f32);
                 d.base_y = top;
                 d.screen_rect = Rect { left, top, right: left+w, bottom: top+h };
-                let offset = luma_ui::edge_shelf::transition(d.slide_y_spring.value,(h.max(56)+28) as f32).0;
+                let offset = luma_ui::edge_shelf::dock_transition(d.slide_y_spring.value,(h.max(56)+28) as f32).0;
                 sync_dock_hit_region(d, headroom);
                 reposition_shell_window(d.hwnd, dock_visual_left(d), top + offset, w, h);
             }
@@ -6460,10 +6470,10 @@ fn run_windows_host() {
             let dpi = dock.surface.dpi.max(96.0);
             let scale = dpi / 96.0;
             let count = dock.rendered_ids.len().max(1);
-            let dock_w = dock.screen_rect.width().max(1);
+            let dock_w = (dock.screen_rect.width() as f32 * dock.dwell_scale).round().max(1.) as i32;
             let anchor_cx =
                 dock.screen_rect.left + (((item_idx as f32 + 0.5) / count as f32) * dock_w as f32).round() as i32;
-            let dock_top_y = dock.screen_rect.top;
+            let dock_top_y = dock.screen_rect.top + ((1. - dock.dwell_scale) * dock.screen_rect.height() as f32).round() as i32;
 
             let (pw_dip, ph_dip) = compute_dock_preview_size_dip(items.len());
             let pw = (pw_dip * scale).round() as i32;
@@ -6837,6 +6847,12 @@ fn run_windows_host() {
                     )?,
                     None => return None,
                 };
+                // 对齐以左下角为原点的合成缩放。
+                let rc = if dock.dwell_scale < 1. {
+                    let x = |v: i32| canvas.left + ((v - canvas.left) as f32 * dock.dwell_scale).round() as i32;
+                    let y = |v: i32| canvas.bottom + ((v - canvas.bottom) as f32 * dock.dwell_scale).round() as i32;
+                    Rect { left: x(rc.left), right: x(rc.right), top: y(rc.top), bottom: y(rc.bottom) }
+                } else { rc };
                 let local = monitor.unwrap_or(entry.monitor) == dock.host_monitor.id;
                 let rank = desktop_effects::dock_rank(i, preferred, local, dock.is_remote_proxy || dock.is_dwell());
                 Some((rank, rc))
@@ -12108,6 +12124,7 @@ fn run_windows_host() {
                         v.hover_lift = 0.0;
                     }
                     v.presence = sl.presence.value.clamp(0.0, 1.0);
+                    v.hover_lift = v.hover_lift.max(luma_ui::edge_shelf::dock_entry_lift(sl.presence.value));
                     v.offset_x_dip = sl.offset_x.value;
                     let (pr, ps, pa) = self.dock_ring_anim.for_slot(&sl.group_key, &v.label);
                     v.progress_ring = pr;
@@ -12793,13 +12810,13 @@ fn run_windows_host() {
                 let host = &self.docks[a].host_monitor;
                 let distance = h + (DOCK_MARGIN_BOTTOM_DIP * host.dpi as f32/96.).round() as i32;
                 let phase = self.dwell_motion.phase;
-                let positions = if let Some(i) = b {
-                    row.positions(w,per_dock_items[i].4,distance,phase)
+                let (positions, scale) = if let Some(i) = b {
+                    row.frame(w,per_dock_items[i].4,distance,phase)
                 } else {
                     let center = host.bounds.left + host.bounds.width()/2;
-                    [(dock_dwell::left(center,w,dock_corridors[a]),(distance as f32*(1.-phase)).round() as i32),(0,0)]
+                    ([(dock_dwell::left(center,w,dock_corridors[a]),luma_ui::edge_shelf::dwell_rise(distance,phase)),(0,0)], 1.)
                 };
-                (a,b,positions)
+                (a,b,positions,scale)
             });
             let mut any_slot_anim_started = false;
             for (dock_idx, (items, ids, groups, gkeys, desired_w, desired_h, ov_left, ov_right)) in
@@ -12883,8 +12900,8 @@ fn run_windows_host() {
                             key: live_keys[idx].clone(),
                             group_key: dock.rendered_group_keys.get(idx).cloned().unwrap_or_default(),
                             live_idx: Some(idx),
-                            presence: SpringValue::entrance(1.0),
-                            offset_x: SpringValue::snappy(0.0),
+                            presence: luma_ui::edge_shelf::dock_spring(1.0),
+                            offset_x: luma_ui::edge_shelf::dock_spring(0.0),
                             exiting: false,
                             snapshot: it.clone(),
                         })
@@ -12943,19 +12960,19 @@ fn run_windows_host() {
                                     group_key: gk,
                                     live_idx: Some(idx),
                                     presence: sp,
-                                    offset_x: SpringValue::snappy(0.0),
+                                    offset_x: luma_ui::edge_shelf::dock_spring(0.0),
                                     exiting: false,
                                     snapshot: it.clone(),
                                 });
                             } else {
-                                let mut sp = SpringValue::entrance(0.02);
+                                let mut sp = luma_ui::edge_shelf::dock_spring(0.02);
                                 sp.set_target(1.0);
                                 next_slots.push(DockSlotAnim {
                                     key: k.clone(),
                                     group_key: gk,
                                     live_idx: Some(idx),
                                     presence: sp,
-                                    offset_x: SpringValue::snappy(0.0),
+                                    offset_x: luma_ui::edge_shelf::dock_spring(0.0),
                                     exiting: false,
                                     snapshot: it.clone(),
                                 });
@@ -12994,7 +13011,7 @@ fn run_windows_host() {
                                     group_key: gk.clone(),
                                     live_idx: Some(idx),
                                     presence: sp,
-                                    offset_x: SpringValue::snappy(0.0),
+                                    offset_x: luma_ui::edge_shelf::dock_spring(0.0),
                                     exiting: false,
                                     snapshot: it.clone(),
                                 });
@@ -13012,14 +13029,14 @@ fn run_windows_host() {
                                     }
                                 }
                             } else {
-                                let mut sp = SpringValue::entrance(0.02);
+                                let mut sp = luma_ui::edge_shelf::dock_spring(0.02);
                                 sp.set_target(1.0);
                                 next_slots.push(DockSlotAnim {
                                     key: k.clone(),
                                     group_key: gk,
                                     live_idx: Some(idx),
                                     presence: sp,
-                                    offset_x: SpringValue::snappy(0.0),
+                                    offset_x: luma_ui::edge_shelf::dock_spring(0.0),
                                     exiting: false,
                                     snapshot: it.clone(),
                                 });
@@ -13039,20 +13056,20 @@ fn run_windows_host() {
                                 group_key: gk,
                                 live_idx: Some(idx),
                                 presence: sp,
-                                offset_x: SpringValue::snappy(0.0),
+                                offset_x: luma_ui::edge_shelf::dock_spring(0.0),
                                 exiting: false,
                                 snapshot: it.clone(),
                             });
                             any_slot_anim_started = true;
                         } else {
-                            let mut sp = SpringValue::entrance(0.02);
+                            let mut sp = luma_ui::edge_shelf::dock_spring(0.02);
                             sp.set_target(1.0);
                             next_slots.push(DockSlotAnim {
                                 key: k.clone(),
                                 group_key: gk,
                                 live_idx: Some(idx),
                                 presence: sp,
-                                offset_x: SpringValue::snappy(0.0),
+                                offset_x: luma_ui::edge_shelf::dock_spring(0.0),
                                 exiting: false,
                                 snapshot: it.clone(),
                             });
@@ -13095,6 +13112,7 @@ fn run_windows_host() {
                     .map(|sl| {
                         let mut v = sl.snapshot.clone();
                         v.presence = sl.presence.value.clamp(0.0, 1.0);
+                        v.hover_lift = v.hover_lift.max(luma_ui::edge_shelf::dock_entry_lift(sl.presence.value));
                         v.offset_x_dip = sl.offset_x.value;
                         let (pr, ps, pa) = self.dock_ring_anim.for_slot(&sl.group_key, &v.label);
                         v.progress_ring = pr;
@@ -13106,8 +13124,8 @@ fn run_windows_host() {
 
                 let sec_corr = dock_corridors.get(dock_idx).copied();
                 let paired = match paired_positions {
-                    Some((a,_,p)) if dock_idx==a => Some(p[0]),
-                    Some((_,Some(b),p)) if dock_idx==b => Some(p[1]),
+                    Some((a,_,p,_)) if dock_idx==a => Some(p[0]),
+                    Some((_,Some(b),p,_)) if dock_idx==b => Some(p[1]),
                     _ => None,
                 };
                 dock.scroll_offset = ov_left;
@@ -13186,13 +13204,7 @@ fn run_windows_host() {
                 } else {
                     w
                 };
-                // Critically damped Dock springs (zeta ~= 1.0) eliminate horizontal overshoot/twitch
-                // when icons are added or removed. When slot presence springs are already driving
-                // live_w_px smoothly, follow live_w_px directly instead of double-springing it.
-                dock.width_spring.stiffness = 320.0;
-                dock.width_spring.damping = 36.0;
-                dock.pos_x_spring.stiffness = 320.0;
-                dock.pos_x_spring.damping = 36.0;
+                // 槽位正在改变宽度时直接跟随，避免两次弹簧叠加。
                 if paired.is_some() || (is_compact && !presences_now.is_empty() && (has_moving_slots || has_exiting)) {
                     dock.width_spring.snap(live_w_px as f32);
                 } else if (dock.width_spring.target - target_w_px as f32).abs() > 0.5 {
@@ -13267,7 +13279,7 @@ fn run_windows_host() {
                     bottom: y + draw_h_px,
                 };
                 dock.base_y = y;
-                let slide_off = luma_ui::edge_shelf::transition(dock.slide_y_spring.value,(new_rect.height().max(56)+28) as f32).0;
+                let slide_off = luma_ui::edge_shelf::dock_transition(dock.slide_y_spring.value,(new_rect.height().max(56)+28) as f32).0;
                 if new_rect != dock.screen_rect {
                     if dock.screen_rect.left != new_rect.left || dock.screen_rect.top != new_rect.top {
                         dock.hover_motion.break_path();
@@ -13282,6 +13294,12 @@ fn run_windows_host() {
                     }
                 }
 
+                let scale = paired_positions.filter(|p| p.0 == dock_idx).map_or(1., |p| p.3);
+                if dock.dwell_scale != scale || scale < 1. {
+                    self.gpu.set_dwell_scale(&mut dock.surface, scale)
+                        .map_err(|e| gpu_raw::GpuError::HResult(e.code().0 as u32))?;
+                    dock.dwell_scale = scale;
+                }
                 if dock.dodged {
                     continue;
                 }
@@ -13322,7 +13340,7 @@ fn run_windows_host() {
                     d.compact_bounds = bounds;
                     let x = dock_visual_left(d);
                     if x != previous && !d.dodged {
-                        let dy = luma_ui::edge_shelf::transition(d.slide_y_spring.value, (d.screen_rect.height().max(56) + 28) as f32).0;
+                        let dy = luma_ui::edge_shelf::dock_transition(d.slide_y_spring.value, (d.screen_rect.height().max(56) + 28) as f32).0;
                         reposition_shell_window(d.hwnd, x, d.base_y + dy, d.screen_rect.width(), d.screen_rect.height());
                     }
                 }
@@ -14061,7 +14079,7 @@ fn run_windows_host() {
                         reposition_shell_window_topmost(
                             dock.hwnd,
                             dock_visual_left(dock),
-                            dock.base_y + luma_ui::edge_shelf::transition(dock.slide_y_spring.value, hide_off.abs()).0,
+                            dock.base_y + luma_ui::edge_shelf::dock_transition(dock.slide_y_spring.value, hide_off.abs()).0,
                             dock.screen_rect.width().max(80),
                             h,
                         );
@@ -14160,7 +14178,7 @@ fn run_windows_host() {
                 right: ex + w,
                 bottom: final_y + h,
             };
-            emerged.slide_y_spring = SpringValue::entrance(start_off_y);
+            emerged.slide_y_spring = luma_ui::edge_shelf::dock_spring(start_off_y);
             emerged.slide_y_spring.set_target(0.0);
             emerged.hiding = false;
             reposition_shell_window(emerged.hwnd, ex, hidden_y, w, h);
@@ -15333,7 +15351,7 @@ fn run_windows_host() {
                 let canvas = dock.surface.width_px as f32 * 96.0 / dock.surface.dpi.max(96.0);
                 let pill = dock.live_pill_w_dip;
                 let slots = &dock.slot_anims;
-                dock.hover_motion.sample(point, count, full, || {
+                dock.hover_motion.sample(luma_ui::dock_hover::Sample { x: point.x / dock.dwell_scale, ..point }, count, full, || {
                     if compact && !slots.is_empty() && canvas >= 80.0 {
                         let presence: Vec<_> = slots.iter().map(|sl| sl.presence.value).collect();
                         gpu_raw::compute_dock_slot_rects_dip(&presence, canvas, pill, true)
@@ -16057,7 +16075,7 @@ fn run_windows_host() {
             let app_icons_arrived = self.drain_ready_app_icons();
             let mut docks_dirty = app_icons_arrived && !self.config.pinned_dock_apps.is_empty();
             let dwell_moved = self.docks.last().is_some_and(DockInstance::is_dwell)
-                && self.dwell_motion.advance(dt, luma_ui::effective_motion_level()!=0);
+                && self.dwell_motion.advance(dt, luma_ui::effective_motion_level() >= 2);
             any_active |= dwell_moved;
             let mut docks_hover_mask: u64 = 0;
 
@@ -16099,11 +16117,12 @@ fn run_windows_host() {
                     self.config.dock_style != DockStyle::DetailedPill || self.config.topbar_bottom,
                 );
                 for sl in &mut dock.slot_anims {
+                    let active = !sl.presence.is_settled() || !sl.offset_x.is_settled();
                     if sl.presence.step(dt) {
                         any_active = true;
                         docks_dirty = true;
                     }
-                    if sl.offset_x.step(dt) {
+                    if sl.offset_x.step(dt) || active {
                         any_active = true;
                         docks_dirty = true;
                     }
@@ -16129,7 +16148,8 @@ fn run_windows_host() {
             if let Some(emerged) = &mut self.emerged_primary
                 && emerged.visible
             {
-                if emerged.slide_y_spring.step(dt) {
+                let moving = !emerged.slide_y_spring.is_settled();
+                if emerged.slide_y_spring.step(dt) || moving {
                     any_active = true;
                     let off_y = emerged.slide_y_spring.value.round() as i32;
                     let nx = emerged.base_rect.left;
@@ -16554,11 +16574,12 @@ fn run_windows_host() {
                     }
                     for (di,d) in self.docks.iter_mut().enumerate().filter(|(_,d)| d.host_monitor.id == bar.monitor.id && !d.is_dwell()) {
                         let old_x = dock_visual_left(d);
-                        d.compact_progress = progress;
+                        d.compact_progress = bar.compact.value.clamp(0., 1.10);
                         let x = dock_visual_left(d);
-                        if x != old_x && !d.dodged {
-                            let dy = luma_ui::edge_shelf::transition(d.slide_y_spring.value,(d.screen_rect.height().max(56)+28) as f32).0;
-                            reposition_shell_window(d.hwnd,x,d.base_y+dy,d.screen_rect.width(),d.screen_rect.height());
+                        if (x != old_x || compact_moving) && !d.dodged {
+                            let lift = luma_ui::edge_shelf::dock_preview_lift(1. - bar.compact.value, d.surface.dpi);
+                            let dy = luma_ui::edge_shelf::dock_transition(d.slide_y_spring.value,(d.screen_rect.height().max(56)+28) as f32).0;
+                            reposition_shell_window(d.hwnd,x,d.base_y+dy-lift,d.screen_rect.width(),d.screen_rect.height());
                         }
                         if expanded { luma_ui::edge_shelf::pass_through(d.hwnd,false); }
                         if !d.dodged { dirty_compact_docks.push(di); }
@@ -16601,7 +16622,7 @@ fn run_windows_host() {
                 let running = dock.slide_y_spring.step(dt);
                 if moving || running {
                     any_active = true;
-                    let (off_y,p) = luma_ui::edge_shelf::transition(dock.slide_y_spring.value,(dock.screen_rect.height().max(56)+28) as f32);
+                    let (off_y,p) = luma_ui::edge_shelf::dock_transition(dock.slide_y_spring.value,(dock.screen_rect.height().max(56)+28) as f32);
                     if let Err(e) = self.gpu.set_shelf_motion(&mut dock.surface,p,None,0.) {
                         tracing::warn!("shelf dock composition: {e}");
                     }
@@ -16790,7 +16811,9 @@ fn run_windows_host() {
                 && (dp.visible || dp.closing)
             {
                 let prev_width = dp.frame_width_px();
+                let prev_lift = luma_ui::edge_shelf::dock_preview_lift(dp.flyout.open_spring.value, dp.surface.dpi);
                 let open_moved = dp.flyout.tick(dt);
+                let lift = luma_ui::edge_shelf::dock_preview_lift(dp.flyout.open_spring.value, dp.surface.dpi);
                 if prev_width != dp.frame_width_px() { dp.clip_frame(); }
                 let pos_moved = dp.pos_x_spring.step(dt);
                 let hl_x_moved = dp.highlight_x_spring.step(dt);
@@ -16801,11 +16824,11 @@ fn run_windows_host() {
                 }
                 let pw = dp.surface.width_px as i32;
                 let ph = dp.surface.height_px as i32;
-                if pos_moved {
+                if pos_moved || lift != prev_lift {
                     reposition_shell_window(
                         dp.hwnd,
                         dp.pos_x_spring.value.round() as i32,
-                        dp.base_y,
+                        dp.base_y - lift,
                         pw,
                         ph,
                     );
@@ -21174,7 +21197,7 @@ fn run_windows_host() {
                                         return false;
                                     }
                                     let px = dp.pos_x_spring.value.round() as i32;
-                                    let py = dp.base_y;
+                                    let py = dp.base_y - luma_ui::edge_shelf::dock_preview_lift(dp.flyout.open_spring.value, dp.surface.dpi);
                                     let pw = dp.surface.width_px as i32;
                                     let ph = dp.surface.height_px as i32;
                                     cx >= px - 24 && cx <= px + pw + 24 && cy >= py - 24 && cy <= py + ph + 32
@@ -21250,7 +21273,7 @@ fn run_windows_host() {
                                         && !dp.closing
                                     {
                                         let px = dp.pos_x_spring.value.round() as i32;
-                                        let py = dp.base_y;
+                                        let py = dp.base_y - luma_ui::edge_shelf::dock_preview_lift(dp.flyout.open_spring.value, dp.surface.dpi);
                                         let pw = dp.surface.width_px as i32;
                                         let ph = dp.surface.height_px as i32;
                                         if cx >= px && cx <= px + pw && cy >= py && cy <= py + ph {

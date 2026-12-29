@@ -951,3 +951,9 @@
 - 回退点 rollback/intent135。apps/shell-host/src/launch_placement.rs 和 pending.rs 在等待兼容宿主、派发前与系统备用入口复核设置的启动序号和点击时刻。若检查已拒绝，只有合并进来的新请求可以继续。区分系统实际返回的取消和派发前撤销，避免自动重放。沿用 app_activate 输入日志，新增 dispatch_superseded。不会取消已经进入系统执行的调用。
 - Release 构建通过。固定客机 guestlab/i135.cmd，vm-out/intent135/launch.log 34 通过、6 忽略，含工作线程撤销与合并新点击测试。另运行 cold、control、warm、notice。先打开设置再退出 Explorer，warm.err 8 次还原约 263–294 ms。restored.png 搜索框焦点，focused.png 两次 Tab 后系统项有焦点，定向客机按回车后 system.png 进入显示页。未更改显示参数。客机已关机复位。
 - 实际窗口测试覆盖已运行且交接时在前台的设置。延迟期间撤销使用模拟序号验证。仍缺已挂起状态交接、纯壳登录冷启动、实际计算器和商店验证。
+
+### 136 副屏 Dock 起飞、挤入和回弹
+
+- 回退点 rollback/dock136。luma-ui 的 edge_shelf::DwellRow::frame 和 DwellMotion 取代先让位后上升的 280ms 轨迹。480ms 开启，主栏上冲 18%，回落时侧推，碰壁向内回弹，320ms 原轨迹退出，可中断。左侧不足时先等比缩放，极窄时交替显示。低动效直接到位。
+- shell-host 的 move_dwell_pair 与完整渲染共用轨迹，gpu-raw 以左下角缩放。dock_hover、dock_spring、dock_entry_lift 接入悬停、重排、分组和预览，UI Studio 分组示例复用。沿用 dock 调试日志。
+- 固定客机 d136.cmd，vm-out/dock136 首轮 GPU 40、shell 146、Studio 12、UI 293 通过，8 忽略。覆盖负坐标、空间边界、反向、30/60/144Hz。单屏模拟几何，无真实双屏观感结论。补充拖动唤出、缩放期落点、紧凑态回弹后 Release 构建和测试编译通过。

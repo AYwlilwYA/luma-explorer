@@ -4926,10 +4926,18 @@ mod win_impl {
 
     impl SharedGpuEngine {
         pub fn set_shelf_motion(&self, surface: &mut WindowSurface, p: f32, bar_bottom: Option<bool>, compact: f32) -> windows::core::Result<()> {
+            self.set_shelf_transform(surface, p, bar_bottom, compact, 1.)
+        }
+
+        pub fn set_dwell_scale(&self, surface: &mut WindowSurface, scale: f32) -> windows::core::Result<()> {
+            self.set_shelf_transform(surface, 0., None, 0., scale)
+        }
+
+        fn set_shelf_transform(&self, surface: &mut WindowSurface, p: f32, bar_bottom: Option<bool>, compact: f32, dwell: f32) -> windows::core::Result<()> {
             unsafe {
                 let device = &self.dev.dcomp_device;
                 if surface.shelf_effect.is_none() {
-                    if p == 0.0 && compact == 0.0 { return Ok(()); }
+                    if p == 0.0 && compact == 0.0 && dwell == 1. { return Ok(()); }
                     let scale = device.CreateScaleTransform()?;
                     let fade = device.CreateEffectGroup()?;
                     surface._visual.SetTransform(&scale)?;
@@ -4937,11 +4945,12 @@ mod win_impl {
                     surface.shelf_effect = Some((scale,fade));
                 }
                 if let Some((scale,fade)) = &surface.shelf_effect {
-                    scale.SetCenterX2(surface.width_px as f32 * 0.5)?;
-                    let s = luma_ui::edge_shelf::compact_scale(compact);
+                    scale.SetCenterX2(if dwell < 1. { 0. } else { surface.width_px as f32 * 0.5 })?;
+                    let s = luma_ui::edge_shelf::compact_scale(compact) * dwell;
                     let anchor_y = match bar_bottom {
                         Some(true) => surface.height_px as f32,
                         Some(false) => 0.,
+                        None if dwell < 1. => surface.height_px as f32,
                         None => surface.height_px as f32 * 0.5,
                     };
                     scale.SetCenterY2(anchor_y)?;
@@ -10296,7 +10305,7 @@ mod win_impl {
                 dc.BeginDraw();
                 dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
 
-                let cf = compact_float_t.clamp(0.0, 1.0);
+                let cf = compact_float_t.clamp(0.0, 1.10);
                 let use_cf = cf > 0.002;
                 let mut cf_base_xf = Default::default();
                 if use_cf {
@@ -10531,7 +10540,7 @@ mod win_impl {
                     a: 0.0,
                 }));
 
-                let cf = compact_float_t.clamp(0.0, 1.0);
+                let cf = compact_float_t.clamp(0.0, 1.10);
                 let use_cf = cf > 0.002;
                 let mut cf_base_xf = Default::default();
                 if use_cf {

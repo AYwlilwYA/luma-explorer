@@ -110,7 +110,7 @@ impl crate::LumaCanvas {
 }
 
 pub fn compact_scale(progress: f32) -> f32 {
-    1.0 - 0.22 * progress.clamp(0., 1.)
+    1.0 - 0.22 * progress.clamp(0., 1.10)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -247,6 +247,46 @@ mod tests {
     }
 }
 
+// 起飞和侧推共享归一化时钟，反向时取同一位置，不重置弹簧。
+const PEAK: f32 = 0.36;
+fn smooth_phase(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+pub fn dwell_rise(distance: i32, t: f32) -> i32 {
+    let t = t.clamp(0., 1.);
+    let y = if t < PEAK {
+        // 初速向上，到顶点速度为零。
+        1.18 * (1. - t / PEAK).powi(2) - 0.18
+    } else if t < 0.66 {
+        -0.18 + 0.222 * smooth_phase((t - PEAK) / 0.30)
+    } else if t < 0.84 {
+        0.042 - 0.055 * smooth_phase((t - 0.66) / 0.18)
+    } else {
+        -0.013 * (1. - smooth_phase((t - 0.84) / 0.16))
+    };
+    (distance as f32 * y).round() as i32
+}
+
+pub fn dock_preview_lift(progress: f32, dpi: f32) -> i32 {
+    ((progress - 1.).clamp(0., 0.12) * 72. * dpi / 96.).round() as i32
+}
+
+pub fn dock_entry_lift(progress: f32) -> f32 {
+    ((progress - 1.) * 4.).clamp(0., 0.42)
+}
+
+pub fn dock_spring(value: f32) -> crate::SpringValue {
+    crate::SpringValue { stiffness: 576., damping: 29., ..crate::SpringValue::entrance(value) }
+}
+
+// 普通显隐在弹出终点保留负行程，透明度仍限制在有效范围内。
+pub fn dock_transition(value: f32, distance: f32) -> (i32, f32) {
+    if value < 0. { (value.max(-0.15 * distance).round() as i32, 0.) }
+    else { transition(value.min(distance), distance) }
+}
+
 /// 共用一条时间轴，中途反向沿原轨迹返回。
 #[derive(Default)]
 pub struct DwellMotion {
@@ -257,7 +297,7 @@ pub struct DwellMotion {
 impl DwellMotion {
     pub fn advance(&mut self, dt: f32, animate: bool) -> bool {
         let old = self.phase;
-        let step = if animate { dt / 0.28 } else { 1. };
+        let step = if animate { dt.max(0.) / if self.closing { 0.32 } else { 0.48 } } else { 1. };
         self.phase = (old + if self.closing { -step } else { step }).clamp(0., 1.);
         self.phase != old
     }
@@ -441,39 +481,42 @@ impl DwellRow {
         }
     }
 
-    /// 返回主栏、副栏的屏幕横坐标和向下偏移。只在左侧腾出足够空间后入场。
-    pub fn positions(self, a: i32, b: i32, distance: i32, t: f32) -> [(i32, i32); 2] {
-        let ease = |u: f32| {
-            let v = u.clamp(0., 1.);
-            v * v * (3. - 2. * v)
-        };
-        let center =
-            |w: i32| (self.center - w / 2).clamp(self.left, (self.right - w).max(self.left));
-        let dy = |fraction: f32| (distance as f32 * fraction).round() as i32;
-        if self.swap || a + b + self.gap > self.right - self.left {
-            return [
-                (center(a), dy(1. - ease(2. * t - 1.))),
-                (center(b), dy(ease(2. * t))),
-            ];
-        }
+    /// 左下角为缩放原点。用同一帧的像素宽度裁剪输入和显示。
+    pub fn frame(self, a: i32, b: i32, distance: i32, phase: f32) -> ([(i32, i32); 2], f32) {
+        let t = phase.clamp(0., 1.);
+        let center = |w: i32| (self.center - w / 2).clamp(self.left, (self.right - w).max(self.left));
         let start = center(b);
-        let missing = (self.left + a + self.gap - start).max(0);
-        // 副屏只横移缺口，主栏沿固定竖线升起。反向时先退出再归位。
-        let travel = (missing as f32 / distance.max(1) as f32).min(1.);
-        let rise_start = if missing == 0 { 0. } else { 0.12 + 0.30 * travel };
-        let x = if missing == 0 {
-            start
-        } else {
-            start + (missing as f32 * ease(t / rise_start)).round() as i32
-        };
-        [
-            (
-                start + missing - self.gap - a,
-                dy(1. - ease((t - rise_start) / (1. - rise_start))),
-            ),
-            (x, 0),
-        ]
+        if self.swap || a + b + self.gap > self.right - self.left {
+            // 极窄屏在同一位置交替，旧栏完全退出后才露出新栏。
+            return ([
+                (center(a), dwell_rise(distance, (2. * t - 1.).max(0.))),
+                (start, dwell_rise(distance, (1. - 2. * t).max(0.))),
+            ], 1.);
+        }
+        let end = start.max(self.left + a + self.gap);
+        let x = end - self.gap - a;
+        let travel = end - start;
+        let d = distance.max(1) as f32;
+        // 左侧空间不足时只预让出最小可辨宽度，仍把主要推力留给回落。
+        let prepare = (travel - (a as f32 * 0.32) as i32).max(0);
+        let lead = if prepare > 0 { 0.15 } else { 0. };
+        let u = ((t - lead) / (1. - lead)).max(0.);
+        let room = (self.right - b - end).max(0);
+        let impulse = (d * 0.135 + travel as f32 * 0.09).min(d * 0.27).min(room as f32);
+        let push = smooth_phase((u - PEAK) / (0.67 - PEAK));
+        let recoil = smooth_phase((u - 0.67) / 0.33);
+        // 右侧撞边时向内回弹，保留两栏间距与最小辨识宽度。
+        let slack = (a as f32 * 0.32).min(travel as f32);
+        let bounce = (d * 0.065 - impulse).max(0.).min(slack)
+            * (smooth_phase((u - 0.67) / 0.16) - smooth_phase((u - 0.83) / 0.17));
+        let movement = prepare as f32 * smooth_phase(t / 0.15)
+            + (travel - prepare) as f32 * push + impulse * (push - recoil) - bounce;
+        let local = (start + movement.round() as i32).clamp(start, self.right - b);
+        let available = (local - self.gap - x).clamp(0, a);
+        let scale = if t < lead || a == 0 { 1. } else { available as f32 / a as f32 };
+        ([(x, dwell_rise(distance, u)), (local, 0)], scale)
     }
+
 }
 
 #[cfg(test)]
@@ -490,7 +533,7 @@ mod dwell_row_tests {
         for width in [338, 780, 1500] {
             let row = DwellRow::new((-width, 0), -width / 2, 20, 160, 480, 320);
             for i in 0..=100 {
-                let [_, (x, _)] = row.positions(row.primary, row.local, 100, i as f32 / 100.);
+                let [_, (x, _)] = row.frame(row.primary, row.local, 100, i as f32 / 100.).0;
                 let rect = (x, x + row.local);
                 assert_eq!(dock_left(cached.unwrap_or(rect), rect, 1.), x);
             }
@@ -531,20 +574,20 @@ mod dwell_row_tests {
                     let row = DwellRow::new((-2530, -2530 + width), -1280, 12, minimum, a, b);
                     let a = a.max(minimum).min(row.primary);
                     let b = b.max(minimum).min(row.local);
-                    let mut last = (-2530, 100);
+                    let mut last_y = 100;
                     for i in 0..=100 {
-                        let [(x, y), (u, v)] = row.positions(a, b, 100, i as f32 / 100.);
+                        let ([(x, y), (u, v)], scale) = row.frame(a, b, 100, i as f32 / 100.);
                         assert!(
                             x >= -2530
                                 && u >= -2530
                                 && x + a <= -2530 + width
                                 && u + b <= -2530 + width
                         );
-                        assert!(y == 100 || v == 100 || x + a + 12 <= u);
-                        assert!(u >= last.0 && y <= last.1);
-                        last = (u, y);
+                        assert!(y == 100 || v == 100 || x + (a as f32 * scale).round() as i32 + 12 <= u);
+                        assert!((0.67..=1.).contains(&scale));
+                        last_y = y;
                     }
-                    assert_eq!(last.1, 0);
+                    assert_eq!(last_y, 0);
                 }
             }
         }
@@ -554,10 +597,10 @@ mod dwell_row_tests {
     fn small_shortfall_pushes_exactly_one_pixel() {
         // 初始左侧 399，主栏连同间距需要 400。
         let row = DwellRow::new((-998, 0), -499, 12, 92, 388, 200);
-        let [(x, y), (u, v)] = row.positions(388, 200, 100, 0.3);
-        let [_, (end, _)] = row.positions(388, 200, 100, 1.);
-        assert_eq!((x, u, end), (-998, -598, -598));
-        assert!(y > 0 && y < 100 && v == 0);
+        let [(x, y), (u, v)] = row.frame(388, 200, 100, PEAK).0;
+        let [_, (end, _)] = row.frame(388, 200, 100, 1.).0;
+        assert_eq!((x, u, end), (-998, -599, -598));
+        assert!(y < 0 && v == 0);
     }
 
     #[test]
@@ -567,20 +610,60 @@ mod dwell_row_tests {
         assert_eq!(row.primary, 790);
         for i in 0..=100 {
             let t = i as f32 / 100.;
-            let [(x, y), local] = row.positions(440, 300, 80, t);
-            assert_eq!(local, (-1110, 0));
+            let [(x, y), local] = row.frame(440, 300, 80, t).0;
+            assert!((-1110..=-1098).contains(&local.0));
+            if t <= PEAK || t == 1. { assert_eq!(local, (-1110, 0)); }
             assert_eq!(x, -1562);
-            assert!((0..=80).contains(&y));
+            assert!((-15..=80).contains(&y));
         }
-        assert_eq!(row.positions(row.primary, 300, 80, 1.), [(-1820, 0), (-1018, 0)]);
+        assert_eq!(row.frame(row.primary, 300, 80, 1.).0, [(-1820, 0), (-1018, 0)]);
+    }
+
+    #[test]
+    fn rise_then_push_then_settle() {
+        let row = DwellRow::new((0, 1440), 720, 12, 92, 640, 300);
+        let at = |t| row.frame(640, 300, 100, t);
+        let ([(x, y), (start, _)], scale) = at(PEAK);
+        assert_eq!((x, y, start), (0, -18, 570));
+        assert!(scale < 1.);
+        let ([(.., down), (push, _)], _) = at(0.51);
+        let ([(.., land), (max, _)], _) = at(0.67);
+        let ([(.., rest), (end, _)], full) = at(1.);
+        assert!(y < down && down < land && land > 0);
+        assert!(start < push && push < end && end < max);
+        assert_eq!((rest, end, full), (0, 652, 1.));
+    }
+
+    #[test]
+    fn edge_rebounds_inside_corridor() {
+        let row = DwellRow::new((0, 912), 456, 12, 92, 500, 400);
+        let at = |t| row.frame(500, 400, 100, t).0[1].0;
+        assert_eq!(at(1.), 512);
+        assert!(at(0.86) < at(1.));
+    }
+
+    #[test]
+    fn spring_lifts_and_settles() {
+        for hz in [30, 60, 144] {
+            let mut s = dock_spring(0.);
+            s.set_target(1.);
+            let mut peak = 0f32;
+            for _ in 0..hz * 2 {
+                s.step(1. / hz as f32);
+                peak = peak.max(s.value);
+            }
+            assert!(dock_preview_lift(peak, 96.) > 0 && dock_entry_lift(peak) > 0.);
+            assert!(s.is_settled() && dock_preview_lift(s.value, 96.) == 0);
+            assert!(dock_transition((1. - peak) * 100., 100.).0 < 0);
+        }
     }
 
     #[test]
     fn reverse_and_reduced_motion() {
         let mut motion = DwellMotion::default();
-        motion.advance(0.07, true);
+        motion.advance(0.12, true);
         motion.closing = true;
-        motion.advance(0.035, true);
+        motion.advance(0.04, true);
         assert!((motion.phase - 0.125).abs() < 0.001);
         motion.advance(0.01, false);
         assert_eq!(motion.phase, 0.);

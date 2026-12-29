@@ -92,14 +92,14 @@ mod tests {
             let row = luma_ui::edge_shelf::DwellRow::new(corridor, center, 16, 92, 789, 239);
             let width = 789.min(row.primary);
             let pushed = idle.max(corridor.0 + width + 16);
-            assert_eq!(row.positions(width, 239, 76, 0.)[1], (idle, 0));
-            assert_eq!(row.positions(width, 239, 76, 1.)[1], (pushed, 0));
+            assert_eq!(row.frame(width, 239, 76, 0.).0[1], (idle, 0));
+            assert_eq!(row.frame(width, 239, 76, 1.).0[1], (pushed, 0));
             for step in 0..=100 {
-                let [(x, dy), (local, y)] = row.positions(width, 239, 76, step as f32 / 100.);
+                let ([(x, dy), (local, y)], scale) = row.frame(width, 239, 76, step as f32 / 100.);
                 assert_eq!(x, pushed - width - 16);
                 assert_eq!(y, 0);
-                assert!(dy == 76 || x + width + 16 <= local);
-                assert!((idle..=pushed).contains(&local));
+                assert!(dy == 76 || x + (width as f32 * scale).round() as i32 + 16 <= local);
+                assert!((idle..=corridor.1 - 239).contains(&local));
             }
         }
     }
