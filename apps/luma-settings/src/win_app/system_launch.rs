@@ -208,17 +208,22 @@ fn allow_root_retry(uri: &str, from: HWND, current: HWND, elapsed: Duration) -> 
         && elapsed < Duration::from_secs(6)
 }
 
-fn launch_root(started: Instant) -> Outcome {
+fn launch_root(started: Instant, current: impl Fn() -> bool + Send + 'static) -> Outcome {
     trace("root_activation");
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
         .map_err(|_| "无法初始化 Windows 应用服务".to_string())?;
-    let result = platform_win32::apps_index::activate_packaged_until(
+    let result = platform_win32::apps_index::activate_packaged_guarded(
         SETTINGS_APP,
         Some(started + Duration::from_secs(7)),
+        current,
     );
     unsafe { RoUninitialize() };
     result.map(|_| ()).map_err(|err| {
         let hr = err.code().0 as u32;
+        if hr == 0x800704C7 {
+            trace("root_activation_cancelled");
+            return "已取消打开 Windows 设置".into();
+        }
         trace(&format!("root_activation_failed hr=0x{hr:08X}"));
         format!("Windows 设置启动失败（0x{hr:08X}），可继续使用当前页面")
     })
@@ -322,7 +327,15 @@ pub(super) fn open_uri(uri: &str) -> Outcome {
             ) {
                 return Err("未能打开指定的 Windows 设置页面，可继续使用 Luma 设置".into());
             }
-            launch_root(started)?;
+            // 创建激活管理器和查询注册入口都可能耗时，派发前再次核对发起窗口。
+            let owner = from.0 as isize;
+            launch_root(started, move || {
+                let foreground = unsafe { GetForegroundWindow() };
+                let mut pid = 0;
+                if foreground.0 as isize != owner { return false; }
+                unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)); }
+                pid == std::process::id()
+            })?;
         } else {
             if started.elapsed() >= LIMIT {
                 return Err("Windows 设置未响应".into());
@@ -369,7 +382,7 @@ mod tests {
         let pure = std::env::var("LUMA_ACTIVATION_NO_EXPLORER").as_deref() == Ok("1");
         assert_eq!(explorer_owns_desktop(), !pure);
         let start = Instant::now();
-        launch_root(start).unwrap();
+        launch_root(start, || true).unwrap();
         let mut seen = None;
         while start.elapsed() < Duration::from_secs(8) {
             let now = ready();
@@ -382,6 +395,12 @@ mod tests {
         }
         panic!("no responsive foreground settings window");
     }
+    #[test]
+    fn settings_cancelled_retry_never_reaches_activation() {
+        let cancelled = launch_root(Instant::now(), || false);
+        assert_eq!(cancelled, Err("已取消打开 Windows 设置".into()));
+    }
+
     #[test]
     fn settings_root_retry_preserves_page_and_focus() {
         let a = HWND(1usize as _);

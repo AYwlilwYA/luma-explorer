@@ -707,6 +707,42 @@ fn io_hr(error: std::io::Error) -> u32 {
 }
 
 #[test]
+#[ignore = "固定客机冷启动显示设置，需核对实际页面"]
+fn cold_guest_settings_protocol() {
+    use windows::Win32::{
+        System::Com::{CLSCTX_LOCAL_SERVER, CoAllowSetForegroundWindow},
+        UI::Shell::{ApplicationActivationManager, IApplicationActivationManager, IShellItem,
+            IShellItemArray, SHCreateItemFromParsingName, SHCreateShellItemArrayFromShellItem},
+    };
+    assert_eq!(std::env::var("LUMA_RESUME_LAB").as_deref(), Ok("activate50"));
+    let target = r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+    let id = platform_win32::apps_index::packaged_id(target).unwrap();
+    let started = Instant::now();
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap(); }
+    let mut stage = "parse";
+    let result = (|| -> windows::core::Result<u32> {
+        unsafe {
+            let item: IShellItem = SHCreateItemFromParsingName(w!("ms-settings:display"), None)?;
+            stage = "array";
+            let items: IShellItemArray = SHCreateShellItemArrayFromShellItem(&item)?;
+            stage = "manager";
+            let manager: IApplicationActivationManager = CoCreateInstance(
+                &ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+            let _ = CoAllowSetForegroundWindow(&manager, None);
+            stage = "protocol";
+            manager.ActivateForProtocol(&HSTRING::from(id), &items)
+        }
+    })();
+    unsafe { CoUninitialize(); }
+    let hr = result.as_ref().err().map_or(0, |e| e.code().0 as u32);
+    eprintln!("settings_protocol stage={stage} hr=0x{hr:08X} elapsed_ms={}", started.elapsed().as_millis());
+    let pid = result.unwrap();
+    assert_ne!(pid, 0);
+    assert!(presentation::wait(target, Some(pid), Duration::from_secs(6), || true));
+    eprintln!("settings_protocol ready=true pid={pid}");
+}
+
+#[test]
 #[ignore = "仅在已打开设置的隔离客机执行"]
 fn resume_guest_settings() {
     assert_eq!(std::env::var("LUMA_RESUME_LAB").as_deref(), Ok("activate50"));

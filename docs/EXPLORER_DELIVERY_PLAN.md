@@ -833,3 +833,7 @@
 ### 105. 第五批 · 无 Explorer 还原已运行的 Windows 设置
 - 通知 Pending::launch 捕获桌面宿主代次、启动序号与点击时间。notification_package 对无页面参数的设置先尝试 restore_before，原窗口已恢复则无需系统再次激活。通知过期、点击被替代或还原未确认不再补发。页面 URI 保留原路由。沿用通知交互动效与 app_activate 日志 notification_settings_reused。
 - 回退点 rollback/notice105。固定 Win10 17763 客机 guestlab/act105.cmd，vm-out/act105/run.log 有 28 项常规通过。Explorer 存在时先冷启设置，control.err 8 次还原，随后 report.log 确认 explorer_exit_ok=True shell=0x0 explorer=False，warm.err 8 次还原。两组均验证旧点击失效、通知还原同一外框和合并点击。无 Explorer 后独立通知入口 notice.log 约 101ms，notice.err 记录复用。after.png、tab2.png、interactive.png 展示还原后客机键盘从首页进入系统显示页。未变更设置。此对照没有启动 Luma 桌面进程，不能说明纯壳登录后的首次激活、Win11、商店和计算器已通过。
+
+### 106. 第五批 · 设置备用启动取消与冷启动协议对照
+- Luma 设置在备用激活每次派发前复核前台窗口和本进程，切走后取消未派发请求。LUMA_SETTINGS_TRACE=1 可查看 root_activation_cancelled。已派发的系统操作无法撤回。回退点 rollback/protocol106。
+- Win10 17763 固定客机运行 guestlab/proto106.cmd 和 proto106c.cmd。相同测试程序直接对 ms-settings:display 调用 ActivateForProtocol。退出 Explorer 后 vm-out/proto106/protocol.err 在激活阶段 292ms 返回 0x87B20C15，未启动设置，测试失败。正常桌面 vm-out/proto106c/result.png 确认显示页，激活 1841ms，窗口验证通过。settings.log 6 通过，1 忽略。保留仅客机显式运行的测试，不在产品增加该重试。尚未解决无 Explorer 冷启动，未验 Win11。
