@@ -156,20 +156,70 @@ pub struct DirectoryPage {
 
 type Job = Box<dyn FnOnce() + Send>;
 
-fn network_target(targets: &[u16]) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DriveTarget {
+    Other,
+    Share,
+    Alias(u8),
+}
+
+fn drive_target(targets: &[u16]) -> DriveTarget {
     // 多字符串中的第一项是当前映射，后续可能仍含旧盘符目标。
     let current = targets.split(|c| *c == 0).next().unwrap_or_default();
     let prefix = String::from_utf16_lossy(&current[..current.len().min(64)]);
     let mut parts = prefix.split('\\');
-    matches!(parts.next(), Some(""))
-        && match (parts.next(), parts.next()) {
-            (Some(ns), Some(dev)) if ns.eq_ignore_ascii_case("Device") => {
-                ["Mup", "LanmanRedirector", "WebDavRedirector", "Hgfs", "VBoxMiniRdr"]
-                    .iter().any(|name| dev.eq_ignore_ascii_case(name))
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(""), Some(ns), Some(dev)) if ns.eq_ignore_ascii_case("Device") => {
+            if ["Mup", "LanmanRedirector", "WebDavRedirector", "Hgfs", "VBoxMiniRdr"]
+                .iter().any(|name| dev.eq_ignore_ascii_case(name))
+            {
+                return DriveTarget::Share;
             }
-            (Some("??"), Some(dev)) => dev.eq_ignore_ascii_case("UNC"),
-            _ => false,
         }
+        (Some(""), Some("??"), Some(dev)) => {
+            if dev.eq_ignore_ascii_case("UNC") { return DriveTarget::Share; }
+            if let [letter, b':'] = dev.as_bytes() {
+                if letter.is_ascii_alphabetic() {
+                    return DriveTarget::Alias(letter.to_ascii_uppercase());
+                }
+            }
+        }
+        _ => {}
+    }
+    DriveTarget::Other
+}
+
+fn query_drive(letter: u8) -> DriveTarget {
+    use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
+    let name = [u16::from(letter), b':' as u16, 0];
+    let query = |buf: &mut [u16]| unsafe {
+        QueryDosDeviceW(windows::core::PCWSTR(name.as_ptr()), Some(buf)) as usize
+    };
+    let mut buf = [0u16; 1024];
+    let n = query(&mut buf);
+    if n > 0 { return drive_target(&buf[..n]); }
+    if unsafe { windows::Win32::Foundation::GetLastError() }
+        != windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER { return DriveTarget::Other; }
+    let mut buf = vec![0u16; 32768];
+    let n = query(&mut buf);
+    drive_target(&buf[..n])
+}
+
+// SUBST 可以指向另一个别名。每个盘符至多查询一次，绝不打开远程目录。
+fn share_drive(letter: u8, mut query: impl FnMut(u8) -> DriveTarget) -> bool {
+    let mut next = letter.to_ascii_uppercase();
+    let mut seen = 0u32;
+    while next.is_ascii_uppercase() {
+        let bit = 1u32 << (next - b'A');
+        if seen & bit != 0 { return false; }
+        seen |= bit;
+        match query(next) {
+            DriveTarget::Share => return true,
+            DriveTarget::Other => return false,
+            DriveTarget::Alias(target) => next = target,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -178,7 +228,7 @@ mod share_queue_tests {
 
     #[test]
     fn mapped_drive_uses_only_current_redirector() {
-        let remote = |s: &str| network_target(&s.encode_utf16().collect::<Vec<_>>());
+        let remote = |s: &str| drive_target(&s.encode_utf16().collect::<Vec<_>>()) == DriveTarget::Share;
         assert!(remote(r"\Device\Mup\;LanmanRedirector\;Z:0000\host\share"));
         assert!(remote(r"\Device\LanmanRedirector\;X:0000\host\share"));
         assert!(remote(r"\Device\webdavredirector\;A:0000\host\share"));
@@ -187,6 +237,38 @@ mod share_queue_tests {
         assert!(!remote(r"\Device\Muppet"));
         assert!(!remote(r"\??\C:\local"));
         assert!(!remote(""));
+    }
+
+    #[test]
+    fn nested_drive_aliases_do_not_cache_replaced_targets_or_loop() {
+        let parse = |s: &str| drive_target(&s.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(parse(r"\??\c:relative"), DriveTarget::Other);
+        assert_eq!(parse(r"\??\1:\bad"), DriveTarget::Other);
+        assert_eq!(parse(r"\??\C:\folder"), DriveTarget::Alias(b'C'));
+        for (last, expected) in [
+            (r"\Device\Mup\;S:0000\host\share", true),
+            ("\\Device\\HarddiskVolume3\0\\Device\\Mup\\host\\share", false),
+            (r"\??\x:\cycle", false),
+            ("", false),
+        ] {
+            let mut visited = Vec::new();
+            assert_eq!(share_drive(b'x', |letter| {
+                visited.push(letter);
+                parse(match letter {
+                    b'X' => r"\??\y:\photos",
+                    b'Y' => r"\??\S:\data",
+                    b'S' => last,
+                    _ => unreachable!(),
+                })
+            }), expected);
+            assert_eq!(visited, b"XYS");
+        }
+        let mut count = 0;
+        assert!(!share_drive(b'A', |letter| {
+            count += 1;
+            DriveTarget::Alias(if letter == b'Z' { b'A' } else { letter + 1 })
+        }));
+        assert_eq!(count, 26);
     }
 
     #[test]
@@ -410,21 +492,11 @@ impl Browser {
     }
 
     pub fn is_share_path(path: &Path) -> bool {
-        use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
         let Some(Component::Prefix(p)) = path.components().next() else { return false };
         match p.kind() {
             Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
             Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
-                // 查询本次盘符绑定，不打开远程根目录，也不跨热插拔缓存。
-                let name = [u16::from(letter), b':' as u16, 0];
-                let mut buf = [0u16; 1024];
-                let n = unsafe { QueryDosDeviceW(windows::core::PCWSTR(name.as_ptr()), Some(&mut buf)) };
-                if n > 0 { return network_target(&buf[..n as usize]); }
-                if unsafe { windows::Win32::Foundation::GetLastError() }
-                    != windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER { return false; }
-                let mut buf = vec![0u16; 32768];
-                let n = unsafe { QueryDosDeviceW(windows::core::PCWSTR(name.as_ptr()), Some(&mut buf)) };
-                network_target(&buf[..n as usize])
+                share_drive(letter, query_drive)
             }
             _ => false,
         }

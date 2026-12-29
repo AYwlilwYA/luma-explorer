@@ -889,3 +889,7 @@
 ### 118 云类型列复用排版
 - 回退点 rollback/cloud118。luma-ui 的 type_layout.rs 在每个 LumaCanvas 保留最多 96 组类型与状态的完整和短布局，open_with.rs 使用原生字符省略，luma-files 的 renderer.rs 自动列宽复用同一测量。测试模式输出创建数量，不在生产滚动路径记录文字或路径。
 - 客机入口 guestlab/cf118.cmd，vm-out/cf118/tests.log 核对三种状态 10000 次变宽布局请求，另核对窄列、拖宽、刷新、重开。已编译，待客机。
+
+### 119 共享子目录的多层盘符
+- 回退点 rollback/share119。crates/file-engine/src/browse.rs 由 Browser::is_share_path 逐层识别 SUBST 别名，只读当前映射，每次最多 26 个字母，重复盘符立即退出。沿用网络日志，不输出远程路径。无法识别的提供程序和失效别名保持原有本地分流策略。
+- 客机入口 guestlab/map119.cmd 先跑 cf118，再执行 share_queue_tests 与 VMware 映射盘双层别名，核对 vm-out/map119 的 engine.log、report.log、fil_mapped.log 和映射盘、本地、UNC 截图。编译通过，客机待验。未覆盖真实跨机 SMB 故障。
