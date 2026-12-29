@@ -867,3 +867,7 @@
 ### 113. 第五批 · 共享预览与目录切换分离
 - apps/luma-files 的 engine_worker.rs 改为轮询 preview_job.rs。目录读取、归档成员提取、文件解析等待离开命令循环。本地和网络各最多两个并发读取，只有当前选区可继续排队或回显，12 秒超时丢弃结果。阻塞中的系统调用可能继续占用本类名额。file-engine 的 browse.rs、operations.rs 和 preview.rs 按目标目录把共享解码与本地解码、共享浏览分开。main.rs 在预览窗格与速览都不可见时停止发起预览，重新打开按当前选区读取。沿用原预览呈现与动效。日志 luma_files::pages 的 preview_timeout、preview_finished 只记代次、类型、排队和耗时。
 - 回退点 rollback/preview113。固定客机运行 guestlab/p113.cmd，vm-out/p113/run.log 4+4+1 通过。两条模拟网络读取阻塞，100 个待处理请求被替换或超时，旧结果不回显；两条解码阻塞时本地解码与网络目录请求均能返回。实读 VMware 共享目录、共享文本、本地文本、再读共享文本依次 9、15、5、20 ms（工作队列测量，非界面帧延迟）。未测真实 SMB 断线、隐藏窗格与速览 GUI、归档慢盘。客机已关机复位。
+
+### 114. 共享文件连续选中与速览反向
+- apps/luma-files/src/preview_job.rs 首次选中共享文件立即读取，间隔小于 150 ms 的连续请求等待 80 ms 再启动，本地不延迟。state.rs 在同一次速览关闭中重新展开时保留位置和进度，沿用 shell-core 的 PopupOriginAnim，其他弹窗保持独立起点。日志沿用 luma_files::pages preview_finished。
+- 回退点 rollback/preview114。固定 Win10 客机 guestlab/q114.cmd 与 q114b.cmd，见 vm-out/q114、q114b 的 report.log、fil_gui.log、run.log。共享目录真实键盘交互，Alt+P 关闭后下移无新完成记录，短按速览 BRAVO，长按显示 CHARLIE、松开收起，重新打开窗格后连续上下 15 次，完成数从 12 次（4→16）降到 2 次（4→6），最终 BRAVO；关闭后再打开 ALPHA 并中途反向，Esc 退出。12 张稳定帧前后 SHA256 逐张相同。单测 7 项和共享读取 1 项均过，动画进度与原点连续由单测确认，未逐帧测帧率。VMware 共享不代表真实 SMB 延迟。已 Stop、Reset、Status 关机复位。

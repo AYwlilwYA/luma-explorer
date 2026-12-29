@@ -3092,7 +3092,10 @@ impl LumaFilesState {
 
     pub fn open_popup(&mut self, popup: ActivePopup) {
         self.capture_transfer_actions(&popup);
-        if popup==ActivePopup::QuickLookModal && self.active_popup!=popup {self.page_view=Default::default();}
+        if popup == ActivePopup::QuickLookModal && self.active_popup != popup {
+            self.page_view = Default::default();
+            self.modal_anim.active = false;
+        }
         if popup.uses_panel_motion() {
             if self.active_popup != popup { self.ctx_menu_anim.active = false; }
             self.ctx_menu_anim.open_from(0.,0.);
@@ -3183,11 +3186,17 @@ impl LumaFilesState {
         }
     }
 
-    /// Triggers origin-anchored scale-in for in-app modals/dialogs (always replays from 0.0 -> 1.0).
+    /// 从指定位置展开弹窗，速览反向时沿用当前动画。
     pub fn trigger_modal_open(&mut self, origin_x: f32, origin_y: f32) {
         self.closing_quicklook = false;
-        self.modal_anim.progress.snap(0.0);
-        self.modal_anim.open_from(origin_x, origin_y);
+        // 速览收起途中再次按空格，沿原轨迹返回，避免进度和缩放中心跳变。
+        let anim = &mut self.modal_anim;
+        if self.active_popup == ActivePopup::QuickLookModal && anim.active && !anim.opening {
+            anim.open_from(anim.origin_x, anim.origin_y);
+        } else {
+            anim.active = false;
+            anim.open_from(origin_x, origin_y);
+        }
     }
 
     /// Immediately snaps all Q16-P2 animations to their settled targets (used on OS reduce-motion / startup).
@@ -5650,6 +5659,28 @@ mod tests {
         assert_eq!(st.extra_columns, vec!["System.Author".to_string()]);
         assert!(!st.toggle_extra_column("System.Author"));
         assert!(st.extra_columns.is_empty());
+    }
+
+    #[test]
+    fn quicklook_reopens_from_current_frame_without_changing_anchor() {
+        let mut st = LumaFilesState::new(r"C:\Users\Demo".into());
+        st.motion_level = MotionLevel::Full;
+        st.open_popup(ActivePopup::QuickLookModal);
+        st.trigger_modal_open(120., 80.);
+        for _ in 0..20 { st.step_ui_anims(1. / 60.); }
+        st.close_quicklook();
+        st.step_ui_anims(0.05);
+        let before = st.modal_anim.progress.value;
+        assert!(before > 0. && before < 1.);
+        st.open_popup(ActivePopup::QuickLookModal);
+        st.trigger_modal_open(400., 300.);
+        assert_eq!(st.modal_anim.progress.value, before);
+        assert_eq!((st.modal_anim.origin_x, st.modal_anim.origin_y), (120., 80.));
+        st.step_ui_anims(1. / 60.);
+        assert!(st.modal_anim.progress.value > before);
+        for _ in 0..20 { st.step_ui_anims(1. / 60.); }
+        assert_eq!(st.active_popup, ActivePopup::QuickLookModal);
+        assert_eq!(st.modal_anim.progress.value, 1.);
     }
 
     #[test]

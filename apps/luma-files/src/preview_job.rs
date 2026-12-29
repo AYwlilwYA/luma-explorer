@@ -11,6 +11,7 @@ pub(super) struct Queue {
     local: Arc<AtomicUsize>,
     remote: Arc<AtomicUsize>,
     current: Option<Job>,
+    last_share: Option<Instant>,
 }
 
 struct Job {
@@ -18,6 +19,7 @@ struct Job {
     generation: u64,
     remote: bool,
     started: Instant,
+    settle: bool,
     cancel: Arc<AtomicBool>,
     work: Option<Work>,
     reply: Option<mpsc::Receiver<PreviewContentUi>>,
@@ -79,11 +81,19 @@ impl Queue {
     }
 
     fn replace(&mut self, epoch: Arc<AtomicU64>, generation: u64, remote: bool, work: Work) {
+        // 单次点选立即读。连续移动时等选区短暂停稳，避免反复打开网络文件。
+        let now = Instant::now();
+        let settle = remote
+            && self
+                .last_share
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(150));
+        self.last_share = remote.then_some(now);
         self.current = Some(Job {
             epoch,
             generation,
             remote,
-            started: Instant::now(),
+            started: now,
+            settle,
             cancel: Arc::default(),
             work: Some(work),
             reply: None,
@@ -108,6 +118,9 @@ impl Queue {
             })
         } else {
             if job.work.is_some() {
+                if job.settle && elapsed < Duration::from_millis(80) {
+                    return None;
+                }
                 let active = if remote { &self.remote } else { &self.local };
                 // 只有引擎线程能增加计数，工作线程只负责归还。
                 if active.load(Ordering::Acquire) >= 2 {
@@ -395,6 +408,42 @@ mod tests {
     }
 
     #[test]
+    fn share_burst_reads_first_and_last_only() {
+        let mut queue = Queue::default();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        for n in 1..=15 {
+            epoch.store(n, Ordering::Release);
+            if n > 1 {
+                queue.last_share = Some(Instant::now());
+            }
+            let hits = calls.clone();
+            queue.replace(
+                epoch.clone(),
+                n,
+                true,
+                Box::new(move |_| {
+                    hits.lock().unwrap().push(n);
+                    Some(PreviewContentUi::Text {
+                        text: n.to_string(),
+                        truncated: false,
+                    })
+                }),
+            );
+            if n == 1 {
+                assert!(!queue.current.as_ref().unwrap().settle);
+                let _ = finish(&mut queue, n);
+            } else {
+                assert!(queue.poll().is_none());
+                assert!(queue.current.as_ref().unwrap().work.is_some());
+            }
+        }
+        queue.current.as_mut().unwrap().started -= Duration::from_millis(85);
+        assert!(matches!(finish(&mut queue,15),PreviewContentUi::Text{text,..} if text=="15"));
+        assert_eq!(*calls.lock().unwrap(), [1, 15]);
+    }
+
+    #[test]
     fn blocked_share_keeps_only_latest_and_local_still_renders() {
         let mut queue = Queue::default();
         let epoch = Arc::new(AtomicU64::new(0));
@@ -415,6 +464,10 @@ mod tests {
                 }),
             );
             assert!(queue.poll().is_none());
+            if n == 2 {
+                queue.current.as_mut().unwrap().started -= Duration::from_millis(100);
+                assert!(queue.poll().is_none());
+            }
             ready.recv_timeout(Duration::from_secs(2)).unwrap();
         }
         let hits = Arc::new(AtomicUsize::new(0));
