@@ -23,6 +23,7 @@ pub enum DialogHit {
     Replace,
     Cancel,
     Acknowledge,
+    ReportFilter,
     Input,
     Panel,
     Backdrop,
@@ -46,14 +47,20 @@ pub type ReportRow = (String, String, String, ReportTone);
 
 struct ReportPage {
     rows: Vec<ReportRow>,
+    filter: Option<(bool, usize)>,
+    reveal: SpringValue,
     capacity: usize,
     previous: bool,
     next: bool,
 }
 
 impl ReportPage {
+    fn filter_rect(&self, panel: RectF) -> Option<RectF> {
+        self.filter.map(|_| RectF::new(panel.right() - 132., panel.y + 17., 114., 32.))
+    }
     fn enabled(&self, hit: DialogHit) -> bool {
         match hit {
+            DialogHit::ReportFilter => self.filter.is_some(),
             DialogHit::Skip => self.previous,
             DialogHit::Replace => self.next,
             _ => true,
@@ -355,12 +362,41 @@ impl LumaDialog {
     /// 明细页沿用对话框键鼠、焦点与动画。Confirm 复制，Skip 和 Replace 分别翻到上、下一页。
     pub fn open_report(&mut self, title: &str, message: &str, rows: Vec<ReportRow>,
         capacity: usize, previous: bool, next: bool) {
+        let updating = self.open && self.report.is_some();
+        let interaction = if updating { self.interaction.take() } else { None };
         self.open_conflict(title, message, true);
         self.tone = DialogTone::Info;
         self.confirm_label = "复制明细".into();
         self.cancel_label = "关闭".into();
-        self.report = Some(ReportPage { rows, capacity, previous, next });
+        let mut reveal = SpringValue::snappy(1.);
+        if updating && effective_motion_level() != 0 {
+            reveal.snap(0.45);
+            reveal.set_target(1.);
+        }
+        self.report = Some(ReportPage { rows, capacity, previous, next, filter: None, reveal });
+        if let Some(mut state) = interaction {
+            state.held = None;
+            state.hot.set_pressed(None);
+            if matches!(state.focus, Some(DialogHit::Skip)) && !previous
+                || matches!(state.focus, Some(DialogHit::Replace)) && !next
+                || state.focus == Some(DialogHit::ReportFilter) {
+                state.focus = Some(DialogHit::Cancel);
+            }
+            self.interaction = Some(state);
+            return;
+        }
         if let Some(state) = &mut self.interaction { state.focus = Some(DialogHit::Cancel); }
+    }
+
+    pub fn report_filter(&mut self, active: bool, count: usize) {
+        if let Some(page) = &mut self.report {
+            page.filter = Some((active, count));
+            if active { self.confirm_label = "复制筛选项".into(); }
+        }
+    }
+
+    pub fn report_filtered(&self) -> Option<bool> {
+        self.report.as_ref()?.filter.map(|(active, _)| active)
     }
 
     pub fn open_retry(&mut self, title: &str, message: &str) {
@@ -426,6 +462,7 @@ impl LumaDialog {
 
     pub fn is_animating(&self) -> bool {
         !self.anim.is_settled()
+            || self.report.as_ref().is_some_and(|p| !p.reveal.is_settled())
             || self
                 .interaction
                 .as_ref()
@@ -434,6 +471,9 @@ impl LumaDialog {
 
     pub fn step(&mut self, dt: f32) -> bool {
         let active = self.is_animating();
+        if let Some(page) = &mut self.report {
+            page.reveal.step_with_level(dt, effective_motion_level());
+        }
         let moving = !self.anim.is_settled();
         let changed = self.anim.step_with_level(dt, effective_motion_level());
         if moving && let Some((vp, x, y)) = self.interaction.as_ref().and_then(|s| s.pointer) {
@@ -450,7 +490,7 @@ impl LumaDialog {
         let hit = self.hit_test(vp, x, y);
         let s = self.interaction.get_or_insert_with(Interaction::default);
         s.pointer = Some((vp, x, y));
-        let over = matches!(hit, DialogHit::Confirm | DialogHit::Skip | DialogHit::Replace | DialogHit::Cancel | DialogHit::Acknowledge).then_some(hit);
+        let over = matches!(hit, DialogHit::Confirm | DialogHit::Skip | DialogHit::Replace | DialogHit::Cancel | DialogHit::ReportFilter | DialogHit::Acknowledge).then_some(hit);
         s.hot.set_hovered(over);
         s.hot.set_pressed(over.filter(|h| Some(*h) == s.held));
     }
@@ -462,7 +502,7 @@ impl LumaDialog {
         let hit = self.hit_test(vp, x, y);
         let held = matches!(
             hit,
-            DialogHit::Confirm | DialogHit::Skip | DialogHit::Replace | DialogHit::Cancel | DialogHit::Acknowledge | DialogHit::Backdrop
+            DialogHit::Confirm | DialogHit::Skip | DialogHit::Replace | DialogHit::Cancel | DialogHit::ReportFilter | DialogHit::Acknowledge | DialogHit::Backdrop
         )
         .then_some(hit);
         self.interaction
@@ -481,7 +521,7 @@ impl LumaDialog {
             return None;
         }
         match hit {
-            DialogHit::Confirm | DialogHit::Skip | DialogHit::Replace => Some(hit),
+            DialogHit::Confirm | DialogHit::Skip | DialogHit::Replace | DialogHit::ReportFilter => Some(hit),
             DialogHit::Cancel | DialogHit::Backdrop => Some(DialogHit::Cancel),
             DialogHit::Acknowledge => {
                 self.toggle_acknowledgement();
@@ -529,14 +569,15 @@ impl LumaDialog {
             if let Some(page) = &self.report {
                 use DialogHit::*;
                 return match vk {
+                    0x46 if page.filter.is_some() => Some(ReportFilter),
                     0x21 | 0x25 if page.previous => Some(Skip),
                     0x22 | 0x27 if page.next => Some(Replace),
                     13 | 32 if page.enabled(focus) => Some(focus),
                     9 => {
-                        let order = [Skip, Replace, Confirm, Cancel];
+                        let order = [Skip, Replace, Confirm, Cancel, ReportFilter];
                         let at = order.iter().position(|h| *h == focus).unwrap_or(3);
                         state.focus = order.iter().copied().cycle().skip(at + 1)
-                            .take(4).find(|h| page.enabled(*h));
+                            .take(order.len()).find(|h| page.enabled(*h));
                         None
                     }
                     _ => None,
@@ -616,7 +657,7 @@ impl LumaDialog {
             self.message.lines().count().saturating_sub(2).min(14)
         };
         let ack_extra = if self.require_ack { 46.0 } else { 0.0 };
-        let h = if let Some(page) = &self.report { 172. + 48. * page.capacity as f32 } else if self.comparison.is_some() { 330. } else if self.batch { 248. } else if self.conflict.is_some() && self.conflict_action == ConflictAction::Retry { 172. } else if self.conflict.is_some() { 224. } else if self.show_input { 210.0 } else { 172.0 + ack_extra + extra_lines as f32 * 22.0 };
+        let h = if let Some(page) = &self.report { 196. + 48. * page.capacity as f32 } else if self.comparison.is_some() { 330. } else if self.batch { 248. } else if self.conflict.is_some() && self.conflict_action == ConflictAction::Retry { 172. } else if self.conflict.is_some() { 224. } else if self.show_input { 210.0 } else { 172.0 + ack_extra + extra_lines as f32 * 22.0 };
         let t = self.anim.value.clamp(0.0, 1.0);
         let scale = 0.92 + 0.08 * t;
         let sw = w * scale;
@@ -646,6 +687,9 @@ impl LumaDialog {
         let panel = self.panel_rect(viewport);
         if !panel.contains(px, py) {
             return DialogHit::Backdrop;
+        }
+        if self.report.as_ref().and_then(|p| p.filter_rect(panel)).is_some_and(|r| r.contains(px, py)) {
+            return DialogHit::ReportFilter;
         }
         if let Some(ack) = self.acknowledgement_rect(panel)
             && ack.contains(px, py)
@@ -784,11 +828,11 @@ impl crate::widgets::d2d::LumaCanvas {
         // Title & body
         self.draw_text(
             &dialog.title,
-            RectF::new(panel.x + 58.0, panel.y + 22.0, panel.w - 78.0, 24.0),
+            RectF::new(panel.x + 58.0, panel.y + 22.0, panel.w - if dialog.report_filtered().is_some() { 198. } else { 78. }, 24.0),
             TextStyle::Heading,
             palette.text_primary.mul_alpha(t),
         );
-        let max_lines = if dialog.conflict.is_some() || dialog.show_input { 2 } else { 16 };
+        let max_lines = if dialog.report.is_some() { 3 } else if dialog.conflict.is_some() || dialog.show_input { 2 } else { 16 };
         for (i, line) in dialog.message.lines().take(max_lines).enumerate() {
             self.draw_text(
                 line,
@@ -828,7 +872,8 @@ impl crate::widgets::d2d::LumaCanvas {
         }
 
         if let Some(page) = &dialog.report {
-            let top = panel.y + 106.;
+            let t = t * page.reveal.value.clamp(0., 1.);
+            let top = panel.y + 130. + (1. - page.reveal.value.clamp(0., 1.)) * 6.;
             let x = panel.x + 20.;
             for (i, (status, name, detail, tone)) in page.rows.iter().enumerate() {
                 let y = top + i as f32 * 48.;
@@ -910,6 +955,17 @@ impl crate::widgets::d2d::LumaCanvas {
             }
         };
         if let Some(replace) = dialog.conflict {
+            if let Some(page) = &dialog.report
+                && let Some((filtered, count)) = page.filter
+                && let Some(rect) = page.filter_rect(panel) {
+                let label = if filtered { "查看全部".to_owned() } else { format!("未完成 {count}") };
+                let (hover, press) = feedback(DialogHit::ReportFilter, rect);
+                let tone = if filtered { ButtonTone::Tinted } else { ButtonTone::Secondary };
+                self.draw_button_rounded(rect, 8., &label, tone, palette, hover, press, t);
+                if dialog.interaction.as_ref().and_then(|s| s.focus) == Some(DialogHit::ReportFilter) {
+                    self.stroke_rounded(rect.inset(-2., -2.), 10., 1.5, palette.accent.with_alpha(t));
+                }
+            }
             for (hit, rect) in dialog.conflict_buttons(panel) {
                 if hit == DialogHit::Replace && dialog.conflict_action == ConflictAction::Retry {
                     continue;
@@ -981,6 +1037,34 @@ impl crate::widgets::d2d::LumaCanvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_filter_requires_paired_click_and_supports_keyboard() {
+        let mut d = LumaDialog::default();
+        d.open_report("记录", "", vec![], 2, false, false);
+        assert_eq!(d.key(0x46, false), None);
+        d.report_filter(false, 4);
+        assert_eq!(d.key(0x46, false), Some(DialogHit::ReportFilter));
+        assert_eq!(d.key(0x46, true), None);
+        d.key(9, false);
+        assert_eq!(d.key(13, false), Some(DialogHit::ReportFilter));
+        d.anim.snap(1.);
+        let vp = RectF::new(0., 0., 820., 540.);
+        let panel = d.panel_rect(vp);
+        let filter = d.report.as_ref().unwrap().filter_rect(panel).unwrap();
+        let (x, y) = (filter.x + 10., filter.y + 8.);
+        assert!(d.press(vp, x, y));
+        assert_eq!(d.release(vp, x, y + 50.), None);
+        assert!(d.press(vp, x, y));
+        assert_eq!(d.release(vp, x, y), Some(DialogHit::ReportFilter));
+        d.open_report("记录", "", vec![], 2, false, false);
+        d.report_filter(true, 4);
+        assert_eq!(d.confirm_label, "复制筛选项");
+        assert_eq!(d.panel_rect(vp).h, panel.h);
+        d.open_conflict("同名", "", true);
+        assert_eq!(d.report_filtered(), None);
+        assert_eq!(d.key(0x46, false), None);
+    }
 
     #[test]
     fn report_skips_disabled_pages_and_resets_for_conflicts() {

@@ -799,3 +799,8 @@
 ### 97. 第五批 · 云文件固定后的本地可用性
 - 基线 9a97dc5。“始终保留在此设备上”确认固定后，如果仍为已同步的联机文件，在原工作线程复用同一句柄发起可取消下载。保留策略未变、本地已可用且同步完成才报告完成。未同步不主动取数。下载取消或失败不会撤销已生效的固定意愿，Ctrl+Shift+J 可看逐项原因。界面沿用 luma-ui::FileMenu 和 LumaDialog 的操作记录。
 - 固定 Win10 客机 guestlab/cloud97.cmd，vm-out/cloud97/cloud.log 六项通过，另在隔离 NTFS 根执行 cloud_guest_roundtrip。离线保留返回等待同步并提示启动同步应用，释放原空占位后检查固定状态，主动下载取消及重试通过。新建独立 keep.bin，单次保留触发一次实际取数，重复保留跳过，8192 字节逐字节一致，读取没有新增取数。测试程序输出中文经客机 PowerShell 转码后乱码，离线提示用 Rust 断言核验。未接入真实供应商账户，未实测保留期间取消或磁盘满。
+
+### 98. 第五批 · 传输记录与设备中断
+- engine_worker::spawn_decoupled_transfer 用 transfer_report::Receipts 逐项保留结果。线程异常退出时已完成项仍可查，进行中的标为未确认，未开始的分列，不自动重试或删除。
+- 基线 6b8e226。luma-ui 的 LumaDialog::open_report 提供筛选及行过渡，文件管理器 History::toggle_filter 切换本批未完成项，再切回保留原页。F 或 Tab 后 Enter 操作，Ctrl+C 复制当前筛选的跨页明细。日志 luma_files::results 不记文件名。
+- 固定 Win10 客机 guestlab/report98.cmd，vm-out/report98/run.log 中对话框 14 项、传输与设备 8 项通过，另单跑设备根枚举通过，设备数为零。UI Studio --demo-transfer-report 的 full、filtered、narrow 截图中筛选后由三行变两行，恢复后按钮与三行可见。线程中断为模拟，未验证真实手机拔线。

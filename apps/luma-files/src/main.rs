@@ -6330,6 +6330,7 @@ mod win_app {
                         let ok = copy_text_to_clipboard(hwnd, &ctx.state.transfer_history.text());
                         dialog.confirm_label = if ok { "已复制" } else { "复制失败" }.into();
                     }
+                    DialogHit::ReportFilter => ctx.state.transfer_history.toggle_filter(dialog),
                     DialogHit::Skip | DialogHit::Replace => {
                         ctx.state.transfer_history.show(dialog, if choice == DialogHit::Skip { -1 } else { 1 });
                     }

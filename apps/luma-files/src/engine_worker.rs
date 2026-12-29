@@ -3434,7 +3434,9 @@ pub mod win {
                 let stopped = aborted.clone();
                 let backups = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
                 let saved = backups.clone();
-                use crate::transfer_report::{Report, Outcome};
+                use crate::transfer_report::{Report, Outcome, Receipts};
+                let receipts = Receipts::default();
+                let writer = receipts.clone();
                 let selected = Arc::new(sources);
                 let sources = Arc::clone(&selected);
                 let io_handle = std::thread::Builder::new()
@@ -3442,7 +3444,6 @@ pub mod win {
                     .spawn(move || {
                         let mut moves=session::Moves::default();
                         let mut group=session::Group::default();
-                        let mut outcomes = Vec::with_capacity(sources.len());
                         let mut base_bytes = 0u64;
                         let control = TransferFlags { cancel: cf_w.clone(), pause: pf_w.clone() };
                         let transfer = (|| -> Result<(), String> {
@@ -3456,55 +3457,58 @@ pub mod win {
                             for src in sources.iter() {
                                 use std::sync::atomic::Ordering::{Acquire, Relaxed};
                                 wait_transfer(&cf_w, &pf_w)?;
-                                let before = sc_w.load(Relaxed);
-                                let result = (|| -> Result<bool, String> {
-                                    let fname = src.file_name().ok_or("无效的源名称")?;
-                                    let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
-                                    let canonical = std::fs::canonicalize(src).map_err(|e| e.to_string())?;
-                                    check_transfer(&canonical, &local_dest, meta.is_dir(), is_move, is_shell_dest)?;
-                                    let mut prompt = |src: &Path, dst: &Path, kind| choices.decide(kind, || {
-                                        conflicts::ask(&ev_w, hwnd_raw, job_id, Some(src), dst, kind, &cf_w, &pending)
-                                    });
-                                    if let Some(browser) = &browser {
-                                        let journal = data_dir().join("replacements");
-                                        let mut tree = conflicts::CopyTree {
-                                            base: &mut base_bytes, bytes: &bd_w, flags: &control, skipped: &sc_w, saved: &saved,
-                                            prompt: &mut prompt, stopped: &stopped, journal: &journal,
-                                        };
-                                        let mut record = |id: Option<i64>, output: &Path, ordinary:bool| {
-                                            let entry = id.map(|id| (id, format!("移动 {}", output.file_name().unwrap_or(fname).to_string_lossy())));
-                                            moves.record(entry,ordinary,&undo_log,&ev_w,hwnd_raw);
-                                        };
-                                        return tree.move_item(browser, src, &dest_w, collision, 0, &mut record);
-                                    }
-                                    if is_shell_dest {
-                                        if is_reparse(&meta) || !meta.is_file() { return Err("不支持此设备项目".into()); }
-                                        let name = crate::engine_worker::sanitize_mtp_filename(&fname.to_string_lossy());
-                                        copy_local_to_shell_sink(&src, &dest_w.to_string_lossy(), &name,
-                                            &mut base_bytes, &bd_w, &cf_w, &pf_w)?;
-                                    } else {
-                                        let journal = data_dir().join("replacements");
-                                        let mut copy = conflicts::CopyTree {
-                                            base: &mut base_bytes, bytes: &bd_w, flags: &control, skipped: &sc_w, saved: &saved,
-                                            prompt: &mut prompt, stopped: &stopped, journal: &journal,
-                                        };
-                                        let mut output=None;
-                                        let result=copy.copy_recorded(src,&dest_w.join(fname),collision,0,&mut output);
-                                        if matches!(result,Ok(true)){
-                                            let change=output.and_then(|p|session::Change::created(&p));
-                                            group.add(change);
+                                let result = writer.record(|| {
+                                    let before = sc_w.load(Relaxed);
+                                    let result = (|| -> Result<bool, String> {
+                                        let fname = src.file_name().ok_or("无效的源名称")?;
+                                        let meta = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+                                        let canonical = std::fs::canonicalize(src).map_err(|e| e.to_string())?;
+                                        check_transfer(&canonical, &local_dest, meta.is_dir(), is_move, is_shell_dest)?;
+                                        let mut prompt = |src: &Path, dst: &Path, kind| choices.decide(kind, || {
+                                            conflicts::ask(&ev_w, hwnd_raw, job_id, Some(src), dst, kind, &cf_w, &pending)
+                                        });
+                                        if let Some(browser) = &browser {
+                                            let journal = data_dir().join("replacements");
+                                            let mut tree = conflicts::CopyTree {
+                                                base: &mut base_bytes, bytes: &bd_w, flags: &control, skipped: &sc_w, saved: &saved,
+                                                prompt: &mut prompt, stopped: &stopped, journal: &journal,
+                                            };
+                                            let mut record = |id: Option<i64>, output: &Path, ordinary:bool| {
+                                                let entry = id.map(|id| (id, format!("移动 {}", output.file_name().unwrap_or(fname).to_string_lossy())));
+                                                moves.record(entry,ordinary,&undo_log,&ev_w,hwnd_raw);
+                                            };
+                                            return tree.move_item(browser, src, &dest_w, collision, 0, &mut record);
                                         }
-                                        return result;
-                                    }
-                                    Ok(true)
-                                })();
-                                let skipped = sc_w.load(Relaxed).saturating_sub(before);
-                                outcomes.push(match &result {
-                                    Ok(true) if skipped > 0 => Outcome::Partial(skipped),
-                                    Ok(true) => Outcome::Complete,
-                                    Ok(false) => Outcome::Skipped,
-                                    Err(_) if cf_w.load(Acquire) || stopped.load(Acquire) => Outcome::Stopped,
-                                    Err(_) => Outcome::Failed,
+                                        if is_shell_dest {
+                                            if is_reparse(&meta) || !meta.is_file() { return Err("不支持此设备项目".into()); }
+                                            let name = crate::engine_worker::sanitize_mtp_filename(&fname.to_string_lossy());
+                                            copy_local_to_shell_sink(&src, &dest_w.to_string_lossy(), &name,
+                                                &mut base_bytes, &bd_w, &cf_w, &pf_w)?;
+                                        } else {
+                                            let journal = data_dir().join("replacements");
+                                            let mut copy = conflicts::CopyTree {
+                                                base: &mut base_bytes, bytes: &bd_w, flags: &control, skipped: &sc_w, saved: &saved,
+                                                prompt: &mut prompt, stopped: &stopped, journal: &journal,
+                                            };
+                                            let mut output=None;
+                                            let result=copy.copy_recorded(src,&dest_w.join(fname),collision,0,&mut output);
+                                            if matches!(result,Ok(true)){
+                                                let change=output.and_then(|p|session::Change::created(&p));
+                                                group.add(change);
+                                            }
+                                            return result;
+                                        }
+                                        Ok(true)
+                                    })();
+                                    let skipped = sc_w.load(Relaxed).saturating_sub(before);
+                                    let outcome = match &result {
+                                        Ok(true) if skipped > 0 => Outcome::Partial(skipped),
+                                        Ok(true) => Outcome::Complete,
+                                        Ok(false) => Outcome::Skipped,
+                                        Err(_) if cf_w.load(Acquire) || stopped.load(Acquire) => Outcome::Stopped,
+                                        Err(_) => Outcome::Failed,
+                                    };
+                                    (result, outcome)
                                 });
                                 if result? { di_w.fetch_add(1, Relaxed); }
                             }
@@ -3521,7 +3525,6 @@ pub mod win {
                             }
                         }
                         ff_w.store(true, std::sync::atomic::Ordering::SeqCst);
-                        outcomes
                     });
 
                 let started_at = std::time::Instant::now();
@@ -3701,10 +3704,15 @@ pub mod win {
                     );
                 }
 
-                let outcomes = io_handle.ok().and_then(|h| h.join().ok());
-                if outcomes.is_none() {
+                let interruption = match io_handle {
+                    Err(_) => Some("无法启动传输线程，未处理任何项目"),
+                    Ok(thread) => thread.join().err().map(|_| "传输线程中断，请核对源和目标位置后再试"),
+                };
+                let outcomes = receipts.finish();
+                if let Some(reason) = interruption {
                     failed_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    *failed_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some("传输任务中断，请核对结果".into());
+                    *failed_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.into());
+                    tracing::warn!(target:"luma_files::results",job_id,recorded=outcomes.len(),total=selected.len(),"传输线程中断");
                 }
 
                 let final_done = done_items.load(std::sync::atomic::Ordering::Relaxed);
@@ -3712,13 +3720,15 @@ pub mod win {
                 let final_skipped = skipped_count.load(std::sync::atomic::Ordering::Relaxed);
                 let final_failed = failed_count.load(std::sync::atomic::Ordering::Relaxed);
                 let was_cancelled = aborted.load(std::sync::atomic::Ordering::Acquire) || cancel_flag.load(std::sync::atomic::Ordering::Acquire) && final_done < total_items;
-                let err_detail = failed_reason.lock().ok().and_then(|g| g.clone());
+                let err_detail = failed_reason.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let elapsed_s = started_at.elapsed().saturating_sub(idle).as_secs_f64().max(0.1);
                 let avg_speed_bps = (final_bytes as f64 / elapsed_s) as u64;
 
-                let mut final_title = if let Some(outcomes) = outcomes {
+                let mut final_title = {
                     let report = Arc::new(Report::new(job_id, verb, dest_dir.clone(), selected, outcomes, err_detail.clone()));
-                    let title = if was_cancelled {
+                    let title = if interruption.is_some() && !report.outcomes.is_empty() {
+                        format!("{verb}中断 · {}", report.summary)
+                    } else if was_cancelled {
                         format!("已取消{verb} · {}", report.summary)
                     } else if final_failed > 0 && report.outcomes.is_empty() {
                         format!("{verb}未能开始 · {}", report.summary)
@@ -3729,8 +3739,6 @@ pub mod win {
                     };
                     emit(&events, hwnd_raw, WorkerEvent::TransferReport(report));
                     title
-                } else {
-                    format!("{verb}中断，请核对目标位置")
                 };
 
                 if let Ok(saved) = backups.lock() && !saved.is_empty() {

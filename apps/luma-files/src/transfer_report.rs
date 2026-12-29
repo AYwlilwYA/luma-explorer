@@ -30,6 +30,27 @@ impl Outcome {
     }
 }
 
+// 协调线程在 join 后取回。工作线程异常退出时只将当前项保留为未确认。
+#[derive(Clone, Default)]
+pub(crate) struct Receipts(Arc<std::sync::Mutex<Vec<Outcome>>>);
+
+impl Receipts {
+    pub fn record<T>(&self, action: impl FnOnce() -> (T, Outcome)) -> T {
+        let index = {
+            let mut rows = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            rows.push(Outcome::Unknown);
+            rows.len() - 1
+        };
+        let (result, outcome) = action();
+        self.0.lock().unwrap_or_else(|e| e.into_inner())[index] = outcome;
+        result
+    }
+
+    pub fn finish(self) -> Vec<Outcome> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Report {
     pub id: u64,
@@ -39,6 +60,7 @@ pub(crate) struct Report {
     pub outcomes: Vec<Outcome>,
     pub reason: Option<String>,
     pub summary: String,
+    incomplete: Vec<usize>,
 }
 
 pub(super) fn device_failure(code: u32) -> String {
@@ -68,6 +90,9 @@ impl Report {
         outcomes: Vec<Outcome>,
         reason: Option<String>,
     ) -> Self {
+        let incomplete = (0..sources.len())
+            .filter(|&i| outcomes.get(i) != Some(&Outcome::Complete))
+            .collect();
         let mut counts = [0usize; 8];
         for item in &outcomes {
             counts[match item {
@@ -107,6 +132,7 @@ impl Report {
             outcomes,
             reason,
             summary,
+            incomplete,
         }
     }
 
@@ -147,6 +173,10 @@ impl Report {
     }
 
     pub fn text(&self) -> String {
+        self.export(false)
+    }
+
+    fn export(&self, filtered: bool) -> String {
         use std::fmt::Write;
         let mut text = format!(
             "{} #{} → {}\r\n{}\r\n",
@@ -158,8 +188,22 @@ impl Report {
         if let Some(reason) = &self.reason {
             let _ = write!(text, "{reason}\r\n");
         }
-        for (i, path) in self.sources.iter().enumerate() {
+        if filtered {
+            let _ = write!(text, "仅列出未完成项（{}）\r\n", self.incomplete.len());
+        }
+        let count = if filtered {
+            self.incomplete.len()
+        } else {
+            self.sources.len()
+        };
+        for index in 0..count {
+            let i = if filtered {
+                self.incomplete[index]
+            } else {
+                index
+            };
             let status = self.outcome(i);
+            let path = &self.sources[i];
             let _ = write!(text, "{}\t{}", status.label(), path.display());
             if matches!(
                 status,
@@ -183,6 +227,7 @@ pub(crate) struct History {
     // 浏览期间固定顺序，新完成的任务在下次打开时显示。
     visible: Vec<Arc<Report>>,
     page: usize,
+    filtered: Option<usize>,
     capacity: usize,
 }
 
@@ -196,6 +241,7 @@ impl History {
     }
     pub fn close(&mut self) {
         self.visible.clear();
+        self.filtered = None;
     }
     pub fn active(&self) -> bool {
         !self.visible.is_empty()
@@ -203,7 +249,8 @@ impl History {
     pub fn open(&mut self, height: f32) {
         self.visible = self.reports.iter().cloned().collect();
         self.page = 0;
-        self.capacity = (((height - 212.) / 48.).floor() as usize).clamp(1, 6);
+        self.filtered = None;
+        self.capacity = (((height - 236.) / 48.).floor() as usize).clamp(1, 6);
     }
     fn pages(&self, r: &Report) -> usize {
         r.sources.len().div_ceil(self.capacity).max(1)
@@ -220,23 +267,56 @@ impl History {
         unreachable!()
     }
     pub fn text(&self) -> String {
-        self.current().0.text()
+        let r = self.current().0;
+        if self.filtered.is_some() {
+            r.export(true)
+        } else {
+            r.text()
+        }
     }
-    pub fn show(&mut self, dialog: &mut LumaDialog, step: isize) {
-        let total = self.visible.iter().map(|r| self.pages(r)).sum::<usize>();
-        if total == 0 {
+    pub fn toggle_filter(&mut self, dialog: &mut LumaDialog) {
+        if !self.active() || self.current().0.incomplete.is_empty() {
             return;
         }
-        self.page = self.page.saturating_add_signed(step).min(total - 1);
+        self.filtered = if self.filtered.is_some() {
+            None
+        } else {
+            Some(0)
+        };
+        self.show(dialog, 0);
+    }
+    pub fn show(&mut self, dialog: &mut LumaDialog, step: isize) {
+        if !self.active() {
+            return;
+        }
+        let filtered = self.filtered.is_some();
+        let (page, total) = if let Some(current) = self.filtered {
+            let pages = self
+                .current()
+                .0
+                .incomplete
+                .len()
+                .div_ceil(self.capacity)
+                .max(1);
+            let next = current.saturating_add_signed(step).min(pages - 1);
+            self.filtered = Some(next);
+            (next, pages)
+        } else {
+            let pages = self.visible.iter().map(|r| self.pages(r)).sum::<usize>();
+            self.page = self.page.saturating_add_signed(step).min(pages - 1);
+            (self.page, pages)
+        };
         let (r, p) = self.current();
-        let start = p * self.capacity;
-        let rows = r
-            .sources
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(self.capacity)
-            .map(|(i, path)| {
+        let start = self.filtered.unwrap_or(p) * self.capacity;
+        let len = if filtered {
+            r.incomplete.len()
+        } else {
+            r.sources.len()
+        };
+        let rows = (start..(start + self.capacity).min(len))
+            .map(|index| {
+                let i = if filtered { r.incomplete[index] } else { index };
+                let path = &r.sources[i];
                 let outcome = r.outcome(i);
                 let tone = match outcome {
                     Outcome::Failed | Outcome::CloudError(_) | Outcome::DeviceError(_) => {
@@ -257,28 +337,58 @@ impl History {
                 (outcome.label().into(), name, r.detail(i), tone)
             })
             .collect();
-        let title = format!(
-            "{}记录  #{}     ·     第 {} / {} 页",
-            r.verb,
-            r.id,
-            self.page + 1,
-            total
-        );
-        let sub = format!("{}\n目标  {}", r.summary, r.destination.display());
+        let title = format!("{}记录  #{}    ·    {} / {}", r.verb, r.id, page + 1, total);
+        let note = r.reason.as_deref().unwrap_or(if filtered {
+            "仅列出本次未完成的项目，复制时包含所有筛选页"
+        } else if r.incomplete.is_empty() {
+            "Ctrl+C 复制本次明细"
+        } else {
+            "F 筛选未完成项    ·    Ctrl+C 复制明细"
+        });
+        let sub = format!("{}\n目标  {}\n{}", r.summary, r.destination.display(), note);
         dialog.open_report(
             &title,
             &sub,
             rows,
             self.capacity.min(r.sources.len().max(1)),
-            self.page > 0,
-            self.page + 1 < total,
+            page > 0,
+            page + 1 < total,
         );
+        if !r.incomplete.is_empty() {
+            dialog.report_filter(filtered, r.incomplete.len());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interrupted_worker_keeps_receipts_and_only_marks_inflight_unknown() {
+        let receipts = Receipts::default();
+        let io = receipts.clone();
+        let worker = std::thread::spawn(move || {
+            io.record(|| ((), Outcome::Complete));
+            io.record(|| ((), Outcome::Skipped));
+            io.record::<()>(|| panic!("interrupted"));
+        });
+        assert!(worker.join().is_err());
+        let r = Report::new(
+            2,
+            "复制",
+            "共享".into(),
+            Arc::new(vec!["一".into(), "二".into(), "三".into(), "四".into()]),
+            receipts.finish(),
+            Some("传输中断".into()),
+        );
+        assert_eq!(r.outcome(0), Outcome::Complete);
+        assert_eq!(r.outcome(1), Outcome::Skipped);
+        assert_eq!(r.outcome(2), Outcome::Unknown);
+        assert_eq!(r.outcome(3), Outcome::Pending);
+        assert!(r.export(true).contains("未确认\t三\t传输中断"));
+        assert!(!r.export(true).contains("已完成\t一"));
+    }
+
     #[test]
     fn device_failure_lists_unconfirmed_and_translates_error_codes() {
         let mut r = Report::new(
@@ -330,6 +440,33 @@ mod tests {
         assert!(r.text().contains("未开始\tdir/8.txt"));
         assert_eq!(r.text().matches("失败\t").count(), 1);
     }
+    #[test]
+    fn filtered_pages_copy_only_incomplete_items_from_the_current_job() {
+        let mut h = History::default();
+        h.push(sample(6));
+        h.push(sample(7));
+        h.open(380.);
+        let mut d = LumaDialog::default();
+        h.show(&mut d, 1);
+        let original = d.title.clone();
+        assert!(d.message.contains("出错"));
+        h.toggle_filter(&mut d);
+        assert_eq!(d.report_filtered(), Some(true));
+        assert!(d.title.ends_with("1 / 3"));
+        h.show(&mut d, 99);
+        assert!(d.title.ends_with("3 / 3"));
+        assert_eq!(h.current().0.id, 7);
+        let filtered = h.text();
+        assert!(!filtered.contains("dir/0.txt"));
+        assert!(filtered.contains("dir/1.txt") && filtered.contains("dir/8.txt"));
+        assert_eq!(filtered.matches(".txt").count(), 8);
+        h.toggle_filter(&mut d);
+        assert_eq!(d.title, original);
+        assert!(h.text().contains("dir/0.txt"));
+        h.show(&mut d, 2);
+        assert_eq!(h.current().0.id, 6);
+    }
+
     #[test]
     fn history_keeps_active_pages_stable_across_completion() {
         let mut h = History::default();

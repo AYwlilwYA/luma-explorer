@@ -397,6 +397,7 @@ mod win_app {
         ToggleSplitCollapse,
         ToggleBlockInk,
         OpenDangerDialog,
+        OpenReportDialog,
         OpenConflictDialog,
         OpenPromptDialog,
         OpenPasteDialog,
@@ -1468,8 +1469,34 @@ mod win_app {
             self.dirty = true;
         }
 
+        fn show_report_sample(&mut self, filtered: bool) {
+            use luma_ui::dialog::{ReportRow, ReportTone};
+            let mut rows: Vec<ReportRow> = vec![
+                ("已完成".into(), "旅途.jpg".into(), "相机 · DCIM".into(), ReportTone::Success),
+                ("失败".into(), "日落.mp4".into(), "设备已断开，请检查连接".into(), ReportTone::Danger),
+                ("未确认".into(), "海边.jpg".into(), "请核对两端的文件".into(), ReportTone::Warning),
+            ];
+            if filtered { rows.remove(0); }
+            self.demo_dialog.open_report("设备复制记录  #12    ·    1 / 1",
+                "已完成 1  ·  失败 1  ·  未确认 1\n目标  图片\\假期\n连接已断开，请先检查目标文件是否完整",
+                rows, 3, false, false);
+            self.demo_dialog.report_filter(filtered, 2);
+            self.dirty = true;
+        }
+
         // 演示只反馈选择结果。
         fn finish_dialog(&mut self, hit: DialogHit) {
+            if let Some(filtered) = self.demo_dialog.report_filtered() {
+                if hit == DialogHit::ReportFilter {
+                    self.show_report_sample(!filtered);
+                    return;
+                }
+                if hit == DialogHit::Confirm {
+                    self.demo_dialog.confirm_label = "演示不复制".into();
+                    self.dirty = true;
+                    return;
+                }
+            }
             if hit == DialogHit::Confirm {
                 let title = if self.demo_dialog.tone == luma_ui::DialogTone::Warning {
                     "已确认演示，未粘贴任何内容"
@@ -1816,6 +1843,7 @@ mod win_app {
                 Action::OpenPasteDialog => {
                     open_paste_demo(&mut self.demo_dialog);
                 }
+                Action::OpenReportDialog => self.show_report_sample(false),
                 Action::OpenConflictDialog => {
                     self.demo_dialog.open_conflict("目标位置已有同名文件", "示例文档.txt\n替换时旧文件将备份在目标目录。", true);
                     self.demo_dialog.enable_batch_choice(Some([
@@ -3617,7 +3645,7 @@ mod win_app {
                 // ---- NEW P0 & P1 CONTROLS: LumaTitleBar + LumaDialog / LumaToastStack / LumaTooltip Triggers ----
                 let trigger_width = (self.width_dip - gx - 52.).clamp(240., gw - 28.);
                 let columns = ((trigger_width + 8.) / 126.).floor().clamp(2., 6.) as usize;
-                let chrome_h = 114. + 36. * (8usize.div_ceil(columns) - 1) as f32;
+                let chrome_h = 114. + 36. * (9usize.div_ceil(columns) - 1) as f32;
                 let chrome_card = RectF::new(gx, y + dy, gw, chrome_h);
                 draw_mid_card(&canvas, &mut self.card_rects, chrome_card, a, &self.ripples);
                 canvas.draw_text("统一无边框标题栏 (LumaTitleBar) · 模态对话框 (LumaDialog) · 通知队列 (LumaToastStack) · 悬停提示 (LumaTooltip)", RectF::new(chrome_card.x + 14.0, chrome_card.y + 8.0, chrome_card.w - 28.0, 18.0), TextStyle::Caption, palette.text_secondary.mul_alpha(a));
@@ -3631,9 +3659,10 @@ mod win_app {
                 self.demo_tooltip_targets.push(("win_cls".to_string(), tb_lay.close_rect, "关闭窗口".to_string(), Some("Alt+F4")));
 
                 let trig_y = chrome_card.y + 74.0;
-                let trig_defs: [(&str, ButtonTone, Action, u32); 8] = [
+                let trig_defs: [(&str, ButtonTone, Action, u32); 9] = [
                     ("选区遮罩演示", ButtonTone::Tinted, Action::DemoRegion, 9020),
                     ("同名冲突", ButtonTone::Secondary, Action::OpenConflictDialog, 9019),
+                    ("设备传输记录", ButtonTone::Secondary, Action::OpenReportDialog, 9021),
                     ("多行粘贴确认", ButtonTone::Secondary, Action::OpenPasteDialog, 899),
                     ("删除确认弹窗", ButtonTone::Danger, Action::OpenDangerDialog, 813),
                     ("重命名输入弹窗", ButtonTone::Tinted, Action::OpenPromptDialog, 814),
@@ -5355,7 +5384,10 @@ mod win_app {
             };
 
             luma_ui::set_window_icons(hwnd);
-            let state = StudioState::new(hwnd);
+            let mut state = StudioState::new(hwnd);
+            if std::env::args_os().any(|v| v == "--demo-transfer-report") {
+                state.show_report_sample(false);
+            }
             STUDIO.with(|cell| {
                 *cell.borrow_mut() = Some(state);
             });
