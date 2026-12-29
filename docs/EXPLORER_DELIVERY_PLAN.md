@@ -804,3 +804,7 @@
 - engine_worker::spawn_decoupled_transfer 用 transfer_report::Receipts 逐项保留结果。线程异常退出时已完成项仍可查，进行中的标为未确认，未开始的分列，不自动重试或删除。
 - 基线 6b8e226。luma-ui 的 LumaDialog::open_report 提供筛选及行过渡，文件管理器 History::toggle_filter 切换本批未完成项，再切回保留原页。F 或 Tab 后 Enter 操作，Ctrl+C 复制当前筛选的跨页明细。日志 luma_files::results 不记文件名。
 - 固定 Win10 客机 guestlab/report98.cmd，vm-out/report98/run.log 中对话框 14 项、传输与设备 8 项通过，另单跑设备根枚举通过，设备数为零。UI Studio --demo-transfer-report 的 full、filtered、narrow 截图中筛选后由三行变两行，恢复后按钮与三行可见。线程中断为模拟，未验证真实手机拔线。
+
+### 99. 第五批 · 地址栏映射盘与本地访问隔离
+- engine_worker::start_address_probe 通过 reserve_address_slot 复用 Browser::is_share_path 对解析后的路径分流。网络与本地各限四个未返回调用，AddressSlot 析构释放。沿用地址栏原有等待、取消和重试反馈。luma_files::address 在并发满时记录远程标记，不含路径。
+- 回退点 rollback/address99。固定客机 guestlab/addr99.cmd，vm-out/addr99/run.log。真实 VMware 共享映射校验文件后受控占用四个网络名额，UNC 与映射盘均拒绝额外请求，本地可执行文件仍返回 Open，释放后两类共享均可再申请。该项单跑通过，地址回归另五项通过。未模拟真实 SMB 断网，未启动目标程序。

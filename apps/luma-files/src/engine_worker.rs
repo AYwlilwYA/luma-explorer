@@ -1390,24 +1390,50 @@ pub mod win {
         }
     }
 
-    // 网络重定向器和映射盘都可能阻塞，限制未返回的系统调用数量。
-    fn start_address_probe(path: PathBuf, raw: String, deliver: impl FnOnce(AddressOutcome) + Send + 'static) -> bool {
+    struct AddressSlot(&'static std::sync::atomic::AtomicUsize);
+
+    impl Drop for AddressSlot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    // 与目录加载共用盘符判断，失联的映射盘不能耗尽本地地址栏的槽位。
+    fn reserve_address_slot(path: &Path) -> Option<AddressSlot> {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        static UNC: AtomicUsize = AtomicUsize::new(0);
+        static NETWORK: AtomicUsize = AtomicUsize::new(0);
         static DISK: AtomicUsize = AtomicUsize::new(0);
-        let active = if raw.starts_with(r"\\") || path.to_string_lossy().starts_with(r"\\") {
-            &UNC
-        } else {
-            &DISK
-        };
+        let remote = Browser::is_share_path(path);
+        let active = if remote { &NETWORK } else { &DISK };
         if active.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 4).then_some(n + 1)).is_err() {
-            return false;
+            tracing::debug!(target:"luma_files::address", remote, "地址检查并发已满");
+            return None;
         }
-        struct Slot(&'static AtomicUsize);
-        impl Drop for Slot {
-            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
-        }
-        let slot = Slot(active);
+        Some(AddressSlot(active))
+    }
+
+    #[test]
+    #[ignore = "VMware mapped share fixture"]
+    fn guest_mapped_address_slots_leave_local_files_available() {
+        let mapped = PathBuf::from(std::env::var("LUMA_GUEST_MAPPED").unwrap());
+        assert!(mapped.join("item-045.txt").is_file());
+        let held: Vec<_> = (0..4).map(|_| reserve_address_slot(&mapped).unwrap()).collect();
+        let unc = Path::new(r"\\vmware-host\Shared Folders\Luma\unc82\pages");
+        assert!(reserve_address_slot(unc).is_none());
+        assert!(reserve_address_slot(&mapped).is_none());
+        let local = std::env::current_exe().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(start_address_probe(local.clone(), String::new(), move |result| {
+            tx.send(matches!(result, AddressOutcome::Open(p) if p == local)).unwrap();
+        }));
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        drop(held);
+        assert!(reserve_address_slot(unc).is_some());
+        assert!(reserve_address_slot(&mapped).is_some());
+    }
+
+    fn start_address_probe(path: PathBuf, raw: String, deliver: impl FnOnce(AddressOutcome) + Send + 'static) -> bool {
+        let Some(slot) = reserve_address_slot(&path) else { return false };
         std::thread::Builder::new().name("files-address".into()).spawn(move || {
             let _slot = slot;
             let resolved = expand_short_path(&path.to_string_lossy());
