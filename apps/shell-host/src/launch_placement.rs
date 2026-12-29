@@ -377,10 +377,10 @@ fn restore_before(path: &str, origin: Option<&Origin>, deadline: Option<Instant>
         if !may_activate() { break; }
         let owner = read_window_pid_tid(hwnd);
         if !eligible(hwnd) { continue; }
-        if presentation::settling_settings(hwnd, path) {
+        if presentation::settling_frame(hwnd, path) {
             let handoff = Instant::now();
             while handoff.elapsed() < Duration::from_millis(160)
-                && presentation::settling_settings(hwnd, path)
+                && presentation::settling_frame(hwnd, path)
             {
                 if !may_activate() { return Resume::Superseded; }
                 std::thread::sleep(Duration::from_millis(10));
@@ -390,15 +390,18 @@ fn restore_before(path: &str, origin: Option<&Origin>, deadline: Option<Instant>
             eprintln!("restore_handoff ms={}", handoff.elapsed().as_millis());
         }
         let detached = !matches_package_window(hwnd, owner.0, path);
-        if detached && !presentation::detached_settings(hwnd, path) { continue; }
+        if detached && !presentation::detached_frame(hwnd, path) { continue; }
         // 避免先把无响应或仅剩框架的后台窗口拉到前台。
         if !unsafe { IsIconic(hwnd).as_bool() } && !presentation::ready_now(hwnd, path) { continue; }
         if !may_activate() || read_window_pid_tid(hwnd) != owner { return Resume::Missing; }
         if detached {
-            if !presentation::detached_settings(hwnd, path) || !may_activate() { return Resume::Missing; }
-            log_input_event("app_activate", "stage=restore_detached_settings");
+            if !presentation::detached_frame(hwnd, path) || !may_activate() { return Resume::Missing; }
+            let stage = if platform_win32::apps_index::packaged_id(path).is_some_and(crate::activation::is_settings) {
+                "stage=restore_detached_settings"
+            } else { "stage=restore_detached_package" };
+            log_input_event("app_activate", stage);
             #[cfg(test)]
-            eprintln!("restore_detached_settings");
+            eprintln!("{stage}");
         }
         unsafe {
             if IsIconic(hwnd).as_bool() { let _ = ShowWindowAsync(hwnd, SW_RESTORE); }
@@ -533,12 +536,35 @@ pub(crate) fn notification_package(
     }
     if !may_start() { return Err("superseded"); }
     let remaining = || deadline.saturating_duration_since(Instant::now());
-    let pid = dispatch_package(target, host, Some(remaining().min(Duration::from_secs(8))), may_start)
-        .map_err(|hr| match hr.code().0 as u32 {
-            0x800705B4 => "timeout",
-            0x800703E5 => "launch_pending",
-            _ => "launch_failed",
-        })?;
+    let started = Instant::now();
+    let pid = match dispatch_package(target, host, Some(remaining().min(Duration::from_secs(8))), may_start) {
+        Ok(pid) => pid,
+        Err(error) => {
+            let hr = error.code().0 as u32;
+            // 保留多实例的正常启动语义。仅服务不可用时，尝试恢复已核实的窗口。
+            let valid = || current() && intent.unchanged();
+            if !settings && presentation::needs_check(target)
+                && can_resume(hr, started.elapsed(), intent.generation, intent.click) && valid()
+            {
+                let until = deadline.min(Instant::now() + Duration::from_millis(900));
+                match restore_before(target, None, Some(until), valid) {
+                    Resume::Ready => {
+                        log_input_event("app_activate", "stage=notification_package_reused");
+                        return Ok(());
+                    }
+                    Resume::Superseded => return Err("superseded"),
+                    Resume::Unconfirmed => return Err("window_unconfirmed"),
+                    Resume::Missing => {}
+                }
+            }
+            return Err(match hr {
+                0x800705B4 => "timeout",
+                0x800703E5 => "launch_pending",
+                0x800704C7 => "superseded",
+                _ => "launch_failed",
+            });
+        }
+    };
     if !current() {
         return Err("superseded");
     }
@@ -762,7 +788,7 @@ fn resume_guest_settings() {
         }
         assert!(unsafe { IsIconic(hwnd).as_bool() });
         assert!(!presentation::ready_now(hwnd, settings));
-        assert!(!presentation::detached_settings(hwnd, CALCULATOR));
+        assert!(!presentation::detached_frame(hwnd, CALCULATOR));
         assert_eq!(resume_package(settings, None, || false), Resume::Missing);
         let generation = LATEST.load(Ordering::Relaxed);
         let click = platform_win32::last_lbutton_down_ms();

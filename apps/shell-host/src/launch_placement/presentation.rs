@@ -11,11 +11,19 @@ use windows::{
 
 const STORE: &str = r"shell:AppsFolder\Microsoft.WindowsStore_8wekyb3d8bbwe!App";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KnownApp { Settings, Calculator, Store }
+
+fn known(target: &str) -> Option<KnownApp> {
+    if target.eq_ignore_ascii_case(CALCULATOR) { Some(KnownApp::Calculator) }
+    else if target.eq_ignore_ascii_case(STORE) { Some(KnownApp::Store) }
+    else if platform_win32::apps_index::packaged_id(target).is_some_and(crate::activation::is_settings) {
+        Some(KnownApp::Settings)
+    } else { None }
+}
+
 pub(super) fn needs_check(target: &str) -> bool {
-    target.eq_ignore_ascii_case(CALCULATOR)
-        || target.eq_ignore_ascii_case(STORE)
-        || platform_win32::apps_index::packaged_id(target)
-            .is_some_and(crate::activation::is_settings)
+    known(target).is_some()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,34 +34,47 @@ struct Sample {
     content: (u32, u32),
 }
 
-// 最小化时 Windows 可把 CoreWindow 暂时移出外框。仅记住本会话中
-// 曾在前台完整核验的设置窗口对，不能把其他空框架当成设置。
-static SETTINGS: std::sync::Mutex<Option<Sample>> = std::sync::Mutex::new(None);
+// 每个应用只保留最后一次在前台核实的外框与内容配对，不缓存标题或路径。
+#[derive(Default)]
+struct Frames([Option<Sample>; 3]);
 
-fn remember_settings(target: &str, window: Sample) {
-    if window.frame != window.body
-        && platform_win32::apps_index::packaged_id(target)
-            .is_some_and(crate::activation::is_settings)
-    {
-        *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(window);
+impl Frames {
+    fn remember(&mut self, app: KnownApp, window: Sample) {
+        for slot in &mut self.0 {
+            if slot.is_some_and(|s| s.frame == window.frame || s.body == window.body) {
+                *slot = None;
+            }
+        }
+        self.0[app as usize] = (window.frame != window.body).then_some(window);
+    }
+
+    fn lookup(&self, app: KnownApp, frame: isize) -> Option<Sample> {
+        self.0[app as usize].filter(|saved| saved.frame == frame)
     }
 }
 
-pub(super) fn detached_settings(frame: HWND, target: &str) -> bool {
-    use platform_win32::icon_extract::matches_package_window;
-    if !platform_win32::apps_index::packaged_id(target).is_some_and(crate::activation::is_settings)
-        || !unsafe { IsIconic(frame).as_bool() }
-    {
-        return false;
+static FRAMES: std::sync::Mutex<Frames> = std::sync::Mutex::new(Frames([None; 3]));
+
+fn remember_frame(target: &str, window: Sample) {
+    if let Some(app) = known(target) {
+        FRAMES.lock().unwrap_or_else(|e| e.into_inner()).remember(app, window);
     }
-    let Some(saved) = *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) else {
-        return false;
-    };
+}
+
+fn minimized(frame: HWND, target: &str) -> Option<Sample> {
+    let app = known(target)?;
+    if !unsafe { IsIconic(frame).as_bool() } { return None; }
+    let saved = FRAMES.lock().unwrap_or_else(|e| e.into_inner()).lookup(app, frame.0 as _)?;
     let body = HWND(saved.body as _);
-    saved.frame == frame.0 as isize
-        && read_window_pid_tid(frame) == saved.owner
-        && read_window_pid_tid(body) == saved.content
-        && class_is(frame, "ApplicationFrameWindow")
+    (read_window_pid_tid(frame) == saved.owner && read_window_pid_tid(body) == saved.content)
+        .then_some(saved)
+}
+
+pub(super) fn detached_frame(frame: HWND, target: &str) -> bool {
+    use platform_win32::icon_extract::matches_package_window;
+    let Some(saved) = minimized(frame, target) else { return false; };
+    let body = HWND(saved.body as _);
+    class_is(frame, "ApplicationFrameWindow")
         && class_is(body, "Windows.UI.Core.CoreWindow")
         && unsafe { GetAncestor(body, GA_ROOT) == body }
         && unsafe { FindWindowExW(Some(frame), None, w!("Windows.UI.Core.CoreWindow"), None) }
@@ -61,21 +82,11 @@ pub(super) fn detached_settings(frame: HWND, target: &str) -> bool {
         && matches_package_window(body, saved.content.0, target)
 }
 
-// IsIconic 会先于 CoreWindow 脱离生效。仅在已确认的同一设置窗口上等待交接。
-pub(super) fn settling_settings(frame: HWND, target: &str) -> bool {
-    if !platform_win32::apps_index::packaged_id(target).is_some_and(crate::activation::is_settings)
-        || !unsafe { IsIconic(frame).as_bool() }
-    {
-        return false;
-    }
-    let Some(saved) = *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) else {
-        return false;
-    };
+// IsIconic 会先于 CoreWindow 脱离生效。仅在已确认的同一应用窗口上等待交接。
+pub(super) fn settling_frame(frame: HWND, target: &str) -> bool {
+    let Some(saved) = minimized(frame, target) else { return false; };
     let body = HWND(saved.body as _);
-    saved.frame == frame.0 as isize
-        && read_window_pid_tid(frame) == saved.owner
-        && read_window_pid_tid(body) == saved.content
-        && unsafe { IsChild(frame, body) }.as_bool()
+    unsafe { IsChild(frame, body) }.as_bool()
 }
 
 fn responsive(hwnd: HWND) -> bool {
@@ -119,7 +130,7 @@ fn sample(frame: HWND, target: &str, pid: Option<u32>) -> Option<Sample> {
         || pid.is_some_and(|p| p != content.0)
         || !matches_package_window(frame, owner.0, target)
         || !responsive(frame)
-        || (framed && !responsive(body))
+        || (framed && (!matches_package_window(body, content.0, target) || !responsive(body)))
     {
         return None;
     }
@@ -156,7 +167,7 @@ pub(super) fn wait(
         let now = sample(frame, target, pid);
         if stable(previous, now) && current() && frame == unsafe { GetForegroundWindow() } {
             if let Some(identity) = now {
-                remember_settings(target, identity);
+                remember_frame(target, identity);
             }
             return true;
         }
@@ -174,7 +185,7 @@ pub(super) fn ready_now(hwnd: HWND, target: &str) -> bool {
         return false;
     };
     if unsafe { GetForegroundWindow() } == hwnd {
-        remember_settings(target, identity);
+        remember_frame(target, identity);
     }
     true
 }
@@ -202,4 +213,24 @@ fn presentation_identity_and_scope() {
     ));
     assert!(!stable(Some(a), Some(Sample { body: 15, ..a })));
     assert!(stable(Some(a), Some(a)));
+}
+
+#[test]
+fn verified_frames_are_isolated_and_reused_handles_are_invalidated() {
+    let mut frames = Frames::default();
+    let calc = Sample { frame: 1, body: 2, owner: (10, 20), content: (11, 21) };
+    let store = Sample { frame: 3, body: 4, ..calc };
+    let settings = Sample { frame: 5, body: 6, ..calc };
+    frames.remember(KnownApp::Calculator, calc);
+    frames.remember(KnownApp::Store, store);
+    frames.remember(KnownApp::Settings, settings);
+    assert_eq!(frames.lookup(known(CALCULATOR).unwrap(), 1), Some(calc));
+    assert_eq!(frames.lookup(known(STORE).unwrap(), 3), Some(store));
+    assert_eq!(frames.lookup(KnownApp::Settings, 5), Some(settings));
+    assert_eq!(frames.lookup(KnownApp::Calculator, 3), None);
+    frames.remember(KnownApp::Settings, Sample { frame: 1, body: 4, ..settings });
+    assert_eq!(frames.lookup(KnownApp::Calculator, 1), None);
+    assert_eq!(frames.lookup(KnownApp::Store, 3), None);
+    frames.remember(KnownApp::Settings, Sample { frame: 1, body: 1, ..settings });
+    assert_eq!(frames.lookup(KnownApp::Settings, 1), None);
 }

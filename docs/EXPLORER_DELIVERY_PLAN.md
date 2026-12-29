@@ -842,3 +842,7 @@
 - 回退点 rollback/notification107。通知、开始菜单、壳层链接共用 settings_routes::uri。更新状态与历史分别走 39、40，显式系统按钮保留 Windows 入口。通知后台通过注册窗口消息核对目标页、前台、可见性和遮挡状态，未确认走既有通知失败反馈。需同步升级 shell-host 与 luma-settings，旧版无法应答。沿用通知打开结果日志。未映射的系统协议仍依赖系统。
 - 固定 Win10 客机 guestlab/pages107.cmd，vm-out/pages107/run.log 13 项常规通过。退出 Explorer 后，guest_update_notification_pages 从通知目标解析到 Pending::launch 依次确认状态、历史、状态，pages.err 三次确认，now.png 为最后页面，关闭窗口后重定向日志才返回，report.log 收尾进程数为 0。没有真实系统推送或 PID 连续性证据。未覆盖原生 UWP 冷启动。
 - 后续将一次性检查改用 crates/luma-ui/src/control_panel.rs 的 PanelWidget::Button 和 Info，调用点 win_app/panels.rs Row::control 与 view.rs。后台查询期间显示秒数，回写结果不走开关校验。检查不安装更新。补充 update_check_is_a_command 与 check_progress 用例。后续版 release 与 test --no-run 编译通过，UnrealEditor 运行，按钮、检查结果及新版回归待客机复测。
+
+### 108. 第五批 · 计算器和商店的最小化窗口交接
+- 回退点 rollback/package108。对设置、计算器、商店分开记录最近核实的前台框架与内容，复用句柄时作废旧配对。分离后复核进程、线程、窗口类、应用标识和父子关系。计算器和商店继续先请求系统启动，通知仅在两秒内返回应用服务不可用的两类错误时尝试恢复，点击已过期则不再拉起。沿用 app_activate 日志 restore_detached_package 和 notification_package_reused。没有改桌面权限、系统设置或宿主适配范围。
+- shell-host release 测试编译成功。guestlab/frames108.cmd 已准备更新按钮、窗口配对、原生设置交接及 Luma 窗口复用复测。UE 运行中未启动虚拟机。真实商店与计算器仍需对应系统安装包实测，本项不能解决无 Explorer 的原生应用冷启动。
