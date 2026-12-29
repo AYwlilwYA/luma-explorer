@@ -242,66 +242,89 @@ fn stop_host(host: &mut Child, stop: HANDLE) {
 fn supervise(
     exe: &Path, backup: &Backstop, request: HANDLE, stop: HANDLE, state: &Path, attempt: u8, mode: Request,
 ) -> Outcome {
-    let Some(ready) = event() else { return Outcome::Failed };
-    let mut cmd = Command::new(exe);
-    if mode == Request::Once {
-        cmd.env("LUMA_DESKTOP_ONCE", "1");
-    } else {
-        cmd.env_remove("LUMA_DESKTOP_ONCE");
-    }
-    let Ok(mut host) = cmd
-        .args(["--desktop-session", if mode == Request::Launcher { "--launcher-desktop" } else { "--pure-shell" }, "--pure-ready-event"])
-        .arg((h(&ready).0 as usize).to_string())
-        .arg("--pure-stop-event").arg((stop.0 as usize).to_string())
-        .env_remove("LUMA_TRIAL_SESSION")
-        .current_dir(exe.parent().unwrap())
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .spawn()
-    else {
-        tracing::error!("shell_session host_start_failed");
-        return Outcome::Failed;
-    };
-    let signals = [request, h(&backup.child), h(&host), h(&ready)];
-    let mut healthy = false;
-    let mut stable = false;
-    let end = loop {
-        let (len, timeout) = if !healthy { (4, session::START_MS) }
-            else if !stable { (3, session::STABLE_MS) } else { (3, INFINITE) };
-        match wait(&signals[..len], timeout) {
-            Ok(Some(0)) => break Outcome::Manual,
-            Ok(Some(1)) => break Outcome::LostGuard,
-            Ok(Some(2)) => {
-                let code = host.try_wait().ok().flatten().and_then(|status| status.code());
-                if mode.desktop() && code == Some(session::HOTKEY_EXIT as i32) {
-                    tracing::info!("shell_session hotkey_exit");
-                }
-                break mode.outcome(healthy, code);
-            }
-            Ok(Some(3)) => {
-                healthy = true;
-                tracing::info!("shell_session ui_ready");
-            }
-            Ok(None) if healthy => {
-                if session::write(state, 0).is_err() {
-                    tracing::error!("shell_session clear_count_failed");
-                    break Outcome::LostGuard;
-                }
-                stable = true;
-                tracing::info!("shell_session stable");
-            }
-            _ => {
-                tracing::error!("shell_session ready_timeout_or_wait_failed");
-                break Outcome::Failed;
-            }
+    let mut restarted = false;
+    let mut attempt = attempt;
+    'launch: loop {
+        let Some(ready) = event() else { return Outcome::Failed };
+        let mut cmd = Command::new(exe);
+        if mode == Request::Once {
+            cmd.env("LUMA_DESKTOP_ONCE", "1");
+        } else {
+            cmd.env_remove("LUMA_DESKTOP_ONCE");
         }
-    };
-    let count = session::finish(attempt, stable, end);
-    if (!stable || count != 0) && session::write(state, count).is_err() {
-        tracing::error!("shell_session persist_outcome_failed");
+        let Ok(mut host) = cmd
+            .args(["--desktop-session", if mode == Request::Launcher { "--launcher-desktop" } else { "--pure-shell" }, "--pure-ready-event"])
+            .arg((h(&ready).0 as usize).to_string())
+            .arg("--pure-stop-event").arg((stop.0 as usize).to_string())
+            .env_remove("LUMA_TRIAL_SESSION")
+            .current_dir(exe.parent().unwrap())
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .spawn()
+        else {
+            tracing::error!("shell_session host_start_failed");
+            return Outcome::Failed;
+        };
+        let signals = [request, h(&backup.child), h(&host), h(&ready)];
+        let mut healthy = false;
+        let mut stable = false;
+        let end = loop {
+            let (len, timeout) = if !healthy { (4, session::START_MS) }
+                else if !stable { (3, session::STABLE_MS) } else { (3, INFINITE) };
+            match wait(&signals[..len], timeout) {
+                Ok(Some(0)) => break Outcome::Manual,
+                Ok(Some(1)) => break Outcome::LostGuard,
+                Ok(Some(2)) => {
+                    let code = host.try_wait().ok().flatten().and_then(|status| status.code());
+                    if mode.desktop() && code == Some(session::HOTKEY_EXIT as i32) {
+                        tracing::info!("shell_session hotkey_exit");
+                    }
+                    // 只在原进程确实退出后重试一次，保留原恢复请求和独立保险进程。
+                    if mode.restart_crash(healthy, code, restarted) {
+                        match wait(&[request, h(&backup.child), stop], 350) {
+                            Ok(Some(0 | 2)) => break Outcome::Manual,
+                            Ok(None) => {}
+                            _ => break Outcome::LostGuard,
+                        }
+                        if mode.desktop() && !exe.parent().is_some_and(|base| desktop::still_current(base, mode)) {
+                            break Outcome::Clean;
+                        }
+                        let Some(next) = session::next_attempt(if stable { 0 } else { attempt }) else {
+                            break Outcome::Failed;
+                        };
+                        if session::write(state, next).is_err() { break Outcome::LostGuard; }
+                        tracing::warn!(?code, next, "shell_session crash_restart");
+                        restarted = true;
+                        attempt = next;
+                        continue 'launch;
+                    }
+                    break mode.outcome(healthy, code);
+                }
+                Ok(Some(3)) => {
+                    healthy = true;
+                    tracing::info!("shell_session ui_ready");
+                }
+                Ok(None) if healthy => {
+                    if session::write(state, 0).is_err() {
+                        tracing::error!("shell_session clear_count_failed");
+                        break Outcome::LostGuard;
+                    }
+                    stable = true;
+                    tracing::info!("shell_session stable");
+                }
+                _ => {
+                    tracing::error!("shell_session ready_timeout_or_wait_failed");
+                    break Outcome::Failed;
+                }
+            }
+        };
+        let count = session::finish(attempt, stable, end);
+        if (!stable || count != 0) && session::write(state, count).is_err() {
+            tracing::error!("shell_session persist_outcome_failed");
+        }
+        tracing::info!(?end, count, "shell_session ending");
+        stop_host(&mut host, stop);
+        return end;
     }
-    tracing::info!(?end, count, "shell_session ending");
-    stop_host(&mut host, stop);
-    end
 }
 
 fn start(state: &Path, request: HANDLE, mode: Request) -> i32 {

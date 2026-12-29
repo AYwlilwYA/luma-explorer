@@ -56,6 +56,11 @@ impl Request {
         }
     }
 
+    pub(crate) fn restart_crash(self, ready: bool, code: Option<i32>, restarted: bool) -> bool {
+        matches!(self, Self::Full | Self::Start | Self::Launcher) && !restarted && ready
+            && code.is_some_and(|value| value != 0 && value != HOTKEY_EXIT as i32)
+    }
+
     pub(crate) fn revoke(self, outcome: Outcome) -> bool {
         self == Self::Full && outcome != Outcome::Clean
     }
@@ -187,4 +192,17 @@ mod tests {
         assert_eq!(next_attempt(read(&path).unwrap()), Some(1));
         fs::remove_file(path).unwrap();
     }
+}
+
+#[test]
+fn session_restart_only_after_ready_crash_once() {
+    for mode in [Request::Full, Request::Start, Request::Launcher] {
+        assert!(mode.restart_crash(true, Some(-1), false));
+        assert!(!mode.restart_crash(false, Some(-1), false));
+        assert!(!mode.restart_crash(true, Some(-1), true));
+        for code in [Some(0), Some(HOTKEY_EXIT as i32), None] {
+            assert!(!mode.restart_crash(true, code, false));
+        }
+    }
+    assert!(!Request::Once.restart_crash(true, Some(-1), false));
 }

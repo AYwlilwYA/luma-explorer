@@ -528,6 +528,29 @@ mod win_tray {
     }
 
     // 首次收到缺失注册的局部更新时请求原窗口重新注册。
+    // 部分旧程序只在 ADD 时传 GUID，后续更新退回 HWND + ID。
+    // 仅当旧格式键不存在且身份唯一时衔接，避免同窗口的多个图标互串。
+    fn update_key(key: NotifyKey, op: u32, exact: bool, matches: impl Iterator<Item=NotifyKey>) -> NotifyKey {
+        if exact || !matches!(op, 1 | 2 | 4) || !matches!(key, NotifyKey::Legacy(..)) { return key; }
+        let mut candidates = matches.take(2);
+        match (candidates.next(), candidates.next()) {
+            (Some(unique), None) => unique,
+            _ => key,
+        }
+    }
+
+    #[test]
+    fn tray_legacy_partial_updates_only_match_unique_guid() {
+        let legacy = NotifyKey::Legacy(42, 7);
+        let guid = NotifyKey::Guid([1;16]);
+        for op in [1,2,4] {
+            assert_eq!(update_key(legacy, op, false, [guid].into_iter()), guid);
+            assert_eq!(update_key(legacy, op, true, [guid].into_iter()), legacy);
+            assert_eq!(update_key(legacy, op, false, [guid,NotifyKey::Guid([2;16])].into_iter()), legacy);
+        }
+        assert_eq!(update_key(legacy, 0, false, [guid].into_iter()), legacy);
+    }
+
     fn needs_registration(new_entry: bool, operation: u32, callback: u32, pid: u32) -> bool {
         new_entry && operation == 1 && callback == 0 && pid != 0
     }
@@ -633,6 +656,11 @@ mod win_tray {
                                 let mut log_ver = parsed.u_version;
                                 let mut log_cb = parsed.callback_msg;
                                 if let Ok(mut map) = shared.entries.lock() {
+                                    let key = update_key(key, parsed.message, map.contains_key(&key),
+                                        map.iter().filter_map(|(candidate, entry)| {
+                                            (entry.owner_hwnd == parsed.owner_hwnd && entry.u_id == parsed.u_id
+                                                && matches!(candidate, NotifyKey::Guid(_))).then_some(*candidate)
+                                        }));
                                     match parsed.message {
                                         0 | 1 => {
                                             // NIM_ADD (0) / NIM_MODIFY (1): only trigger refresh on actual metadata change!
