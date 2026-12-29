@@ -357,26 +357,8 @@ impl crate::LumaCanvas {
         let available = rect.w - inset - gap - 3.;
         if available < 12. { return; }
         let text = RectF::new(rect.x + inset + gap, rect.y, available, rect.h);
-        if available >= 72. {
-            let combined = format!("{kind} · {status}");
-            if self.measure_text_width(&combined, Caption).ceil() + 2. <= available {
-                self.draw_text_vcenter(&combined, text, Caption, p.text_secondary);
-                return;
-            }
-        }
-        if self.measure_text_width(kind, Caption).ceil() <= available {
+        if !self.draw_type_label(text, kind, status, p.text_secondary) {
             self.draw_text_vcenter(kind, text, Caption, p.text_secondary);
-        } else {
-            let mut short = String::with_capacity(32);
-            for c in kind.chars().take(32) {
-                short.push(c);
-                short.push('…');
-                let fits = self.measure_text_width(&short, Caption).ceil() <= available;
-                short.pop();
-                if !fits { short.pop(); break; }
-            }
-            short.push('…');
-            self.draw_text_vcenter(&short, text, Caption, p.text_secondary);
         }
     }
 

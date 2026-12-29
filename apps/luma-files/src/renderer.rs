@@ -813,8 +813,8 @@ pub mod win {
                         self.measure_text_width(s, &self.font_small) + 18.0
                     }
                     crate::state::DetailsColKind::FileType => {
-                        if let (Some(_), Some(canvas)) = (row.cloud, &self.menu_canvas) {
-                            canvas.measure_text_width(&row.type_display(), luma_ui::TextStyle::Caption).ceil() + 36.
+                        if let (Some(status), Some(canvas)) = (row.cloud, &self.menu_canvas) {
+                            canvas.document_type_width(&row.file_type, status.label())
                         } else {
                             self.measure_text_width(&row.type_display(), &self.font_small) + 18.0
                         }

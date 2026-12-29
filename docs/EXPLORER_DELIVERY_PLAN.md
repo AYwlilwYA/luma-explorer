@@ -885,3 +885,7 @@
 - apps/luma-files/src/cloud.rs 目录枚举和句柄读回都区分默认、保留、明确取消保留。不同步时优先提示尚未同步。文件按实际可用性展示，目录只表达保留策略。继续沿用 luma_files::cloud 操作日志。
 - crates/luma-ui/src/open_with.rs 提供 draw_document_type_cell，apps/luma-files/src/renderer.rs 详情类型列调用。窄列保留图标和类型，宽度足够才出现完整状态。双击调整列宽预留图标空间。
 - 回退点 rollback/cloud117。固定客机入口 guestlab/cf117.cmd，证据目录 vm-out/cf117。检查默认、保留及取消保留，F5、关闭并重开后核对目录标签，核对父子策略值。cf117/batch.log 10 项通过，另行运行隔离提供程序 1 项通过。首次窄列裁字已修，guestlab/cf117b.cmd 复测 vm-out/cf117b/report.log DONE，refresh3.png 与 wide.png 核对窄列和拖宽后的类型与状态。父子策略一致，重开后仍正确。客机已关机复位。真实云账户未验。
+
+### 118 云类型列复用排版
+- 回退点 rollback/cloud118。luma-ui 的 type_layout.rs 在每个 LumaCanvas 保留最多 96 组类型与状态的完整和短布局，open_with.rs 使用原生字符省略，luma-files 的 renderer.rs 自动列宽复用同一测量。测试模式输出创建数量，不在生产滚动路径记录文字或路径。
+- 客机入口 guestlab/cf118.cmd，vm-out/cf118/tests.log 核对三种状态 10000 次变宽布局请求，另核对窄列、拖宽、刷新、重开。已编译，待客机。

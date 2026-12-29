@@ -721,6 +721,7 @@ mod draw {
                 fmt_body: self.fmt_body.clone(),
                 fmt_body_bold: self.fmt_body_bold.clone(),
                 fmt_caption: self.fmt_caption.clone(),
+                type_layouts: Default::default(),
                 fmt_badge: self.fmt_badge.clone(),
                 icon_cache: Default::default(),
                 pending_icons: Default::default(),
