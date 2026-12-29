@@ -38,6 +38,24 @@ fn inactive(state: AppHost) {
     *INACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = state;
 }
 
+// 纯壳宿主退出后仍需限制激活等待，不能把无 PID 当成 Explorer 已恢复。
+pub(crate) fn needs_activation_guard() -> bool {
+    let state = *INACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    guard_inactive(state)
+}
+
+fn guard_inactive(state: AppHost) -> bool {
+    matches!(state, AppHost::Stopped | AppHost::Unsupported)
+}
+
+#[test]
+fn pure_without_host_retains_activation_limits() {
+    assert!(guard_inactive(AppHost::Stopped));
+    assert!(guard_inactive(AppHost::Unsupported));
+    assert!(!guard_inactive(AppHost::Unknown));
+    assert!(!guard_inactive(AppHost::Managed));
+}
+
 pub(crate) fn status() -> AppHost {
     match active() {
         Some((pid, _)) if pid != 0 && ready_for(pid) => AppHost::Ready,

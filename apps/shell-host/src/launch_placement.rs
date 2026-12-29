@@ -618,7 +618,8 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
     let click = platform_win32::last_lbutton_down_ms();
     let start = Instant::now();
     let host = crate::uwp_session::generation();
-    let guarded = host.is_some() || presentation::needs_check(&target);
+    let guarded = host.is_some() || presentation::needs_check(&target)
+        || crate::uwp_session::needs_activation_guard();
     let mut request = if guarded {
         let Some(ticket) = REQUESTS.begin(path, (origin.clone(), generation, click), host) else {
             log_input_event("app_activate", "stage=coalesced");

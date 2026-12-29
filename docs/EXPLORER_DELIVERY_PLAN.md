@@ -893,3 +893,7 @@
 ### 119 共享子目录的多层盘符
 - 回退点 rollback/share119。crates/file-engine/src/browse.rs 由 Browser::is_share_path 逐层识别 SUBST 别名，只读当前映射，每次最多 26 个字母，重复盘符立即退出。沿用网络日志，不输出远程路径。无法识别的提供程序和失效别名保持原有本地分流策略。
 - 客机入口 guestlab/map119.cmd 先跑 cf118，再执行 share_queue_tests 与 VMware 映射盘双层别名，核对 vm-out/map119 的 engine.log、report.log、fil_mapped.log 和映射盘、本地、UNC 截图。编译通过，客机待验。未覆盖真实跨机 SMB 故障。
+
+### 118–119 客机复核与 120 激活等待
+- 17763 客机 vm-out/cf118/tests.log 三种状态 10000 次变宽请求共建 6 个布局，1753 微秒仅代表测试循环。refresh3.png 窄列、wide.png 宽列复核通过。vm-out/map119/engine.log 5 项通过。report.log 实测 Q 指向 R，R 指向 Z 的子目录，Z 指向 VMware 共享。fil_mapped.log 共享读取完成，mapped.png 定位 item-045，随后地址栏进入本地及 UNC。侧栏 Q、R 误报断开，另列 121。客机已关机复位。
+- 回退点 rollback/activation120。uwp_session.rs 兼容宿主停止或系统不支持时，launch_placement.rs 将其他打包应用也纳入原有 8 秒等待、同应用在途合并和最大 8 个 COM 名额。仅限制等待，不会终止系统调用。混合和系统管理模式沿用原策略。沿用 app_activate 日志。未解决缺失兼容宿主时的系统冷启动。待测 guestlab/map121.cmd。
