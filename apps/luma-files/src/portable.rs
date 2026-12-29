@@ -144,6 +144,9 @@ fn build_rows(
         out.push(row);
     }
     tracing::debug!(target:"luma_files::portable",level,items=batch.len(),"enumerated");
+    if level == 1 && batch.is_empty() {
+        return Err("未发现可访问的存储空间，请解锁设备并允许文件传输，再按 F5 重试".into());
+    }
     let mut index = INDEX.lock().map_err(|_| "设备索引不可用")?;
     for (n, (id, item)) in batch.into_iter().enumerate() {
         if n % 128 == 0 {
@@ -178,6 +181,27 @@ fn display_path(path: &Path) -> PathBuf {
         .into_iter()
         .map(|(label, _)| label)
         .collect()
+}
+
+// 复制只更新目标。删除的父目录取自枚举时的设备层级，不能对不透明令牌做 Path::parent。
+pub(super) fn changed_directories(
+    paths: &[PathBuf],
+    dest: Option<&Path>,
+) -> std::collections::HashSet<String> {
+    use crate::state::normalize_path_key;
+    if let Some(dir) = dest {
+        return [normalize_path_key(&dir.to_string_lossy())].into_iter().collect();
+    }
+    let mut dirs = std::collections::HashSet::new();
+    for path in paths {
+        if let Some(item) = lookup(&path.to_string_lossy())
+            && item.level >= 2
+            && let Some((_, parent)) = item.parents.last()
+        {
+            dirs.insert(normalize_path_key(parent));
+        }
+    }
+    dirs
 }
 
 pub(super) fn run(
@@ -372,4 +396,38 @@ fn forged_device_keys_are_never_parsed() {
 
 pub(crate) fn can_transfer(path: &str) -> bool {
     lookup(path).is_some_and(|item| item.level >= 2)
+}
+
+#[test]
+fn portable_empty_storage_and_empty_folders_are_distinct() {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for level in [0, 2, 3] {
+        assert!(build_rows(vec![], level, vec![], &cancel).unwrap().is_empty());
+    }
+    assert!(build_rows(vec![], 1, vec![], &cancel).unwrap_err().contains("解锁"));
+}
+
+#[test]
+fn portable_copy_updates_destination_only_and_expired_delete_updates_nothing() {
+    let paths = vec![PathBuf::from("shell:Devices/invalid")];
+    assert!(changed_directories(&paths, None).is_empty());
+    let dirs = changed_directories(&paths, Some(Path::new(r"C:\Photos\")));
+    assert_eq!(dirs.len(), 1);
+    assert!(dirs.contains(r"c:\photos"));
+}
+
+#[test]
+#[ignore = "VMware shell item fixture"]
+fn guest_device_delete_refresh_uses_enumerated_parent() {
+    let browser = Browser::start().unwrap();
+    let mut entry = browser.shell_entry(ShellLocation::Path(std::env::current_exe().unwrap()))
+        .unwrap().wait(Duration::from_secs(5)).unwrap().unwrap();
+    entry.file_system_path = None;
+    let parent = "shell:Devices/abcd";
+    let rows = build_rows(vec![entry], 2, vec![("DCIM".into(), parent.into())],
+        &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    let paths = [rows[0].full_path.clone(), rows[0].full_path.clone()];
+    let dirs = changed_directories(&paths, None);
+    assert_eq!(dirs, std::collections::HashSet::from([crate::state::normalize_path_key(parent)]));
+    INDEX.lock().unwrap().remove(&rows[0].id);
 }

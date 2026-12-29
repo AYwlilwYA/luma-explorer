@@ -1471,6 +1471,7 @@ pub struct PaneState {
     pub loading_started_at: Option<std::time::Instant>,
     pub error_message: Option<String>,
     pub stale_listing: bool,
+    portable_refresh: Option<(u64, String)>,
     pub active_template: FolderTemplate,
     pub search_active: bool,
     pub search_query: String,
@@ -1515,6 +1516,7 @@ impl PaneState {
             loading_started_at: None,
             error_message: None,
             stale_listing: false,
+            portable_refresh: None,
             active_template,
             search_active: false,
             search_query: String::new(),
@@ -1570,10 +1572,17 @@ impl PaneState {
         self.loading_started_at = Some(std::time::Instant::now());
     }
 
+    pub fn take_portable_refresh(&mut self) -> bool {
+        self.portable_refresh.take().is_some_and(|(request, key)| {
+            request == self.active_request_id && key == normalize_path_key(&self.current_path)
+                && self.error_message.is_none() && !self.search_active
+        })
+    }
+
     pub fn retain_on_refresh_error(&mut self, path: &str, reason: &str) -> bool {
         if self.pending_navigation || self.entries.is_empty() || self.search_active
             || self.handoff.is_some() || !self.current_path.eq_ignore_ascii_case(path)
-            || !std::path::Path::new(path).is_absolute()
+            || (!std::path::Path::new(path).is_absolute() && !portable_path(path))
         {
             return false;
         }
@@ -1829,6 +1838,24 @@ impl TabState {
             dual_pane,
             active_pane: PaneId::Left,
         }
+    }
+
+    fn transferring(&self) -> bool {
+        self.left.handoff.is_some() || (self.dual_pane && self.right.handoff.is_some())
+    }
+
+    pub fn ready_portable_refreshes(&mut self) -> Vec<(u64, PaneId, String)> {
+        let mut jobs = Vec::new();
+        if self.transferring() { return jobs; }
+        let id = self.id;
+        for side in [PaneId::Left, PaneId::Right] {
+            if side == PaneId::Right && !self.dual_pane { continue; }
+            let p = self.pane_mut(side);
+            if !p.loading && !p.pending_navigation && p.take_portable_refresh() {
+                jobs.push((id, side, p.current_path.clone()));
+            }
+        }
+        jobs
     }
 
     pub fn active(&self) -> &PaneState {
@@ -3817,6 +3844,27 @@ impl LumaFilesState {
         timed_out
     }
 
+    pub fn portable_refresh_jobs(&mut self, changed: &HashSet<String>) -> Vec<(u64, PaneId, String)> {
+        let mut jobs = Vec::new();
+        for tab in &mut self.tabs {
+            let id = tab.id;
+            let transferring = tab.transferring();
+            for side in [PaneId::Left, PaneId::Right] {
+                if side == PaneId::Right && !tab.dual_pane { continue; }
+                let view = tab.pane_mut(side);
+                if view.search_active || !view.search_query.is_empty() { continue; }
+                let key = normalize_path_key(&view.current_path);
+                if !changed.contains(&key) { continue; }
+                if view.pending_navigation || view.loading || transferring || view.pending_select.is_some() {
+                    view.portable_refresh = Some((view.active_request_id, key));
+                } else {
+                    jobs.push((id, side, view.current_path.clone()));
+                }
+            }
+        }
+        jobs
+    }
+
     pub fn current_tab(&self) -> &TabState {
         &self.tabs[self.active_tab_idx.min(self.tabs.len().saturating_sub(1))]
     }
@@ -4300,6 +4348,57 @@ mod tests {
             drive_used_ratio: None,
             tag,
         }
+    }
+
+    #[test]
+    fn portable_refresh_targets_background_tabs_without_disturbing_search() {
+        let target = "shell:Devices/abcd";
+        let changed = HashSet::from([normalize_path_key(target)]);
+        let mut s = LumaFilesState::new(r"C:\Other".into());
+        s.tabs.push(TabState::new(45, target, target, true));
+        s.tabs.push(TabState::new(46, target, target, false));
+        s.tabs[1].left.pending_navigation = false;
+        s.tabs[1].left.search_active = true;
+        s.tabs[2].left.pending_navigation = false;
+        s.tabs[2].left.start_loading();
+        assert!(s.portable_refresh_jobs(&changed).is_empty());
+        s.tabs[1].right.pending_navigation = false;
+        assert_eq!(s.tabs[1].ready_portable_refreshes(), vec![(45, PaneId::Right, target.to_string())]);
+        assert_eq!(s.portable_refresh_jobs(&changed), vec![(45, PaneId::Right, target.to_string())]);
+        assert_eq!(s.active_tab_idx, 0);
+        assert!(s.tabs[1].left.search_active);
+        s.tabs[2].left.finish_loading();
+        assert!(s.tabs[2].left.take_portable_refresh());
+        assert!(!s.tabs[2].left.take_portable_refresh());
+        s.tabs[2].left.start_loading();
+        s.portable_refresh_jobs(&changed);
+        s.tabs[2].left.active_request_id += 1;
+        assert!(!s.tabs[2].left.take_portable_refresh());
+        let p = &mut s.tabs[1].right;
+        p.entries.push(mk_row("photo.jpg", false, 9, 1, None));
+        assert!(p.retain_on_refresh_error(target, "设备已断开"));
+        assert!(p.stale_listing && p.partial_listing());
+    }
+
+    #[test]
+    fn portable_refresh_waits_for_both_handoff_panes_and_coalesces() {
+        let path = "shell:Devices/abcd";
+        let mut s = LumaFilesState::new(path.into());
+        let tab = &mut s.tabs[0];
+        tab.dual_pane = true;
+        tab.left.pending_navigation = false;
+        tab.right = PaneState::new(r"C:\Other");
+        tab.right.pending_navigation = false;
+        let id = tab.id;
+        crate::handoff::Snapshot::capture(&tab.right).queue(&mut tab.right);
+        let changed = HashSet::from([normalize_path_key(path)]);
+        assert!(s.portable_refresh_jobs(&changed).is_empty());
+        assert!(s.portable_refresh_jobs(&changed).is_empty());
+        let tab = &mut s.tabs[0];
+        assert!(tab.ready_portable_refreshes().is_empty());
+        crate::handoff::Snapshot::restore(&mut tab.right);
+        assert_eq!(tab.ready_portable_refreshes(), vec![(id, PaneId::Left, path.to_owned())]);
+        assert!(tab.ready_portable_refreshes().is_empty());
     }
 
     #[test]

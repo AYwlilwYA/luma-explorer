@@ -427,6 +427,7 @@ pub mod win {
             report: file_engine::interop::VirtualImportReport,
         },
         RefreshPane(PaneId),
+        PortableChanged(std::collections::HashSet<String>),
         UndoSummary(Option<String>, Option<String>),
         CrossVolumeBackupsLoaded(Vec<CrossVolumeBackupUi>),
         DirSizeResolved {
@@ -6718,14 +6719,18 @@ pub mod win {
                     let (reader,queue)=(browser.clone(),events.clone());
                     let _=std::thread::Builder::new().name("luma-portable".into()).spawn(move||{
                         let deleting=dest.is_none();
+                        let changed = portable::changed_directories(&paths, dest.as_deref());
                         let report=portable::run(&reader,paths,dest,owner);
                         let complete=report.outcomes.iter().all(|r|*r==crate::transfer_report::Outcome::Complete);
                         tracing::debug!(target:"luma_files::portable",deleting,complete,count=report.sources.len(),"设备操作");
                         let suffix=if complete{""}else{" · 查看最近操作记录"};
                         let msg=format!("{}：{}{}{}",report.verb,report.summary,report.reason.as_ref().map(|r|format!(" · {r}")).unwrap_or_default(),suffix);
+                        let attempted = report.outcomes.iter().any(|o| !matches!(o, crate::transfer_report::Outcome::Pending));
                         emit(&queue,hwnd_raw,WorkerEvent::TransferReport(report));
                         emit(&queue,hwnd_raw,WorkerEvent::Toast(msg));
-                        for pane in [PaneId::Left,PaneId::Right]{emit(&queue,hwnd_raw,WorkerEvent::RefreshPane(pane));}
+                        if attempted && !changed.is_empty() {
+                            emit(&queue, hwnd_raw, WorkerEvent::PortableChanged(changed));
+                        }
                     }).map_err(|_|emit(&events,hwnd_raw,WorkerEvent::Toast("无法启动设备操作".into())));
                 }
                 Ok(WorkerCmd::CloudAction{task,paths})=>{

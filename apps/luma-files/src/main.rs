@@ -1748,6 +1748,10 @@ mod win_app {
                 }
             }
         }
+        refresh_listings(ctx, jobs);
+    }
+
+    fn refresh_listings(ctx: &mut AppContext, jobs: Vec<(u64, PaneId, String)>) {
         for (tab_id, pane, path) in jobs {
             let req_gen = ctx.state.next_req_gen;
             ctx.state.next_req_gen += 1;
@@ -8077,6 +8081,11 @@ mod win_app {
                                         }
                                     }
                                 }
+                                WorkerEvent::PortableChanged(changed) => {
+                                    let jobs = ctx.state.portable_refresh_jobs(&changed);
+                                    tracing::debug!(target:"luma_files::portable", dirs=changed.len(), panes=jobs.len(), "更新设备操作涉及的目录");
+                                    refresh_listings(ctx, jobs);
+                                }
                                 WorkerEvent::RefreshPane(pane) => {
                                     let tab = ctx.state.current_tab();
                                     let current = tab.pane(pane);
@@ -10643,6 +10652,12 @@ mod win_app {
     }
 
     fn finish_listing(ctx: &mut AppContext, ti: usize, side: PaneId) {
+        apply_listing(ctx, ti, side);
+        let jobs = ctx.state.tabs[ti].ready_portable_refreshes();
+        refresh_listings(ctx, jobs);
+    }
+
+    fn apply_listing(ctx: &mut AppContext, ti: usize, side: PaneId) {
         let handed_over = ctx.state.tabs[ti].pane(side).handoff.is_some();
         restore_delivery(ctx,ti,side);
         let pane = ctx.state.tabs[ti].pane_mut(side);
