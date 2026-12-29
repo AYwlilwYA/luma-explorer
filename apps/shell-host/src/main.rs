@@ -5639,19 +5639,19 @@ fn run_windows_host() {
             let et = expand_t.clamp(0.0, 1.0);
             let tt = tab_t.clamp(0.0, 1.0);
             let ddc_n = self.cc_brightness_sliders().len();
-            let sub_t = self.control_center.as_ref().map(|c| c.subpage_spring.value.clamp(0.0, 1.0)).unwrap_or(0.0);
-            let show_m = self.qs_state.lock().map(|s| !s.media_title.is_empty()).unwrap_or(false) && tt < 0.5 && sub_t < 0.5;
+            // 内嵌页沿用当前表面，返回后再应用设备和媒体变化。
+            let show_m = self.qs_state.lock().map(|s| !s.media_title.is_empty()).unwrap_or(false) && tt < 0.5;
             let width=((mon.bounds.right-mon.bounds.left) as f32/scale-20.0).max(1.0);
             let (ids,sizes,modules)=self.control_center.as_ref().filter(|c| c.edit_active).map(|c|(&c.edit_cc_draft,&c.edit_sizes,c.edit_nav.modules))
                 .unwrap_or((&self.config.cc_tiles,&self.config.cc_sizes,self.config.cc_modules));
             let ctrl_h = ControlLayout::sized_height(width.min(CONTROL_CENTER_WIDTH_DIP),ids.len(),ddc_n,show_m,shell_protocol::cc_tile_sizes(ids,sizes),modules);
-            let base_h = ctrl_h + (540.0 - ctrl_h).max(0.0) * sub_t;
-            // Keep Control Center height steady across main <-> subpage transitions (never shrink to a tiny box)
-            let normal_h = base_h;
+            let normal_h = ctrl_h;
             let w_dip = CONTROL_CENTER_WIDTH_DIP.min(width);
             let h_dip = if self.control_center.as_ref().is_some_and(|cc|cc.edit_active && cc.edit_nav.gallery) {normal_h+(CONTROL_CENTER_EDIT_HEIGHT_DIP-normal_h)*et} else {normal_h};
             let w_px = (w_dip * scale).round() as i32;
-            let h_px = ((h_dip * scale).round() as i32).min(self.popup_max_h_for_bar(bar_idx));
+            let h_px = self.control_center.as_ref().filter(|cc|cc.subpage_active && cc.visible)
+                .map_or_else(|| (h_dip * scale).round() as i32, |cc| cc.surface.height_px as i32)
+                .min(self.popup_max_h_for_bar(bar_idx));
             let px = self.popup_x_clamp_for_bar(bar_idx, mon.bounds.right - w_px - (10.0 * scale).round() as i32, w_px);
             let py = self.popup_y_for_bar(bar_idx, h_px);
             if let Some(cc) = &mut self.control_center {
@@ -8721,7 +8721,6 @@ fn run_windows_host() {
             }
             if self.quick_list.as_ref().is_some_and(|q| q.pages.embedded)
                 && self.control_center.as_ref().is_some_and(|c| c.visible && (c.subpage_active || c.subpage_spring.value > 0.01)) {
-                self.relayout_control_center_window(false);
                 return;
             }
             let (bar_idx, anchor_cx, count) = self
@@ -9754,7 +9753,7 @@ fn run_windows_host() {
             } else {
                 self.refresh_quick_list_async(mode);
             }
-            self.relayout_control_center_window(false);
+            log_input_event("control_center","subpage_open surface=retained");
             self.ensure_anim_running();
             let _ = self.render_control_center_internal();
         }
@@ -9804,7 +9803,7 @@ fn run_windows_host() {
                 if sub <= 0.14 || cc.subpage_closing || cc.closing { return None; }
                 let main = if sub >= 1. { h } else {
                     let media = self.qs_state.lock().map(|s| !s.media_title.is_empty()).unwrap_or(false);
-                    ControlLayout::new(w, h, self.config.cc_tiles.len(), self.cc_brightness_sliders().len(), media, bottom).main_h
+                    ControlLayout::new(w, h, self.config.cc_tiles.len(), self.cc_brightness_sliders().len(), media, bottom).with_nav(&cc.nav).main_h
                 };
                 let height = main + (h - main) * sub;
                 let mut panel = popup_ink::flyout_shell(w, height, cc.open_spring.value, bottom);
@@ -16351,18 +16350,17 @@ fn run_windows_host() {
                         cc.edit_fly_anim = None;
                     }
                 }
-                let mut subpage_relayout = false;
+                let mut returned_to_main = false;
                 if cc.subpage_spring.step(dt) {
                     any_active = true;
                     cc_dirty = true;
-                    subpage_relayout = true;
                 }
                 if cc.subpage_closing && (cc.subpage_spring.value <= 0.02 || cc.subpage_spring.is_settled()) {
                     cc.subpage_active = false;
                     cc.subpage_closing = false;
                     cc.subpage_spring.snap(0.0);
                     cc_dirty = true;
-                    subpage_relayout = true;
+                    returned_to_main = true;
                 }
                 if cc.edit_active {
                     let board = cc.edit_board.get_mut();
@@ -16401,7 +16399,7 @@ fn run_windows_host() {
                     }
                     set_bar_window_visible(cc.hwnd, false);
                 } else if cc_dirty {
-                    if finish_edit_close || subpage_relayout {
+                    if finish_edit_close || returned_to_main {
                         self.relayout_control_center_window(false);
                     }
                     let _ = self.render_control_center_internal();
