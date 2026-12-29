@@ -677,13 +677,25 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
             }
             return;
         }
-        let current_host = move || host == crate::uwp_session::generation();
+        let mut host = host;
+        let mut handed_off = false;
         let settings = platform_win32::apps_index::packaged_id(&target).is_some_and(crate::activation::is_settings);
         let result = loop {
+            let current_host = move || host == crate::uwp_session::generation();
             let intent = NotificationIntent { host, generation, click };
-            let live = move || !settings || intent.unchanged();
+            let live = move || !(settings || handed_off) || intent.unchanged();
             let ready = host.is_none_or(|epoch| crate::uwp_session::await_ready_while(epoch, live));
             if !current_host() {
+                // 只有首次等待中明确不适配的宿主可以转入正常无宿主路径。
+                // 已就绪、重启中或已进入系统派发的请求不在这里重放。
+                if !ready && host.is_some() && crate::uwp_session::generation().is_none()
+                    && matches!(crate::uwp_session::status(), platform_win32::takeover::AppHost::Unsupported)
+                    && let Some((next, g, c)) = request.as_mut().and_then(|t| t.without_host())
+                {
+                    log_input_event("app_activate", "stage=unsupported_before_dispatch");
+                    (origin, generation, click, host, handed_off) = (next, g, c, None, true);
+                    continue;
+                }
                 log_input_event("app_activate", "stage=host_superseded");
                 return;
             }
@@ -713,6 +725,7 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
                 }
             }
         };
+        let current_host = move || host == crate::uwp_session::generation();
         let input = (origin, generation, click);
         let ((origin, generation, click), confirmed) = if let Some(ticket) = request {
             if presentation::needs_check(&target) && let Ok(pid) = &result {

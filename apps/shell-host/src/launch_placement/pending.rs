@@ -114,6 +114,17 @@ impl<T> Ticket<'_, T> {
         Some(Ok(()))
     }
 
+    // 启动期确认宿主不适配时，原子转交尚未派发的请求。新一轮点击已接管则退出。
+    pub(super) fn without_host(&mut self) -> Option<T> where T: Clone {
+        let epoch = self.epoch?;
+        let mut map = self.requests.0.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get_mut(&self.key)?;
+        if entry.started != self.started || entry.epoch != Some(epoch) { return None; }
+        entry.epoch = None;
+        self.epoch = None;
+        Some(entry.latest.clone())
+    }
+
     pub(super) fn finish(mut self) -> Option<T> {
         self.take()
     }
@@ -323,6 +334,24 @@ mod tests {
             Err(0x800703E5)
         );
         b.send(()).unwrap();
+    }
+
+    #[test]
+    fn unsupported_host_handoff_keeps_one_owner_and_latest_click() {
+        let requests = Requests::default();
+        let epoch = Some(Instant::now());
+        let mut first = requests.begin("app", 1, epoch).unwrap();
+        assert!(requests.begin("APP", 2, epoch).is_none());
+        assert_eq!(first.without_host(), Some(2));
+        assert_eq!(first.without_host(), None);
+        assert!(requests.begin("app", 3, None).is_none());
+        assert_eq!(first.finish(), Some(3));
+
+        let mut stale = requests.begin("app", 4, epoch).unwrap();
+        let next = requests.begin("app", 5, None).unwrap();
+        assert_eq!(stale.without_host(), None);
+        drop(stale);
+        assert_eq!(next.finish(), Some(5));
     }
 
     #[test]

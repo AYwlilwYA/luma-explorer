@@ -962,3 +962,7 @@
 
 - 回退点 rollback/folder137。desktop_grid::update_drag/end_drag 按分组可见区域接收选中项，按列追加，禁止分组嵌套。shell-host folder_click::Press 预览插入和确认，复用桌面大分组与展开层现有鼠标命中和 hover。按住移动超过 6 DIP 不再启动，拖出大分组外 8 DIP 延续移出，展开层拖空白取消。沿用 desktop_folder 日志的 reorder tile、reorder overlay。
 - 固定客机 f137.cmd 用 6 项分组，Ctrl 选中 App7/8/9，从 App8 拖到分组边缘。9 项全部保存。大分组 App1 插入第七位，展开层 App9 插至首位，拖至展开层外未改顺序，无误启动。f137b.cmd 重新启动客机内测试壳，vm-out/f137b/reload.png 显示 9、2、3、4、5、6、7、1、8。首轮单测错误选中目标分组，纠正夹具后 core 44 通过，shell 146 通过 8 忽略。客机已关机复位。跨页拖动未实测。
+
+### 138 兼容宿主未适配时的首次点击
+- 回退点 rollback/activation138。launch_placement 和 pending::Ticket 仅在等待期间明确 Unsupported 且原宿主已退出时原子转交尚未派发的请求，交给有超时限制的正常激活入口。保留最新点击，遇已替换的票据即退出。沿用 app_activate 日志的 unsupported_before_dispatch。无跨代重放。
+- 固定客机 guestlab/i138.cmd，vm-out/intent138/launch.log 35 通过 7 忽略。模拟兼容宿主退出，实际调用 Windows。未安装的包返回 0x80270254。Explorer 在场时设置约 1.04s 后确认前台，focused.png 显示两次 Tab 后系统项获得焦点。UE 重开后未运行 p138.cmd 的无 Explorer 对照，不证明独立登录时原生设置冷启动可用。

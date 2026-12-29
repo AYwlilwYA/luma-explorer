@@ -458,6 +458,44 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "仅限固定客机独立运行，使用系统激活和消息窗口"]
+    fn unavailable_during_first_click_returns_real_result() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        assert_eq!(std::env::var("LUMA_RESUME_LAB").as_deref(), Ok("activate50"));
+        let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), w!(""),
+            WS_CHILD, 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.unwrap();
+        crate::activation::bind(hwnd.0 as isize);
+        let case = std::env::var("LUMA_HANDOFF_CASE").unwrap_or_default();
+        let target = match case.as_str() {
+            "settings" | "pure" => r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+            _ => r"shell:AppsFolder\Luma.MissingActivation_8wekyb3d8bbwe!App",
+        };
+        publish(Some((0, Instant::now())));
+        crate::launch_placement::open(target);
+        std::thread::sleep(Duration::from_millis(160));
+        assert!(crate::activation::drain().is_empty());
+        inactive(AppHost::Unsupported);
+        publish(None);
+        let started = Instant::now();
+        let outcome = loop {
+            let mut events = crate::activation::drain();
+            if let Some(event) = events.pop() { break event; }
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        eprintln!("activation result={:X?} elapsed={:?}", outcome.error, started.elapsed());
+        assert_eq!(Some(outcome.id.as_str()), platform_win32::apps_index::packaged_id(target));
+        match case.as_str() {
+            "settings" => assert_eq!(outcome.error, None),
+            "pure" => assert!(matches!(outcome.error, Some(0x87B20C15 | 0x80270257))),
+            _ => assert!(matches!(outcome.error, Some(0x80270254 | 0x80070490 | 0x87B20C15 | 0x80270257))),
+        }
+        crate::activation::bind(0);
+        inactive(AppHost::Unknown);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
     fn desktop_receiver_waits_once_and_can_be_cancelled() {
         let mut claim = TaskmanClaim { pending: true };
         assert!(!claim.poll(|| true));
