@@ -1,5 +1,101 @@
 use crate::widgets::RectF;
 
+/// 同一投影用于列表绘制和命中。缩放中心锁定在应用栏内。
+#[derive(Clone, Copy)]
+pub struct LetterList {
+    scale: f32,
+    shift: (f32, f32),
+}
+
+impl LetterList {
+    pub fn new(view: RectF, progress: f32, spatial: bool) -> Self {
+        let shrink = if spatial {
+            0.24 * progress.clamp(0., 1.)
+        } else {
+            0.
+        };
+        Self {
+            scale: 1. - shrink,
+            shift: (
+                (view.x + view.w * 0.5) * shrink,
+                (view.y + view.h * 0.5) * shrink,
+            ),
+        }
+    }
+
+    pub fn bounds(self, r: RectF) -> RectF {
+        RectF::new(
+            r.x * self.scale + self.shift.0,
+            r.y * self.scale + self.shift.1,
+            r.w * self.scale,
+            r.h * self.scale,
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn draw(self, canvas: &crate::LumaCanvas, draw: impl FnOnce()) {
+        if self.scale == 1. {
+            return draw();
+        }
+        unsafe {
+            let rt = &canvas.target;
+            let mut base = Default::default();
+            rt.GetTransform(&mut base);
+            let mut m = base;
+            m.M11 *= self.scale;
+            m.M12 *= self.scale;
+            m.M21 *= self.scale;
+            m.M22 *= self.scale;
+            m.M31 += self.shift.0 * base.M11 + self.shift.1 * base.M21;
+            m.M32 += self.shift.0 * base.M12 + self.shift.1 * base.M22;
+            rt.SetTransform(&m);
+            draw();
+            rt.SetTransform(&base);
+        }
+    }
+}
+
+#[test]
+fn letter_list_keeps_center_and_restores_bounds() {
+    let r = RectF::new(100., 80., 300., 500.);
+    let inner = LetterList::new(r, 0.6, true).bounds(r);
+    assert!(inner.w < r.w && inner.h < r.h);
+    assert!((inner.x + inner.w * 0.5 - 250.).abs() < 0.001);
+    assert!((inner.y + inner.h * 0.5 - 330.).abs() < 0.001);
+    assert_eq!(LetterList::new(r, 0.6, false).bounds(r).w, r.w);
+    assert_eq!(LetterList::new(r, 0., true).bounds(r).h, r.h);
+}
+
+/// 网格从中心展开，字符与热区共用同一格几何。反向时按同一进度退回。
+pub fn letter_cell(
+    cell: (f32, f32, f32, f32),
+    center: (f32, f32),
+    progress: f32,
+) -> (f32, f32, f32, f32) {
+    let (l, t, r, b) = cell;
+    let dx = (l + r) * 0.5 - center.0;
+    let dy = (t + b) * 0.5 - center.1;
+    let lag = ((dx.abs() / (r - l).max(1.) + dy.abs() / (b - t).max(1.)) * 0.048).min(0.28);
+    let k = ((progress - lag) / (1. - lag)).clamp(0., 1.);
+    if k >= 1. {
+        return cell;
+    }
+    let remain = (1. - k).powi(2);
+    let cx = center.0 + dx * (1. - remain * 0.32);
+    let cy = center.1 + dy * (1. - remain * 0.32);
+    let w = (r - l) * 0.5 * (1. - remain * 0.54);
+    let h = (b - t) * 0.5 * (1. - remain * 0.54);
+    (cx - w, cy - h, cx + w, cy + h)
+}
+
+#[test]
+fn letter_cells_settle_and_reverse() {
+    let cell = (0., 0., 60., 50.);
+    let at = |p| letter_cell(cell, (180., 125.), p);
+    assert_eq!(at(1.), cell);
+    assert!(at(0.).0 > at(0.6).0 && at(0.6).0 > at(1.).0);
+}
+
 /// 退场时按实际遮罩可见度交还底层列表。
 pub fn grid_owns_pointer(progress: f32) -> bool {
     1. - (1. - progress.clamp(0., 1.)).powi(3) >= 0.5
@@ -44,7 +140,7 @@ impl LetterZoom {
         self.duration = if motion == 1 {
             0.075
         } else if target > self.from {
-            0.145
+            0.205
         } else {
             0.115
         };

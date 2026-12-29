@@ -403,6 +403,13 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
         &[("顶部", json!(false)), ("底部", json!(true))],
     );
     choices(
+        "start_anchor",
+        "开始菜单位置",
+        "自动时，点击徽标从按钮展开，按 Win 从 Dock 上方展开",
+        json!(s.start_anchor),
+        &[("自动", json!("auto")), ("Dock 上方", json!("dock")), ("开始按钮旁", json!("button"))],
+    );
+    choices(
         "dock_style",
         "Dock 任务栏",
         "应用图标和标签的排列方式",

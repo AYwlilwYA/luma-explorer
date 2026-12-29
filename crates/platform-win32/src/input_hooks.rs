@@ -139,6 +139,26 @@ mod win_hooks {
     static RADIAL_ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
     static ALTTAB_ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
     static SHELF_PRESS: AtomicBool = AtomicBool::new(false);
+    static CONTROL_FALLBACK: AtomicU32 = AtomicU32::new(0);
+    static CONTROL_PRESSED: AtomicBool = AtomicBool::new(false);
+
+    pub fn control_fallback(message: u32) {
+        CONTROL_FALLBACK.store(message, Ordering::Release);
+    }
+
+    fn control_chord(vk: u16, engaged: bool, other: bool, radial: bool) -> bool {
+        vk == b'A' as u16 && engaged && !other && !radial
+    }
+
+    #[test]
+    fn control_fallback_only_plain_win_a() {
+        assert!(control_chord(65,true,false,false));
+        assert!(!control_chord(65,true,true,false));
+        assert!(!control_chord(65,false,false,false));
+        assert!(!control_chord(65,true,false,true));
+        assert!(!control_chord(66,true,false,false));
+    }
+
     static WIN_KEY_ENGAGED: AtomicBool = AtomicBool::new(false);
     static ALLOW_INJECTED_TEST: AtomicBool = AtomicBool::new(false);
     static PHYSICAL_LBUTTON_DOWN: AtomicBool = AtomicBool::new(false);
@@ -496,6 +516,15 @@ mod win_hooks {
                     }
                 }
 
+                if !is_injected && vk == b'A' as u16 && CONTROL_PRESSED.load(Ordering::Acquire) {
+                    if is_up { CONTROL_PRESSED.store(false, Ordering::Release); }
+                    return LRESULT(1);
+                }
+                let fallback = CONTROL_FALLBACK.load(Ordering::Acquire);
+                let send_control = fallback != 0 && is_down && !is_injected && vk == b'A' as u16
+                    && control_chord(vk, WIN_KEY_ENGAGED.load(Ordering::Acquire),
+                        alt_down || unsafe { GetAsyncKeyState(VK_CONTROL_I32) < 0 || GetAsyncKeyState(VK_SHIFT_I32) < 0 },
+                        RADIAL_ACTIVE_FLAG.load(Ordering::Acquire));
                 if is_injected || (!is_win_key && !WIN_KEY_ENGAGED.load(Ordering::Acquire)) {
                     return unsafe { CallNextHookEx(None, code, wparam, lparam) };
                 }
@@ -545,6 +574,13 @@ mod win_hooks {
                         post_radial_event(RADIAL_EVENT_COMMIT, 0);
                     }
                     WinKeyDecision::PassThrough => {}
+                }
+                if send_control {
+                    let hwnd = HOOK_TARGET_HWND.load(Ordering::Acquire);
+                    if hwnd != 0 && unsafe { PostMessageW(Some(HWND(hwnd as _)), fallback, WPARAM(0), LPARAM(0)) }.is_ok() {
+                        CONTROL_PRESSED.store(true, Ordering::Release);
+                        return LRESULT(1);
+                    }
                 }
             }
         }
@@ -656,7 +692,7 @@ mod win_hooks {
 }
 
 #[cfg(windows)]
-pub use win_hooks::{cancel_radial_hook_state, is_any_modifier_or_extra_key_down, is_left_mouse_button_down, is_physical_lbutton_down, last_lbutton_down_ms, last_lbutton_up_ms, last_win_down_ms, last_win_up_ms, set_alttab_hook_active, trigger_win_hold_timeout, GlobalInputHooks};
+pub use win_hooks::{control_fallback, cancel_radial_hook_state, is_any_modifier_or_extra_key_down, is_left_mouse_button_down, is_physical_lbutton_down, last_lbutton_down_ms, last_lbutton_up_ms, last_win_down_ms, last_win_up_ms, set_alttab_hook_active, trigger_win_hold_timeout, GlobalInputHooks};
 
 #[cfg(test)]
 mod tests {

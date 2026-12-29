@@ -293,6 +293,10 @@ pub struct ShellConfig {
     pub dock_style: DockStyle,
     #[serde(default)]
     pub pinned_tiles: Vec<PinnedTileConfig>,
+    #[serde(default)]
+    pub start_anchor: String,
+    #[serde(default)]
+    pub start_tiles_initialized: bool,
     #[serde(default = "default_pinned_controls")]
     pub pinned_controls: Vec<String>,
     #[serde(default = "default_topbar_modules")]
@@ -392,6 +396,8 @@ impl Default for ShellConfig {
             schema_version: 1,
             dock_style: DockStyle::ExpandedCompact,
             pinned_tiles: Vec::new(),
+            start_anchor: "auto".into(),
+            start_tiles_initialized: false,
             pinned_controls: default_pinned_controls(),
             topbar_modules: default_topbar_modules(),
             cc_tiles: default_cc_tiles(),

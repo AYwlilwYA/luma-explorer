@@ -1025,3 +1025,14 @@
 - 输入。回退点 rollback/input143。删除 shell-host UI 线程额外的鼠标钩子。平台既有 luma-input-hooks 线程调用 shell_pointer_filter，使用 PostMessageW 投递外部按下。桌面第二击通过非阻塞交接，配对后的抬起归输入线程管理。沿用可开关输入日志的 host 分类。cargo test --offline --locked -p shell-host -p platform-win32 -- folder_click input_hooks outside_click dwell --test-threads=1 共 15 项通过。阻塞样本是锁竞争模拟，未证明商店滚动帧率。
 - 索引。Engine::checkpoint_idle 仅归并现有应用库已提交 WAL，写锁、数据库标识与版本、卷身份及游标复核，忙则延后。索引协调线程清退连续两轮离线的卷，间隔至少五分钟检查非活跃库，冷建时推迟。手动入口 luma-files.exe cli checkpoint-idle J，仅接受单个盘符。日志 luma_files::index。隔离 LUMA_WAL_LAB 下 cargo test -p key-shell-file-engine --lib -- wal_ --ignored --test-threads=1 验证写锁、活跃读快照、游标及文件内容。
 - 主机用本轮 release 文件管理器的 checkpoint-idle 分别处理 H、J。日志原为 94,290,352 和 964,162,432 字节，处理后均为零。目录总量从 9,002,376,968 降到 7,941,990,872 字节。两库大小不变，只读 quick_check 均为 ok 且各有一条有效卷检查点。未删除原卷库。文件管理器 CLI 输入限制和统计测试另有 2 项通过。
+
+
+## 144 日用修复与 Dock 快扫（2026-12-29）
+
+- 对齐 Win10 的高频操作，保留 Luma 的直达菜单。版本记录与设备验证分开。设置滚轮已获用户确认改善，UWP 恢复和商店改为日用观察。桌面二期、文件管理器深水区延后。
+- Dock 图标使用 luma-ui/dock_hover 的连续趋近和有界扫过波形。shell-host 按真实槽位补点，列表变化时按身份保留进度。整栏让位、进退仍有弹性。24 槽长距离反向测试要求每项峰值大于 0.70 且不大于 1。需体验不同刷新率和分组变化。
+- 索引服务用独立管道接入，空闲时一次 Shutdown 即可退出。file-engine/index_budget 对所有卷文件名主库设 8 GiB 增长预算，计入已提交页，临时文件、物理 WAL、正文索引和回收站另计。已有超额不强删，增长事务回滚并等待重试。离线缓存按最后修改时间 30 天，主库使用率达到 95% 时 7 天，检查卷标识、写锁、旁文件和独占读后送回收站。回收站仍占用磁盘。测试仅用私有管道、隔离内存库和逻辑条件，未清理主机。
+- 仅完全接管下 Win+A 注册返回 1409 时启用输入线程兜底。托盘保留标准回调顺序，补 GUID 注册后省略 GUID 的唯一匹配更新、版本和删除。已就绪的持久壳异常退出，守护进程复核恢复请求与接管状态后限重试一次，失败走原恢复路径。未实际中断日用进程。
+- 文件菜单按冻结目标预置同目录 1–64 张图片的打印命令，执行复用隔离向导，异步回包去重。luma-ui/file_grid 与 luma-files/renderer 共用图标槽和名字热区，选中项保留整行右键。异步补项只刷新浮层，同帧列表动画不重复提交菜单。实际高负载下的帧间隔和打印向导留待体验。
+- 开始菜单由 luma-ui/start_frame 提供应用列表中心缩放、字母格相位和命中，gpu-raw 绑定绘制。luma-ui/start_tiles 按强调色调整白字对比度，shell-host 绑定控制中心、Windows 设置及 Luma 设置。右键切换 1×1 和 2×1、取消固定，空白菜单恢复常用入口。尚无 Win10 的 2×2 大磁贴、实时内容和完整分组编辑。luma-settings 的开始菜单位置可选自动、Dock 上方、开始按钮旁。luma-ui/terminal_emblem 和 title_bar 共用无黑色描边的透明图标。
+- 定向检查在仓库根运行 `cargo test --locked --offline -j 2 -p key-shell-file-engine -p luma-ui -p platform-win32 -p shell-host -p luma-files -p gpu-raw -p shell-protocol -p luma-settings -p shell-watchdog -p tray-bridge -- dock_ edge_shelf:: async_menu menu_frame hover_debounce file_grid index_storage photo_ menu_model row_name context_target tray_ start_ letter_ tiles jump_grid session_ index_budget idle_shutdown dock_hover sweep_across control_fallback pure_commands terminal_emblem index_daemon --test-threads=1`。本轮通过 188 项，2 项依赖客机图标样本的用例跳过，非全部工作区测试。未实测第三方托盘闪烁、物理热键和崩溃恢复。回退点 rollback/daily144，未更改登录策略。

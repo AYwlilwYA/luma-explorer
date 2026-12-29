@@ -3708,20 +3708,8 @@ pub fn compute_sm2_jump_grid_scaled_rects_dip(
 ) -> [(f32, f32, f32, f32); 30] {
     let base = compute_sm2_jump_grid_rects_dip(left_x, body_top, left_w, body_h);
     let gt = letter_grid_t.clamp(0.0, 1.0);
-    let overlay_ease = 1.0 - (1.0 - gt).powi(3);
-    let zoom = 1.0 + (1.0 - overlay_ease) * 0.28;
-    let cx0 = left_x + left_w * 0.5;
-    let cy0 = body_top + body_h * 0.5;
-    let mut out = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); 30];
-    for (i, &(l, t, r, b)) in base.iter().enumerate() {
-        out[i] = (
-            cx0 + (l - cx0) * zoom,
-            cy0 + (t - cy0) * zoom,
-            cx0 + (r - cx0) * zoom,
-            cy0 + (b - cy0) * zoom,
-        );
-    }
-    out
+    let center = (left_x + left_w * 0.5, body_top + body_h * 0.5);
+    base.map(|cell| luma_ui::menu::start_frame::letter_cell(cell, center, gt))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11242,34 +11230,40 @@ mod win_impl {
                                 &fallback_prefix
                             };
                             let first_idx = prefix.partition_point(|&off| off < scroll_y_dip).saturating_sub(1);
-                            for i in first_idx..alpha_rows.len() {
-                                let row = &alpha_rows[i];
-                                let cy = body_top + prefix[i] - scroll_y_dip;
-                                if cy > body_top + body_h {
-                                    break;
+                            let projection = luma_ui::menu::start_frame::LetterList::new(
+                                luma_ui::RectF::new(left_x, body_top, left_w, body_h), gt,
+                                luma_ui::current_motion_budget().allows_physics_transform,
+                            );
+                            projection.draw(&self.luma_canvas.borrow(), || {
+                                for i in first_idx..alpha_rows.len() {
+                                    let row = &alpha_rows[i];
+                                    let cy = body_top + prefix[i] - scroll_y_dip;
+                                    if cy > body_top + body_h {
+                                        break;
+                                    }
+                                    let row_t = if row.indented { row.expand_t.clamp(0.0, 1.0) } else { 1.0 };
+                                    let rh = sm2_alpha_row_height_dip(row);
+                                    if rh <= 0.5 || cy + rh < body_top {
+                                        continue;
+                                    }
+                                    use luma_ui::flat_app::{Feedback, Row};
+                                    let (kind, hit) = if row.is_header {
+                                        (Row::Header, StartMenu2Hit::AlphaHeader(i))
+                                    } else if row.is_folder {
+                                        (Row::Folder(row.folder_expanded), StartMenu2Hit::AlphaFolder(i))
+                                    } else {
+                                        (Row::Application, StartMenu2Hit::AlphaApp(i))
+                                    };
+                                    let rect = kind.bounds(luma_ui::RectF::new(left_x, cy, left_w, rh),
+                                        row.indented && !row.is_folder && !row.is_header);
+                                    frame.push(hit, projection.bounds(rect), kind.radius());
+                                    let pressed = hovered_hit == hit && list_alpha > 0.5 && super::shell_pointer_pressed();
+                                    let alpha = list_alpha * row_t;
+                                    self.luma_canvas.borrow().draw_flat_row(rect, kind, &row.label, false,
+                                        &self.current_palette(), Feedback::pointer(flat.hover(i), pressed), alpha,
+                                        |dst| self.draw_cached_icon(row.icon_key, &dst.to_d2d(), alpha));
                                 }
-                                let row_t = if row.indented { row.expand_t.clamp(0.0, 1.0) } else { 1.0 };
-                                let rh = sm2_alpha_row_height_dip(row);
-                                if rh <= 0.5 || cy + rh < body_top {
-                                    continue;
-                                }
-                                use luma_ui::flat_app::{Feedback, Row};
-                                let (kind, hit) = if row.is_header {
-                                    (Row::Header, StartMenu2Hit::AlphaHeader(i))
-                                } else if row.is_folder {
-                                    (Row::Folder(row.folder_expanded), StartMenu2Hit::AlphaFolder(i))
-                                } else {
-                                    (Row::Application, StartMenu2Hit::AlphaApp(i))
-                                };
-                                let rect = kind.bounds(luma_ui::RectF::new(left_x, cy, left_w, rh),
-                                    row.indented && !row.is_folder && !row.is_header);
-                                frame.push(hit, rect, kind.radius());
-                                let pressed = hovered_hit == hit && list_alpha > 0.5 && super::shell_pointer_pressed();
-                                let alpha = list_alpha * row_t;
-                                self.luma_canvas.borrow().draw_flat_row(rect, kind, &row.label, false,
-                                    &self.current_palette(), Feedback::pointer(flat.hover(i), pressed), alpha,
-                                    |dst| self.draw_cached_icon(row.icon_key, &dst.to_d2d(), alpha));
-                            }
+                            });
                         }
                         // Left Mode B: Win10/11-Style Large Semantic-Zoom Overlay (zero per-frame brush allocs, 1:1 hit parity)
                         if gt > 0.02 {

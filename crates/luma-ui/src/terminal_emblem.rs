@@ -17,11 +17,8 @@ pub const UNDERSCORE: &[(f32, f32)] = &[(10.6, 15.0), (15.2, 15.0)];
 pub const GLYPH_STROKE: f32 = 1.6;
 pub const ICO_SIZES: &[u32] = &[16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
 
-pub const INK: [u8; 4] = [255, 255, 255, 255];
-pub const ACCENT: [u8; 4] = [138, 203, 255, 255];
-pub const EDGE: [u8; 4] = [8, 14, 22, 210];
-pub const EDGE_EXTRA: f32 = 1.1;
-
+pub const INK: [u8; 4] = [62, 134, 222, 255];
+pub const ACCENT: [u8; 4] = [25, 174, 190, 255];
 #[derive(Clone, Copy)]
 struct Point {
     x: f32,
@@ -75,12 +72,6 @@ fn sample(v: Point, dst: &mut [f32; 4]) {
     let frame_d = inside_rounded_rect(v, FRAME.x, FRAME.y, FRAME.w, FRAME.h, FRAME.radius).abs();
     let chevron_d = polyline_distance(v, CHEVRON);
     let under_d = polyline_distance(v, UNDERSCORE);
-    let edge_hit = hit(frame_d, FRAME.stroke + EDGE_EXTRA * 2.0)
-        || hit(chevron_d, GLYPH_STROKE + EDGE_EXTRA * 2.0)
-        || hit(under_d, GLYPH_STROKE + EDGE_EXTRA * 2.0);
-    if edge_hit {
-        premul_over(dst, EDGE);
-    }
     if hit(frame_d, FRAME.stroke) || hit(chevron_d, GLYPH_STROKE) {
         premul_over(dst, INK);
     }
@@ -201,14 +192,15 @@ mod tests {
     }
 
     #[test]
-    fn transparent_corners_white_frame_and_dark_edge() {
+    fn transparent_corners_no_black_outline() {
         let pixels = rasterize(64);
         assert_eq!(alpha(&pixels, 64, 0, 0), 0);
         assert_eq!(alpha(&pixels, 64, 63, 63), 0);
-        let opaque_white = pixels.chunks_exact(4).filter(|p| p[0] > 230 && p[1] > 230 && p[2] > 230 && p[3] > 200).count();
-        let dark_edge = pixels.chunks_exact(4).filter(|p| p[0] < 90 && p[1] < 90 && p[2] < 90 && p[3] > 40).count();
-        assert!(opaque_white > 150, "white strokes missing: {opaque_white}");
-        assert!(dark_edge > 150, "dark edge missing: {dark_edge}");
+        for &n in ICO_SIZES {
+            let rgba = rasterize(n);
+            assert!(rgba.chunks_exact(4).any(|p| p[3] > 160));
+            assert!(rgba.chunks_exact(4).all(|p| p[3] == 0 || (p[2] >= 180 && p[1] >= 120)));
+        }
         // 没有填充底板：内部中心区域应保持透明。
         assert_eq!(alpha(&pixels, 64, 32, 22), 0);
     }

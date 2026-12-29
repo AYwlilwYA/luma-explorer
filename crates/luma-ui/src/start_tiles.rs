@@ -64,7 +64,14 @@ impl crate::LumaCanvas {
             side.round(),
         );
         if !icon(dst) {
-            self.draw_flat_symbol(dst, crate::icons::LumaIcon::ViewGrid, white);
+            use crate::icons::LumaIcon;
+            let glyph = match title {
+                "控制中心" => LumaIcon::ControlCenter,
+                "Luma 设置" => LumaIcon::Settings,
+                "Windows 设置" => LumaIcon::Monitor,
+                _ => LumaIcon::ViewGrid,
+            };
+            self.draw_flat_symbol(dst, glyph, white);
         }
         self.draw_text_vcenter(
             title,

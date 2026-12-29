@@ -132,7 +132,7 @@ impl crate::widgets::d2d::LumaCanvas {
                 );
             }
             TitleBarEmblem::Terminal => {
-                // 与 exe 图标共用 terminal_emblem 的几何与配色：白色笔画加深色描边，浅色背景也清晰。
+                // 与 exe 图标共用 terminal_emblem 的几何与配色：透明底单层笔画。
                 use crate::terminal_emblem as te;
                 let unit = badge.w / te::VIEWBOX;
                 let at = |x: f32, y: f32| (badge.x + x * unit, badge.y + y * unit);
@@ -141,12 +141,6 @@ impl crate::widgets::d2d::LumaCanvas {
                     badge.y + te::FRAME.y * unit,
                     te::FRAME.w * unit,
                     te::FRAME.h * unit,
-                );
-                let edge = Rgba::new(
-                    te::EDGE[0] as f32 / 255.0,
-                    te::EDGE[1] as f32 / 255.0,
-                    te::EDGE[2] as f32 / 255.0,
-                    te::EDGE[3] as f32 / 255.0 * alpha,
                 );
                 let ink = Rgba::new(
                     te::INK[0] as f32 / 255.0,
@@ -160,7 +154,6 @@ impl crate::widgets::d2d::LumaCanvas {
                     te::ACCENT[2] as f32 / 255.0,
                     alpha,
                 );
-                let pad = te::EDGE_EXTRA * 2.0 * unit;
                 let draw_marks = |frame_w: f32, glyph_w: f32, frame_c: Rgba, glyph_c: Rgba, accent_c: Rgba| {
                     self.stroke_rounded(frame, te::FRAME.radius * unit, frame_w, frame_c);
                     for seg in te::CHEVRON.windows(2) {
@@ -174,13 +167,6 @@ impl crate::widgets::d2d::LumaCanvas {
                         self.draw_line(x0, y0, x1, y1, glyph_w, accent_c);
                     }
                 };
-                draw_marks(
-                    te::FRAME.stroke * unit + pad,
-                    te::GLYPH_STROKE * unit + pad,
-                    edge,
-                    edge,
-                    edge,
-                );
                 draw_marks(
                     te::FRAME.stroke * unit,
                     te::GLYPH_STROKE * unit,

@@ -1323,14 +1323,14 @@ fn run_windows_host() {
                 ContextMenuMode::DesktopFolder { .. } => 5,
                 ContextMenuMode::StartQuickMenu(_) => 9,
                 ContextMenuMode::PrinterQueues(rows) => rows.len(),
-                ContextMenuMode::StartMenuApp { tile_idx, .. } => {
-                    if tile_idx.is_some() { 6 } else { 5 }
+                ContextMenuMode::StartMenuApp { tile_idx, path, .. } => {
+                    if tile_idx.is_some() && system_tile_path(path) { 3 } else if tile_idx.is_some() { 6 } else { 5 }
                 }
                 ContextMenuMode::StartMenuRecentFile { .. }
                 | ContextMenuMode::StartMenuClipboard
                 | ContextMenuMode::StartMenuLetterIndex { .. }
                 | ContextMenuMode::StartMenuFolder { .. } => 3,
-                ContextMenuMode::StartMenuGeneral => 4,
+                ContextMenuMode::StartMenuGeneral => 5,
                 ContextMenuMode::CcTile { id, .. } => match id.as_str() {
                     "wifi" | "bluetooth" | "mic" => 3,
                     "night_light" | "energy_saver" | "airplane" | "hotspot" | "snip" => 2,
@@ -11077,11 +11077,15 @@ fn run_windows_host() {
                     None
                 }
                 ContextMenuMode::StartMenuApp { name, path, is_pinned, tile_idx } => {
+                    let system = tile_idx.and_then(|ti| self.config.pinned_tiles.get(ti))
+                        .filter(|tile| tile.kind == "system").map(|tile| tile.id.clone());
+                    let i = if system.is_some() { [0,3,2].get(i).copied().unwrap_or(usize::MAX) } else { i };
                     let has_size = tile_idx.is_some();
                     let open_dir_i = if has_size { 4 } else { 3 };
                     let settings_i = if has_size { 5 } else { 4 };
                     if i == 0 {
                         self.dismiss_parent_popups_for_menu_action();
+                        if system.as_deref().is_some_and(|id| self.open_system_tile(id)) { return None; }
                         if let Some(tab)=settings_routes::uri(&path) {
                             self.open_settings_window(tab);
                             return None;
@@ -11253,6 +11257,11 @@ fn run_windows_host() {
                 }
                 ContextMenuMode::StartMenuGeneral => {
                     match i {
+                        4 => {
+                            self.config.start_tiles_initialized = false;
+                            self.ensure_default_pinned_tiles();
+                            let _ = self.render_launcher_internal();
+                        }
                         0 => {
                             if let Some(l) = &mut self.launcher {
                                 l.visuals_dirty = true;
@@ -12869,12 +12878,12 @@ fn run_windows_host() {
                     }
                 }
                 if dock.rendered_keys != live_keys {
-                    dock.hover_motion.reset();
+                    dock.hover_motion.reconcile(&dock.rendered_keys, &live_keys);
                     if dock.hovered_idx.is_some_and(|i| dock.rendered_keys.get(i) != live_keys.get(i)) {
                         dock.hovered_idx = None;
                     }
                     for (i, item) in ordered_items.iter_mut().enumerate() {
-                        item.hover_lift = 0.0;
+                        item.hover_lift = dock.hover_motion.lift(i);
                         item.is_hovered = dock.hovered_idx == Some(i);
                     }
                 }
@@ -13408,62 +13417,55 @@ fn run_windows_host() {
         }
 
         fn ensure_default_pinned_tiles(&mut self) {
-            if !self.config.pinned_tiles.is_empty() {
-                return;
-            }
-            let mut tiles = vec![
-                PinnedTileConfig {
-                    id: "sys:settings".into(),
-                    title: "Luma 设置".into(),
-                    subtitle: "系统与设备".into(),
-                    target_path: "ms-settings:".into(),
-                    kind: "system".into(),
-                    size: TileSize::Small1x1,
-                },
-                PinnedTileConfig {
-                    id: "sys:taskmgr".into(),
-                    title: "任务管理".into(),
-                    subtitle: "进程与性能".into(),
-                    target_path: "taskmgr".into(),
-                    kind: "system".into(),
-                    size: TileSize::Small1x1,
-                },
-                PinnedTileConfig {
-                    id: "sys:terminal".into(),
-                    title: "终端".into(),
-                    subtitle: "PowerShell 与 CMD".into(),
-                    target_path: "luma-terminal".into(),
-                    kind: "system".into(),
-                    size: TileSize::Small1x1,
-                },
-                PinnedTileConfig {
-                    id: "sys:control".into(),
-                    title: "控制面板".into(),
-                    subtitle: "系统控制面板".into(),
-                    target_path: "control.exe".into(),
-                    kind: "system".into(),
-                    size: TileSize::Small1x1,
-                },
-            ];
-            if let Some(launcher) = &self.launcher {
-                for row in &launcher.alpha_rows {
-                    if tiles.len() >= 6 {
-                        break;
+            if self.config.start_tiles_initialized { return; }
+            let pins = &mut self.config.pinned_tiles;
+            let fresh = pins.is_empty();
+            for (id, title, target) in [
+                ("sys:settings", "Luma 设置", "luma-settings"),
+                ("sys:center", "控制中心", "luma-control-center"),
+                ("sys:windows", "Windows 设置", "ms-settings:"),
+                ("sys:taskmgr", "任务管理", "taskmgr"),
+                ("sys:terminal", "终端", "luma-terminal"),
+                ("sys:control", "控制面板", "control.exe"),
+            ] {
+                if !fresh && matches!(id, "sys:taskmgr" | "sys:terminal" | "sys:control") { continue; }
+                if let Some(tile) = pins.iter_mut().find(|t| t.id == id) {
+                    if id == "sys:settings" && tile.target_path == "ms-settings:" {
+                        tile.target_path = target.into();
                     }
-                    if let AlphaListRow::App { name, path, .. } = row {
-                        tiles.push(PinnedTileConfig {
-                            id: format!("app:{path}"),
-                            title: truncate_label(name, 8),
-                            subtitle: "常用应用".into(),
-                            target_path: path.clone(),
-                            kind: "app".into(),
-                            size: TileSize::Small1x1,
-                        });
-                    }
+                    continue;
                 }
+                pins.push(PinnedTileConfig {
+                    id: id.into(), title: title.into(), subtitle: String::new(),
+                    target_path: target.into(), kind: "system".into(),
+                    size: if id == "sys:windows" { TileSize::Wide2x1 } else { TileSize::Small1x1 },
+                });
             }
-            self.config.pinned_tiles = tiles;
-            let _ = self.config_store.save(&self.config);
+            self.config.start_tiles_initialized = true;
+            if let Err(err) = self.config_store.save(&self.config) {
+                tracing::warn!(?err, "start tile preferences not saved");
+            }
+            if let Some(l) = &mut self.launcher { l.visuals_dirty = true; }
+        }
+
+        fn open_system_tile(&mut self, id: &str) -> bool {
+            match id {
+                "sys:center" => {
+                    let (x,y) = cursor_screen_pos();
+                    let index = self.bars.iter().position(|bar| {
+                        let b = bar.monitor.bounds;
+                        x >= b.left && x < b.right && y >= b.top && y < b.bottom
+                    }).unwrap_or(0);
+                    if !self.bars.is_empty() { self.toggle_control_center(index); }
+                }
+                "sys:windows" => launch_placement::open("ms-settings:"),
+                "sys:settings" => self.open_settings_window(shell_protocol::settings_page::HOME),
+                "sys:terminal" => execute_system_action(SystemActionKind::Terminal),
+                "sys:taskmgr" => launch_registered_task_manager_async(),
+                "sys:control" => launch_placement::open("control.exe"),
+                _ => return false,
+            }
+            true
         }
 
         fn refresh_task_manager_icon(&mut self) {
@@ -15546,6 +15548,8 @@ fn run_windows_host() {
                     "打开应用所在目录".to_string(),
                     "\x1f设置…".to_string(),
                 ],
+                ContextMenuMode::StartMenuApp { tile_idx: Some(_), path, .. } if system_tile_path(path) =>
+                    vec!["打开".into(),"调整大小 (1×1↔2×1)".into(),"取消固定".into()],
                 ContextMenuMode::StartMenuApp { is_pinned, tile_idx, .. } => {
                     let mut v = vec![
                         "打开".to_string(),
@@ -15596,6 +15600,7 @@ fn run_windows_host() {
                     "打开文件管理器".to_string(),
                     "任务管理器".to_string(),
                     "\x1f设置…".to_string(),
+                    "恢复常用系统磁贴".into(),
                 ],
                 ContextMenuMode::CcTile { id, .. } => {
                     let qs = self.qs_state.lock().ok();
@@ -20924,8 +20929,12 @@ fn run_windows_host() {
                     });
                     LRESULT(0)
                 }
-                WM_HOTKEY => {
-                    let Some(action) = crate::pure_commands::action(hwnd, wparam.0, lparam.0) else { return LRESULT(0); };
+                WM_HOTKEY | crate::pure_commands::CONTROL_MESSAGE => {
+                    let action = if msg == crate::pure_commands::CONTROL_MESSAGE && crate::pure_commands::active() {
+                        crate::pure_commands::Action::Control
+                    } else if let Some(action) = crate::pure_commands::action(hwnd, wparam.0, lparam.0) {
+                        action
+                    } else { return LRESULT(0); };
                     use crate::pure_commands::Action;
                     match action {
                         Action::Search => toggle_cursor_start_menu("Win+S", StartMenuSlideOrigin::BottomDock, None),
@@ -23486,6 +23495,10 @@ fn run_windows_host() {
         })
     }
 
+    fn system_tile_path(path: &str) -> bool {
+        matches!(path, "luma-control-center" | "luma-settings" | "ms-settings:" | "taskmgr" | "luma-terminal" | "control.exe")
+    }
+
     fn toggle_cursor_start_menu(
         trigger: &str,
         slide_origin: StartMenuSlideOrigin,
@@ -23520,6 +23533,12 @@ fn run_windows_host() {
                     app.ensure_anim_running();
                     Some((lhwnd, true, None))
                 } else {
+                    let slide_origin = match app.config.start_anchor.as_str() {
+                        "dock" => StartMenuSlideOrigin::BottomDock,
+                        "button" if app.config.topbar_bottom => StartMenuSlideOrigin::BottomStartButton,
+                        "button" => StartMenuSlideOrigin::TopStartButton,
+                        _ => slide_origin,
+                    };
                     let target_mon_id = app
                         .state
                         .monitors
@@ -31480,6 +31499,9 @@ fn run_windows_host() {
                                 StartMenu2Hit::PinnedTile(ti) => {
                                     if let Some(tile) = app.config.pinned_tiles.get(ti).cloned() {
                                         app.begin_close_start_menu();
+                                        if tile.kind == "system" && app.open_system_tile(&tile.id) {
+                                            return;
+                                        }
                                         let act = match tile.kind.as_str() {
                                             "system" => {
                                                 if tile.target_path == "luma-terminal" {

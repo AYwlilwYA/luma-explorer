@@ -24,6 +24,7 @@ const KEYS: &[(u8, Action)] = &[
     (b'S', Action::Search),
     (b'R', Action::Run),
 ];
+pub const CONTROL_MESSAGE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x331;
 const BASE: i32 = 0x6050;
 thread_local! {
     static REGISTERED: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
@@ -43,6 +44,10 @@ pub fn register(hwnd: HWND) -> Guard {
             )
         } {
             Ok(()) => mask |= 1 << index,
+            Err(error) if key == b'A' && error.code().0 as u32 == 0x80070581 => {
+                platform_win32::input_hooks::control_fallback(CONTROL_MESSAGE);
+                tracing::info!("win_a fallback on input thread");
+            }
             Err(error) => tracing::warn!(key, %error, "pure_hotkey busy"),
         }
     }
@@ -53,6 +58,7 @@ pub fn register(hwnd: HWND) -> Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
+        platform_win32::input_hooks::control_fallback(0);
         let (_, mask) = REGISTERED.replace((0, 0));
         for index in 0..KEYS.len() {
             if mask & (1 << index) != 0 {

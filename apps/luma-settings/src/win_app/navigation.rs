@@ -317,6 +317,7 @@ impl Page {
         match key {
             "theme_mode" | "motion_level" | "show_desktop_icons" => Theme,
             "topbar_bottom"
+            | "start_anchor"
             | "dock_style"
             | "peek_occlusion_mode"
             | "dock_maximize_mode"
