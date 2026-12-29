@@ -992,3 +992,10 @@
 - 任务管理器复用 crates/luma-ui/src/taskmgr_widgets.rs 的 LumaSettingList，apps/luma-taskmgr/src/view.rs 的 build_setting_list 和 draw_settings_page 绑定分组与自适应布局。window.rs 负责偏好保存、主题跟随、键盘与滚动、最小化到托盘及动画收尾。
 - 主机隔离 APPDATA、LOCALAPPDATA 后运行 cargo test --offline --locked -p luma-taskmgr -p luma-files -j 3 -- menu_frame_ settings_responsive_controls preferences_round_trip --test-threads=1，4 项通过。包括三个画布规格各 30 帧、模拟 180 ms 停顿和中途反向、设置页离屏渲染及偏好解析。没有采集用户桌面。实际重负载下帧间隔、托盘恢复仍待验证。
 - 当前会话保留已有 Explorer，启动新版 shell-host --desktop-session。只确认两块桌面、两条状态栏、三个 Dock 窗口和桥接进程存活。保留现有应用及登录策略，第五批完全接管仍未关闭。
+
+
+## 141 双 Dock 连续让位（2026-12-29）
+
+- crates/luma-ui/src/edge_shelf.rs 的 dwell_rise 使用连续衰减曲线。DwellRow::frame 在上冲接近顶点时开始横向推移，窄屏预让位与主推力重叠。仅在两个最小宽度无法并排时仍采用先退后入。
+- apps/shell-host/src/main.rs 的 step_animations 限制跨屏 Dock 每帧最多推进 25 ms。原有 LUMA_DEBUG 动画慢帧日志保留。
+- cargo test --locked --offline -p luma-ui -p shell-host -- dwell --test-threads=1 通过 20 项。含 60/120/144 Hz 时间采样验证交接期间的横向位移、边界、反向和缩放。release 编译通过。时间采样不代表真实双屏帧率。

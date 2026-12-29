@@ -16082,7 +16082,7 @@ fn run_windows_host() {
             let app_icons_arrived = self.drain_ready_app_icons();
             let mut docks_dirty = app_icons_arrived && !self.config.pinned_dock_apps.is_empty();
             let dwell_moved = self.docks.last().is_some_and(DockInstance::is_dwell)
-                && self.dwell_motion.advance(dt, luma_ui::effective_motion_level() >= 2);
+                && self.dwell_motion.advance(dt.min(0.025), luma_ui::effective_motion_level() >= 2);
             any_active |= dwell_moved;
             let mut docks_hover_mask: u64 = 0;
 

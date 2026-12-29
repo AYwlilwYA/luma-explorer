@@ -248,7 +248,8 @@ mod tests {
 }
 
 // 起飞和侧推共享归一化时钟，反向时取同一位置，不重置弹簧。
-const PEAK: f32 = 0.36;
+#[cfg(test)]
+const PEAK: f32 = 0.31;
 fn smooth_phase(t: f32) -> f32 {
     let t = t.clamp(0., 1.);
     t * t * (3. - 2. * t)
@@ -256,16 +257,8 @@ fn smooth_phase(t: f32) -> f32 {
 
 pub fn dwell_rise(distance: i32, t: f32) -> i32 {
     let t = t.clamp(0., 1.);
-    let y = if t < PEAK {
-        // 初速向上，到顶点速度为零。
-        1.18 * (1. - t / PEAK).powi(2) - 0.18
-    } else if t < 0.66 {
-        -0.18 + 0.222 * smooth_phase((t - PEAK) / 0.30)
-    } else if t < 0.84 {
-        0.042 - 0.055 * smooth_phase((t - 0.66) / 0.18)
-    } else {
-        -0.013 * (1. - smooth_phase((t - 0.84) / 0.16))
-    };
+    // 连续衰减，落位速度自然归零。
+    let y = (1. - t).powi(4) * (8.1 * t).cos();
     (distance as f32 * y).round() as i32
 }
 
@@ -499,21 +492,23 @@ impl DwellRow {
         let d = distance.max(1) as f32;
         // 左侧空间不足时只预让出最小可辨宽度，仍把主要推力留给回落。
         let prepare = (travel - (a as f32 * 0.32) as i32).max(0);
-        let lead = if prepare > 0 { 0.15 } else { 0. };
+        let lead = if prepare > 0 { 0.17 } else { 0. };
         let u = ((t - lead) / (1. - lead)).max(0.);
         let room = (self.right - b - end).max(0);
-        let impulse = (d * 0.135 + travel as f32 * 0.09).min(d * 0.27).min(room as f32);
-        let push = smooth_phase((u - PEAK) / (0.67 - PEAK));
+        let impulse = (d * 0.135 + travel as f32 * 0.09).min(d * 0.27).min(room as f32).min(travel as f32 * 0.35);
+        // 主栏到顶前已经传递横向速度，窄屏提前让位也与主推力重叠。
+        let onset = if prepare > 0 { 0.04 } else { 0.18 };
+        let push = smooth_phase((t - onset) / (lead + (1. - lead) * 0.67 - onset));
         let recoil = smooth_phase((u - 0.67) / 0.33);
         // 右侧撞边时向内回弹，保留两栏间距与最小辨识宽度。
         let slack = (a as f32 * 0.32).min(travel as f32);
         let bounce = (d * 0.065 - impulse).max(0.).min(slack)
             * (smooth_phase((u - 0.67) / 0.16) - smooth_phase((u - 0.83) / 0.17));
-        let movement = prepare as f32 * smooth_phase(t / 0.15)
+        let movement = prepare as f32 * smooth_phase(t / lead.max(0.001))
             + (travel - prepare) as f32 * push + impulse * (push - recoil) - bounce;
         let local = (start + movement.round() as i32).clamp(start, self.right - b);
         let available = (local - self.gap - x).clamp(0, a);
-        let scale = if t < lead || a == 0 { 1. } else { available as f32 / a as f32 };
+        let scale = if a == 0 { 1. } else { (available as f32 / a as f32).max(0.68) };
         ([(x, dwell_rise(distance, u)), (local, 0)], scale)
     }
 
@@ -612,7 +607,7 @@ mod dwell_row_tests {
             let t = i as f32 / 100.;
             let [(x, y), local] = row.frame(440, 300, 80, t).0;
             assert!((-1110..=-1098).contains(&local.0));
-            if t <= PEAK || t == 1. { assert_eq!(local, (-1110, 0)); }
+            if t <= 0.18 || t == 1. { assert_eq!(local, (-1110, 0)); }
             assert_eq!(x, -1562);
             assert!((-15..=80).contains(&y));
         }
@@ -624,7 +619,9 @@ mod dwell_row_tests {
         let row = DwellRow::new((0, 1440), 720, 12, 92, 640, 300);
         let at = |t| row.frame(640, 300, 100, t);
         let ([(x, y), (start, _)], scale) = at(PEAK);
-        assert_eq!((x, y, start), (0, -18, 570));
+        assert_eq!(x, 0);
+        assert!((-20..=-16).contains(&y));
+        assert!(start > 570 && start < 610);
         assert!(scale < 1.);
         let ([(.., down), (push, _)], _) = at(0.51);
         let ([(.., land), (max, _)], _) = at(0.67);
@@ -632,6 +629,23 @@ mod dwell_row_tests {
         assert!(y < down && down < land && land > 0);
         assert!(start < push && push < end && end < max);
         assert_eq!((rest, end, full), (0, 652, 1.));
+    }
+
+    #[test]
+    fn dwell_handoff_keeps_moving_across_apex() {
+        for (width, a, b) in [(1440, 640, 300), (912, 500, 400)] {
+            let row = DwellRow::new((0, width), width / 2, 12, 92, a, b);
+            for hz in [60, 120, 144] {
+                let frames = (0.48 * hz as f32).round() as i32;
+                let x = |i| row.frame(a, b, 100, i as f32 / frames as f32).0[1].0;
+                for i in 2..frames {
+                    let t = i as f32 / frames as f32;
+                    if (0.26..0.61).contains(&t) {
+                        assert!(x(i) > x(i - 2), "width={width} hz={hz} frame={i}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
