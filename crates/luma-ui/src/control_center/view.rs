@@ -1414,49 +1414,18 @@ pub fn render_luma_control_center_modular(
             } else {
                 0.0
             };
-            if ControlLayout::size(layout.sizes, i) == 1 {
-                let sub = tile_has_subpage(&tile.id);
-                let cx = tile_r.x + tile_r.w * 0.5 - if sub { 9.0 } else { 0.0 };
-                let cy = tile_r.y + 26.0 + pr;
-                let radius = 22.0 + hov * 1.5 - pr;
-                let circle = RectF::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0);
-                let bg = palette
-                    .card_bg
-                    .lerp(palette.card_hover, hov)
-                    .lerp(palette.accent.lerp(palette.accent_hover, hov), act_t);
-                canvas.fill_rounded(circle, radius, bg.mul_alpha(a0));
-                canvas.draw_proximity_reveal(circle, radius, palette, a0, false);
-                draw_shell_tile_icon(
-                    canvas,
-                    &tile.id,
-                    cx,
-                    cy,
-                    21.0,
-                    palette
-                        .text_primary
-                        .lerp(palette.text_on_accent, act_t)
-                        .mul_alpha(a0),
-                );
-                if sub {
-                    canvas.draw_chevron(
-                        tile_r.right() - 12.0,
-                        cy,
-                        4.0,
-                        0.0,
-                        1.6,
-                        palette
-                            .text_secondary
-                            .lerp(palette.accent, hov)
-                            .mul_alpha(a0),
-                    );
-                }
-                if hide_src_title_idx != Some(i) {
-                    canvas.draw_text_centered(
-                        &tile.label,
-                        RectF::new(tile_r.x, tile_r.y + 53.0, tile_r.w, 18.0),
-                        TextStyle::Caption,
-                        palette.text_primary.mul_alpha(a0),
-                    );
+            if layout.board.map_or(ControlLayout::size(layout.sizes,i)==1,|b|b.cells[i].w==1) {
+                let sub=tile_has_subpage(&tile.id);
+                let cy=tile_r.y+tile_r.h*0.5+pr;
+                let r=tile_r.inset(pr,pr);
+                let bg=palette.card_bg.lerp(palette.card_hover,hov).lerp(palette.accent.lerp(palette.accent_hover,hov),act_t);
+                let fg=palette.text_primary.lerp(palette.text_on_accent,act_t).mul_alpha(a0);
+                canvas.fill_rounded(r,9.,bg.mul_alpha(a0));
+                canvas.draw_proximity_reveal(r,9.,palette,a0,false);
+                draw_shell_tile_icon(canvas,&tile.id,r.x+r.w*0.5-if sub{7.}else{0.},cy-10.,21.,fg);
+                if sub {canvas.draw_chevron(r.right()-13.,cy-10.,4.,0.,1.6,fg);}
+                if hide_src_title_idx!=Some(i){
+                    canvas.draw_text_centered(&tile.label,RectF::new(r.x+2.,cy+6.,r.w-4.,19.),TextStyle::Caption,fg);
                 }
                 continue;
             }
@@ -1475,6 +1444,60 @@ pub fn render_luma_control_center_modular(
             );
         }
 
+        if let Some(board)=layout.board{
+            for i in 0..=layout.monitors {
+                let Some(c)=board.cells.get(12+i) else{continue};
+                if c.w==0{continue}
+                let dy=body_y_shift-layout.shift();
+                let r=layout.tile(12+i).translate(0.,dy);
+                let track=layout.slider(i).translate(0.,dy);
+                let audio=i==layout.monitors;
+                let (name,value)=if audio{(if layout.audio_unavailable{"无音频输出"}else if muted{"已静音"}else{"声音"},volume)}
+                    else{(brightness_sliders[i].0.as_str(),brightness_sliders[i].1)};
+                let value=value.clamp(0.,1.);
+                let level=if audio && (muted||layout.audio_unavailable){0.}else{value};
+                let hover=matches!(hovered_action,ControlCenterAction::MonitorBrightnessSlider(j,_) if i==j)
+                    || audio && matches!(hovered_action,ControlCenterAction::VolumeSlider(_)|ControlCenterAction::OpenVolumeMixer|ControlCenterAction::ToggleVolumeMute);
+                let t=smooth_hover(13,300+i as u32,hover);
+                let a=a0*if audio&&layout.audio_unavailable{0.55}else{1.};
+                canvas.fill_rounded(r,10.,palette.card_bg.lerp(palette.card_hover,t).mul_alpha(a));
+                let center=r.x+r.w*0.5;
+                if c.fill() && !c.small(){
+                    let fill=if c.vertical(){RectF::new(r.x,r.bottom()-r.h*level,r.w,r.h*level)}
+                        else{RectF::new(r.x,r.y,r.w*level,r.h)};
+                    canvas.push_clip(fill);
+                    canvas.fill_rounded(r,10.,palette.accent.mul_alpha(a*0.48));
+                    canvas.pop_clip();
+                }
+                canvas.draw_proximity_reveal(r,10.,palette,a,false);
+                let compact=c.small()||c.vertical();
+                let ix=if compact{center}else{r.x+21.};
+                let iy=if c.small(){r.y+r.h*0.5-10.}else{r.y+19.};
+                if audio{
+                    draw_luma_icon(canvas,if muted{LumaIcon::VolumeMuted}else{LumaIcon::Volume},ix,iy,19.,palette.text_primary.mul_alpha(a));
+                }else{
+                    crate::icons::d2d::draw_sun_icon(canvas,ix,iy,19.,value,palette.accent.mul_alpha(a),palette.text_primary.mul_alpha(a));
+                }
+                let pct=format!("{}%{}",(level*100.).round() as u32,if audio&&!compact{" ›"}else{""});
+                if compact{
+                    let caption=if audio{pct}else{format!("{} · {}",i+1,pct)};
+                    canvas.draw_text_centered(&caption,RectF::new(r.x,iy+13.,r.w,18.),TextStyle::Caption,palette.text_primary.mul_alpha(a));
+                }else{
+                    let name=if !audio && r.w<240.{format!("亮度 {}",i+1)}else{name.to_owned()};
+                    canvas.draw_text(&name,RectF::new(r.x+38.,iy-10.,(r.w-96.).max(1.),21.),TextStyle::Caption,palette.text_primary.mul_alpha(a));
+                    canvas.draw_text_centered(&pct,RectF::new(r.right()-58.,iy-10.,54.,21.),TextStyle::Caption,palette.text_primary.mul_alpha(a));
+                }
+                if !c.fill()&&!c.small(){
+                    if c.vertical(){
+                        let y=track.bottom()-track.h*level;
+                        canvas.draw_line(center,track.y,center,track.bottom(),4.,palette.card_border_hover.mul_alpha(a));
+                        canvas.draw_line(center,y,center,track.bottom(),4.,palette.accent.mul_alpha(a));
+                        canvas.fill_rounded(RectF::new(center-6.,y-6.,12.,12.),6.,palette.text_primary.mul_alpha(a));
+                    }else{canvas.draw_slider(track,level,palette,t,pressed&&hover,a);}
+                }
+            }
+            canvas.draw_ink_layer(ripples,palette,a0,crate::RippleLayer::Mid);
+        }else{
         let sliders_card_r = layout
             .slider_card()
             .translate(0., body_y_shift - layout.shift());
@@ -1595,6 +1618,7 @@ pub fn render_luma_control_center_modular(
             },
         );
 
+        }
         let foot_y = layout.footer_y() + body_y_shift - layout.shift();
         if extras.nav.editing {
             canvas.draw_text_centered(

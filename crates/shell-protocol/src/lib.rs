@@ -308,6 +308,10 @@ pub struct ShellConfig {
     #[serde(default)]
     pub cc_modules: u8,
     #[serde(default)]
+    pub cc_grid: std::collections::BTreeMap<String,[u8;5]>,
+    #[serde(default)]
+    pub cc_auto_fill: bool,
+    #[serde(default)]
     pub merge_brightness: bool,
     #[serde(default = "default_true")]
     pub monitor_on_topbar: bool,
@@ -407,6 +411,8 @@ impl Default for ShellConfig {
             cc_tiles: default_cc_tiles(),
             cc_sizes: Default::default(),
             cc_modules: 0,
+            cc_grid: Default::default(),
+            cc_auto_fill: false,
             merge_brightness: false,
             monitor_on_topbar: true,
             monitor_show_cpu: true,

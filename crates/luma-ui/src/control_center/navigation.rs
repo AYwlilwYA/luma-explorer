@@ -5,6 +5,10 @@ type Target = (A, RectF, f32);
 
 #[derive(Debug, Clone)]
 pub struct CenterNav {
+    pub board: Option<super::grid::Board>,
+    pub adjust: Option<usize>,
+    pub detail: Option<usize>,
+    pub gesture: Option<(usize,f32,f32,bool,super::grid::Board)>,
     pub sizes: [u8; 12],
     pub modules: u8,
     pub editing: bool,
@@ -23,6 +27,7 @@ pub struct CenterNav {
 impl Default for CenterNav {
     fn default() -> Self {
         Self {
+            board:None,adjust:None,detail:None,gesture:None,
             sizes: [0; 12],
             modules: 0,
             editing: false,
@@ -68,7 +73,7 @@ fn in_body(a: A) -> bool {
             | A::OpenSystemSettings
             | A::LockScreen
             | A::EditMoveSliders
-            | A::EditSwapSliders
+
             | A::EditCcGridItem(_)
             | A::EditCcPoolItem(_)
     )
@@ -358,6 +363,7 @@ impl EditLayout {
     pub fn inplace(layout: ControlLayout, unlocked: bool) -> Self {
         let mut edit = Self::new(layout.width, layout.height, layout.tiles, 0, 0.0);
         edit.live = Some(layout);
+        if let Some(b)=layout.board{edit.cols=b.cols as usize;}
         edit.unlocked = unlocked;
         edit.view = layout.viewport();
         edit.offset = layout.scroll;
@@ -383,10 +389,14 @@ impl EditLayout {
         let Some(l) = self.live else { return vec![] };
         let mut v = vec![(
             A::EditUnlock,
-            RectF::new(112.0, l.header(), (l.width - 184.0).clamp(24.0, 94.0), 30.0),
+            RectF::new(112.0, l.header(), (l.width - 268.0).clamp(24.0, 68.0), 30.0),
             10.0,
         )];
+        if l.board.is_some(){
+            v.push((A::EditSwapSliders,RectF::new(l.width-152.,l.header(),78.,30.),10.));
+        }
         if self.unlocked {
+            if l.board.is_none(){
             let r = l.slider_card();
             v.push((
                 A::EditMoveSliders,
@@ -398,6 +408,7 @@ impl EditLayout {
                 RectF::new(r.x + r.w * 0.5, r.y, r.w * 0.5, r.h),
                 10.0,
             ));
+            }
             if let Some(y) = l.media_y {
                 v.push((
                     A::EditMoveMedia,
@@ -453,7 +464,7 @@ impl EditLayout {
         for i in 0..self.grid {
             targets.push((A::EditCcGridItem(i), self.cell(i, false), 11.0));
         }
-        if self.grid < 12 {
+        if self.grid < 12 || self.live.is_some() {
             for i in 0..self.pool {
                 targets.push((A::EditCcPoolItem(i), self.cell(i, true), 10.0));
             }

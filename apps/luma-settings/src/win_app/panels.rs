@@ -504,7 +504,7 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
     let sizes = shell_protocol::cc_tile_sizes(&s.cc_tiles, &s.cc_sizes);
     for (i, id) in s.cc_tiles.iter().take(12).enumerate() {
         let Some(&(_,_,name))=shell_protocol::CC_CATALOG.iter().find(|t|t.0==id) else { continue };
-        let choices=["小圆钮","宽卡","大卡"].into_iter().enumerate().map(|(j,label)| {
+        let choices=["1×1","1×2","1×4"].into_iter().enumerate().map(|(j,label)| {
             let mut map=s.cc_sizes.clone();
             map.insert(id.clone(),j as u8+1);
             (label,Action::Set(Area::Shell,"cc_sizes",json!(map)))

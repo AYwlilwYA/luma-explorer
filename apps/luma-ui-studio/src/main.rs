@@ -4037,13 +4037,17 @@ mod win_app {
                 canvas.push_clip(fr);
                 if fi == 0 {
                     use luma_ui::control_center::{ControlCenterAction as A, ControlLayout, ControlCenterExtras, CcTileVisual, view::render_luma_control_center_modular};
-                    let layout = ControlLayout::new(fr.w,fr.h,4,1,true,false);
+                    let mut nav=luma_ui::control_center::CenterNav::default();
+                    nav.board=Some(luma_ui::control_center::grid::Board::resolve(fr.w,
+                        &["wifi".into(),"bluetooth".into(),"night_light".into(),"theme".into()],
+                        &["brightness".into(),"volume".into()],&Default::default(),nav.sizes,0,false));
+                    let layout = ControlLayout::new(fr.w,fr.h,4,1,true,false).with_nav(&nav);
                     let tiles: Vec<_> = [("wifi","Wi-Fi"),("bluetooth","蓝牙"),("night_light","夜间模式"),("theme","主题")].into_iter().enumerate().map(|(i,(id,label))| CcTileVisual {
                         id:id.into(), label:label.into(), glyph:String::new(), active:self.cc_tiles[i],
                         subtitle: if self.cc_tiles[i] {"已开启"} else {"已关闭"}.into()
                     }).collect();
                     let hovered = self.cursor_pos.and_then(|(x,y)|layout.hit(x-fr.x,y-fr.y)).map(|v|v.0).unwrap_or(A::None);
-                    let extras = ControlCenterExtras {media_label: ["雨后 · 钢琴","夜航 · 弦乐","风声 · 原野"][self.cc_media.0].into(),..Default::default()};
+                    let extras = ControlCenterExtras {nav,media_label: ["雨后 · 钢琴","夜航 · 弦乐","风声 · 原野"][self.cc_media.0].into(),..Default::default()};
                     canvas.set_translation(fr.x,fr.y);
                     render_luma_control_center_modular(&canvas,&palette,fr.w,fr.h,&[("显示器亮度".into(),self.cc_brightness)],self.cc_volume,self.cc_muted,self.cc_media.1,
                         &Default::default(),&extras,&tiles,false,hovered,self.pressed_id.is_some()||self.dragging_slider.is_some(),fa,false,0,0.0,&Default::default(),None);

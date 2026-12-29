@@ -551,6 +551,7 @@ pub fn compute_cc_desktop_layout_dip(
 }
 
 use crate::RectF;
+pub mod grid;
 mod navigation;
 pub mod popup_ink;
 #[cfg(windows)]
@@ -559,6 +560,7 @@ pub use navigation::{Gallery, CenterNav, CenterPage, EditLayout, KeyAction};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ControlLayout {
+    pub board:Option<grid::Board>,
     pub sizes: [u8; 12],
     pub modules: u8,
     pub width: f32,
@@ -628,6 +630,7 @@ impl ControlLayout {
             height,
             sizes,
             modules,
+            board:None,
             tiles: tiles.min(12),
             monitors,
             bottom,
@@ -752,6 +755,16 @@ impl ControlLayout {
             nav.sizes,
             nav.modules,
         );
+        if let Some(b)=nav.board {
+            self.board=Some(b);
+            let wanted=114.+b.height();
+            let media=self.media_y.is_some();
+            self.main_h=wanted.min(self.height-if media{72.}else{0.});
+            self.max_scroll=(wanted-self.main_h).max(0.);
+            let first=self.bottom^(self.modules&1!=0);
+            self.main_y=if if media{first}else{self.bottom}{self.height-self.main_h}else{0.};
+            self.media_y=media.then_some(if first{self.main_y-72.}else{self.main_h+10.});
+        }
         self.scroll = nav.offset(self.max_scroll);
         self.audio_unavailable = nav.audio_unavailable;
         self.media_disabled = nav.media_disabled;
@@ -780,6 +793,7 @@ impl ControlLayout {
         }) - self.scroll
     }
     pub fn tile(self, i: usize) -> RectF {
+        if let Some(b)=self.board{return b.rect(i).translate(0.,self.shift()+54.)}
         Self::pack(
             self.width,
             self.tiles,
@@ -790,7 +804,20 @@ impl ControlLayout {
         .0[i.min(11)]
         .translate(0.0, self.shift() + 54.0)
     }
+    pub fn level_ratio(self,i:usize,x:f32,y:f32)->f32{
+        let r=self.slider(i);
+        if self.board.is_some_and(|b|b.cells.get(i+12).is_some_and(|c|c.vertical())){
+            ((r.bottom()-y)/r.h.max(1.)).clamp(0.,1.)
+        }else{((x-r.x)/r.w.max(1.)).clamp(0.,1.)}
+    }
     pub fn slider(self, i: usize) -> RectF {
+        if let Some(b)=self.board{
+            let r=self.tile(i+12);
+            let c=b.cells.get(i+12).copied().unwrap_or_default();
+            if c.w==0||c.small()||c.fill(){return r}
+            return if c.vertical(){RectF::new(r.x+r.w*0.5-12.,r.y+48.,24.,r.h-64.)}
+                else{RectF::new(r.x+12.,r.y+r.h*0.62-7.,r.w-24.,22.)}
+        }
         let slot = if self.modules & 2 == 0 {
             i
         } else if i == self.monitors {
@@ -812,6 +839,7 @@ impl ControlLayout {
         RectF::new(20.0, y, (self.width - 40.0).max(40.0), 22.0)
     }
     pub fn footer_y(self) -> f32 {
+        if let Some(b)=self.board{return self.shift()+66.+b.rows as f32*b.pitch}
         self.shift()
             + Self::sized_height(
                 self.width,
@@ -852,6 +880,19 @@ impl ControlLayout {
         for i in 0..self.tiles {
             v.push((A::CcGridTile(i), self.tile(i), 12.0));
         }
+        if let Some(b)=self.board{
+            for i in 0..=self.monitors{
+                let Some(c)=b.cells.get(12+i) else{continue};
+                if c.w==0{continue}
+                let r=self.tile(12+i);
+                let a=if i==self.monitors{A::VolumeSlider(0.)}else{A::MonitorBrightnessSlider(i,0.)};
+                if i==self.monitors && !c.small() && !c.vertical(){
+                    v.push((A::ToggleVolumeMute,RectF::new(r.x,r.y,40.,32.),8.));
+                    v.push((A::OpenVolumeMixer,RectF::new(r.right()-56.,r.y,56.,32.),8.));
+                }
+                v.push((a,if c.fill()||c.small(){r}else{self.slider(i)},10.));
+            }
+        }else{
         for i in 0..self.monitors {
             v.push((A::MonitorBrightnessSlider(i, 0.0), self.slider(i), 10.0));
         }
@@ -867,6 +908,7 @@ impl ControlLayout {
             8.0,
         ));
         v.push((A::VolumeSlider(0.0), vol, 10.0));
+        }
         let fy = self.footer_y();
         let fw = ((self.width - 40.0) * 0.5).clamp(1.0, 130.0);
         v.push((
@@ -908,8 +950,8 @@ impl ControlLayout {
             .find(|(_, r, _)| r.contains(x, y))?;
         let action = match action {
             A::CcGridTile(i) if x >= r.right() - 29.0 => A::CcTileArrow(i),
-            A::VolumeSlider(_) => A::VolumeSlider(self.ratio(x)),
-            A::MonitorBrightnessSlider(i, _) => A::MonitorBrightnessSlider(i, self.ratio(x)),
+            A::VolumeSlider(_) => A::VolumeSlider(self.level_ratio(self.monitors,x,y)),
+            A::MonitorBrightnessSlider(i, _) => A::MonitorBrightnessSlider(i, self.level_ratio(i,x,y)),
             other => other,
         };
         Some((action, r, radius))

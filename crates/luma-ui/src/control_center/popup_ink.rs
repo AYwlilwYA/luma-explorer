@@ -88,6 +88,10 @@ impl ControlLayout {
         if let Some(m) = media.filter(|r| r.contains(x, y)) {
             return Some(PopupInk::new(m, 14., RippleLayer::Base));
         }
+        if self.board.is_some(){
+            for i in 0..=self.monitors{let r=self.tile(12+i);if self.viewport().contains(x,y)&&r.contains(x,y){return Some(PopupInk::new(r,10.,RippleLayer::Mid))}}
+            return Some(PopupInk::panel(panel))
+        }
         let card = self.slider_card();
         if self.viewport().contains(x, y) && card.contains(x, y) {
             return Some(PopupInk::new(card, 13., RippleLayer::Mid));
