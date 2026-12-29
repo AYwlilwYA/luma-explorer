@@ -28,7 +28,7 @@ use windows::{
 
 mod pending;
 mod presentation;
-static REQUESTS:std::sync::LazyLock<pending::Requests<(Option<Origin>,u64,u32)>>=std::sync::LazyLock::new(pending::Requests::default);
+static REQUESTS:std::sync::LazyLock<pending::Requests<LaunchInput>>=std::sync::LazyLock::new(pending::Requests::default);
 
 static LATEST: AtomicU64 = AtomicU64::new(0);
 
@@ -506,6 +506,43 @@ pub(crate) fn notification_package(
     Ok(())
 }
 
+type LaunchInput = (Option<Origin>, u64, u32);
+
+fn confirm_launch(
+    ticket: pending::Ticket<'_, LaunchInput>,
+    target: &str,
+    pid: Option<u32>,
+    input: LaunchInput,
+    current_host: impl Fn() -> bool,
+) -> Option<(LaunchInput, bool)> {
+    let created = input.0.as_ref().map(|o| o.created_after);
+    let (mut last, confirmed) = ticket.follow_latest(
+        input,
+        |a, b| (a.1, a.2) == (b.1, b.2),
+        |(origin, generation, click), repeated, latest| {
+            let current = || current_host() && latest();
+            if !current() { return false; }
+            // 只在再次明确点击设置时允许拉回原窗。商店、计算器不猜测多实例归属。
+            if repeated && platform_win32::apps_index::packaged_id(target).is_some_and(crate::activation::is_settings) {
+                let intent = || current() && *generation == LATEST.load(Ordering::Relaxed)
+                    && *click == platform_win32::last_lbutton_down_ms();
+                if !intent() { return false; }
+                log_input_event("app_activate", "stage=retry_existing_settings");
+                match restore_before(target, origin.as_ref(), Some(Instant::now() + Duration::from_millis(900)), intent) {
+                    Resume::Ready => return true,
+                    Resume::Missing => {}
+                    _ => return false,
+                }
+            }
+            presentation::wait(target, pid, Duration::from_secs(6), current)
+        },
+    )?;
+    if let (Some(first), Some(latest)) = (created, last.0.as_mut()) {
+        latest.created_after = first;
+    }
+    Some((last, confirmed))
+}
+
 fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::PathBuf>) {
     let target = path.to_owned();
     let generation = LATEST.load(Ordering::Relaxed);
@@ -569,21 +606,23 @@ fn open_package(path: &str, origin: Option<Origin>, legacy: Option<std::path::Pa
         }
         let current_host = move || host == crate::uwp_session::generation();
         let result = dispatch_package(&target, host, guarded.then_some(Duration::from_secs(8)), current_host);
-        let mut confirmed = true;
-        if presentation::needs_check(&target) && let Ok(pid) = &result {
-            confirmed = presentation::wait(&target, *pid, Duration::from_secs(6), current_host);
-        }
+        let input = (origin, generation, click);
+        let ((origin, generation, click), confirmed) = if let Some(ticket) = request {
+            if presentation::needs_check(&target) && let Ok(pid) = &result {
+                let Some(checked) = confirm_launch(ticket, &target, *pid, input, current_host) else { return };
+                checked
+            } else {
+                let Some(mut last) = ticket.finish() else { return };
+                if let (Some(first), Some(latest)) = (input.0, last.0.as_mut()) {
+                    latest.created_after = first.created_after;
+                }
+                (last, true)
+            }
+        } else { (input, true) };
         if !current_host() {
             log_input_event("app_activate", "stage=host_changed_during_activation");
             return;
         }
-        let (origin, generation, click) = if let Some(ticket) = request {
-            let Some((mut last, generation, click)) = ticket.finish() else { return };
-            if let (Some(first), Some(latest)) = (origin, last.as_mut()) {
-                latest.created_after = first.created_after;
-            }
-            (last, generation, click)
-        } else { (origin, generation, click) };
         if !confirmed {
             // 用户切走时不抢焦点，也不弹误导性的启动失败通知。
             if generation == LATEST.load(Ordering::Relaxed) && click == platform_win32::last_lbutton_down_ms() {
@@ -673,6 +712,24 @@ fn resume_guest_settings() {
     assert_eq!(cancelled, Resume::Superseded);
     assert!(presentation::wait(settings, None, Duration::from_secs(2), || true));
     eprintln!("cancel_after_restore={cancelled:?}");
+    // 模拟已派发激活、回读前又点击的窗口期，确认只还原原设置窗口。
+    unsafe { let _ = ShowWindowAsync(hwnd, SW_MINIMIZE); }
+    for _ in 0..40 {
+        if unsafe { IsIconic(hwnd).as_bool() } { break; }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(unsafe { IsIconic(hwnd).as_bool() });
+    let requests = pending::Requests::default();
+    let generation = LATEST.load(Ordering::Relaxed);
+    let click = platform_win32::last_lbutton_down_ms();
+    let old = (None, generation.wrapping_sub(1), click);
+    let ticket = requests.begin(settings, old.clone(), None).unwrap();
+    assert!(requests.begin(settings, (None, generation, click), None).is_none());
+    let (_, confirmed) = confirm_launch(ticket, settings, None, old, || true).unwrap();
+    assert!(confirmed);
+    assert_eq!(unsafe { GetForegroundWindow() }, hwnd);
+    assert!(!unsafe { IsIconic(hwnd).as_bool() });
+    eprintln!("confirmation_retry_same_frame={confirmed}");
     eprintln!("calculator_registered={:?}", platform_win32::apps_index::calculator_registered());
 }
 

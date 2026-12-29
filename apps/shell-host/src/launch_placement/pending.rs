@@ -66,6 +66,35 @@ impl<T> Requests<T> {
     }
 }
 impl<T> Ticket<'_, T> {
+    // 等待窗口时只在取样前短暂读取请求，不能持锁调用 Windows。
+    pub(super) fn follow_latest<R>(
+        mut self,
+        mut input: T,
+        same: impl Fn(&T, &T) -> bool,
+        mut check: impl FnMut(&T, bool, &dyn Fn() -> bool) -> R,
+    ) -> Option<(T, R)>
+    where
+        T: Clone,
+    {
+        let mut repeated = false;
+        loop {
+            let current = || {
+                let map = self.requests.0.lock().unwrap_or_else(|e| e.into_inner());
+                map.get(&self.key).is_some_and(|e| {
+                    e.started == self.started && e.epoch == self.epoch && same(&e.latest, &input)
+                })
+            };
+            let result = check(&input, repeated, &current);
+            match self.settle(|latest| same(latest, &input))? {
+                Ok(()) => return Some((input, result)),
+                Err(newer) => {
+                    input = newer;
+                    repeated = true;
+                }
+            }
+        }
+    }
+
     // 完成当前尝试与读取合并的新点击必须在同一把锁内，避免吞掉刚到的重试。
     pub(super) fn settle(&mut self, same: impl FnOnce(&T) -> bool) -> Option<Result<(), T>>
     where
@@ -164,6 +193,39 @@ pub(super) fn bounded<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn confirming_window_observes_only_last_retry_and_never_holds_lock() {
+        let requests = Requests::default();
+        let ticket = requests.begin("app", 1, None).unwrap();
+        let mut visits = vec![];
+        let settled = ticket.follow_latest(1, |a,b| a == b, |&seq, repeated, current| {
+            visits.push(seq);
+            assert!(current());
+            if !repeated {
+                assert!(requests.begin("APP", 2, None).is_none());
+                assert!(requests.begin("app", 3, None).is_none());
+                assert!(!current());
+            }
+            current()
+        });
+        assert_eq!(visits, vec![1, 3]);
+        assert_eq!(settled, Some((3, true)));
+        assert!(requests.begin("app", 4, None).is_some());
+    }
+
+    #[test]
+    fn replacing_host_during_confirmation_cannot_consume_new_ticket() {
+        let requests = Requests::default();
+        let ticket = requests.begin("app", 1, None).unwrap();
+        let mut other = None;
+        let result = ticket.follow_latest(1, |a,b| a == b, |_, _, current| {
+            other = requests.begin("app", 2, Some(Instant::now()));
+            assert!(!current());
+        });
+        assert!(result.is_none());
+        assert_eq!(other.unwrap().finish(), Some(2));
+    }
+
     #[test]
     fn slow_activation_holds_slot_without_delivering_late_result() {
         let (release, wait) = std::sync::mpsc::channel();

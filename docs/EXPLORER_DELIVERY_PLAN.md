@@ -825,3 +825,7 @@
 ### 103. 第五批 · 云文件操作后保留搜索与选择
 - cloud::apply_observed 在工作线程用原文件句柄核验状态，失败或取消后同样尝试读回。perform 每项结束时检查距上批时间，满 350ms 或任务结束批量发布有效结果。CloudChanged 由 LumaFilesState::apply_cloud_updates 在当前窗口各栏匹配完整路径，更新状态与占位标记。沿用原列表、文件类型和详情呈现，不再重新导航两栏。luma_files::cloud 记录回读和变更数量，不含路径。
 - 回退点 rollback/cloud103。固定 Win10 客机 guestlab/cloud103.cmd，vm-out/cloud103/run.log 常规 7 项及单跑隔离 NTFS 云占位测试 1 项通过。状态测试覆盖后台同路径、异盘同名、重复更新、搜索请求号、选区和滚动位置。受控提供程序记录 keep=Complete fetch_delta=1 reported_local=true，读回 8192 字节未再次下载。未验证真实供应商账户和桌面 GUI。状态读取失败时保留原标记，依赖提供程序后续通知或手动刷新。
+
+### 104. 第五批 · 打包应用激活后重新点击
+- launch_placement::confirm_launch 与 pending::Ticket::follow_latest 在前台检查期间识别新请求，锁内只核对代次和点击信息，锁外等待窗口。再次明确点设置可还原已有窗口，商店和计算器继续按系统派发结果确认，不重复派发 COM。沿用 app_activate 日志 retry_existing_settings 与原提示。
+- 回退点 rollback/activate104。Win10 17763 默认桌面 guestlab/act104.cmd，vm-out/act104/run.log 常规 28 项通过，另分别运行通知冷启、热启和首页、显示页还原。两页各 8 次最小化还原，另测还原后撤销及模拟请求合并，resume.err 和 display.err 均记录 confirmation_retry_same_frame=true。restored.png 显示页，定向客机回车后 interactive.png 夜间模式设置。未调整设置。客机缺计算器包，未覆盖真实商店与 Win11 接管。UE 再启动已停机复位，guestlab/warm104.cmd 待测无 Explorer 下已打开的设置。
