@@ -1309,21 +1309,22 @@ impl DesktopGridState {
         let center_y = y_dip - drag.grab_offset_y + dh * 0.5;
         drag.target_cell = self.metrics.point_to_cell(x_dip - drag.grab_offset_x + self.metrics.cell_w * 0.5, y_dip - drag.grab_offset_y + self.metrics.cell_h * 0.5);
 
-        // Detect merge target (only when dragging a single non-folder item onto another item/folder center)
-        let mut merge_target = None;
-        if !is_multi_drag && !dragging_is_folder {
-            for (i, n) in self.nodes.iter().enumerate() {
-                if i == drag_idx {
-                    continue;
+        // 分组按指针命中整个可见区域，组本身不可嵌套。普通图标仍只在中心合组。
+        let can_group = !dragging_is_folder && drag.group_members.iter()
+            .all(|m| self.nodes.get(m.node_idx).is_some_and(|n| !n.is_folder));
+        let merge_target = if can_group {
+            self.nodes.iter().enumerate().rev().find_map(|(i, n)| {
+                if n.is_folder {
+                    let x = n.pos_x.value + n.wave_x.value;
+                    let y = n.pos_y.value + n.wave_y.value - n.hover.value * 4.;
+                    return (x_dip >= x && x_dip < x + n.width_spring.value
+                        && y_dip >= y && y_dip < y + n.height_spring.value).then_some(i);
                 }
-                let (ncx, ncy) = self.metrics.node_center(n.col, n.row, n.span_cols, n.span_rows);
-                let dist = ((ncx - center_x).powi(2) + (ncy - center_y).powi(2)).sqrt();
-                if dist < 28.0 {
-                    merge_target = Some(i);
-                    break;
-                }
-            }
-        }
+                if is_multi_drag || i == drag_idx { return None; }
+                let (cx, cy) = self.metrics.node_center(n.col, n.row, n.span_cols, n.span_rows);
+                ((cx - center_x).hypot(cy - center_y) < 28.).then_some(i)
+            })
+        } else { None };
         drag.merge_target_idx = merge_target;
 
         // Move anchor + every selected sibling together in exact formation!
@@ -1401,6 +1402,30 @@ impl DesktopGridState {
             return false;
         }
         let idx = drag.node_idx;
+
+        if let Some(target) = drag.merge_target_idx
+            && self.nodes.get(target).is_some_and(|n| n.is_folder)
+            && drag.group_members.iter().all(|m| self.nodes.get(m.node_idx).is_some_and(|n| !n.is_folder))
+        {
+            // 按桌面从左至右、列内从上至下追加，倒序移除避免下标漂移。
+            let mut members = drag.group_members;
+            members.sort_by_key(|m| (m.orig_col, m.orig_row));
+            let ids: Vec<_> = members.iter().map(|m| self.nodes[m.node_idx].id.clone()).collect();
+            let f = &mut self.nodes[target];
+            for id in ids {
+                if !f.folder_item_ids.contains(&id) { f.folder_item_ids.push(id); }
+            }
+            let (c, r, w, h) = (f.col, f.row, f.span_cols, f.span_rows);
+            f.scale = SpringValue::entrance(1.14);
+            f.scale.set_target(1.);
+            let dest = target - members.iter().filter(|m| m.node_idx < target).count();
+            members.sort_by_key(|m| std::cmp::Reverse(m.node_idx));
+            for m in members { self.nodes.remove(m.node_idx); }
+            self.hovered_idx = None;
+            self.resizing_folder_idx = None;
+            self.emit_shockwave(dest, c, r, w, h);
+            return true;
+        }
 
         // 0. Multi-select group drag: move ALL selected icons together preserving their (dcol, drow) formation!
         if drag.group_members.len() > 1 {
@@ -1504,23 +1529,7 @@ impl DesktopGridState {
             && !self.nodes[idx].is_folder
         {
             let dragged_id = self.nodes[idx].id.clone();
-            if self.nodes[target_idx].is_folder {
-                if !self.nodes[target_idx].folder_item_ids.contains(&dragged_id) {
-                    self.nodes[target_idx].folder_item_ids.push(dragged_id);
-                }
-                let (tc, tr, tsc, tsr) = (
-                    self.nodes[target_idx].col,
-                    self.nodes[target_idx].row,
-                    self.nodes[target_idx].span_cols,
-                    self.nodes[target_idx].span_rows,
-                );
-                self.nodes[target_idx].scale = SpringValue::entrance(1.14);
-                self.nodes[target_idx].scale.set_target(1.0);
-                self.nodes.remove(idx);
-                let final_t = if idx < target_idx { target_idx - 1 } else { target_idx };
-                self.emit_shockwave(final_t, tc, tr, tsc, tsr);
-                return true;
-            } else {
+            if !self.nodes[target_idx].is_folder {
                 // Combine two standalone icons into a brand-new 1x1 smartphone folder!
                 let target_id = self.nodes[target_idx].id.clone();
                 let (tc, tr) = (self.nodes[target_idx].col, self.nodes[target_idx].row);
@@ -1818,6 +1827,38 @@ mod tests {
         assert!(!g.end_drag());
         assert!(g.nodes[0].selected);
         assert!(!g.nodes[1].selected);
+    }
+
+    #[test]
+    fn group_drop_all_members_near_folder_edge_and_reload() {
+        let mut g = DesktopGridState::new(1920., 1080.);
+        let items = sample_items(6);
+        let ids: Vec<_> = items.iter().map(|it| it.id.clone()).collect();
+        g.sync_items(items, &HashMap::new(), &[], false);
+        let (x, y) = g.metrics.cell_center(0, 0);
+        g.begin_drag(0, x, y);
+        let (x, y) = g.metrics.cell_center(0, 1);
+        g.update_drag(x, y);
+        assert!(g.end_drag());
+        for _ in 0..180 { g.step(1. / 120.); }
+        let f = g.nodes.iter().find(|n| n.is_folder).unwrap();
+        let dest = (f.pos_x.value + 6., f.pos_y.value + 8.);
+        let mut expected = f.folder_item_ids.clone();
+        g.select_only(None); // 新建分组本身默认选中，模拟框选外部三项。
+        for i in [0, 2, 3] {
+            g.nodes[i].selected = true;
+            expected.push(g.nodes[i].id.clone());
+        }
+        let (x,y) = g.metrics.cell_center(g.nodes[2].col, g.nodes[2].row);
+        g.begin_drag(2,x,y);
+        g.update_drag(dest.0, dest.1);
+        assert!(g.end_drag());
+        let saved = g.export_folders();
+        assert_eq!(saved[0].item_ids, expected);
+        g.sync_items(sample_items(6), &HashMap::new(), &saved, false);
+        assert_eq!(g.nodes.len(), 2);
+        assert_eq!(g.export_folders()[0].item_ids, expected);
+        assert_eq!(expected.len() + 1, ids.len());
     }
 
     #[test]

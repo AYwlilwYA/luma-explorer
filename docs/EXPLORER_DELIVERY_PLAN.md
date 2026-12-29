@@ -957,3 +957,8 @@
 - 回退点 rollback/dock136。luma-ui 的 edge_shelf::DwellRow::frame 和 DwellMotion 取代先让位后上升的 280ms 轨迹。480ms 开启，主栏上冲 18%，回落时侧推，碰壁向内回弹，320ms 原轨迹退出，可中断。左侧不足时先等比缩放，极窄时交替显示。低动效直接到位。
 - shell-host 的 move_dwell_pair 与完整渲染共用轨迹，gpu-raw 以左下角缩放。dock_hover、dock_spring、dock_entry_lift 接入悬停、重排、分组和预览，UI Studio 分组示例复用。沿用 dock 调试日志。
 - 固定客机 d136.cmd，vm-out/dock136 首轮 GPU 40、shell 146、Studio 12、UI 293 通过，8 忽略。覆盖负坐标、空间边界、反向、30/60/144Hz。单屏模拟几何，无真实双屏观感结论。补充拖动唤出、缩放期落点、紧凑态回弹后 Release 构建和测试编译通过。
+
+### 137 桌面分组整批拖入与组内插入
+
+- 回退点 rollback/folder137。desktop_grid::update_drag/end_drag 按分组可见区域接收选中项，按列追加，禁止分组嵌套。shell-host folder_click::Press 预览插入和确认，复用桌面大分组与展开层现有鼠标命中和 hover。按住移动超过 6 DIP 不再启动，拖出大分组外 8 DIP 延续移出，展开层拖空白取消。沿用 desktop_folder 日志的 reorder tile、reorder overlay。
+- 固定客机 f137.cmd 用 6 项分组，Ctrl 选中 App7/8/9，从 App8 拖到分组边缘。9 项全部保存。大分组 App1 插入第七位，展开层 App9 插至首位，拖至展开层外未改顺序，无误启动。f137b.cmd 重新启动客机内测试壳，vm-out/f137b/reload.png 显示 9、2、3、4、5、6、7、1、8。首轮单测错误选中目标分组，纠正夹具后 core 44 通过，shell 146 通过 8 忽略。客机已关机复位。跨页拖动未实测。

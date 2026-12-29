@@ -5,6 +5,7 @@ pub struct Press {
     pub folder: usize,
     pub slot: usize,
     pub overlay: bool,
+    pub dragging: bool,
     pub origin: (f32, f32),
     folder_id: String,
     child_id: String,
@@ -42,6 +43,7 @@ impl Press {
             slot,
             overlay,
             origin,
+            dragging: false,
             folder_id: grid.nodes.get(folder)?.id.clone(),
             child_id,
             path,
@@ -60,6 +62,41 @@ impl Press {
                 .get(&self.child_id)
                 .is_some_and(|item| item.path == self.path)
     }
+    pub fn outside(&self, grid: &DesktopGridState, x: f32, y: f32) -> bool {
+        if self.overlay { return false; }
+        let Some(n) = grid.nodes.get(self.folder) else { return false };
+        let dx = x - n.pos_x.value - n.wave_x.value;
+        let dy = y - n.pos_y.value - n.wave_y.value;
+        dx < -8. || dy < -8. || dx > n.width_spring.value + 8. || dy > n.height_spring.value + 8.
+    }
+
+    pub fn preview<T>(&self, items: &mut Vec<T>, hit: Option<(usize, usize)>, overlay: bool) {
+        if self.dragging && self.overlay == overlay
+            && let Some((folder, to)) = hit
+            && folder == self.folder && to != self.slot && self.slot.max(to) < items.len()
+        {
+            let item = items.remove(self.slot);
+            items.insert(to, item);
+        }
+    }
+
+    pub fn reorder(&self, grid: &mut DesktopGridState, hit: Option<(usize, usize)>) -> bool {
+        let Some((folder, slot)) = hit else { return false };
+        if !self.dragging || folder != self.folder || slot == self.slot || !self.valid(grid) {
+            return false;
+        }
+        let Some(id) = Self::child(grid, folder, slot, self.overlay) else { return false };
+        let ids = &grid.nodes[folder].folder_item_ids;
+        let Some(from) = ids.iter().position(|s| *s == self.child_id) else { return false };
+        let Some(to) = ids.iter().position(|s| s == id) else { return false };
+        let f = &mut grid.nodes[folder];
+        let item = f.folder_item_ids.remove(from);
+        f.folder_item_ids.insert(to, item);
+        f.scale.snap(1.035);
+        f.scale.set_target(1.);
+        true
+    }
+
     pub fn finish(
         self,
         grid: &DesktopGridState,
@@ -67,7 +104,7 @@ impl Press {
         x: f32,
         y: f32,
     ) -> Option<String> {
-        (hit == Some((self.folder, self.slot)) && !self.moved(x, y) && self.valid(grid))
+        (!self.dragging && hit == Some((self.folder, self.slot)) && !self.moved(x, y) && self.valid(grid))
             .then_some(self.path)
     }
 }
@@ -180,6 +217,22 @@ mod tests {
             );
             assert!(press().finish(&g, Some((0, 1)), 10., 10.).is_none());
             assert!(press().finish(&g, Some((0, 0)), 20., 10.).is_none());
+        }
+        for expanded in [false, true] {
+            let mut drag = Press::begin(&g, 0, 0, expanded, (10., 10.)).unwrap();
+            drag.dragging = true;
+            let mut view = vec!["a", "b"];
+            drag.preview(&mut view, Some((0, 1)), expanded);
+            assert_eq!(view, ["b", "a"]);
+            assert_eq!(g.export_folders()[0].item_ids, ["a", "b"]);
+            assert!(!drag.reorder(&mut g, None));
+            assert!(drag.reorder(&mut g, Some((0, 1))));
+            assert_eq!(g.export_folders()[0].item_ids, view);
+            assert!(!drag.reorder(&mut g, Some((0, 1))));
+            let mut back = Press::begin(&g, 0, 1, expanded, (10., 10.)).unwrap();
+            back.dragging = true;
+            assert!(back.reorder(&mut g, Some((0, 0))));
+            assert!(back.finish(&g, Some((0, 1)), 10., 10.).is_none());
         }
         let press = Press::begin(&g, 0, 0, true, (10., 10.)).unwrap();
         g.nodes[0].folder_item_ids.swap(0, 1);

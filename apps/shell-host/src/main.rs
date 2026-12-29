@@ -9058,7 +9058,7 @@ fn run_windows_host() {
             if !f.is_folder {
                 return None;
             }
-            let items: Vec<DesktopFolderChildVisual> = f
+            let mut items: Vec<DesktopFolderChildVisual> = f
                 .folder_item_ids
                 .iter()
                 .filter_map(|id| {
@@ -9070,6 +9070,9 @@ fn run_windows_host() {
                     })
                 })
                 .collect();
+            if let Some(p) = &self.pending_folder_child_drag {
+                p.preview(&mut items, self.desktop_grid.overlay_hovered_slot.map(|slot| (fidx, slot)), true);
+            }
             let rows = ((items.len() + 3) / 4).clamp(1, 4) as f32;
             let w = 368.0f32;
             let h = 58.0 + rows * 82.0;
@@ -9188,7 +9191,7 @@ fn run_windows_host() {
                     if self.desktop_grid.open_folder_idx == Some(i) {
                         return None;
                     }
-                    let children = if n.is_folder {
+                    let mut children = if n.is_folder {
                         n.folder_item_ids
                             .iter()
                             .filter_map(|id| {
@@ -9203,6 +9206,10 @@ fn run_windows_host() {
                     } else {
                         Vec::new()
                     };
+                    if let Some(p) = &self.pending_folder_child_drag
+                        && p.folder == i {
+                        p.preview(&mut children, self.desktop_hovered_child, false);
+                    }
                     let item = DesktopIconRenderItem {
                         x_dip: n.pos_x.value + n.wave_x.value,
                         y_dip: n.pos_y.value + n.wave_y.value - n.hover.value * 4.0,
@@ -28441,7 +28448,9 @@ fn run_windows_host() {
                         if let Ok(mut guard) = cell.try_borrow_mut()
                             && let Some(app) = guard.as_mut()
                         {
-                            app.pending_folder_child_drag = None;
+                            if app.pending_folder_child_drag.take().is_some() {
+                                app.render_desktop_internal();
+                            }
                             let mut changed = false;
                             if app.desktop_grid.end_folder_resize_drag() {
                                 changed = true;
@@ -28500,11 +28509,15 @@ fn run_windows_host() {
                             let scale = 96.0 / d.surface.dpi.max(96.0);
                             let x_dip = x_px * scale;
                             let y_dip = y_px * scale;
-                            if app.pending_folder_child_drag.as_ref().is_some_and(|p|p.moved(x_dip,y_dip))
-                                && let Some(press) = app.pending_folder_child_drag.take()
+                            if let Some(p) = &mut app.pending_folder_child_drag
+                                && (p.dragging || p.moved(x_dip, y_dip))
                             {
-                                if !press.overlay && press.valid(&app.desktop_grid)
-                                    && app.desktop_grid.extract_child_for_drag(press.folder, press.slot, x_dip, y_dip) {
+                                p.dragging = true;
+                                if p.outside(&app.desktop_grid, x_dip, y_dip)
+                                    && p.valid(&app.desktop_grid)
+                                    && app.desktop_grid.extract_child_for_drag(p.folder, p.slot, x_dip, y_dip)
+                                {
+                                    app.pending_folder_child_drag = None;
                                     app.desktop_dirty = true;
                                     app.ensure_anim_running();
                                 }
@@ -28620,6 +28633,7 @@ fn run_windows_host() {
                                 }
                             } else if vk == VK_ESCAPE {
                                 if app.pending_folder_child_drag.take().is_some() {
+                                    app.render_desktop_internal();
                                     release_mouse_capture();
                                     gpu_raw::set_shell_pointer_pressed(false);
                                 }
@@ -28802,7 +28816,7 @@ fn run_windows_host() {
                         if let Ok(mut guard) = cell.try_borrow_mut()
                             && let Some(app) = guard.as_mut()
                         {
-                            if let Some(press) = app.pending_folder_child_drag.take() {
+                            if let Some(mut press) = app.pending_folder_child_drag.take() {
                                 if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture()!=hwnd {return;}
                                 let Some(d) = app.desktops.iter().find(|d|d.hwnd==hwnd && d.is_primary) else{return};
                                 let scale=96.0 / d.surface.dpi.max(96.);
@@ -28816,6 +28830,12 @@ fn run_windows_host() {
                                     && let DesktopHit::FolderInnerItem(fi,slot)=app.desktop_grid.hit_test_detailed(x,y) {
                                     Some((fi,slot))
                                 } else {None};
+                                press.dragging |= press.moved(x,y);
+                                if press.reorder(&mut app.desktop_grid, hit) {
+                                    log_input_event("desktop_folder", if expanded { "reorder overlay" } else { "reorder tile" });
+                                    app.save_desktop_layout();
+                                    app.ensure_anim_running();
+                                }
                                 launch=press.finish(&app.desktop_grid,hit,x,y);
                                 if launch.is_some() {
                                     let pos=windows::Win32::UI::WindowsAndMessaging::GetMessagePos();
