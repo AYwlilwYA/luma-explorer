@@ -820,3 +820,4 @@
 ### 102. 第五批 · 便携设备操作后的定向刷新
 - portable::changed_directories 复制取目标，删除取进程内设备枚举记录的父目录，整批未开始不刷新。PortableChanged 与 portable_refresh_jobs 只刷新当前窗口匹配的标签和窗格，跳过搜索与隐藏右栏。加载或两栏交接中按请求号及路径合并等待项。存储层为空提示解锁并允许文件传输，普通空目录仍按空目录显示。沿用原列表和状态栏，已有内容刷新报错时保留并提示 F5。luma_files::portable 记录目录和窗格数量。
 - 回退点 rollback/portable102。首轮 vm-out/dev102/run.log 11 通过、2 失败、2 忽略，随后脚本停止。两项测试默认 pending_navigation 为真、默认左右栏同路径，和用例预期不符。修改初始化并增加等待断言后 release 测试程序编译通过。因 Unreal Editor 再次运行，已停机复位，guestlab/dev102b.cmd 待复测，证据目录 vm-out/dev102b。设备父目录用受控 Shell 样本，不证明真实手机解锁、断线和重连。
+- 复测结果 f580ad4。固定客机 guestlab/dev102b.cmd，vm-out/dev102b/run.log 与 partial.log、pages.log。13 项通过，2 项隔离用例在第二组与另 2 项共享测试一起运行，4 项均通过。覆盖后台窗格更新、跳过搜索、双栏交接后合并刷新、设备存储为空与普通空目录、父目录去重。父目录测试由本地 Shell 项目模拟设备目录层级，未接实体手机。
