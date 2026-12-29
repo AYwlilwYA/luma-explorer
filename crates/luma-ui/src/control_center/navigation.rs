@@ -5,6 +5,12 @@ type Target = (A, RectF, f32);
 
 #[derive(Debug, Clone)]
 pub struct CenterNav {
+    pub sizes: [u8; 12],
+    pub modules: u8,
+    pub editing: bool,
+    pub unlocked: bool,
+    pub gallery: bool,
+    pub positions: Vec<(String, f32, f32)>,
     pub focus: Option<A>,
     pub bar: LumaScrollBar,
     pub audio_unavailable: bool,
@@ -16,6 +22,12 @@ pub struct CenterNav {
 impl Default for CenterNav {
     fn default() -> Self {
         Self {
+            sizes: [0; 12],
+            modules: 0,
+            editing: false,
+            unlocked: false,
+            gallery: false,
+            positions: vec![],
             focus: None,
             bar: Default::default(),
             audio_unavailable: false,
@@ -52,6 +64,8 @@ fn in_body(a: A) -> bool {
             | A::OpenVolumeMixer
             | A::OpenSystemSettings
             | A::LockScreen
+            | A::EditMoveSliders
+            | A::EditSwapSliders
             | A::EditCcGridItem(_)
             | A::EditCcPoolItem(_)
     )
@@ -264,6 +278,8 @@ impl ControlLayout {
 
 #[derive(Clone, Copy)]
 pub struct EditLayout {
+    pub live: Option<ControlLayout>,
+    pub unlocked: bool,
     pub view: RectF,
     pub max: f32,
     pub offset: f32,
@@ -276,46 +292,91 @@ pub struct EditLayout {
 
 impl EditLayout {
     pub fn new(w: f32, h: f32, grid: usize, pool: usize, offset: f32) -> Self {
-        let cols = if w < 340.0 {
-            2
-        } else if w < 440.0 {
-            3
-        } else {
-            4
-        };
+        let cols = (((w - 20.0) / 84.0) as usize).clamp(2, 6);
         let grid = grid.min(12);
         let view = RectF::new(0.0, 68.0, w, (h - 116.0).max(0.0));
         let mut layout = Self {
+            live: None,
+            unlocked: false,
             view,
             grid,
             pool,
             cols,
             max: 0.0,
             offset: 0.0,
-            close: RectF::new(w - 44.0, 12.0, 28.0, 28.0),
+            close: RectF::new(w - 84.0, h - 44.0, 70.0, 32.0),
             buttons: Default::default(),
         };
-        let end = layout.pool_top() + pool.div_ceil(cols) as f32 * 52.0;
+        let end = layout.pool_top() + pool.div_ceil(cols) as f32 * 80.0;
         layout.max = (end - view.bottom()).max(0.0);
         if layout.max > 0.0 {
             layout.offset = offset.clamp(-24.0, layout.max + 24.0);
         }
-        let row = (w - 44.0).max(3.0);
-        let settings = (row * 0.42).min(220.0);
-        let btn = (row - settings) * 0.5;
         layout.buttons = [
-            RectF::new(14.0, h - 44.0, settings, 32.0),
-            RectF::new(22.0 + settings, h - 44.0, btn, 32.0),
-            RectF::new(w - 14.0 - btn, h - 44.0, btn, 32.0),
+            RectF::new(14.0, h - 44.0, (w - 110.0).clamp(60.0, 122.0), 32.0),
+            RectF::new(w - 84.0, 12.0, 70.0, 32.0),
+            layout.close,
         ];
         layout
     }
+    pub fn inplace(layout: ControlLayout, unlocked: bool) -> Self {
+        let mut edit = Self::new(layout.width, layout.height, layout.tiles, 0, 0.0);
+        edit.live = Some(layout);
+        edit.unlocked = unlocked;
+        edit.view = layout.viewport();
+        edit.offset = layout.scroll;
+        edit.max = layout.max_scroll;
+        let w = layout.width;
+        let y = layout.header();
+        edit.close = RectF::new(12.0, y, 48.0, 30.0);
+        edit.buttons = [
+            RectF::new(64.0, y, 44.0, 30.0),
+            RectF::new(w - 68.0, y, 54.0, 30.0),
+            edit.close,
+        ];
+        edit
+    }
+    pub fn locks(self) -> Vec<Target> {
+        let Some(l) = self.live else { return vec![] };
+        let mut v = vec![(
+            A::EditUnlock,
+            RectF::new(112.0, l.header(), (l.width - 184.0).clamp(24.0, 94.0), 30.0),
+            10.0,
+        )];
+        if self.unlocked {
+            let r = l.slider_card();
+            v.push((
+                A::EditMoveSliders,
+                RectF::new(r.x, r.y, r.w * 0.5, r.h),
+                10.0,
+            ));
+            v.push((
+                A::EditSwapSliders,
+                RectF::new(r.x + r.w * 0.5, r.y, r.w * 0.5, r.h),
+                10.0,
+            ));
+            if let Some(y) = l.media_y {
+                v.push((
+                    A::EditMoveMedia,
+                    RectF::new(8.0, y + 6.0, l.width - 16.0, 50.0),
+                    10.0,
+                ));
+            }
+        }
+        v
+    }
     pub fn pool_top(self) -> f32 {
-        72.0 - self.offset + self.grid.max(1).div_ceil(self.cols) as f32 * 64.0 + 28.0
+        if self.live.is_some() {
+            return f32::INFINITY;
+        }
+        72.0 - self.offset + self.grid.max(1).div_ceil(self.cols) as f32 * 86.0 + 40.0
     }
     pub fn cell(self, i: usize, pool: bool) -> RectF {
+        if let Some(l) = self.live {
+            return l.tile(i);
+        }
         let col_w = ((self.view.w - 20.0) / self.cols as f32 - 8.0).max(1.0);
-        let h = if pool { 44.0 } else { 56.0 };
+        let h = if pool { 72.0 } else { 78.0 };
         let top = if pool {
             self.pool_top()
         } else {
@@ -329,15 +390,18 @@ impl EditLayout {
         )
     }
     pub fn slot(self, x: f32, y: f32) -> Option<usize> {
+        if let Some(l) = self.live {
+            return (0..self.grid).find(|i| self.view.contains(x, y) && l.tile(*i).contains(x, y));
+        }
         if !self.view.contains(x, y)
             || x < 14.0
             || x > self.view.w - 14.0
-            || y > self.pool_top() - 26.0
+            || y > self.pool_top() - 40.0
         {
             return None;
         }
         let col = (((x - 14.0) / (self.cell(0, false).w + 8.0)) as usize).min(self.cols - 1);
-        let row = ((y - 72.0 + self.offset) / 64.0) as usize;
+        let row = ((y - 72.0 + self.offset) / 86.0) as usize;
         Some((row * self.cols + col).min(self.grid))
     }
     pub fn page(self) -> CenterPage {
@@ -350,7 +414,13 @@ impl EditLayout {
                 targets.push((A::EditCcPoolItem(i), self.cell(i, true), 10.0));
             }
         }
-        for (a, r) in [A::EditOpenBarSettings, A::EditApply, A::EditCancel]
+        targets.extend(self.locks());
+        let first = if self.live.is_some() {
+            A::EditGallery
+        } else {
+            A::EditOpenBarSettings
+        };
+        for (a, r) in [first, A::EditApply, A::EditCancel]
             .into_iter()
             .zip(self.buttons)
         {
@@ -458,6 +528,42 @@ mod tests {
     }
 
     #[test]
+    fn edit_live_layout_matches_display_for_all_module_orders() {
+        for width in [240., 320., 372.] {
+            for bottom in [false, true] {
+                for modules in 0..12 {
+                    let mut nav = CenterNav::default();
+                    nav.modules = modules;
+                    nav.sizes = [2, 2, 3, 1, 1, 2, 1, 1, 1, 1, 3, 2];
+                    let h = ControlLayout::sized_height(width, 12, 2, true, nav.sizes, modules);
+                    let l = ControlLayout::new(width, h, 12, 2, true, bottom).with_nav(&nav);
+                    let edit = EditLayout::inplace(l, false);
+                    assert_eq!(l.max_scroll, 0.);
+                    for i in 0..12 {
+                        let r = l.tile(i);
+                        let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+                        assert_eq!(edit.hit(x, y).unwrap().0, A::EditCcGridItem(i));
+                        assert_eq!(edit.slot(x, y), Some(i));
+                        assert!(r.bottom() <= l.footer_y());
+                        assert!(r.right() <= width);
+                        assert!(!l.slider_card().contains(x, y));
+                        assert!(edit.hit(l.slider(0).x, l.slider(0).y).is_none());
+                    }
+                    let unlocked = EditLayout::inplace(l, true);
+                    assert_eq!(
+                        unlocked.hit(22., l.slider(0).y).unwrap().0,
+                        A::EditMoveSliders
+                    );
+                    assert_eq!(
+                        unlocked.hit(22., l.media_y.unwrap() + 20.).unwrap().0,
+                        A::EditMoveMedia
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn edit_pool_exposes_every_catalog_entry_after_unpinning() {
         for grid in 0..=3 {
             for width in [240.0, 372.0, 680.0] {
@@ -467,8 +573,15 @@ mod tests {
                 let end = EditLayout::new(width, 260.0, grid, pool, layout.max);
                 let r = end.cell(pool - 1, true);
                 assert!(r.y >= end.view.y && r.bottom() <= end.view.bottom());
-                assert_eq!(end.hit(r.x + 4.0, r.y + 4.0).unwrap().0, A::EditCcPoolItem(pool - 1));
-                assert!(end.page().focus_rect(Some(A::EditCcPoolItem(pool - 1))).is_some());
+                assert_eq!(
+                    end.hit(r.x + 4.0, r.y + 4.0).unwrap().0,
+                    A::EditCcPoolItem(pool - 1)
+                );
+                assert!(
+                    end.page()
+                        .focus_rect(Some(A::EditCcPoolItem(pool - 1)))
+                        .is_some()
+                );
             }
         }
     }
@@ -502,7 +615,11 @@ mod tests {
                 A::EditCcPoolItem(9)
             );
             for r in end.buttons {
-                assert!(r.x >= 0.0 && r.right() <= w && r.y > layout.view.bottom());
+                assert!(
+                    r.x >= 0.0
+                        && r.right() <= w
+                        && (r.y > layout.view.bottom() || r.bottom() <= layout.view.y)
+                );
             }
             assert!(end.slot(r.x + 6.0, r.y + 6.0).is_none());
         }

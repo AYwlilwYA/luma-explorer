@@ -261,9 +261,19 @@ pub fn hit_test_quick_list_ex(
     adapter_dd: Option<&QuickListAdapterDropdownVisual>,
 ) -> QuickListAction {
     popup_ink::quick_target(
-        x_dip, y_dip, width_dip, height_dip, items, has_master_toggle,
-        scroll_y_dip, has_status, wifi_form, adapter_dd, true,
-    ).0
+        x_dip,
+        y_dip,
+        width_dip,
+        height_dip,
+        items,
+        has_master_toggle,
+        scroll_y_dip,
+        has_status,
+        wifi_form,
+        adapter_dd,
+        true,
+    )
+    .0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -280,9 +290,20 @@ pub fn quick_list_hit_surface_dip(
     adapter_dd: Option<&QuickListAdapterDropdownVisual>,
 ) -> Option<(f32, f32, f32, f32, f32)> {
     popup_ink::quick_target(
-        x_dip, y_dip, width_dip, height_dip, items, has_master_toggle,
-        scroll_y_dip, has_status, wifi_form, adapter_dd, true,
-    ).1.map(|target| {
+        x_dip,
+        y_dip,
+        width_dip,
+        height_dip,
+        items,
+        has_master_toggle,
+        scroll_y_dip,
+        has_status,
+        wifi_form,
+        adapter_dd,
+        true,
+    )
+    .1
+    .map(|target| {
         let r = target.0.rect;
         (r.x, r.y, r.w, r.h, target.0.radius)
     })
@@ -334,6 +355,11 @@ pub enum ControlCenterAction {
     EditCcPoolItem(usize),
     EditPreviewItem(usize),
     EditPoolItem(usize),
+    EditGallery,
+    EditUnlock,
+    EditMoveMedia,
+    EditSwapSliders,
+    EditMoveSliders,
     EditApply,
     EditCancel,
     EditOpenBarSettings,
@@ -380,6 +406,13 @@ pub struct ControlCenterEditVisual {
     pub nav: CenterNav,
     pub active: bool,
 
+    pub live: Option<ControlLayout>,
+    pub save_error: bool,
+    pub live_tiles: Vec<CcTileVisual>,
+    pub sliders: Vec<(String, f32)>,
+    pub sound: (f32, bool),
+    pub media: (String, bool),
+    pub tile_positions: Vec<(String, f32, f32)>,
     pub cc_grid_items: Vec<(String, String, String)>, // (id, glyph, label)
     pub cc_pool_items: Vec<(String, String, String)>, // (id, glyph, label)
     pub cc_insert_slot: Option<usize>,
@@ -394,6 +427,94 @@ pub struct ControlCenterEditVisual {
     pub fly_ghost: Option<(String, f32, f32, f32, f32)>,
     pub preview_scroll_x: f32,
     pub expand_t: f32,
+}
+
+impl ControlCenterEditVisual {
+    pub fn layout(&self, w: f32, h: f32) -> EditLayout {
+        self.live
+            .map(|l| EditLayout::inplace(l, self.nav.unlocked))
+            .unwrap_or_else(|| {
+                EditLayout::new(
+                    w,
+                    h,
+                    self.cc_grid_items.len(),
+                    self.cc_pool_items.len(),
+                    self.preview_scroll_x,
+                )
+            })
+    }
+    // 直接复用 Studio 磁贴板的逐项弹簧，滚动偏移不参与弹簧计算。
+    pub fn sync_board(&mut self, board: &mut crate::LumaReorderBoard, w: f32, h: f32) {
+        let mut active = self.cc_grid_items.clone();
+        if let (Some(id), Some(slot)) = (&self.dragging_id, self.cc_insert_slot) {
+            let item = active
+                .iter()
+                .position(|v| &v.0 == id)
+                .map(|i| active.remove(i))
+                .or_else(|| self.cc_pool_items.iter().find(|v| &v.0 == id).cloned());
+            if let Some(item) = item
+                && active.len() < 12
+            {
+                active.insert(slot.min(active.len()), item);
+            }
+        }
+        let layout = if let Some(mut l) = self.live {
+            l.scroll = 0.0;
+            if let Some(id) = self.dragging_id.as_ref()
+                && let Some(old) = self.cc_grid_items.iter().position(|v| &v.0 == id)
+                && let Some(new) = active.iter().position(|v| &v.0 == id)
+            {
+                if old < new {
+                    l.sizes[old..=new].rotate_left(1);
+                } else {
+                    l.sizes[new..=old].rotate_right(1);
+                }
+            }
+            EditLayout::inplace(l, self.nav.unlocked)
+        } else {
+            EditLayout::new(w, h, active.len(), self.cc_pool_items.len(), 0.0)
+        };
+        let mut old = std::mem::take(&mut board.active_items);
+        old.append(&mut board.pool_items);
+        board.columns = layout.cols;
+        board.edit_mode = true;
+        self.tile_positions.clear();
+        for (pool, items) in [(false, &active), (true, &self.cc_pool_items)] {
+            if pool && self.live.is_some() {
+                continue;
+            }
+            for (i, (id, glyph, label)) in items.iter().enumerate() {
+                if pool && active.iter().any(|v| &v.0 == id) {
+                    continue;
+                }
+                let mut tile = old
+                    .iter()
+                    .position(|t| &t.id == id)
+                    .map(|j| old.swap_remove(j))
+                    .unwrap_or_else(|| {
+                        crate::LumaTileItem::new(id, label, glyph, crate::Rgba::from_u8(0, 0, 0, 0))
+                    });
+                let r = layout.cell(i, pool);
+                if self.dragging_id.as_ref() == Some(id)
+                    && let Some((x, y)) = self.drag_pos_dip
+                {
+                    tile.snap_to(x - r.w * 0.5, y + self.preview_scroll_x - r.h * 0.5);
+                } else {
+                    tile.fly_to(r.x, r.y);
+                }
+                self.tile_positions.push((
+                    id.clone(),
+                    tile.x_spring.value,
+                    tile.y_spring.value - self.preview_scroll_x,
+                ));
+                if pool {
+                    board.pool_items.push(tile);
+                } else {
+                    board.active_items.push(tile);
+                }
+            }
+        }
+    }
 }
 
 pub fn control_center_vertical_brightness_rect(width_dip: f32) -> (f32, f32, f32, f32) {
@@ -417,8 +538,7 @@ pub fn compute_cc_desktop_layout_dip(
     ddc_slider_count: usize,
     show_media_card: bool,
 ) -> (f32, f32) {
-    let tile_rows = ((tile_count.clamp(1, 12) + 1) / 2) as f32;
-    let grid_h = tile_rows * 60.0;
+    let grid_h = ControlLayout::grid_height(CONTROL_CENTER_WIDTH_DIP, tile_count);
 
     let sliders_h = (ddc_slider_count as f32) * 44.0 + 44.0;
     let main_h = 54.0 + grid_h + 10.0 + sliders_h + 50.0;
@@ -437,8 +557,10 @@ pub mod popup_ink;
 pub mod volume;
 pub use navigation::{CenterNav, CenterPage, EditLayout, KeyAction};
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct ControlLayout {
+    pub sizes: [u8; 12],
+    pub modules: u8,
     pub width: f32,
     pub height: f32,
     pub tiles: usize,
@@ -470,15 +592,42 @@ impl ControlLayout {
         media: bool,
         bottom: bool,
     ) -> Self {
+        Self::configured(width, height, tiles, monitors, media, bottom, [0; 12], 0)
+    }
+    fn configured(
+        width: f32,
+        height: f32,
+        tiles: usize,
+        monitors: usize,
+        media: bool,
+        bottom: bool,
+        sizes: [u8; 12],
+        modules: u8,
+    ) -> Self {
         let columns = Self::columns_for(width);
-        let wanted = Self::full_height(width, tiles, monitors, false);
+        let wanted = Self::sized_height(width, tiles, monitors, false, sizes, modules);
         let pin_media = media && height >= 210.0 && width >= 170.0;
         let main_h = wanted.min(if pin_media { height - 72.0 } else { height });
-        let main_y = if bottom { height - main_h } else { 0.0 };
-        let media_y = pin_media.then_some(if bottom { main_y - 72.0 } else { main_h + 10.0 });
+        let media_first = bottom ^ (modules & 1 != 0);
+        let main_y = if pin_media && media_first {
+            height - main_h
+        } else if pin_media {
+            0.0
+        } else if bottom {
+            height - main_h
+        } else {
+            0.0
+        };
+        let media_y = pin_media.then_some(if media_first {
+            main_y - 72.0
+        } else {
+            main_h + 10.0
+        });
         Self {
             width,
             height,
+            sizes,
+            modules,
             tiles: tiles.min(12),
             monitors,
             bottom,
@@ -496,10 +645,113 @@ impl ControlLayout {
         if width < 330.0 { 1 } else { 2 }
     }
     pub fn full_height(width: f32, tiles: usize, monitors: usize, media: bool) -> f32 {
-        let rows = tiles.clamp(1, 12).div_ceil(Self::columns_for(width));
-        compute_cc_desktop_layout_dip(0, monitors, media).1 + 60.0 * (rows - 1) as f32
+        Self::sized_height(width, tiles, monitors, media, [0; 12], 0)
+    }
+    fn quick_columns(width: f32) -> usize {
+        if width >= 350.0 {
+            4
+        } else if width >= 270.0 {
+            3
+        } else {
+            2
+        }
+    }
+    fn grid_height(width: f32, tiles: usize) -> f32 {
+        Self::pack(width, tiles, 0, [0; 12], 0).2
+    }
+    pub fn sized_height(
+        width: f32,
+        tiles: usize,
+        monitors: usize,
+        media: bool,
+        sizes: [u8; 12],
+        modules: u8,
+    ) -> f32 {
+        114.0
+            + Self::pack(width, tiles, monitors, sizes, modules).2
+            + (monitors + 1) as f32 * 44.0
+            + if media { 72.0 } else { 0.0 }
+    }
+    pub fn size(sizes: [u8; 12], i: usize) -> u8 {
+        match sizes.get(i).copied().unwrap_or(0) {
+            n @ 1..=3 => n,
+            _ if i < 2 => 2,
+            _ => 1,
+        }
+    }
+    // 宽卡占半行，大卡独占一行，滚动、绘制、键盘与拖动共享同一份格位。
+    fn pack(
+        width: f32,
+        tiles: usize,
+        monitors: usize,
+        sizes: [u8; 12],
+        modules: u8,
+    ) -> ([RectF; 12], f32, f32) {
+        let n = tiles.min(12);
+        let boundary = match (modules >> 2) & 3 {
+            1 => 0,
+            2 => n,
+            _ => n.min(2),
+        };
+        let cols = Self::quick_columns(width);
+        let mut cells = [RectF::default(); 12];
+        let mut y = 0.0;
+        let mut slider = 0.0;
+        for (start, end) in [(0, boundary), (boundary, n)] {
+            let mut i = start;
+            while i < end {
+                let mut used = 0;
+                let mut row = 0.0f32;
+                while i < end {
+                    let size = Self::size(sizes, i);
+                    let span = match size {
+                        1 => 1,
+                        2 if cols == 4 => 2,
+                        _ => cols,
+                    };
+                    if used + span > cols {
+                        break;
+                    }
+                    let pitch = (width - 2.0 * CONTROL_CENTER_PAD_DIP + 8.0) / cols as f32;
+                    let h = match size {
+                        1 => 74.0,
+                        2 => 52.0,
+                        _ => 92.0,
+                    };
+                    cells[i] = RectF::new(
+                        CONTROL_CENTER_PAD_DIP + pitch * used as f32,
+                        y,
+                        pitch * span as f32 - 8.0,
+                        h,
+                    );
+                    used += span;
+                    row = row.max(h + 8.0);
+                    i += 1;
+                }
+                y += row;
+            }
+            if start == 0 && end == boundary && slider == 0.0 {
+                slider = y + 28.0;
+                y += (monitors + 1) as f32 * 44.0 + 18.0;
+            }
+        }
+        (
+            cells,
+            slider,
+            y - (monitors + 1) as f32 * 44.0 - 18.0 + 10.0,
+        )
     }
     pub fn with_nav(mut self, nav: &CenterNav) -> Self {
+        self = Self::configured(
+            self.width,
+            self.height,
+            self.tiles,
+            self.monitors,
+            self.media_y.is_some(),
+            self.bottom,
+            nav.sizes,
+            nav.modules,
+        );
         self.scroll = nav.offset(self.max_scroll);
         self.audio_unavailable = nav.audio_unavailable;
         self.media_disabled = nav.media_disabled;
@@ -515,33 +767,61 @@ impl ControlLayout {
     }
     pub fn header(self) -> f32 {
         if self.bottom {
-            self.height - 42.0
+            self.main_y + self.main_h - 42.0
         } else {
-            12.0
+            self.main_y + 12.0
         }
     }
     pub fn shift(self) -> f32 {
-        (if self.bottom { self.main_y - 42.0 } else { 0.0 }) - self.scroll
+        (if self.bottom {
+            self.main_y - 42.0
+        } else {
+            self.main_y
+        }) - self.scroll
     }
     pub fn tile(self, i: usize) -> RectF {
-        let w = ((self.width - 2.0 * CONTROL_CENTER_PAD_DIP + 10.0) / self.columns as f32 - 10.0)
-            .max(1.0);
-        RectF::new(
-            CONTROL_CENTER_PAD_DIP + (i % self.columns) as f32 * (w + 10.0),
-            self.shift() + 54.0 + (i / self.columns) as f32 * 60.0,
-            w,
-            52.0,
+        Self::pack(
+            self.width,
+            self.tiles,
+            self.monitors,
+            self.sizes,
+            self.modules,
         )
+        .0[i.min(11)]
+        .translate(0.0, self.shift() + 54.0)
     }
     pub fn slider(self, i: usize) -> RectF {
+        let slot = if self.modules & 2 == 0 {
+            i
+        } else if i == self.monitors {
+            0
+        } else {
+            i + 1
+        };
         let y = self.shift()
-            + 82.0
-            + self.tiles.max(1).div_ceil(self.columns) as f32 * 60.0
-            + i as f32 * 44.0;
+            + 54.0
+            + Self::pack(
+                self.width,
+                self.tiles,
+                self.monitors,
+                self.sizes,
+                self.modules,
+            )
+            .1
+            + slot as f32 * 44.0;
         RectF::new(20.0, y, (self.width - 40.0).max(40.0), 22.0)
     }
     pub fn footer_y(self) -> f32 {
-        self.shift() + Self::full_height(self.width, self.tiles, self.monitors, false) - 42.0
+        self.shift()
+            + Self::sized_height(
+                self.width,
+                self.tiles,
+                self.monitors,
+                false,
+                self.sizes,
+                self.modules,
+            )
+            - 42.0
     }
     pub fn media_button(self, i: usize) -> RectF {
         RectF::new(
@@ -647,7 +927,11 @@ pub fn cc_tile_title_pos_dip(
     bottom: bool,
 ) -> (f32, f32) {
     let r = ControlLayout::new(w, h, tiles, monitors, media, bottom).tile(idx);
-    (r.x + 42.0, r.y + 8.0)
+    if idx < 2 {
+        (r.x + 42.0, r.y + 8.0)
+    } else {
+        (r.x + 6.0, r.y + 53.0)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -847,15 +1131,9 @@ pub fn hit_test_control_center_edit(
     height_dip: f32,
     edit: &ControlCenterEditVisual,
 ) -> ControlCenterAction {
-    EditLayout::new(
-        width_dip,
-        height_dip,
-        edit.cc_grid_items.len(),
-        edit.cc_pool_items.len(),
-        edit.preview_scroll_x,
-    )
-    .hit(x_dip, y_dip)
-    .map_or(ControlCenterAction::None, |v| v.0)
+    edit.layout(width_dip, height_dip)
+        .hit(x_dip, y_dip)
+        .map_or(ControlCenterAction::None, |v| v.0)
 }
 
 #[derive(Debug, Clone, Default)]

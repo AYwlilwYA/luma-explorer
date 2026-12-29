@@ -304,6 +304,10 @@ pub struct ShellConfig {
     #[serde(default = "default_cc_tiles")]
     pub cc_tiles: Vec<String>,
     #[serde(default)]
+    pub cc_sizes: std::collections::BTreeMap<String, u8>,
+    #[serde(default)]
+    pub cc_modules: u8,
+    #[serde(default)]
     pub merge_brightness: bool,
     #[serde(default = "default_true")]
     pub monitor_on_topbar: bool,
@@ -401,6 +405,8 @@ impl Default for ShellConfig {
             pinned_controls: default_pinned_controls(),
             topbar_modules: default_topbar_modules(),
             cc_tiles: default_cc_tiles(),
+            cc_sizes: Default::default(),
+            cc_modules: 0,
             merge_brightness: false,
             monitor_on_topbar: true,
             monitor_show_cpu: true,
@@ -1216,4 +1222,37 @@ mod peek_occlusion_mode_tests {
         let parsed_dim: ShellConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed_dim.peek_occlusion_mode, PeekOcclusionMode::Dim);
     }
+}
+
+        pub const CC_CATALOG: &[(&str, &str, &str)] = &[
+            ("wifi", "📶", "WLAN"),
+            ("bluetooth", "ᛒ", "蓝牙"),
+            ("airplane", "✈", "飞行模式"),
+            ("night_light", "☾", "夜间模式"),
+            ("energy_saver", "🔋", "省电模式"),
+            ("dnd", "☾", "勿扰模式"),
+            ("hotspot", "📡", "移动热点"),
+            ("nearby_share", "⇄", "就近共享"),
+            ("mic", "🎙", "麦克风"),
+            ("snip", "✂", "截屏"),
+            ("theme", "◐", "深浅主题"),
+            ("project", "⧉", "投影"),
+            ("cast", "📺", "投放"),
+            ("accessibility", "♿", "辅助功能"),
+            ("live_captions", "CC", "实时字幕"),
+            ("monitor", "📊", "性能监视"),
+            ("taskmgr", "⚡", "任务管理"),
+            ("settings", "⚙", "Luma 设置"),
+            ("control_panel", "🎛", "控制面板"),
+            ("show_desktop", "▭", "显示桌面"),
+        ];
+
+
+pub fn cc_tile_sizes(ids:&[String], sizes:&std::collections::BTreeMap<String,u8>) -> [u8;12] {
+    let mut out=[0;12];
+    for (slot,id) in out.iter_mut().zip(ids) {
+        *slot=sizes.get(id).copied().filter(|s|(1..=3).contains(s))
+            .unwrap_or(if matches!(id.as_str(),"wifi"|"bluetooth"){2}else{1});
+    }
+    out
 }

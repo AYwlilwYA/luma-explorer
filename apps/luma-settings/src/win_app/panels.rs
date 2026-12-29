@@ -501,6 +501,17 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
     rows.push(Row::new(4,"文件夹选项","启动位置、单击打开、同类视图、搜索索引与右键菜单",
         Widget::Button("打开选项",Action::FolderOptions)).at(Page::Layout)
         .aliases("文件管理器 资源管理器 文件夹设置 文件夹选项 索引 文件视图 explorer folder options"));
+    let sizes = shell_protocol::cc_tile_sizes(&s.cc_tiles, &s.cc_sizes);
+    for (i, id) in s.cc_tiles.iter().take(12).enumerate() {
+        let Some(&(_,_,name))=shell_protocol::CC_CATALOG.iter().find(|t|t.0==id) else { continue };
+        let choices=["小圆钮","宽卡","大卡"].into_iter().enumerate().map(|(j,label)| {
+            let mut map=s.cc_sizes.clone();
+            map.insert(id.clone(),j as u8+1);
+            (label,Action::Set(Area::Shell,"cc_sizes",json!(map)))
+        }).collect();
+        rows.push(Row::new(3,name,"控制中心 · 磁贴大小",Widget::Choices((sizes[i]-1) as usize,choices))
+            .at(Page::Bar).aliases("控制中心 快捷磁贴 大小 调整"));
+    }
     let mut toggles = |tab, area, items: &[(&'static str, &str, &str, bool)]| {
         for &(key, title, detail, value) in items {
             rows.push(
@@ -2180,6 +2191,19 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn control_center_sizes_follow_ids_and_keep_other_tiles() {
+        let mut config=ShellConfig::default();
+        config.cc_tiles=vec!["theme".into(),"wifi".into()];
+        config.cc_sizes.insert("theme".into(),3);
+        let rows=catalog(&Data::default(),&config,&FilesPrefs::default());
+        let wifi=rows.iter().find(|r|r.title=="WLAN" && r.page==Page::Bar).unwrap();
+        let Widget::Choices(active,options)=&wifi.widget else{panic!()};
+        assert_eq!(*active,1);
+        let Action::Set(Area::Shell,"cc_sizes",map)=&options[0].1 else{panic!()};
+        assert_eq!(map,&json!({"theme":3,"wifi":1}));
+    }
+
     #[test]
     fn tray_switches_round_trip_without_overwriting_drag_order() {
         let mut raw = json!({"topbar_modules":["tray","pen","touch_kb","clock"],"future":7,

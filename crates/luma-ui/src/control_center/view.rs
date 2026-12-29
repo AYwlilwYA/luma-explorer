@@ -663,10 +663,13 @@ fn render_luma_quick_list_content(
                     info: item.wifi.unwrap_or_default(),
                     connected: item.active,
                     selected: item.selected,
-                }.draw(canvas, palette, head, (hover, down, p), false);
+                }
+                .draw(canvas, palette, head, (hover, down, p), false);
             } else {
                 if item.active {
-                    let fill = palette.card_bg.lerp(palette.accent, palette.accent_soft.a * 0.6);
+                    let fill = palette
+                        .card_bg
+                        .lerp(palette.accent, palette.accent_soft.a * 0.6);
                     canvas.fill_rounded(r, 10.0, fill.with_alpha(p));
                     let frame_border = palette.card_border_hover.mul_alpha(p);
                     canvas.stroke_rounded(r, 10.0, 1.0, frame_border);
@@ -713,7 +716,6 @@ fn render_luma_quick_list_content(
                         palette.text_secondary.with_alpha(p),
                     );
                 }
-
             }
 
             if ep > 0.03
@@ -732,7 +734,8 @@ fn render_luma_quick_list_content(
                         div_c,
                     );
 
-                    let (pri_r, secondary) = popup_ink::drawer_buttons(r, ep, item.secondary_label.is_some());
+                    let (pri_r, secondary) =
+                        popup_ink::drawer_buttons(r, ep, item.secondary_label.is_some());
                     let is_pri_hov = hovered_action == QuickListAction::PrimaryAction(i);
                     let ph = smooth_hover(1, (125u32 << 10) | (i as u32 & 0x3FF), is_pri_hov);
                     let pri_tone = if item.active {
@@ -828,7 +831,11 @@ fn render_luma_quick_list_content(
             } else {
                 palette.accent.with_alpha(0.92)
             },
-            if is_err { Rgba::new(1., 1., 1., 1.) } else { palette.text_on_accent },
+            if is_err {
+                Rgba::new(1., 1., 1., 1.)
+            } else {
+                palette.text_on_accent
+            },
             p * ta,
         );
     }
@@ -867,11 +874,7 @@ fn render_luma_quick_list_content(
             let is_sel = idx == dd.selected_idx;
             let is_hov = hovered_action == QuickListAction::SelectAdapter(idx);
             if is_sel {
-                canvas.fill_rounded(
-                    or,
-                    8.0,
-                    palette.accent_soft.mul_alpha(ep * p),
-                );
+                canvas.fill_rounded(or, 8.0, palette.accent_soft.mul_alpha(ep * p));
             } else if is_hov {
                 let hc = palette.accent_soft.mul_alpha(0.50 * ep * p);
                 canvas.fill_rounded(or, 8.0, hc);
@@ -924,7 +927,12 @@ fn draw_tile(
 
     let tile_bg = palette
         .card_bg
-        .lerp(palette.card_hover.lerp(palette.accent, palette.accent_soft.a * 0.55), hov)
+        .lerp(
+            palette
+                .card_hover
+                .lerp(palette.accent, palette.accent_soft.a * 0.55),
+            hov,
+        )
         .lerp(palette.accent.lerp(palette.accent_hover, hov), act_t)
         .mul_alpha(a0);
     let tile_border = palette
@@ -944,6 +952,38 @@ fn draw_tile(
     canvas.stroke_rounded(drawn_r, 12.0, 1.0, tile_border);
     canvas.draw_proximity_reveal(drawn_r, 12.0, palette, a0, false);
 
+    if tile_r.h > 80.0 {
+        let cy = drawn_r.y + drawn_r.h * 0.5;
+        draw_shell_tile_icon(canvas, &tile.id, drawn_r.x + 34.0, cy, 31.0, fg_main);
+        if !hide_title {
+            canvas.draw_text(
+                &tile.label,
+                RectF::new(
+                    drawn_r.x + 66.0,
+                    cy - 22.0,
+                    (drawn_r.w - 104.0).max(20.0),
+                    23.0,
+                ),
+                TextStyle::Heading,
+                fg_main,
+            );
+            canvas.draw_text(
+                &tile.subtitle,
+                RectF::new(
+                    drawn_r.x + 66.0,
+                    cy + 3.0,
+                    (drawn_r.w - 104.0).max(20.0),
+                    20.0,
+                ),
+                TextStyle::Body,
+                fg_sub,
+            );
+        }
+        if split && tile_has_subpage(&tile.id) {
+            canvas.draw_chevron(drawn_r.right() - 15.0, cy, 5.0, 0.0, 1.6, fg_main);
+        }
+        return;
+    }
     let ix = drawn_r.x + 22.0;
     let iy = drawn_r.y + drawn_r.h * 0.5;
     let ic_on = palette.text_on_accent.mul_alpha(a0);
@@ -1208,7 +1248,7 @@ pub fn render_luma_control_center_modular(
     .with_nav(&extras.nav);
     let base_main_h = layout.main_h;
     let main_h = (base_main_h * (1.0 - sub_t) + h * sub_t).min(h);
-    let main_y_off = if open_from_bottom {
+    let main_y_off = if layout.main_y > 0.0 {
         (h - main_h).max(0.0)
     } else {
         0.0
@@ -1280,9 +1320,9 @@ pub fn render_luma_control_center_modular(
     let hdr_y = if open_from_bottom {
         main_y_off + main_h - 42.0
     } else {
-        12.0
+        main_y_off + 12.0
     };
-    if p_cc > 0.02 {
+    if p_cc > 0.02 && !extras.nav.editing {
         canvas.draw_text(
             "控制中心",
             RectF::new(pad, hdr_y + 4.0, 140.0, 22.0),
@@ -1343,7 +1383,7 @@ pub fn render_luma_control_center_modular(
     let body_y_shift = (if open_from_bottom {
         main_y_off - 42.0
     } else {
-        0.0
+        main_y_off
     }) + sub_shift_y
         - layout.scroll;
 
@@ -1358,12 +1398,13 @@ pub fn render_luma_control_center_modular(
     if a0 > 0.02 {
         let x0 = 0.0f32;
 
-        let grid_top = body_y_shift + 54.0;
-        let row_pitch = 60.0f32;
-
         let vis_tiles = tiles.len().min(12);
         for (i, tile) in tiles.iter().take(vis_tiles).enumerate() {
-            let tile_r = layout.tile(i).translate(0.0, body_y_shift - layout.shift());
+            let mut tile_r = layout.tile(i).translate(0.0, body_y_shift - layout.shift());
+            if let Some((_, x, y)) = extras.nav.positions.iter().find(|v| v.0 == tile.id) {
+                tile_r.x = *x;
+                tile_r.y = *y;
+            }
             let is_hov = hovered_action == ControlCenterAction::CcGridTile(i);
             let is_arr_hov = hovered_action == ControlCenterAction::CcTileArrow(i);
             let hov = smooth_hover(1, 200u32 + i as u32, is_hov || is_arr_hov);
@@ -1373,6 +1414,52 @@ pub fn render_luma_control_center_modular(
             } else {
                 0.0
             };
+            if ControlLayout::size(layout.sizes, i) == 1 {
+                let sub = tile_has_subpage(&tile.id);
+                let cx = tile_r.x + tile_r.w * 0.5 - if sub { 9.0 } else { 0.0 };
+                let cy = tile_r.y + 26.0 + pr;
+                let radius = 22.0 + hov * 1.5 - pr;
+                let circle = RectF::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0);
+                let bg = palette
+                    .card_bg
+                    .lerp(palette.card_hover, hov)
+                    .lerp(palette.accent.lerp(palette.accent_hover, hov), act_t);
+                canvas.fill_rounded(circle, radius, bg.mul_alpha(a0));
+                canvas.draw_proximity_reveal(circle, radius, palette, a0, false);
+                draw_shell_tile_icon(
+                    canvas,
+                    &tile.id,
+                    cx,
+                    cy,
+                    21.0,
+                    palette
+                        .text_primary
+                        .lerp(palette.text_on_accent, act_t)
+                        .mul_alpha(a0),
+                );
+                if sub {
+                    canvas.draw_chevron(
+                        tile_r.right() - 12.0,
+                        cy,
+                        4.0,
+                        0.0,
+                        1.6,
+                        palette
+                            .text_secondary
+                            .lerp(palette.accent, hov)
+                            .mul_alpha(a0),
+                    );
+                }
+                if hide_src_title_idx != Some(i) {
+                    canvas.draw_text_centered(
+                        &tile.label,
+                        RectF::new(tile_r.x, tile_r.y + 53.0, tile_r.w, 18.0),
+                        TextStyle::Caption,
+                        palette.text_primary.mul_alpha(a0),
+                    );
+                }
+                continue;
+            }
             draw_tile(
                 canvas,
                 palette,
@@ -1388,16 +1475,15 @@ pub fn render_luma_control_center_modular(
             );
         }
 
-        let tile_rows = vis_tiles.max(1).div_ceil(layout.columns) as f32;
-        let sliders_top = grid_top + tile_rows * row_pitch + 6.0;
-        let sliders_card_r = layout.slider_card().translate(0., body_y_shift - layout.shift());
+        let sliders_card_r = layout
+            .slider_card()
+            .translate(0., body_y_shift - layout.shift());
         canvas.draw_glass_group_card(sliders_card_r, 13.0, palette, a0);
         canvas.draw_ink_layer(ripples, palette, a0, crate::RippleLayer::Mid);
         canvas.draw_proximity_reveal(sliders_card_r, 13.0, palette, a0, false);
 
-        let mut sy = sliders_top + 4.0;
-
         for (mi, (name, ratio)) in brightness_sliders.iter().enumerate() {
+            let sy = layout.slider(mi).y + body_y_shift - layout.shift() - 18.0;
             crate::icons::d2d::draw_sun_icon(
                 canvas,
                 pad + x0 + 13.0,
@@ -1428,7 +1514,6 @@ pub fn render_luma_control_center_modular(
                 matches!(hovered_action, ControlCenterAction::MonitorBrightnessSlider(idx, _) if idx == mi),
             );
             canvas.draw_slider(sr, *ratio, palette, sh, pressed && sh > 0.5, a0);
-            sy += 44.0;
         }
 
         let mh = smooth_hover(
@@ -1441,6 +1526,7 @@ pub fn render_luma_control_center_modular(
             129u32,
             hovered_action == ControlCenterAction::OpenVolumeMixer,
         );
+        let sy = layout.slider(layout.monitors).y + body_y_shift - layout.shift() - 18.0;
         let vol_icon = if muted {
             LumaIcon::VolumeMuted
         } else {
@@ -1510,7 +1596,14 @@ pub fn render_luma_control_center_modular(
         );
 
         let foot_y = layout.footer_y() + body_y_shift - layout.shift();
-        if foot_y < body_clip.bottom() && foot_y + 32.0 >= body_clip.y {
+        if extras.nav.editing {
+            canvas.draw_text_centered(
+                "右键调整大小 · 拖动排序 · 点击移除",
+                RectF::new(8.0, foot_y, w - 16.0, 30.0),
+                TextStyle::Caption,
+                palette.text_secondary.mul_alpha(a0),
+            );
+        } else if foot_y < body_clip.bottom() && foot_y + 32.0 >= body_clip.y {
             let fw = ((w - 40.0) * 0.5).clamp(1.0, 130.0);
             let set_r = RectF::new(pad + x0, foot_y, fw, 32.0);
             let lck_r = RectF::new(w - pad + x0 - fw.min(116.0), foot_y, fw.min(116.0), 32.0);
@@ -1660,6 +1753,137 @@ pub fn render_luma_control_center_edit(
     let p = open_progress.clamp(0.0, 1.0);
     let et = edit.expand_t.clamp(0.0, 1.0);
     let ease_et = 1.0 - (1.0 - et).powi(3);
+    if let Some(l) = edit.live {
+        let mut nav = edit.nav.clone();
+        nav.editing = true;
+        nav.positions = edit.tile_positions.clone();
+        let extras = ControlCenterExtras {
+            nav,
+            media_label: edit.media.0.clone(),
+            ..Default::default()
+        };
+        render_luma_control_center_modular(
+            canvas,
+            palette,
+            w,
+            h,
+            &edit.sliders,
+            edit.sound.0,
+            edit.sound.1,
+            edit.media.1,
+            &ControlCenterTelemetry::default(),
+            &extras,
+            &edit.live_tiles,
+            false,
+            ControlCenterAction::None,
+            false,
+            p,
+            l.bottom,
+            0,
+            0.0,
+            ripples,
+            None,
+        );
+        let layout = edit.layout(w, h);
+        let a = p * ease_et;
+        let [add, done, cancel] = layout.buttons;
+        let button = |r: RectF, act: ControlCenterAction, label: &str, on: bool| {
+            canvas.draw_glass_pill(
+                r,
+                12.0,
+                label,
+                on,
+                false,
+                if act == hovered_action { 1.0 } else { 0.0 },
+                if act == hovered_action && pressed {
+                    1.0
+                } else {
+                    0.0
+                },
+                palette,
+                a,
+            );
+        };
+        button(add, ControlCenterAction::EditGallery, "＋", false);
+        button(
+            done,
+            ControlCenterAction::EditApply,
+            if edit.save_error { "重试" } else { "完成" },
+            true,
+        );
+        button(cancel, ControlCenterAction::EditCancel, "取消", false);
+        if edit.save_error && w >= 320.0 {
+            canvas.draw_text_centered(
+                "保存失败",
+                RectF::new(w - 138.0, done.y, 68.0, done.h),
+                TextStyle::Caption,
+                palette.danger.mul_alpha(a),
+            );
+        }
+        for (act, r, _) in layout.locks() {
+            let label = match act {
+                ControlCenterAction::EditUnlock => {
+                    if edit.nav.unlocked {
+                        "锁定"
+                    } else {
+                        "解锁"
+                    }
+                }
+                ControlCenterAction::EditMoveMedia => "移至另一侧",
+                ControlCenterAction::EditSwapSliders => "交换顺序",
+                _ => "移动滑块组",
+            };
+            if act != ControlCenterAction::EditUnlock && act != ControlCenterAction::EditMoveMedia {
+                canvas.push_clip(layout.view);
+            }
+            let pill = RectF::new(r.x + 2.0, r.y + r.h * 0.5 - 15.0, r.w - 4.0, 30.0);
+            canvas.fill_rounded(pill, 12.0, palette.card_bg.with_alpha(a));
+            button(
+                pill,
+                act,
+                label,
+                act == ControlCenterAction::EditUnlock && edit.nav.unlocked,
+            );
+            if act != ControlCenterAction::EditUnlock && act != ControlCenterAction::EditMoveMedia {
+                canvas.pop_clip();
+            }
+        }
+        canvas.push_clip(layout.view);
+        for (i, t) in edit.live_tiles.iter().enumerate() {
+            let mut r = l.tile(i);
+            if let Some((_, x, y)) = edit.tile_positions.iter().find(|v| v.0 == t.id) {
+                r.x = *x;
+                r.y = *y;
+            }
+            if edit.dragging_id.as_ref() == Some(&t.id) {
+                continue;
+            }
+            let bx = if ControlLayout::size(l.sizes, i) == 1 {
+                r.x + r.w * 0.5 - 18.0
+            } else {
+                r.x + 7.0
+            };
+            let by = r.y + 8.0;
+            canvas.fill_rounded(
+                RectF::new(bx - 8.0, by - 8.0, 16.0, 16.0),
+                8.0,
+                palette.text_primary.with_alpha(a),
+            );
+            canvas.draw_line(
+                bx - 4.0,
+                by,
+                bx + 4.0,
+                by,
+                1.6,
+                palette.card_bg.with_alpha(a),
+            );
+        }
+        if let Some((r, b)) = layout.page().focus_rect(edit.nav.focus) {
+            canvas.stroke_rounded(r.inset(1.0, 1.0), b, 2.0, palette.accent.mul_alpha(a));
+        }
+        canvas.pop_clip();
+        return;
+    }
     let shell = popup_ink::edit_shell(w, h, p, et);
     canvas.draw_flyout_glass_shell(shell, 16.0, palette, p);
     if p < 0.15 {
@@ -1680,171 +1904,171 @@ pub fn render_luma_control_center_edit(
     );
 
     canvas.draw_text(
-        "编辑控制中心磁贴",
-        RectF::new(pad, 14.0, content_w - 40.0, 24.0),
+        "添加控制项",
+        RectF::new(pad, 15.0, content_w - 78.0, 24.0),
         TextStyle::Heading,
         palette.text_primary.with_alpha(content_a),
     );
-    let cls_r = layout.close;
-    canvas.draw_glass_pill(
-        cls_r,
-        8.0,
-        "✕",
-        false,
-        false,
-        smooth_hover(0, 136u32, hovered_action == ControlCenterAction::EditCancel),
-        0.0,
-        palette,
-        content_a,
-    );
-
+    let heading = if w >= 380.0 {
+        format!("已添加  {}/12      拖动排序或点击移除", layout.grid)
+    } else {
+        format!("已添加  {}/12    拖动排序", layout.grid)
+    };
     canvas.draw_text(
-        if w < 340.0 {
-            "点击移除 · 拖动排序"
-        } else {
-            "点击移除 · 拖动排序 · Ctrl + ← / → 移动"
-        },
-        RectF::new(pad, 48.0, content_w, 18.0),
+        &heading,
+        RectF::new(pad, 46.0, content_w, 18.0),
         TextStyle::Caption,
         palette.text_secondary.with_alpha(content_a),
     );
     canvas.push_clip(layout.view);
-    if let Some(ins) = edit.cc_insert_slot {
-        canvas.draw_drop_placeholder_slot(
-            layout.cell(ins.min(11), false),
-            11.0,
-            palette,
-            content_a,
-        );
+    if let Some(ins) = edit.cc_insert_slot.filter(|_| {
+        layout.grid < 12
+            || edit
+                .cc_grid_items
+                .iter()
+                .any(|it| Some(&it.0) == edit.dragging_id.as_ref())
+    }) {
+        let r = layout.cell(ins.min(11), false);
+        canvas.draw_drop_placeholder_slot(r, 18.0, palette, content_a);
     }
-    for (i, item) in edit.cc_grid_items.iter().take(12).enumerate() {
-        let r = layout.cell(i, false);
-        let is_dragging_this = edit.dragging_id.as_deref() == Some(item.0.as_str());
-        let tile_a = if is_dragging_this {
-            content_a * 0.25
-        } else {
-            content_a
-        };
-        let ih = smooth_hover(
-            1,
-            (137u32 << 10) | (i as u32 & 0x3FF),
-            hovered_action == ControlCenterAction::EditCcGridItem(i),
-        );
-        let dr = canvas.draw_glass_tile(r, 11.0, true, ih, 0.0, palette, tile_a);
-        draw_shell_tile_icon(
-            canvas,
-            &item.0,
-            dr.x + dr.w * 0.5,
-            dr.y + 21.0,
-            15.0,
-            palette.accent.with_alpha(tile_a),
-        );
+    if layout.grid == 0 && edit.cc_insert_slot.is_none() {
+        let r = layout.cell(0, false);
+        canvas.draw_drop_placeholder_slot(r, 18.0, palette, content_a);
         canvas.draw_text_centered(
-            &item.2,
-            RectF::new(dr.x + 2.0, dr.y + 34.0, dr.w - 4.0, 16.0),
+            "拖到这里",
+            r,
             TextStyle::Caption,
-            palette.text_primary.with_alpha(tile_a),
+            palette.text_secondary.mul_alpha(content_a),
         );
-        if !is_dragging_this {
-            let rm = RectF::new(dr.right() - 16.0, dr.y + 3.0, 13.0, 13.0);
-            canvas.fill_rounded(
-                rm,
-                6.5,
-                if ih > 0.5 {
-                    palette.danger.with_alpha(0.90 * tile_a)
-                } else {
-                    palette.card_border.with_alpha(0.9 * tile_a)
-                },
-            );
-            canvas.draw_line(
-                rm.x + 3.5,
-                rm.y + 6.5,
-                rm.right() - 3.5,
-                rm.y + 6.5,
-                1.4,
-                palette.text_primary.with_alpha(0.92 * tile_a),
-            );
-        }
     }
-
+    let top = layout.pool_top();
+    canvas.fill_rounded(
+        RectF::new(
+            8.0,
+            top - 36.0,
+            w - 16.0,
+            (layout.view.bottom() - top + 52.0).max(1.0),
+        ),
+        18.0,
+        palette.card_bg.mul_alpha(0.65 * content_a),
+    );
     canvas.draw_text(
         if layout.grid >= 12 {
-            "已达 12 枚上限，移除后可添加"
+            "已满 · 移除后可添加"
         } else {
-            "点击或拖动添加磁贴"
+            "可添加的控制项"
         },
-        RectF::new(pad, layout.pool_top() - 22.0, content_w, 18.0),
-        TextStyle::Caption,
-        palette.text_secondary.with_alpha(content_a),
+        RectF::new(pad + 6.0, top - 29.0, content_w - 12.0, 22.0),
+        TextStyle::BodyBold,
+        palette.text_primary.mul_alpha(content_a),
     );
-    for (i, item) in edit.cc_pool_items.iter().take(layout.pool).enumerate() {
-        let r = layout.cell(i, true);
-        let is_dragging_this = edit.dragging_id.as_deref() == Some(item.0.as_str());
-        let tile_a = if layout.grid >= 12 {
-            content_a * 0.48
-        } else if is_dragging_this {
-            content_a * 0.25
-        } else {
-            content_a
-        };
-        let ih = smooth_hover(
-            1,
-            (138u32 << 10) | (i as u32 & 0x3FF),
-            hovered_action == ControlCenterAction::EditCcPoolItem(i),
-        );
-        let dr = canvas.draw_glass_tile(r, 10.0, false, ih, 0.0, palette, tile_a);
-        draw_shell_tile_icon(
-            canvas,
-            &item.0,
-            dr.x + 16.0,
-            dr.y + dr.h * 0.5,
-            13.5,
-            palette.text_secondary.with_alpha(tile_a),
-        );
-        canvas.draw_text(
-            &item.2,
-            RectF::new(dr.x + 28.0, dr.y + 13.0, (dr.w - 32.0).max(12.0), 18.0),
-            TextStyle::Caption,
-            palette.text_primary.with_alpha(tile_a),
-        );
+    for dragging in [false, true] {
+        for (pool, items) in [(false, &edit.cc_grid_items), (true, &edit.cc_pool_items)] {
+            for (i, (id, _, label)) in items.iter().enumerate() {
+                if (edit.dragging_id.as_ref() == Some(id)) != dragging {
+                    continue;
+                }
+                let mut r = layout.cell(i, pool);
+                if let Some((_, x, y)) = edit.tile_positions.iter().find(|v| &v.0 == id) {
+                    r.x = *x;
+                    r.y = *y;
+                }
+                let action = if pool {
+                    ControlCenterAction::EditCcPoolItem(i)
+                } else {
+                    ControlCenterAction::EditCcGridItem(i)
+                };
+                let disabled = pool && layout.grid >= 12;
+                let a = content_a * if disabled { 0.42 } else { 1.0 };
+                let hov = smooth_hover(
+                    1,
+                    ((137 + u32::from(pool)) << 10) | i as u32,
+                    hovered_action == action,
+                );
+                let radius = if dragging {
+                    26.0
+                } else if pool {
+                    20.0
+                } else {
+                    23.0
+                } + hov * 1.5
+                    - if pressed && hovered_action == action {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                let (cx, cy) = (r.x + r.w * 0.5, r.y + if pool { 25.0 } else { 29.0 });
+                let disc = RectF::new(cx - radius, cy - radius, 2.0 * radius, 2.0 * radius);
+                let base = if pool {
+                    palette.card_hover
+                } else {
+                    palette.card_bg.lerp(palette.accent, 0.13)
+                };
+                canvas.fill_rounded(
+                    disc,
+                    radius,
+                    base.lerp(palette.accent, hov * 0.22).mul_alpha(a),
+                );
+                if !disabled {
+                    canvas.draw_proximity_reveal(disc, radius, palette, a, false);
+                }
+                draw_shell_tile_icon(
+                    canvas,
+                    id,
+                    cx,
+                    cy,
+                    if pool { 19.0 } else { 22.0 },
+                    if pool {
+                        palette.text_primary.mul_alpha(a)
+                    } else {
+                        palette.accent.mul_alpha(a)
+                    },
+                );
+                canvas.draw_text_centered(
+                    label,
+                    RectF::new(r.x, r.bottom() - 21.0, r.w, 18.0),
+                    TextStyle::Caption,
+                    palette.text_primary.mul_alpha(a),
+                );
+                if !dragging && !disabled {
+                    let (bx, by) = (disc.x + 4.0, disc.y + 4.0);
+                    canvas.fill_rounded(
+                        RectF::new(bx - 8.0, by - 8.0, 16.0, 16.0),
+                        8.0,
+                        if pool {
+                            palette.accent.mul_alpha(a)
+                        } else {
+                            palette.text_primary.mul_alpha(a)
+                        },
+                    );
+                    let fg = if pool {
+                        palette.text_on_accent
+                    } else {
+                        palette.card_bg
+                    }
+                    .with_alpha(a);
+                    canvas.draw_line(bx - 4.0, by, bx + 4.0, by, 1.6, fg);
+                    if pool {
+                        canvas.draw_line(bx, by - 4.0, bx, by + 4.0, 1.6, fg);
+                    }
+                }
+            }
+        }
     }
-
     canvas.pop_clip();
-
-    if let Some((ref flbl, fx, fy, fw, fh)) = edit.fly_ghost {
-        let fr = RectF::new(fx, fy, fw.max(36.0), fh.max(26.0));
-        canvas.fill_rounded(
-            RectF::new(fr.x - 2.0, fr.y + 4.0, fr.w + 4.0, fr.h + 2.0),
-            11.0,
-            Rgba::new(0.0, 0.0, 0.0, 0.34 * content_a),
-        );
-        canvas.draw_glass_pill(fr, 10.0, flbl, true, false, 1.0, 0.0, palette, content_a);
-    }
-
-    if let Some((dx, dy)) = edit.drag_pos_dip
-        && !edit.dragging_label.is_empty()
-    {
-        canvas.draw_floating_drag_card(
-            dx,
-            dy,
-            92.0,
-            46.0,
-            edit.dragging_id.as_deref(),
-            &edit.dragging_label,
-            palette,
-            content_a,
+    if w > 410.0 {
+        canvas.draw_text_centered(
+            "Ctrl + ← / → 调整顺序",
+            RectF::new(138.0, h - 43.0, w - 230.0, 30.0),
+            TextStyle::Caption,
+            palette.text_secondary.mul_alpha(content_a),
         );
     }
-
     let [set_r, app_r, can_r] = layout.buttons;
     canvas.draw_glass_pill(
         set_r,
         10.0,
-        if w < 460.0 {
-            "状态栏"
-        } else {
-            "前往设置调整状态栏"
-        },
+        "状态栏设置",
         false,
         false,
         smooth_hover(
@@ -1859,7 +2083,7 @@ pub fn render_luma_control_center_edit(
     canvas.draw_glass_pill(
         app_r,
         10.0,
-        if w < 380.0 { "保存" } else { "保存布局" },
+        "返回",
         true,
         false,
         smooth_hover(0, 141u32, hovered_action == ControlCenterAction::EditApply),
@@ -1968,6 +2192,7 @@ mod offscreen {
                     nav.media_disabled = [true, false, true];
                     nav.key(&layout.page(&[]), 0x23, false, false, false);
                     nav.focus = Some(ControlCenterAction::VolumeSlider(0.0));
+                    nav.reveal(&layout.page(&[]));
                 }
                 let px = (width * dpi / 96.0).round() as u32;
                 let py = (height * dpi / 96.0).round() as u32;
@@ -2034,6 +2259,76 @@ mod offscreen {
                         std::fs::write(dir.join(format!("cc-{dpi}-{state}-{px}x{py}.bgra")), data)
                             .unwrap();
                     }
+                }
+                target.BeginDraw();
+                target.Clear(Some(&D2D1_COLOR_F::default()));
+                let mut edit = ControlCenterEditVisual {
+                    active: true,
+                    expand_t: 1.0,
+                    cc_grid_items: tiles[..3]
+                        .iter()
+                        .map(|t| (t.id.clone(), t.glyph.clone(), t.label.clone()))
+                        .collect(),
+                    cc_pool_items: tiles[3..]
+                        .iter()
+                        .map(|t| (t.id.clone(), t.glyph.clone(), t.label.clone()))
+                        .collect(),
+                    ..Default::default()
+                };
+                edit.sync_board(&mut crate::LumaReorderBoard::default(), width, height);
+                render_luma_control_center_edit(
+                    &canvas,
+                    &palette,
+                    width,
+                    height,
+                    &edit,
+                    ControlCenterAction::None,
+                    false,
+                    1.0,
+                    &crate::RipplePool::default(),
+                );
+                target.EndDraw(None, None)?;
+                let mut rendered = vec![0u8; open.len()];
+                bitmap.CopyPixels(std::ptr::null(), 4 * px, &mut rendered)?;
+                edit.live = Some(layout.with_nav(&nav));
+                edit.live_tiles = tiles.clone();
+                edit.cc_grid_items = tiles
+                    .iter()
+                    .map(|t| (t.id.clone(), t.glyph.clone(), t.label.clone()))
+                    .collect();
+                edit.nav = nav.clone();
+                edit.media = ("月光 · Claude Debussy".into(), true);
+                edit.sound = (0.32, false);
+                edit.sliders = vec![("亮度".into(), 0.6)];
+                edit.preview_scroll_x = nav.offset(layout.max_scroll);
+                edit.sync_board(&mut crate::LumaReorderBoard::default(), width, height);
+                for (i, t) in tiles.iter().enumerate() {
+                    let r = layout.with_nav(&nav).tile(i);
+                    let (_, x, y) = edit.tile_positions.iter().find(|v| v.0 == t.id).unwrap();
+                    assert!((x - r.x).abs() < 0.1 && (y - r.y).abs() < 0.1);
+                }
+                target.BeginDraw();
+                target.Clear(Some(&D2D1_COLOR_F::default()));
+                render_luma_control_center_edit(
+                    &canvas,
+                    &palette,
+                    width,
+                    height,
+                    &edit,
+                    ControlCenterAction::None,
+                    false,
+                    1.0,
+                    &crate::RipplePool::default(),
+                );
+                target.EndDraw(None, None)?;
+                bitmap.CopyPixels(std::ptr::null(), 4 * px, &mut rendered)?;
+                assert_ne!(open, rendered);
+                if let Some(dir) = std::env::var_os("LUMA_WIC_DIR").filter(|d| !d.is_empty()) {
+                    std::fs::write(
+                        std::path::PathBuf::from(dir).join(format!("edit-{dpi}-{px}x{py}.bgra")),
+                        rendered,
+                    )
+                    .unwrap();
                 }
                 let full = visible(&open);
                 let changed = frame(1.0, 0.9)?;

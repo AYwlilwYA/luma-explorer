@@ -55,15 +55,16 @@ impl ControlLayout {
         let h = self.main_h + (self.height - self.main_h) * sub.clamp(0., 1.);
         let mut r = flyout_shell(self.width, h, p, false);
         if self.bottom {
-            r.y += self.height - (h * p.clamp(0., 1.)).max(2.);
+            r.y += h - (h * p.clamp(0., 1.)).max(2.);
         }
+        r.y += self.main_y*(1.0-sub.clamp(0.,1.));
         r
     }
     pub fn slider_card(self) -> RectF {
         let pad = CONTROL_CENTER_PAD_DIP - 2.;
         RectF::new(
             pad,
-            self.slider(0).y - 26.,
+            self.slider(0).y.min(self.slider(self.monitors).y) - 26.,
             self.width - 2. * pad,
             (self.monitors + 1) as f32 * 44. + 10.,
         )
