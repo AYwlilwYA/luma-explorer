@@ -999,3 +999,10 @@
 - crates/luma-ui/src/edge_shelf.rs 的 dwell_rise 使用连续衰减曲线。DwellRow::frame 在上冲接近顶点时开始横向推移，窄屏预让位与主推力重叠。仅在两个最小宽度无法并排时仍采用先退后入。
 - apps/shell-host/src/main.rs 的 step_animations 限制跨屏 Dock 每帧最多推进 25 ms。原有 LUMA_DEBUG 动画慢帧日志保留。
 - cargo test --locked --offline -p luma-ui -p shell-host -- dwell --test-threads=1 通过 20 项。含 60/120/144 Hz 时间采样验证交接期间的横向位移、边界、反向和缩放。release 编译通过。时间采样不代表真实双屏帧率。
+
+
+## 142 副屏底边按相邻屏位置唤出 Dock（2026-12-29）
+
+- shell-host 的 dock_dwell::Dwell::sample 按实际屏幕边界和垂直接边长度选邻屏。左右半区跨界重新计时，孤立边、角点和下方可穿越边缘不触发。同侧多屏先取共享边较长者，相同时优先靠下者。
+- shell-host 的 open_dwell_dock 与 render_all_docks 使用邻屏的窗口和排序，luma-ui 的 edge_shelf::DwellRow::from_side 按可见宽度镜像布局。luma-settings 的 panels.rs 更新入口说明。
+- cargo test --locked --offline -j 3 -p luma-ui -p shell-host -p luma-settings -- dwell secondary_dock_delay --test-threads=1 通过 24 项。包含主机屏幕坐标模拟、三屏、奇数宽度、过冲与边界。主机完全接管后确认模式 3、桌面兼容进程心跳递增、托盘归属及守护稳定，未操作用户指针，真实左右停留手感和 UWP 应用打开待验。

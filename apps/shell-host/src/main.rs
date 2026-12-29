@@ -1064,7 +1064,7 @@ fn run_windows_host() {
 
     impl DockInstance {
         fn is_dwell(&self) -> bool {
-            !self.host_monitor.is_primary && self.owner_monitor.is_primary && !self.is_remote_proxy
+            !self.host_monitor.is_primary && self.owner_monitor.id != self.host_monitor.id && !self.is_remote_proxy
         }
 
         fn local(sec_hwnd: HWND, sec_surf: WindowSurface, mon: &MonitorInfo, owner: &MonitorInfo, sec_rect: Rect) -> Self {
@@ -4228,17 +4228,17 @@ fn run_windows_host() {
         }
 
         // 把拖放提示窗临时交给标准 Dock，保留原有窗口命中与所有交互。
-        fn open_dwell_dock(&mut self, idx: usize, x: i32) {
+        fn open_dwell_dock(&mut self, idx: usize, source_id: MonitorId, x: i32) {
             let Some(host) = self.bars.get(idx).map(|b| b.monitor.clone()) else { return };
-            let Some(primary) = self.docks.first().filter(|d| d.host_monitor.is_primary && !d.rendered_ids.is_empty()) else {
+            let Some(source) = self.docks.iter().find(|d| d.owner_monitor.id == source_id && d.host_monitor.id == source_id && !d.rendered_ids.is_empty()) else {
                 return;
             };
             if host.is_primary || self.emerged_primary.as_ref().is_none_or(|e| e.visible) { return; }
-            let owner = primary.owner_monitor.clone();
+            let owner = source.owner_monitor.clone();
             let scale = host.dpi.max(96) as f32 / 96.;
             let compact = self.config.dock_style != DockStyle::DetailedPill;
             let h = (dock_height_dip_for_mode(compact, self.config.topbar_bottom) * scale).round() as i32;
-            let w = (compute_dock_width_dip_styled(primary.rendered_ids.len(),
+            let w = (compute_dock_width_dip_styled(source.rendered_ids.len(),
                 (host.bounds.width() as f32 / scale - 96.).max(120.), compact) * scale).round() as i32;
             let (left,right) = self.bottom_island_corridor_px(host.id, host.bounds, host.dpi);
             let min_width = if compact { 92.0 } else { 160.0 };
@@ -4246,8 +4246,8 @@ fn run_windows_host() {
             let Some(e) = self.emerged_primary.take() else { return };
             let rect = Rect { left: x - w / 2, right: x - w / 2 + w, top: host.bounds.bottom - h, bottom: host.bounds.bottom };
             let mut dock = DockInstance::local(e.hwnd, e.surface, &host, &owner, rect);
-            dock.custom_order = primary.custom_order.clone();
-            dock.intra_group_order = primary.intra_group_order.clone();
+            dock.custom_order = source.custom_order.clone();
+            dock.intra_group_order = source.intra_group_order.clone();
             dock.screen_rect = Rect::default();
             dock.slide_y_spring.snap(0.);
             self.dwell_motion = Default::default();
@@ -4268,7 +4268,7 @@ fn run_windows_host() {
             }
             set_bar_window_visible(hwnd, true);
             self.ensure_anim_running();
-            log_input_event("dock", &format!("dwell open corridor={} dpi={} rise_push_ms=480 close_ms=320",right-left,host.dpi));
+            log_input_event("dock", &format!("dwell open host={:?} source={:?} corridor={} dpi={} rise_push_ms=480 close_ms=320",host.id,source_id,right-left,host.dpi));
         }
 
         fn recycle_dwell_dock(&mut self) {
@@ -4385,7 +4385,7 @@ fn run_windows_host() {
                     || self.fullscreen.is_monitor_fullscreen(b.monitor.id)
                     || snip_guard::covers_monitor(b.monitor.bounds))),
             );
-            if let (Some(idx), Some((x, _))) = (target, cursor) { self.open_dwell_dock(idx, x); }
+            if let (Some((idx, owner)), Some((x, _))) = (target, cursor) { self.open_dwell_dock(idx, owner, x); }
         }
 
         fn configure_zones(&mut self) {
@@ -12380,10 +12380,12 @@ fn run_windows_host() {
                     (dock.rendered_ids.len() + dock.overflow_left + dock.overflow_right)
                         .clamp(1, MAX_DOCK_ITEMS)
                 };
-                let counts = [count(&self.docks[0]), local.map_or(0, |i| count(&self.docks[i]))];
+                let source = self.docks.iter().find(|other| other.host_monitor.id == d.owner_monitor.id
+                    && other.owner_monitor.id == d.owner_monitor.id).unwrap_or(d);
+                let counts = [count(source), local.map_or(0, |i| count(&self.docks[i]))];
                 let natural = |n| px(compute_dock_width_dip_styled(n, f32::MAX, is_compact));
                 let minimum = px(if is_compact { 92. } else { 160. });
-                let mut row = luma_ui::edge_shelf::DwellRow::new(dock_corridors[main],
+                let mut row = luma_ui::edge_shelf::DwellRow::from_side(d.owner_monitor.bounds.left >= host.bounds.right, dock_corridors[main],
                     host.bounds.left + host.bounds.width() / 2, px(DOCK_SPLIT_GAP_DIP),
                     minimum, natural(counts[0]), natural(counts[1]));
                 if local.is_none() {
@@ -13260,7 +13262,7 @@ fn run_windows_host() {
                     raw_canvas_w
                 };
                 let raw_win_x = cx_dock - canvas_w_px / 2;
-                let target_win_x = if self.config.topbar_bottom {
+                let target_win_x = if self.config.topbar_bottom && !dock.is_dwell() {
                     raw_win_x.clamp(bound_l, (bound_r - canvas_w_px).max(bound_l))
                 } else {
                     raw_win_x

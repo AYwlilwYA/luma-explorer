@@ -435,8 +435,8 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
     );
     choices(
         "secondary_dock_delay_ms",
-        "副屏底边唤出主屏 Dock",
-        "指针在副屏底边停留后显示，移开收起。全屏和屏幕拼接处不触发。",
+        "副屏底边唤出邻屏 Dock",
+        "在底边左半或右半停留，显示对应邻屏的 Dock。无邻屏、全屏或底边拼接处不触发。",
         json!(s.secondary_dock_delay_ms),
         &[
             ("关闭", json!(0)),
@@ -2199,7 +2199,7 @@ mod tests {
     #[test]
     fn secondary_dock_delay_is_searchable_and_can_be_disabled() {
         let rows = catalog(&Data::default(), &ShellConfig::default(), &FilesPrefs::default());
-        let row = rows.iter().find(|r| r.title == "副屏底边唤出主屏 Dock").unwrap();
+        let row = rows.iter().find(|r| r.title == "副屏底边唤出邻屏 Dock").unwrap();
         assert_eq!(row.page, Page::Bar);
         let Widget::Choices(selected, options) = &row.widget else { panic!() };
         assert_eq!(*selected, 2);

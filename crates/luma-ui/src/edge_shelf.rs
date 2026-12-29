@@ -396,9 +396,20 @@ pub struct DwellRow {
     center: i32,
     gap: i32,
     swap: bool,
+    mirrored: bool,
 }
 
 impl DwellRow {
+    pub fn from_side(
+        right: bool, bounds: (i32, i32), center: i32, gap: i32,
+        minimum: i32, primary: i32, local: i32,
+    ) -> Self {
+        if !right { return Self::new(bounds, center, gap, minimum, primary, local); }
+        let mut row = Self::new((-bounds.1, -bounds.0), -center, gap, minimum, primary, local);
+        row.mirrored = true;
+        row
+    }
+
     pub fn new(
         bounds: (i32, i32),
         center: i32,
@@ -429,6 +440,7 @@ impl DwellRow {
             center,
             gap,
             swap,
+            mirrored: false,
         }
     }
 
@@ -476,8 +488,18 @@ impl DwellRow {
 
     /// 左下角为缩放原点。用同一帧的像素宽度裁剪输入和显示。
     pub fn frame(self, a: i32, b: i32, distance: i32, phase: f32) -> ([(i32, i32); 2], f32) {
+        let (mut positions, scale) = self.frame_inner(a, b, distance, phase);
+        if self.mirrored {
+            // 合成缩放以窗口左边为原点，按实际可见宽度镜像，保证命中区同向移动。
+            positions[0].0 = -positions[0].0 - (a as f32 * scale).round() as i32;
+            positions[1].0 = -positions[1].0 - b;
+        }
+        (positions, scale)
+    }
+
+    fn frame_inner(self, a: i32, b: i32, distance: i32, phase: f32) -> ([(i32, i32); 2], f32) {
         let t = phase.clamp(0., 1.);
-        let center = |w: i32| (self.center - w / 2).clamp(self.left, (self.right - w).max(self.left));
+        let center = |w: i32| (self.center - (w + self.mirrored as i32) / 2).clamp(self.left, (self.right - w).max(self.left));
         let start = center(b);
         if self.swap || a + b + self.gap > self.right - self.left {
             // 极窄屏在同一位置交替，旧栏完全退出后才露出新栏。
@@ -629,6 +651,23 @@ mod dwell_row_tests {
         assert!(y < down && down < land && land > 0);
         assert!(start < push && push < end && end < max);
         assert_eq!((rest, end, full), (0, 652, 1.));
+    }
+
+    #[test]
+    fn dwell_right_neighbor_pushes_left_with_exact_visible_gap() {
+        for (left, right, center) in [(-1820, -360, -960), (0, 912, 456), (10, 201, 100)] {
+            let row = DwellRow::from_side(true, (left,right), center, 12, 92, 790, 301);
+            let (a,b) = (row.primary.min(790),row.local.min(301));
+            let home = (center - b / 2).clamp(left, right - b);
+            assert_eq!(row.frame(a,b,100,0.).0[1].0, home);
+            for n in 0..=150 {
+                let ([(x,y),(local,dy)],scale) = row.frame(a,b,100,n as f32/150.);
+                let visible = (a as f32 * scale).round() as i32;
+                assert!(x >= left && x + visible <= right);
+                assert!((left..=home).contains(&local));
+                assert!(y == 100 || dy == 100 || local + b + 12 <= x);
+            }
+        }
     }
 
     #[test]
