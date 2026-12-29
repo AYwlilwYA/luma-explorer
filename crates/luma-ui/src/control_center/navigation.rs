@@ -111,6 +111,27 @@ impl CenterPage {
 }
 
 impl CenterNav {
+    pub fn grid_down(&mut self,layout:ControlLayout,x:f32,y:f32)->bool{
+        let Some(b)=layout.board else{return false};
+        if !layout.viewport().contains(x,y){return false}
+        let Some(i)=(0..super::grid::MAX).find(|i|b.cells[*i].w>0 && layout.tile(*i).contains(x,y))else{return false};
+        if i>=12&&!self.unlocked{return true}
+        let r=layout.tile(i);
+        let resize=self.adjust==Some(i)&&x>=r.right()-26.&&y>=r.bottom()-26.;
+        if self.adjust!=Some(i){self.adjust=None}
+        self.gesture=Some((i,x,y,resize,b));
+        true
+    }
+    pub fn grid_move(&mut self,x:f32,y:f32){
+        if let Some((i,sx,sy,resize,b))=self.gesture{
+            let next=b.changed(i,x-sx,y-sy,resize);
+            if !self.unlocked && next.cells[12..]!=b.cells[12..]{self.board=Some(b)}
+            else{self.board=Some(next)}
+        }
+    }
+    pub fn grid_cancel(&mut self){
+        if let Some((_,_,_,_,before))=self.gesture.take(){self.board=Some(before)}
+    }
     pub fn offset(&self, max: f32) -> f32 {
         if max <= 0.0 {
             return 0.0;
@@ -464,7 +485,7 @@ impl EditLayout {
         for i in 0..self.grid {
             targets.push((A::EditCcGridItem(i), self.cell(i, false), 11.0));
         }
-        if self.grid < 12 || self.live.is_some() {
+        if self.grid < 12 {
             for i in 0..self.pool {
                 targets.push((A::EditCcPoolItem(i), self.cell(i, true), 10.0));
             }

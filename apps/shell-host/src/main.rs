@@ -1686,6 +1686,9 @@ fn run_windows_host() {
         edit_active: bool,
         edit_draft: Vec<String>,
         edit_cc_draft: Vec<String>,
+        edit_grid: luma_ui::control_center::grid::Saved,
+        edit_auto:bool,
+        level_keys:Vec<String>,
         edit_sizes: std::collections::BTreeMap<String,u8>,
         edit_save_error: bool,
         edit_board: std::cell::RefCell<luma_ui::LumaReorderBoard>,
@@ -3345,6 +3348,7 @@ fn run_windows_host() {
             edit_active: false,
             edit_draft: Vec::new(),
             edit_cc_draft: Vec::new(),
+            edit_grid:Default::default(),edit_auto:false,level_keys:vec![],
             edit_sizes: Default::default(),
             edit_save_error:false,
             edit_board: Default::default(),
@@ -4862,6 +4866,7 @@ fn run_windows_host() {
                 cc.nav.sizes=shell_protocol::cc_tile_sizes(&self.config.cc_tiles,&self.config.cc_sizes);
                 cc.nav.modules=self.config.cc_modules;
             }
+            if self.control_center.as_ref().is_some_and(|c|c.visible){self.relayout_control_center_window(false);let _=self.render_control_center_internal();}
             if zones_changed { self.configure_zones(); }
             if position_changed && !taskbar_changed { self.apply_topbar_position_live(); }
             if !taskbar_changed && (dock_max_mode_changed || position_changed || dock_style_changed) {
@@ -5080,8 +5085,20 @@ fn run_windows_host() {
             self.ddc_monitors.lock().map(|items| items.iter().map(|m|(m.index,m.name.clone(),m.supported)).collect()).unwrap_or_default()
         }
 
+        fn level_keys(&self)->Vec<String>{
+            let mut keys=self.ddc_monitors.lock().map(|ms|ms.iter().filter(|m|m.supported).take(15).map(|m|m.layout_key.clone()).collect::<Vec<_>>()).unwrap_or_default();
+            if !keys.is_empty() && self.config.merge_brightness {keys=vec!["brightness:merged".into()];}
+            keys.push("volume".into());
+            keys
+        }
+        fn cc_board(&self,w:f32,keys:&[String],editing:bool)->luma_ui::control_center::grid::Board{
+            let (ids,sizes,modules,saved,auto)=if let Some(c)=self.control_center.as_ref().filter(|c|editing&&c.edit_active){
+                (&c.edit_cc_draft,&c.edit_sizes,c.edit_nav.modules,&c.edit_grid,c.edit_auto)
+            }else{(&self.config.cc_tiles,&self.config.cc_sizes,self.config.cc_modules,&self.config.cc_grid,self.config.cc_auto_fill)};
+            luma_ui::control_center::grid::Board::resolve(w,ids,keys,saved,shell_protocol::cc_tile_sizes(ids,sizes),modules,auto)
+        }
         fn cc_brightness_sliders(&self) -> Vec<(String, f32)> {
-            let mons: Vec<_> = self.ddc_monitors.lock().map(|g|g.iter().filter(|m|m.supported).cloned().collect()).unwrap_or_default();
+            let mons: Vec<_> = self.ddc_monitors.lock().map(|g|g.iter().filter(|m|m.supported).take(15).cloned().collect()).unwrap_or_default();
             if mons.is_empty() {
                 return Vec::new();
             }
@@ -5635,14 +5652,13 @@ fn run_windows_host() {
             let scale = dpi / 96.0;
             let _ = expand_t;
             let tt = tab_t.clamp(0.0, 1.0);
-            let ddc_n = self.cc_brightness_sliders().len();
             // 内嵌页沿用当前表面，返回后再应用设备和媒体变化。
             let show_m = self.qs_state.lock().map(|s| !s.media_title.is_empty()).unwrap_or(false) && tt < 0.5;
             let width=((mon.bounds.right-mon.bounds.left) as f32/scale-20.0).max(1.0);
-            let (ids,sizes,modules)=self.control_center.as_ref().filter(|c| c.edit_active).map(|c|(&c.edit_cc_draft,&c.edit_sizes,c.edit_nav.modules))
-                .unwrap_or((&self.config.cc_tiles,&self.config.cc_sizes,self.config.cc_modules));
-            let ctrl_h = ControlLayout::sized_height(width.min(CONTROL_CENTER_WIDTH_DIP),ids.len(),ddc_n,show_m,shell_protocol::cc_tile_sizes(ids,sizes),modules);
-            let normal_h = ctrl_h;
+            let keys=self.level_keys();
+            let editing=self.control_center.as_ref().is_some_and(|c|c.edit_active);
+            let board=self.cc_board(width.min(CONTROL_CENTER_WIDTH_DIP),&keys,editing);
+            let normal_h=114.+board.height()+if show_m{72.}else{0.};
             let w_dip = CONTROL_CENTER_WIDTH_DIP.min(width);
             let h_dip = if self.control_center.as_ref().is_some_and(|cc|cc.edit_active && cc.edit_nav.gallery) {normal_h*1.5} else {normal_h};
             let w_px = (w_dip * scale).round() as i32;
@@ -5652,6 +5668,9 @@ fn run_windows_host() {
             let px = self.popup_x_clamp_for_bar(bar_idx, mon.bounds.right - w_px - (10.0 * scale).round() as i32, w_px);
             let py = self.popup_y_for_bar(bar_idx, h_px);
             if let Some(cc) = &mut self.control_center {
+                if cc.level_keys!=keys{cc.edit_nav.gesture=None;cc.edit_nav.adjust=None;cc.nav.detail=None;}
+                cc.level_keys=keys;
+                if editing{cc.edit_nav.board=Some(board)}else{cc.nav.board=Some(board)}
                 if cc.surface.width_px != w_px as u32 || cc.surface.height_px != h_px as u32 {
                     let _ = self.gpu.resize_surface(&mut cc.surface, w_px as u32, h_px as u32, dpi);
                 }
@@ -9634,7 +9653,10 @@ fn run_windows_host() {
             let anchor_right_x = mon.bounds.right;
             let width=((mon.bounds.right-mon.bounds.left) as f32/scale-20.0).clamp(1.0,CONTROL_CENTER_WIDTH_DIP);
             let pop_w = (width * scale).round() as i32;
-            let pop_h = ((ControlLayout::sized_height(width,self.config.cc_tiles.len(),sliders.len(),false,shell_protocol::cc_tile_sizes(&self.config.cc_tiles,&self.config.cc_sizes),self.config.cc_modules) * scale).round() as i32).min(self.popup_max_h_for_bar(bar_idx));
+            let keys=self.level_keys();
+            let board=self.cc_board(width,&keys,false);
+            let media=self.qs_state.lock().is_ok_and(|s|!s.media_title.is_empty());
+            let pop_h=(((114.+board.height()+if media{72.}else{0.})*scale).round() as i32).min(self.popup_max_h_for_bar(bar_idx));
             let (raw_px, _) = compute_control_center_rect(
                 anchor_right_x,
                 bar.appbar_rect.bottom,
@@ -9657,6 +9679,8 @@ fn run_windows_host() {
                 }
                 let unavailable = cc.nav.audio_unavailable;
                 cc.nav = CenterNav::default();
+                cc.nav.board=Some(board);
+                cc.level_keys=keys;
                 cc.nav.sizes=shell_protocol::cc_tile_sizes(&self.config.cc_tiles,&self.config.cc_sizes);
                 cc.nav.modules=self.config.cc_modules;
                 cc.nav.audio_unavailable = unavailable;
@@ -10849,6 +10873,9 @@ fn run_windows_host() {
                 cc.edit_active = true;
                 cc.edit_save_error=false;
                 cc.edit_sizes=self.config.cc_sizes.clone();
+                cc.edit_grid=self.config.cc_grid.clone();
+                cc.edit_auto=self.config.cc_auto_fill;
+                if let Some(b)=cc.nav.board{b.store(&cc.edit_cc_draft,&cc.level_keys,&mut cc.edit_grid);}
                 cc.edit_nav=cc.nav.clone();
                 cc.edit_nav.gallery=false;
                 cc.edit_nav.gallery_scroll.snap(0.);
@@ -25090,7 +25117,15 @@ fn run_windows_host() {
                         KeyAction::Adjust(a,step) => adjusted=Some((a,step)),
                         KeyAction::Reorder(src,dst) => {
                             if src < cc.edit_cc_draft.len() && dst < cc.edit_cc_draft.len() {
-                                cc.edit_cc_draft.swap(src,dst);
+                                if let Some(b)=nav.board{
+                                    let mut c=b.cells[src];let dest=b.cells[dst];
+                                    c.x=dest.x.min(b.cols-c.w);c.y=dest.y;
+                                    let moved=b.place(src,c);
+                                    if nav.unlocked||moved.cells[12..]==b.cells[12..]{
+                                        moved.store(&cc.edit_cc_draft,&cc.level_keys,&mut cc.edit_grid);
+                                        nav.board=Some(moved);
+                                    }
+                                }else{cc.edit_cc_draft.swap(src,dst);}
                             }
                         }
                         KeyAction::Handled => {}
@@ -25101,6 +25136,45 @@ fn run_windows_host() {
                     let _ = app.render_control_center_internal();
                 });
                 if activated.is_none() && adjusted.is_none() {return LRESULT(0);}
+            }
+            if matches!(msg,WM_LBUTTONDOWN|WM_MOUSEMOVE|WM_LBUTTONUP|0x0215) || (msg==WM_KEYDOWN&&wparam.0==27) {
+                let handled=UI_APP.with(|cell|{
+                    let Ok(mut guard)=cell.try_borrow_mut() else{return false};
+                    let Some(app)=guard.as_mut() else{return false};
+                    let Some(cc)=app.control_center.as_ref().filter(|c|c.edit_active&&!c.edit_closing&&c.edit_drag_id.is_none())else{return false};
+                    let sc=96./cc.surface.dpi.max(96.);
+                    let (x,y)=((lparam.0&0xffff)as i16 as f32*sc,(lparam.0>>16)as i16 as f32*sc);
+                    if msg!=WM_LBUTTONDOWN&&cc.edit_nav.gesture.is_none(){return false}
+                    let layout=app.live_edit_layout(cc,cc.surface.width_px as f32*sc,cc.surface.height_px as f32*sc);
+                    let cc=app.control_center.as_mut().unwrap();
+                    let nav=&mut cc.edit_nav;
+                    if msg==WM_LBUTTONDOWN{
+                        if x>layout.width-10.||!nav.grid_down(layout,x,y){return false}
+                    }else if msg==WM_MOUSEMOVE{
+                        nav.grid_move(x,y);
+                    }else if msg==WM_LBUTTONUP && layout.viewport().contains(x,y){
+                        nav.grid_move(x,y);
+                        if let Some((i,sx,sy,resize,_))=nav.gesture.take() && let Some(b)=nav.board{
+                            b.store(&cc.edit_cc_draft,&cc.level_keys,&mut cc.edit_grid);
+                            let r=layout.tile(i);
+                            if !resize&&(sx-x).abs()+(sy-y).abs()<6.&&sx<r.x+21.&&sy<r.y+21.{
+                                if i<12{let id=cc.edit_cc_draft.remove(i);cc.edit_grid.remove(&id);}
+                                else if let Some(id)=cc.level_keys.get(i-12) && let Some(slot)=cc.edit_grid.get_mut(id){slot[4]|=2;}
+                                nav.adjust=None;
+                            }
+                        }
+                        app.relayout_control_center_window(true);
+                    }else{nav.grid_cancel();}
+                    app.ensure_anim_running();
+                    let _=app.render_control_center_internal();
+                    true
+                });
+                if handled{
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{SetCapture,ReleaseCapture};
+                    if msg==WM_LBUTTONDOWN{let _=SetCapture(hwnd);}
+                    if msg==WM_LBUTTONUP||msg==WM_KEYDOWN{let _=ReleaseCapture();}
+                    return LRESULT(0);
+                }
             }
             if matches!(msg,WM_LBUTTONDOWN|WM_MOUSEMOVE|WM_LBUTTONUP) {
                 let consumed=UI_APP.with(|cell| {
@@ -25609,9 +25683,10 @@ fn run_windows_host() {
                                 let ratio = app.control_center.as_ref().map(|cc| {
                                     let scale = 96.0 / cc.surface.dpi.max(96.0);
                                     let w_dip = cc.surface.width_px as f32 * scale;
-                                    let sl_l = 20.0;
-                                    let sl_r = w_dip - 20.0;
-                                    (((x_px * scale) - sl_l) / (sl_r - sl_l).max(1.0)).clamp(0.0, 1.0)
+                                    let i=cc.level_keys.len().saturating_sub(1);
+                                    ControlLayout::new(w_dip,cc.surface.height_px as f32*scale,app.config.cc_tiles.len(),i,
+                                        app.qs_state.lock().is_ok_and(|s|!s.media_title.is_empty()),app.config.topbar_bottom).with_nav(&cc.nav)
+                                        .level_ratio(i,x_px*scale,y_px*scale)
                                 }).unwrap_or(0.5);
                                 if let Some(audio) = &app.audio_monitor {
                                     let _ = audio.set_volume(ratio);
@@ -25632,9 +25707,10 @@ fn run_windows_host() {
                                 if let Some(cc) = &mut app.control_center {
                                     let scale = 96.0 / cc.surface.dpi.max(96.0);
                                     let w_dip = cc.surface.width_px as f32 * scale;
-                                    let sl_l = 14.0 + 6.0;
-                                    let sl_r = w_dip - 14.0 - 6.0;
-                                    let ratio = (((x_px * scale) - sl_l) / (sl_r - sl_l).max(1.0)).clamp(0.0, 1.0);
+                                    let slot=if let ControlCenterAction::MonitorBrightnessSlider(i,_)=cc.press_origin{i}else{return};
+                                    let ratio=ControlLayout::new(w_dip,cc.surface.height_px as f32*scale,app.config.cc_tiles.len(),cc.level_keys.len().saturating_sub(1),
+                                        app.qs_state.lock().is_ok_and(|s|!s.media_title.is_empty()),app.config.topbar_bottom).with_nav(&cc.nav)
+                                        .level_ratio(slot,x_px*scale,y_px*scale);
                                     let mi = cc.dragging_monitor_idx.unwrap_or(0);
                                     cc.brightness = ratio;
                                     ui_update = Some((mi, ratio));
@@ -25849,7 +25925,7 @@ fn run_windows_host() {
                                             match ehit {
                                                 ControlCenterAction::EditUnlock => nav.unlocked=!nav.unlocked,
                                                 ControlCenterAction::EditMoveMedia if nav.unlocked => nav.modules^=1,
-                                                ControlCenterAction::EditSwapSliders if nav.unlocked => nav.modules^=2,
+                                                ControlCenterAction::EditSwapSliders => cc.edit_auto=!cc.edit_auto,
                                                 ControlCenterAction::EditMoveSliders if nav.unlocked =>
                                                     nav.modules=(nav.modules&3)|((((nav.modules>>2)+1)%3)<<2),
                                                 ControlCenterAction::EditGallery => {
@@ -25871,6 +25947,8 @@ fn run_windows_host() {
                                             next.cc_tiles=cc.edit_cc_draft.clone();
                                             next.cc_sizes=cc.edit_sizes.clone();
                                             next.cc_modules=cc.edit_nav.modules;
+                                            next.cc_grid=cc.edit_grid.clone();
+                                            next.cc_auto_fill=cc.edit_auto;
                                             cc.edit_save_error=app.config_store.save(&next).is_err();
                                             if !cc.edit_save_error {
                                                 app.config=next;

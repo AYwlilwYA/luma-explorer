@@ -5,6 +5,7 @@
 /// Per-monitor physical DDC/CI brightness info (Twinkle Tray style).
 #[derive(Debug, Clone)]
 pub struct MonitorBrightnessInfo {
+    pub layout_key: String,
     pub index: usize,
     pub name: String,
     pub is_primary: bool,
@@ -313,7 +314,7 @@ mod win_audio {
     /// Enumerates all connected monitors and reads each monitor's live DDC/CI brightness
     /// (call on a background thread; never blocks UI).
     pub fn list_ddc_monitors() -> Vec<super::MonitorBrightnessInfo> {
-        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFOEXW, EnumDisplayDevicesW, DISPLAY_DEVICEW};
         let mut hmons: Vec<HMONITOR> = Vec::new();
         let mut out = Vec::new();
         unsafe {
@@ -324,11 +325,18 @@ mod win_audio {
                 LPARAM(&mut hmons as *mut Vec<HMONITOR> as isize),
             );
             for (idx, hmon) in hmons.into_iter().enumerate() {
-                let mut mi = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                let (is_primary, res_tag) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let mut ex = MONITORINFOEXW::default();
+                ex.monitorInfo.cbSize=std::mem::size_of::<MONITORINFOEXW>() as u32;
+                let mut layout_key=format!("brightness:slot:{idx}");
+                let (is_primary, res_tag) = if GetMonitorInfoW(hmon, &mut ex.monitorInfo).as_bool() {
+                    // 与亮度探测共用工作线程，优先采用设备接口路径。
+                    let mut dev=DISPLAY_DEVICEW{cb:std::mem::size_of::<DISPLAY_DEVICEW>() as u32,..Default::default()};
+                    let id=if EnumDisplayDevicesW(windows::core::PCWSTR(ex.szDevice.as_ptr()),0,&mut dev,1).as_bool() && dev.DeviceID[0]!=0{
+                        &dev.DeviceID[..]
+                    }else{&ex.szDevice[..]};
+                    let end=id.iter().position(|v|*v==0).unwrap_or(id.len());
+                    if end>0{layout_key=format!("brightness:{}",String::from_utf16_lossy(&id[..end]));}
+                    let mi=ex.monitorInfo;
                     let w = mi.rcMonitor.right - mi.rcMonitor.left;
                     let h = mi.rcMonitor.bottom - mi.rcMonitor.top;
                     ((mi.dwFlags & 1) != 0, format!("{w}×{h}"))
@@ -381,6 +389,7 @@ mod win_audio {
                     format!("显示器 {} ({role})", idx + 1)
                 };
                 out.push(super::MonitorBrightnessInfo {
+                    layout_key,
                     index: idx,
                     name,
                     is_primary,

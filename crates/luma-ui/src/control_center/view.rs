@@ -1622,7 +1622,7 @@ pub fn render_luma_control_center_modular(
         let foot_y = layout.footer_y() + body_y_shift - layout.shift();
         if extras.nav.editing {
             canvas.draw_text_centered(
-                "右键调整大小 · 拖动排序 · 点击移除",
+                "右键调整 · 拖动排布 · 点减号移除",
                 RectF::new(8.0, foot_y, w - 16.0, 30.0),
                 TextStyle::Caption,
                 palette.text_secondary.mul_alpha(a0),
@@ -1854,10 +1854,11 @@ pub fn render_luma_control_center_edit(
                     }
                 }
                 ControlCenterAction::EditMoveMedia => "移至另一侧",
+                ControlCenterAction::EditSwapSliders if l.board.is_some()=>if l.board.unwrap().auto{"自动补位 ✓"}else{"自动补位"},
                 ControlCenterAction::EditSwapSliders => "交换顺序",
                 _ => "移动滑块组",
             };
-            if act != ControlCenterAction::EditUnlock && act != ControlCenterAction::EditMoveMedia {
+            if l.board.is_none() && act != ControlCenterAction::EditUnlock && act != ControlCenterAction::EditMoveMedia {
                 canvas.push_clip(layout.view);
             }
             let pill = RectF::new(r.x + 2.0, r.y + r.h * 0.5 - 15.0, r.w - 4.0, 30.0);
@@ -1866,9 +1867,9 @@ pub fn render_luma_control_center_edit(
                 pill,
                 act,
                 label,
-                act == ControlCenterAction::EditUnlock && edit.nav.unlocked,
+                (act == ControlCenterAction::EditUnlock && edit.nav.unlocked)||(act==ControlCenterAction::EditSwapSliders && l.board.is_some_and(|b|b.auto)),
             );
-            if act != ControlCenterAction::EditUnlock && act != ControlCenterAction::EditMoveMedia {
+            if l.board.is_none() && act != ControlCenterAction::EditUnlock && act != ControlCenterAction::EditMoveMedia {
                 canvas.pop_clip();
             }
         }
@@ -1882,11 +1883,7 @@ pub fn render_luma_control_center_edit(
             if edit.dragging_id.as_ref() == Some(&t.id) {
                 continue;
             }
-            let bx = if ControlLayout::size(l.sizes, i) == 1 {
-                r.x + r.w * 0.5 - 18.0
-            } else {
-                r.x + 7.0
-            };
+            let bx=r.x+8.;
             let by = r.y + 8.0;
             canvas.fill_rounded(
                 RectF::new(bx - 8.0, by - 8.0, 16.0, 16.0),
@@ -1901,6 +1898,20 @@ pub fn render_luma_control_center_edit(
                 1.6,
                 palette.card_bg.with_alpha(a),
             );
+        }
+        if let Some(b)=l.board{
+            for i in 12..super::grid::MAX{
+                if b.cells[i].w==0{continue}
+                let r=l.tile(i);
+                if edit.nav.unlocked{
+                    canvas.fill_rounded(RectF::new(r.x,r.y,16.,16.),8.,palette.text_primary.mul_alpha(a));
+                    canvas.draw_line(r.x+4.,r.y+8.,r.x+12.,r.y+8.,1.6,palette.card_bg.mul_alpha(a));
+                }
+            }
+            if let Some((i,_,_,_,_))=edit.nav.gesture{
+                let r=l.tile(i);
+                canvas.stroke_rounded(r.inset(1.,1.),9.,2.,palette.accent.mul_alpha(a));
+            }
         }
         if let Some((r, b)) = layout.page().focus_rect(edit.nav.focus) {
             canvas.stroke_rounded(r.inset(1.0, 1.0), b, 2.0, palette.accent.mul_alpha(a));
