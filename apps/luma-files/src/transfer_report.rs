@@ -444,7 +444,7 @@ impl History {
             .collect();
         let title = format!("{}记录  #{}    ·    {} / {}", r.verb, r.id, page + 1, total);
         let note = r.reason.as_deref().unwrap_or(if filtered {
-            "S 选中当前窗格内未完成的源项    ·    Ctrl+C 复制全部筛选页"
+            "S 选中未完成源项，优先当前栏    ·    Ctrl+C 复制全部筛选页"
         } else if r.incomplete.is_empty() {
             "Ctrl+C 复制本次明细"
         } else {

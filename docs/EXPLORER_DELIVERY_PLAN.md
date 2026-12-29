@@ -931,3 +931,14 @@
 ### 127 云盘和设备并发任务
 - 回退点 rollback/cloud127。apps/luma-files/src/cloud.rs 为云文件任务绑定批次 ID，区分核对、等待确认、执行、等待同步应用与取消。文件夹确认期间隐藏对应按钮。main.rs 共用 150ms 计时器，状态变化刷新底栏和更多菜单，两类任务都结束后停止计时。日志 luma_files::cloud 记录取消的批次号。renderer.rs、transfer_report.rs 使用 crates/luma-ui/src/widgets.rs 的 draw_button、量字、悬停及按压反馈。宽度不足时先收起目录类别、缩短文案，再保留操作名。云盘数字按已处理项目计，设备数字为当前来源序号，成功数以报告为准。
 - 固定客机 guestlab/c127.cmd，vm-out/cloud127/provider.log 的 Windows Cloud Files 受控提供程序验证离线、首次取数取消、重试完成、保留和取消固定、文件夹替换拒绝。并发界面用模拟任务，先取消云盘，waiting.png 到 deviceonly.png 设备从第 3 项推进到第 5 项。第二轮压缩文案后 guestlab/c127b.cmd，vm-out/cloud127b/tests.log 16 通过，stdout.txt 两项分别取消。narrow.png 530px 同时显示云盘下载 2/12 和设备复制 1/12，cloudonly.png 确认先取消设备后云盘仍等待。生产构建通过，客机已关机复位。未使用真实云盘账户和实体手机。
+
+### 128–131 完全接管前已最小化的 Windows 设置
+- 回退点 rollback/rejoin131。固定 Win10 17763 客机先打开设置，最小化等待内容窗口脱离，再退出 Explorer。与 108 先退出 Explorer 再最小化分开验收。通过条件包括原进程和外框不变、内容重新挂接、前台焦点可用、按 Tab 后设置页内焦点实际移动。排除状态栏时钟、光标和 Dock 的变化。
+- 128/129 使用未合入的窗口配对探针。Explorer 在场时原窗口恢复成功。无桌面宿主，以及由 Luma 完全接管两种情况下，外框都能回到前台，内容窗口仍无父窗口。vm-out/rejoin129/run.log 与 rejoin.err 记录 window_unconfirmed。after.png 与 tab.png 相同，tab2.png 仅顶栏变化。不能据此认定设置可操作。
+- 130 对照试验读取到一个 AppListEntry。完全接管下调用前原设置进程 20 个线程均挂起，LaunchAsync 返回 false，1.5 秒后已找不到原进程，最小化外框仍在。未证明退出原因，不将此调用加入自动重试。
+- 131 固定客机 guestlab/r131.cmd，21/21 个设置线程处于挂起。vm-out/rejoin131/report.log 在 16:27:58 进入包恢复试验，到 16:29:03 仍未记录调用结果，resume_wait.png 未出现设置页。取样未区分 COM 对象创建、Resume 和释放耗时。未启用调试，未接入产品。客机已关机复位。
+
+### 132 双栏传输记录定位
+- 回退点 rollback/rejoin131。沿用 crates/luma-ui/src/dialog.rs 的 ReportSelect 按钮、S 键、悬停与按压反馈。apps/luma-files/src/main.rs 调用 state.rs 的 select_unfinished_sources，先按当前栏实际行布局查找，无匹配时才检查可见的另一栏。沿用切栏、滚动定位、首选项预览与提示。保持非目标栏选择，不跨标签，不自动重试或删除。luma_files::results 的 reselect_visible 调试日志增加窗格标识，不记录路径。
+- 验收入口 guestlab/s132.cmd。设备错误回执使用样本，验证单栏隐藏、另一栏过滤、切换焦点、选中位置、原栏选择保留和两栏同时匹配时的优先级。
+- 固定 Win10 客机 vm-out/select132/files.log 17 项通过，2 项需独立设备夹具的用例跳过。studio.log 12 项通过。覆盖状态逻辑，尚未实测鼠标点击后的双栏滚动、真实手机或云同步故障。客机已关机复位。

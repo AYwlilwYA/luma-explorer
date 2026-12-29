@@ -3671,30 +3671,39 @@ impl LumaFilesState {
         let wanted = self.transfer_history.unfinished_sources();
         let total = wanted.len();
         if total == 0 { return (0, 0); }
-        let pane = self.current_tab().active();
-        let layout = self.row_layout(pane, self.pane_view(pane));
-        let mut first = None;
-        let mut selected = HashSet::new();
-        let mut visit = |i: usize| {
-            let path = &pane.entries[i].full_path;
-            if wanted.contains(path.as_path()) && let Some(text) = path.to_str() {
-                if first.is_none() { first = Some((i, text.to_owned())); }
-                selected.insert(text.to_owned());
+        let tab = self.current_tab();
+        let active = tab.active_pane;
+        let find = |side| {
+            let pane = tab.pane(side);
+            let layout = self.row_layout(pane, self.pane_view(pane));
+            let mut first = None;
+            let mut selected = HashSet::new();
+            let mut visit = |i: usize| {
+                let path = &pane.entries[i].full_path;
+                if wanted.contains(path.as_path()) && let Some(text) = path.to_str() {
+                    if first.is_none() { first = Some((i, text.to_owned())); }
+                    selected.insert(text.to_owned());
+                }
+            };
+            if layout.group != GroupByField::None && layout.device_sections.is_none() {
+                for (_, item) in &layout.grouped {
+                    if let DisplayItem::Row(i) = item { visit(*i); }
+                }
+            } else {
+                for pos in 0..layout.count() { visit(layout.original(pos)); }
             }
+            let (i, primary) = first?;
+            Some((side, layout.position(i), primary, selected))
         };
-        if layout.group != GroupByField::None && layout.device_sections.is_none() {
-            for (_, item) in &layout.grouped {
-                if let DisplayItem::Row(i) = item { visit(*i); }
-            }
-        } else {
-            for pos in 0..layout.count() { visit(layout.original(pos)); }
-        }
-        let Some((i, primary)) = first else { return (0, total); };
+        // 当前栏有匹配就留在原处，另一栏只在可见且当前栏无结果时检查。
+        let found = find(active).or_else(|| if tab.dual_pane { find(active.other()) } else { None });
+        let Some((side, anchor, primary, selected)) = found else { return (0, total); };
+        if side != active { self.activate_pane(side); }
         let count = selected.len();
         let pane = self.current_tab_mut().active_mut();
         pane.selected_paths = selected;
         pane.primary_selected = Some(primary);
-        pane.selection_anchor = layout.position(i);
+        pane.selection_anchor = anchor;
         self.kb_focus_idx = pane.selection_anchor;
         (count, total)
     }
@@ -4655,6 +4664,40 @@ mod tests {
         assert_eq!(p.select_pending(), Some(path));
         assert_eq!(p.selection_anchor, Some(40));
         assert!(p.pending_select.is_none());
+    }
+
+    #[test]
+    fn unfinished_selection_finds_visible_peer_without_replacing_destination_selection() {
+        use crate::transfer_report::{Outcome, Report};
+        let mut st = LumaFilesState::new("test".into());
+        let tab = st.current_tab_mut();
+        tab.left.entries = vec![mk_row("destination", false, 0, 0, None)];
+        tab.left.primary_selected = Some(r"F:\test\destination".into());
+        tab.left.selected_paths.insert(r"F:\test\destination".into());
+        tab.right.entries = ["done", "retry"].map(|n| mk_row(n, false, 0, 0, None)).to_vec();
+        let paths = tab.right.entries.iter().map(|r| r.full_path.clone()).collect();
+        let report = Report::new(8, "设备复制", "target".into(), std::sync::Arc::new(paths),
+            vec![Outcome::Complete, Outcome::DeviceError(0x80270027)], None);
+        st.transfer_history.push(std::sync::Arc::new(report));
+        st.transfer_history.open(420.);
+        st.transfer_history.toggle_filter(&mut st.conflict_dialog);
+        st.current_tab_mut().dual_pane = false;
+        assert_eq!(st.select_unfinished_sources(), (0, 1));
+        st.current_tab_mut().dual_pane = true;
+        st.current_tab_mut().right.search_query = "done".into();
+        assert_eq!(st.select_unfinished_sources(), (0, 1));
+        assert_eq!(st.current_tab().active_pane, PaneId::Left);
+        st.current_tab_mut().right.search_query = "retry".into();
+        assert_eq!(st.select_unfinished_sources(), (1, 1));
+        let tab = st.current_tab();
+        assert_eq!(tab.active_pane, PaneId::Right);
+        assert!(tab.left.selected_paths.contains(r"F:\test\destination"));
+        assert_eq!(tab.right.primary_selected.as_deref(), Some(r"F:\test\retry"));
+        assert_eq!(tab.right.selection_anchor, Some(0));
+        assert_eq!(tab.right.selected_paths.len(), 1);
+        st.current_tab_mut().left.entries.push(mk_row("retry", false, 0, 0, None));
+        assert_eq!(st.select_unfinished_sources(), (1, 1));
+        assert_eq!(st.current_tab().active_pane, PaneId::Right);
     }
 
     #[test]

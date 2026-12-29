@@ -1488,7 +1488,7 @@ mod win_app {
         fn finish_dialog(&mut self, hit: DialogHit) {
             if let Some(filtered) = self.demo_dialog.report_filtered() {
                 if hit == DialogHit::ReportSelect {
-                    self.demo_toast_stack.push("选中源项", "演示仅选取当前窗格中可见的未完成项", ToastTone::Success, None, 3.5);
+                    self.demo_toast_stack.push("选中源项", "优先选中当前栏可见的未完成项，无匹配时查找另一栏", ToastTone::Success, None, 3.5);
                     self.demo_dialog.close();
                     self.dirty = true;
                     return;

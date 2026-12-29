@@ -6416,11 +6416,11 @@ mod win_app {
                     }
                     DialogHit::ReportSelect => {
                         let (count, total) = ctx.state.select_unfinished_sources();
-                        tracing::debug!(target:"luma_files::results", count, total, "reselect_visible");
+                        tracing::debug!(target:"luma_files::results", count, total, side=?ctx.state.current_tab().active_pane, "reselect_visible");
                         if count == 0 {
                             let msg = &mut ctx.state.conflict_dialog.message;
                             msg.truncate(msg.match_indices('\n').nth(1).map_or(msg.len(), |(i,_)| i));
-                            msg.push_str("\n当前窗格没有匹配项，请打开源目录或检查筛选条件");
+                            msg.push_str("\n未找到可见源项，请打开源目录或检查筛选和折叠分组");
                         } else {
                             ctx.state.transfer_history.close();
                             ctx.state.conflict_dialog.close();
