@@ -85,6 +85,24 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// 仅维护本地缓存，绝不访问被索引的卷。正在构建或有读者时稍后再试。
+    pub fn checkpoint_idle(database: &Path) -> Result<u64, Error> {
+        if !database.is_absolute() { return Err(Error::InvalidInput); }
+        let mut wal = database.as_os_str().to_os_string();
+        wal.push("-wal");
+        let len = match std::fs::symlink_metadata(&wal) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            _ => return Err(Error::InvalidInput),
+        };
+        if len <= crate::index::WAL_RETAIN_BYTES as u64 { return Ok(0); }
+        if !std::fs::symlink_metadata(database)?.is_file() { return Err(Error::InvalidInput); }
+        let _guard = writer_lock(database)?;
+        Index::checkpoint_idle(database)?;
+        tracing::debug!(previous_bytes = len, "idle index WAL checkpoint complete");
+        Ok(len)
+    }
+
     pub fn start(drive: char, database: impl Into<PathBuf>) -> Result<Self, Error> {
         let database = database.into();
         if !drive.is_ascii_alphabetic() || !database.is_absolute() {

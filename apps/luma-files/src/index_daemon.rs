@@ -120,6 +120,7 @@ pub enum DaemonResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
     Help,
+    CheckpointIdle(char),
     Request { req: DaemonRequest, json: bool },
 }
 
@@ -133,6 +134,7 @@ pub fn cli_usage() -> &'static str {
         "  luma-files.exe cli dir-size <path> [--json]\n",
         "  luma-files.exe cli ls <path> [--hidden] [--limit <n>] [--json]\n",
         "  luma-files.exe cli stat <path> [--json]\n",
+        "  luma-files.exe cli checkpoint-idle <letter>\n",
         "  luma-files.exe cli shutdown [--json]\n",
     )
 }
@@ -148,6 +150,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     let rest = &args[1..];
     let mut json = false;
     match sub {
+        "checkpoint-idle" => match rest {
+            [arg] if arg.len() == 1 && arg.as_bytes()[0].is_ascii_alphabetic() =>
+                Ok(CliAction::CheckpointIdle((arg.as_bytes()[0] as char).to_ascii_uppercase())),
+            _ => Err("checkpoint-idle requires a single drive letter".into()),
+        },
         "ping" => {
             for a in rest {
                 if a == "--json" {
@@ -765,12 +772,25 @@ mod win_impl {
         std::thread::Builder::new()
             .name("luma-index-coordinator".into())
             .spawn(move || {
+                let mut missing = Vec::new();
+                let mut last_idle = None::<Instant>;
                 loop {
                     if state.shutdown.load(Ordering::Relaxed) {
                         break;
                     }
                     // Discover fixed non-cloud NTFS volumes
                     let fixed_drives = crate::engine_worker::fixed_drive_letters();
+
+                    // 两轮均未发现时释放旧卷的写锁，避免盘符重用后沿用旧任务。
+                    if !fixed_drives.is_empty() {
+                        if let Ok(mut engines) = state.engines.write() {
+                            engines.retain(|drv, _| fixed_drives.contains(drv) || !missing.contains(drv));
+                            missing = engines.keys().filter(|d| !fixed_drives.contains(d)).copied().collect();
+                        }
+                        if let Ok(mut pending) = state.pending_drives.lock() {
+                            pending.retain(|drv| fixed_drives.contains(drv));
+                        }
+                    }
 
                     // Check if any volume is currently doing a cold build
                     let mut any_cold_building = state
@@ -786,7 +806,7 @@ mod win_impl {
                         })
                         .unwrap_or(false);
 
-                    for drv in fixed_drives {
+                    for &drv in &fixed_drives {
                         let already = state
                             .engines
                             .read()
@@ -836,6 +856,18 @@ mod win_impl {
                                 && let Ok(mut w) = state.engines.write()
                             {
                                 w.insert(drv, eng);
+                            }
+                        }
+                    }
+
+                    if !any_cold_building && last_idle.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
+                        last_idle = Some(Instant::now());
+                        for drive in 'A'..='Z' {
+                            if state.shutdown.load(Ordering::Relaxed) { break; }
+                            if fixed_drives.contains(&drive) { continue; }
+                            let path = crate::engine_worker::mft_db_path(drive);
+                            if Engine::checkpoint_idle(&path).is_err() {
+                                tracing::debug!(target: "luma_files::index", %drive, "idle checkpoint deferred");
                             }
                         }
                     }
@@ -1053,6 +1085,12 @@ mod win_impl {
             }
         };
         let (req, json) = match action {
+            CliAction::CheckpointIdle(drive) => {
+                match Engine::checkpoint_idle(&crate::engine_worker::mft_db_path(drive)) {
+                    Ok(bytes) => { println!("checkpointed_wal_bytes={bytes}"); return 0; }
+                    Err(e) => { eprintln!("checkpoint deferred: {e}"); return 1; }
+                }
+            }
             CliAction::Help => {
                 print!("{}", cli_usage());
                 return 0;
@@ -1247,5 +1285,13 @@ mod tests {
         let s = serde_json::to_string(&req).unwrap();
         let back: DaemonRequest = serde_json::from_str(&s).unwrap();
         assert_eq!(req, back);
+    }
+}
+
+#[test]
+fn checkpoint_idle_only_accepts_drive_letters() {
+    assert_eq!(parse_cli_args(&["checkpoint-idle".into(), "j".into()]), Ok(CliAction::CheckpointIdle('J')));
+    for bad in ["", ":", "J:", "../C", "1", "数据库"] {
+        assert!(parse_cli_args(&["checkpoint-idle".into(), bad.into()]).is_err());
     }
 }

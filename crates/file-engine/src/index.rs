@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const APPLICATION_ID: i32 = 0x4b53_4645;
 const SCHEMA_VERSION: i32 = 2;
 // 只限制日志复用后的保留量。大事务和活跃读者仍可暂时超过此值。
-const WAL_RETAIN_BYTES: i64 = 8 * 1024 * 1024;
+pub(crate) const WAL_RETAIN_BYTES: i64 = 8 * 1024 * 1024;
 const LINK_SCHEMA: &str = "
 CREATE UNIQUE INDEX entries_by_file ON entries(file_id, parent, name);
 CREATE TABLE pending_links(file_id INTEGER PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0);";
@@ -160,7 +160,7 @@ pub struct SearchPage {
     pub(crate) volume: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Checkpoint {
     pub volume: String,
     pub journal: u64,
@@ -244,6 +244,24 @@ impl Index {
         db.pragma_update(None, "synchronous", "FULL")?;
         db.pragma_update(None, "journal_size_limit", WAL_RETAIN_BYTES)?;
         Ok(Self(db))
+    }
+
+    // 休眠卷只合并已提交日志，不建表、不迁移、不改卷标识或 USN。
+    #[cfg(windows)]
+    pub(crate) fn checkpoint_idle(path: &Path) -> Result<(), Error> {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.busy_timeout(Duration::ZERO)?;
+        let (id, schema) = db_metadata(&db)?;
+        if id != APPLICATION_ID || !matches!(schema, 1 | SCHEMA_VERSION) {
+            return Err(Error::UnexpectedDatabase);
+        }
+        let before = checkpoint(&db)?.ok_or(Error::UnexpectedDatabase)?;
+        if before.volume.is_empty() { return Err(Error::UnexpectedDatabase); }
+        let (busy, pages): (i32, i32) = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [],
+            |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if busy != 0 || pages != 0 { return Err(Error::Busy); }
+        if checkpoint(&db)?.as_ref() != Some(&before) { return Err(Error::OutcomeUnknown); }
+        Ok(())
     }
 
     // 仅由持写入锁的索引线程调用。由 SQLite 判断是否仍有读者，绝不直接改动旁文件。
@@ -852,4 +870,30 @@ fn index_wal_trim_preserves_reader_and_checkpoint() {
     assert_eq!(writer.0.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0)).unwrap(), 500);
     let check: String = reader.0.query_row("PRAGMA quick_check", [], |r| r.get(0)).unwrap();
     assert_eq!(check, "ok");
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "needs an isolated LUMA_WAL_LAB"]
+fn idle_wal_respects_locks_and_preserves_index() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let path = PathBuf::from(std::env::var_os("LUMA_WAL_LAB").unwrap()).join("idle143.db");
+    std::fs::File::create_new(&path).unwrap();
+    let writer = Index::open_writer(&path).unwrap();
+    writer.0.execute_batch("INSERT INTO checkpoint VALUES(1,'lab',1,10,1,0); CREATE TABLE payload(data BLOB);").unwrap();
+    let reader = Index::open_reader(&path).unwrap();
+    let hold = reader.0.unchecked_transaction().unwrap();
+    let _ = reader.checkpoint().unwrap();
+    writer.0.execute_batch("BEGIN; INSERT INTO payload VALUES(zeroblob(12582912)); UPDATE checkpoint SET next_usn=90; COMMIT;").unwrap();
+    let guard = std::fs::OpenOptions::new().create_new(true).write(true).share_mode(0)
+        .open(path.with_extension("db.writer.lock")).unwrap();
+    assert!(matches!(crate::Engine::checkpoint_idle(&path), Err(Error::Io(_))));
+    drop(guard);
+    assert!(matches!(crate::Engine::checkpoint_idle(&path), Err(Error::Busy)));
+    assert_eq!(reader.checkpoint().unwrap().unwrap().next_usn, 10);
+    hold.commit().unwrap();
+    assert!(crate::Engine::checkpoint_idle(&path).unwrap() > WAL_RETAIN_BYTES as u64);
+    assert_eq!(crate::Engine::checkpoint_idle(&path).unwrap(), 0);
+    assert_eq!(reader.checkpoint().unwrap().unwrap().next_usn, 90);
+    assert_eq!(reader.0.query_row("SELECT length(data) FROM payload", [], |r| r.get::<_,i64>(0)).unwrap(), 12582912);
 }
