@@ -1476,21 +1476,29 @@ pub fn render_luma_control_center_modular(
                 }
                 canvas.draw_proximity_reveal(r,10.,palette,a,false);
                 let compact=c.small()||c.vertical();
-                let ix=if compact{center}else{r.x+21.};
+                let gap=if extras.nav.editing && extras.nav.unlocked{10.}else{0.};
+                let ix=if compact{center}else{r.x+21.+gap};
                 let iy=if c.small(){r.y+r.h*0.5-10.}else{r.y+19.};
                 if audio{
                     draw_luma_icon(canvas,if muted{LumaIcon::VolumeMuted}else{LumaIcon::Volume},ix,iy,19.,palette.text_primary.mul_alpha(a));
                 }else{
                     crate::icons::d2d::draw_sun_icon(canvas,ix,iy,19.,value,palette.accent.mul_alpha(a),palette.text_primary.mul_alpha(a));
                 }
-                let pct=format!("{}%{}",(level*100.).round() as u32,if audio&&!compact{" ›"}else{""});
+                let pct=if layout.detail.is_some()&&r.h>=132.{if audio{"混音器 ›".to_owned()}else{String::new()}}else{format!("{}%{}",(level*100.).round() as u32,if audio&&!compact{" ›"}else{""})};
                 if compact{
                     let caption=if audio{pct}else{format!("{} · {}",i+1,pct)};
                     canvas.draw_text_centered(&caption,RectF::new(r.x,iy+13.,r.w,18.),TextStyle::Caption,palette.text_primary.mul_alpha(a));
                 }else{
                     let name=if !audio && r.w<240.{format!("亮度 {}",i+1)}else{name.to_owned()};
-                    canvas.draw_text(&name,RectF::new(r.x+38.,iy-10.,(r.w-96.).max(1.),21.),TextStyle::Caption,palette.text_primary.mul_alpha(a));
+                    canvas.draw_text(&name,RectF::new(r.x+38.+gap,iy-10.,(r.w-96.-gap).max(1.),21.),TextStyle::Caption,palette.text_primary.mul_alpha(a));
                     canvas.draw_text_centered(&pct,RectF::new(r.right()-58.,iy-10.,54.,21.),TextStyle::Caption,palette.text_primary.mul_alpha(a));
+                }
+                if layout.detail==Some(i)&&r.h>=132.{
+                    let cy=r.y+r.h*0.43;
+                    let accent=palette.accent.mul_alpha(a);
+                    if audio{draw_luma_icon(canvas,if muted{LumaIcon::VolumeMuted}else{LumaIcon::Volume},center,cy-16.,36.,accent)}
+                    else{crate::icons::d2d::draw_sun_icon(canvas,center,cy-16.,38.,value,accent,palette.text_primary.mul_alpha(a));}
+                    canvas.draw_text_centered(&format!("{:.0}%",level*100.),RectF::new(r.x,cy+8.,r.w,28.),TextStyle::Heading,palette.text_primary.mul_alpha(a));
                 }
                 if !c.fill()&&!c.small(){
                     if c.vertical(){
@@ -1861,7 +1869,7 @@ pub fn render_luma_control_center_edit(
                     }
                 }
                 ControlCenterAction::EditMoveMedia => "移至另一侧",
-                ControlCenterAction::EditSwapSliders if l.board.is_some()=>if l.board.unwrap().auto{"自动补位 ✓"}else{"自动补位"},
+                ControlCenterAction::EditSwapSliders if l.board.is_some()=>if w<322.{"补位"}else if l.board.unwrap().auto{"自动补位 ✓"}else{"自动补位"},
                 ControlCenterAction::EditSwapSliders => "交换顺序",
                 _ => "移动滑块组",
             };
@@ -1923,7 +1931,7 @@ pub fn render_luma_control_center_edit(
                 canvas.stroke_rounded(r.inset(2.5,2.5),rad-2.5,5.,palette.text_primary.mul_alpha(a));
                 canvas.pop_clip();
                 let label=format!("{} × {}",b.cells[i].h,b.cells[i].w);
-                let badge=RectF::new(r.right()-58.,r.bottom()-30.,42.,19.);
+                let badge=RectF::new(r.right()-56.,r.bottom()-21.,40.,18.);
                 canvas.fill_rounded(badge,5.,palette.accent.mul_alpha(a));
                 canvas.draw_text_centered(&label,badge,TextStyle::Caption,palette.text_on_accent.mul_alpha(a));
             }
@@ -1937,6 +1945,9 @@ pub fn render_luma_control_center_edit(
         }
         canvas.pop_clip();
         if let Some(g)=layout.gallery{
+            let reveal=edit.nav.gallery_reveal.value.clamp(0.,1.);
+            let a=a*reveal;
+            canvas.push_clip(RectF::new(0.,l.height,w,(h-l.height)*reveal));
             let area=RectF::new(1.,l.height+4.,w-2.,(h-l.height-5.).max(0.));
             canvas.draw_flyout_glass_shell(area,14.,palette,a);
             let full=layout.grid>=12&&edit.cc_pool_items.is_empty();
@@ -1963,6 +1974,7 @@ pub fn render_luma_control_center_edit(
                 let thumb=(g.view.h*g.view.h/(g.max+g.view.h)).max(16.).min(g.view.h);
                 canvas.fill_rounded(RectF::new(w-11.,g.view.y+(g.view.h-thumb)*g.offset/g.max,3.,thumb),1.5,palette.text_secondary.mul_alpha(a*0.65));
             }
+            canvas.pop_clip();
             canvas.pop_clip();
         }
         return;
@@ -2412,6 +2424,39 @@ mod offscreen {
                         rendered,
                     )
                     .unwrap();
+                }
+                // 使用与宿主相同的设备卡布局，覆盖独立控件库和竖向表面。
+                for gallery in [false,true]{
+                    let mut saved=super::super::grid::Saved::new();
+                    if gallery{
+                        saved.insert("brightness".into(),[0,1,1,2,1]);
+                        saved.insert("volume".into(),[1,1,1,1,0]);
+                    }
+                    let ids=tiles.iter().map(|t|t.id.clone()).collect::<Vec<_>>();
+                    let b=super::super::grid::Board::resolve(width,&ids,&["brightness".into(),"volume".into()],&saved,[0;12],0,false);
+                    let mut draft=edit.clone();
+                    draft.nav=CenterNav::default();
+                    draft.nav.board=Some(b);
+                    draft.nav.gallery=gallery;
+                    draft.nav.gallery_reveal.snap(if gallery{1.}else{0.});
+                    draft.nav.unlocked=true;
+                    draft.nav.adjust=Some(12);
+                    draft.media.0.clear();
+                    draft.sliders=vec![("显示器 1".into(),0.55)];
+                    draft.sound=(0.4,false);
+                    draft.cc_pool_items=vec![("hotspot".into(),String::new(),"移动热点".into()),("snip".into(),String::new(),"截图".into()),("mic".into(),String::new(),"麦克风".into())];
+                    draft.live=Some(ControlLayout::new(width,if gallery{Gallery::main_height(height)}else{height},ids.len(),1,false,bottom).with_nav(&draft.nav));
+                    draft.tile_positions.clear();
+                    target.BeginDraw();
+                    target.Clear(Some(&D2D1_COLOR_F::default()));
+                    render_luma_control_center_edit(&canvas,&palette,width,height,&draft,ControlCenterAction::None,false,1.,&Default::default());
+                    target.EndDraw(None,None)?;
+                    let mut grid_pixels=vec![0;open.len()];
+                    bitmap.CopyPixels(std::ptr::null(),4*px,&mut grid_pixels)?;
+                    assert!(visible(&grid_pixels)>px as usize*py as usize/2);
+                    if let Some(dir)=std::env::var_os("LUMA_WIC_DIR").filter(|d|!d.is_empty()){
+                        std::fs::write(std::path::PathBuf::from(dir).join(format!("grid-{dpi}-{gallery}-{px}x{py}.bgra")),grid_pixels).unwrap();
+                    }
                 }
                 let full = visible(&open);
                 let changed = frame(1.0, 0.9)?;

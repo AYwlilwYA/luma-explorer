@@ -15,6 +15,7 @@ pub struct CenterNav {
     pub unlocked: bool,
     pub gallery: bool,
     pub gallery_scroll: SpringValue,
+    pub gallery_reveal:SpringValue,
     pub positions: Vec<(String, f32, f32)>,
     pub focus: Option<A>,
     pub bar: LumaScrollBar,
@@ -34,6 +35,7 @@ impl Default for CenterNav {
             unlocked: false,
             gallery: false,
             gallery_scroll: SpringValue::scroll(0.),
+            gallery_reveal:SpringValue::smooth(0.),
             positions: vec![],
             focus: None,
             bar: Default::default(),
@@ -111,6 +113,13 @@ impl CenterPage {
 }
 
 impl CenterNav {
+    pub fn gallery_visible(&self)->bool{self.gallery||self.gallery_reveal.value>0.005}
+    pub fn toggle_gallery(&mut self){
+        self.gallery=!self.gallery;
+        self.focus=None;
+        let end=if self.gallery{1.}else{0.};
+        if crate::motion::effective_motion_level()==0{self.gallery_reveal.snap(end)}else{self.gallery_reveal.set_target(end)}
+    }
     pub fn grid_down(&mut self,layout:ControlLayout,x:f32,y:f32)->bool{
         let Some(b)=layout.board else{return false};
         if !layout.viewport().contains(x,y){return false}
@@ -147,7 +156,7 @@ impl CenterNav {
         }
     }
     pub fn step(&mut self, dt: f32) -> bool {
-        self.position.step(dt) | self.rubber.step(dt) | self.bar.tick(dt) | self.gallery_scroll.step(dt)
+        self.position.step(dt) | self.rubber.step(dt) | self.bar.tick(dt) | self.gallery_scroll.step(dt) | self.gallery_reveal.step(dt)
     }
     pub fn wheel(&mut self, p: &CenterPage, delta: f32) -> bool {
         if p.max <= 0.0 {
@@ -391,6 +400,12 @@ impl EditLayout {
         edit.max = layout.max_scroll;
         let w = layout.width;
         let y = layout.header();
+        if w<322.{
+            let unit=(w-24.)/5.;
+            edit.close=RectF::new(6.,y,unit,30.);
+            edit.buttons=[RectF::new(9.+unit,y,unit,30.),RectF::new(w-6.-unit,y,unit,30.),edit.close];
+            return edit
+        }
         edit.close = RectF::new(12.0, y, 48.0, 30.0);
         edit.buttons = [
             RectF::new(64.0, y, 44.0, 30.0),
@@ -400,7 +415,7 @@ impl EditLayout {
         edit
     }
     pub fn with_gallery(mut self,total:f32,pool:usize,nav:&CenterNav)->Self{
-        if nav.gallery && let Some(l)=self.live{
+        if nav.gallery_visible() && let Some(l)=self.live{
             self.pool=pool;
             self.gallery=Some(Gallery::new(l.width,total,pool,nav.gallery_scroll.value));
         }
@@ -415,6 +430,10 @@ impl EditLayout {
         )];
         if l.board.is_some(){
             v.push((A::EditSwapSliders,RectF::new(l.width-152.,l.header(),78.,30.),10.));
+        }
+        if l.width<322.{
+            let unit=(l.width-24.)/5.;
+            for (i,t) in v.iter_mut().enumerate(){t.1=RectF::new(6.+(i+2)as f32*(unit+3.),l.header(),unit,30.)}
         }
         if self.unlocked {
             if l.board.is_none(){
@@ -525,6 +544,23 @@ impl EditLayout {
 mod tests {
     use super::*;
 
+    #[test]
+    fn locked_levels_resize_cancel_and_free_slots(){
+        let mut nav=CenterNav::default();
+        let b=super::super::grid::Board::resolve(372.,&[],&["volume".into()],&Default::default(),nav.sizes,0,false);
+        nav.board=Some(b);
+        let l=ControlLayout::new(372.,420.,0,0,false,false).with_nav(&nav);
+        let r=l.tile(12);
+        nav.grid_down(l,r.x+12.,r.y+10.);
+        assert!(nav.gesture.is_none());
+        nav.unlocked=true;
+        nav.adjust=Some(12);
+        assert!(nav.grid_down(l,r.right()-5.,r.bottom()-5.));
+        nav.grid_move(r.right()-5.-2.*b.pitch,r.bottom()-5.);
+        assert_eq!(nav.board.unwrap().cells[12].w,2);
+        nav.grid_cancel();
+        assert_eq!(nav.board.unwrap().cells,b.cells);
+    }
     #[test]
     fn compact_level_opens_without_setting_and_respects_vertical_drag(){
         for bottom in [false,true]{

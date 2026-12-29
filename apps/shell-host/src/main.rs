@@ -5393,7 +5393,7 @@ fn run_windows_host() {
 
         fn live_edit_layout(&self,cc:&ControlCenterInstance,w:f32,h:f32)->ControlLayout {
             let mut nav=cc.edit_nav.clone();
-            let h=if nav.gallery{luma_ui::control_center::Gallery::main_height(h)}else{h};
+            let h=if nav.gallery_visible(){luma_ui::control_center::Gallery::main_height(h)}else{h};
             nav.sizes=shell_protocol::cc_tile_sizes(&cc.edit_cc_draft,&cc.edit_sizes);
             let media=self.qs_state.lock().is_ok_and(|q|!q.media_title.is_empty());
             ControlLayout::new(w,h,cc.edit_cc_draft.len(),self.cc_brightness_sliders().len(),media,self.config.topbar_bottom).with_nav(&nav)
@@ -5404,7 +5404,7 @@ fn run_windows_host() {
             let scale=96.0/cc.surface.dpi.max(96.0);
             let (w,h)=(cc.surface.width_px as f32*scale,cc.surface.height_px as f32*scale);
             if cc.edit_active {
-                let pool=if cc.edit_nav.gallery{cc_pool(cc).len()}else{0};
+                let pool=if cc.edit_nav.gallery_visible(){cc_pool(cc).len()}else{0};
                 return Some(EditLayout::inplace(self.live_edit_layout(cc,w,h),cc.edit_nav.unlocked)
                     .with_gallery(h,pool,&cc.edit_nav).page());
             }
@@ -5673,7 +5673,7 @@ fn run_windows_host() {
             let board=self.cc_board(width.min(CONTROL_CENTER_WIDTH_DIP),&keys,editing);
             let normal_h=114.+board.height()+if show_m{72.}else{0.};
             let w_dip = CONTROL_CENTER_WIDTH_DIP.min(width);
-            let h_dip = if self.control_center.as_ref().is_some_and(|cc|cc.edit_active && cc.edit_nav.gallery) {normal_h*1.5} else {normal_h};
+            let h_dip = if self.control_center.as_ref().is_some_and(|cc|cc.edit_active && cc.edit_nav.gallery_visible()) {normal_h*1.5} else {normal_h};
             let w_px = (w_dip * scale).round() as i32;
             let h_px = self.control_center.as_ref().filter(|cc|cc.subpage_active && cc.visible)
                 .map_or_else(|| (h_dip * scale).round() as i32, |cc| cc.surface.height_px as i32)
@@ -16380,6 +16380,7 @@ fn run_windows_host() {
                 && (cc.visible || cc.closing)
             {
                 let mut cc_dirty = false;
+                let was_gallery=cc.edit_nav.gallery_visible();
                 if cc.nav.step(dt) | cc.edit_nav.step(dt) {
                     any_active=true;
                     cc_dirty=true;
@@ -16461,7 +16462,7 @@ fn run_windows_host() {
                     }
                     set_bar_window_visible(cc.hwnd, false);
                 } else if cc_dirty {
-                    if finish_edit_close || returned_to_main {
+                    if finish_edit_close || returned_to_main || (was_gallery&&!cc.edit_nav.gallery_visible()) {
                         self.relayout_control_center_window(false);
                     }
                     let _ = self.render_control_center_internal();
@@ -25989,9 +25990,7 @@ fn run_windows_host() {
                                                 ControlCenterAction::EditMoveSliders if nav.unlocked =>
                                                     nav.modules=(nav.modules&3)|((((nav.modules>>2)+1)%3)<<2),
                                                 ControlCenterAction::EditGallery => {
-                                                    nav.gallery=!nav.gallery;
-                                                    nav.focus=None;
-                                                    nav.gallery_scroll.snap(0.);
+                                                    nav.toggle_gallery();
                                                     log_input_event("control_center",if nav.gallery{"gallery_open"}else{"gallery_close"});
                                                 },
                                                 _=>{}
@@ -26067,6 +26066,7 @@ fn run_windows_host() {
                             match act {
                                 ControlCenterAction::LevelPage(target)=>{
                                     if let Some(cc)=&mut app.control_center{
+                                        cc.ripples.ripples.clear();
                                         cc.nav.detail=target;
                                         cc.nav.focus=None;
                                         cc.hovered_action=ControlCenterAction::None;

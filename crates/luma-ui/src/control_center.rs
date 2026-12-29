@@ -808,6 +808,11 @@ impl ControlLayout {
         }) - self.scroll
     }
     pub fn tile(self, i: usize) -> RectF {
+        if self.detail.is_some_and(|idx|idx+12==i){
+            let view=self.viewport();
+            let h=(view.h-58.).clamp(76.,280.);
+            return RectF::new(CONTROL_CENTER_PAD_DIP,view.y+(view.h-h-38.).max(0.)*0.5,self.width-2.*CONTROL_CENTER_PAD_DIP,h)
+        }
         if let Some(b)=self.board{return b.rect(i).translate(0.,self.shift()+54.)}
         Self::pack(
             self.width,
@@ -830,6 +835,7 @@ impl ControlLayout {
             let r=self.tile(i+12);
             let c=b.cells.get(i+12).copied().unwrap_or_default();
             if c.w==0||c.small()||c.fill(){return r}
+            if self.detail==Some(i){return RectF::new(r.x+18.,r.y+r.h*0.76-11.,r.w-36.,22.)}
             return if c.vertical(){RectF::new(r.x+r.w*0.5-12.,r.y+48.,24.,r.h-64.)}
                 else{RectF::new(r.x+12.,r.y+r.h*0.62-7.,r.w-24.,22.)}
         }
@@ -854,6 +860,7 @@ impl ControlLayout {
         RectF::new(20.0, y, (self.width - 40.0).max(40.0), 22.0)
     }
     pub fn footer_y(self) -> f32 {
+        if let Some(i)=self.detail{return self.tile(12+i).bottom()+6.}
         if let Some(b)=self.board{return self.shift()+66.+b.rows as f32*b.pitch}
         self.shift()
             + Self::sized_height(
