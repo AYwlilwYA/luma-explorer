@@ -1248,6 +1248,7 @@ fn run_windows_host() {
         },
         StartMenuGeneral,
         CcTile {
+            level_style:bool,
             editing:bool,
             id: String,
             tile_idx: usize,
@@ -1332,11 +1333,12 @@ fn run_windows_host() {
                 | ContextMenuMode::StartMenuLetterIndex { .. }
                 | ContextMenuMode::StartMenuFolder { .. } => 3,
                 ContextMenuMode::StartMenuGeneral => 5,
-                ContextMenuMode::CcTile { editing:true, .. } => 3,
-                ContextMenuMode::CcTile { id, .. } => 3 + match id.as_str() {
+                ContextMenuMode::CcTile { editing:true,level_style,.. } => 5+usize::from(*level_style),
+                ContextMenuMode::CcTile { tile_idx,level_style,.. } if *tile_idx>=12 => 8+usize::from(*level_style),
+                ContextMenuMode::CcTile { id, .. } => 5 + match id.as_str() {
                     "wifi" | "bluetooth" | "mic" => 3,
                     "night_light" | "energy_saver" | "airplane" | "hotspot" | "snip" => 2,
-                    _ => 4,
+                    _ => 3,
                 },
                 ContextMenuMode::CcSlider { .. } => 3,
                 ContextMenuMode::CcChrome { kind } => match kind {
@@ -1585,6 +1587,17 @@ fn run_windows_host() {
         }
     }
 
+    fn cc_pool(cc:&ControlCenterInstance)->Vec<(String,String,String)>{
+        let mut out=vec![];
+        for (i,key) in cc.level_keys.iter().enumerate(){
+            if cc.edit_grid.get(key).is_some_and(|v|v[4]&2!=0){
+                let label=if key=="volume"{"声音".into()}else if key=="brightness:merged"{"亮度".into()}else{format!("亮度 {}",i+1)};
+                out.push((key.clone(),String::new(),label));
+            }
+        }
+        if cc.edit_cc_draft.len()<12{out.extend(cc_tiles_catalog::pool_for_draft(&cc.edit_cc_draft));}
+        out
+    }
     use crate::quick_pages::{Pages, QuickListMode, WifiFormState};
     const TIMER_WIFI_AUTO_REFRESH: usize = 0x51F1;
 
@@ -5391,7 +5404,7 @@ fn run_windows_host() {
             let scale=96.0/cc.surface.dpi.max(96.0);
             let (w,h)=(cc.surface.width_px as f32*scale,cc.surface.height_px as f32*scale);
             if cc.edit_active {
-                let pool=if cc.edit_nav.gallery{cc_tiles_catalog::pool_for_draft(&cc.edit_cc_draft).len()}else{0};
+                let pool=if cc.edit_nav.gallery{cc_pool(cc).len()}else{0};
                 return Some(EditLayout::inplace(self.live_edit_layout(cc,w,h),cc.edit_nav.unlocked)
                     .with_gallery(h,pool,&cc.edit_nav).page());
             }
@@ -5437,7 +5450,7 @@ fn run_windows_host() {
                 nav: cc.edit_nav.clone(),
                 active: true,
                 cc_grid_items: cc_tiles_catalog::grid_for_draft(&cc.edit_cc_draft),
-                cc_pool_items: cc_tiles_catalog::pool_for_draft(&cc.edit_cc_draft),
+                cc_pool_items: cc_pool(cc),
                 cc_insert_slot: cc.edit_cc_insert_slot.filter(|_| dragging),
                 preview_items: topbar_modules::preview_for_draft(&cc.edit_draft),
                 available_items: topbar_modules::available_for_draft(&cc.edit_draft),
@@ -11329,19 +11342,43 @@ fn run_windows_host() {
                     }
                     None
                 }
-                ContextMenuMode::CcTile { id, tile_idx, editing } => {
+                ContextMenuMode::CcTile { id, tile_idx, editing,level_style } => {
                     if editing!=self.control_center.as_ref().is_some_and(|c|c.edit_active){return None;}
-                    if i<3 {
-                        if let Some(cc)=self.control_center.as_mut() {
-                            if cc.edit_active && cc.edit_cc_draft.get(tile_idx)==Some(&id) {
-                                cc.edit_sizes.insert(id,i as u8+1);
-                            } else if !cc.edit_active && self.config.cc_tiles.get(tile_idx)==Some(&id) {
-                                let mut next=self.config.clone();
-                                next.cc_sizes.insert(id,i as u8+1);
-                                if self.config_store.save(&next).is_ok() {
-                                    self.config=next;
-                                    cc.nav.sizes=shell_protocol::cc_tile_sizes(&self.config.cc_tiles,&self.config.cc_sizes);
+                    let count=5+usize::from(level_style);
+                    let cc=self.control_center.as_ref()?;
+                    let ids=if editing{&cc.edit_cc_draft}else{&self.config.cc_tiles};
+                    if (if tile_idx<12{ids.get(tile_idx)}else{cc.level_keys.get(tile_idx-12)})!=Some(&id){return None;}
+                    if i<count{
+                        if i==0 {
+                            if !editing{self.enter_cc_edit_mode();}
+                            let cc=self.control_center.as_mut()?;
+                            cc.edit_nav.adjust=Some(tile_idx);
+                            if tile_idx>=12{cc.edit_nav.unlocked=true;}
+                        }else{
+                            let mut b=if editing{cc.edit_nav.board?}else{cc.nav.board?};
+                            let mut c=*b.cells.get(tile_idx)?;
+                            if c.w==0{return None;}
+                            let mut next=self.config.clone();
+                            let cc=self.control_center.as_mut()?;
+                            let (grid,tiles,sizes)=if editing{(&mut cc.edit_grid,&mut cc.edit_cc_draft,&mut cc.edit_sizes)}
+                                else{(&mut next.cc_grid,&mut next.cc_tiles,&mut next.cc_sizes)};
+                            b.store(tiles,&cc.level_keys,grid);
+                            if i==1{
+                                if tile_idx<12{tiles.remove(tile_idx);grid.remove(&id);}
+                                else{c.style|=2;grid.insert(id.clone(),c.bytes());}
+                                cc.edit_nav.adjust=None;
+                            }else{
+                                if i==5{c.style^=1;}else{
+                                    c.w=[1,2,4][i-2].min(b.cols);c.h=1;c.x=c.x.min(b.cols-c.w);
+                                    if tile_idx<12{sizes.insert(id.clone(),(i-1)as u8);}
                                 }
+                                b=b.place(tile_idx,c);
+                                b.store(tiles,&cc.level_keys,grid);
+                            }
+                            if !editing{
+                                if self.config_store.save(&next).is_err(){log_input_event("control_center","layout_save_failed");return None}
+                                self.config=next;
+                                cc.nav.sizes=shell_protocol::cc_tile_sizes(&self.config.cc_tiles,&self.config.cc_sizes);
                             }
                         }
                         self.relayout_control_center_window(true);
@@ -11349,8 +11386,13 @@ fn run_windows_host() {
                         let _=self.render_control_center_internal();
                         return None;
                     }
-                    if editing {return None;}
-                    let i=i-3;
+                    if editing{return None;}
+                    let i=i-count;
+                    if tile_idx>=12{
+                        let is_volume=id=="volume";
+                        let monitor_idx=if is_volume{None}else{Some(self.cc_display_signature().into_iter().filter(|m|m.2).nth(tile_idx-12)?.0)};
+                        return self.execute_context_menu_item(ContextMenuMode::CcSlider{is_volume,monitor_idx},Some(i),repeat)
+                    }
                     match id.as_str() {
                         "wifi" => match i {
                             0 => self.open_cc_subpage(QuickListMode::Wifi, tile_idx),
@@ -11485,17 +11527,8 @@ fn run_windows_host() {
                                 }
                                 _ => {}
                             },
-                            1 => {
-                                if self.config.cc_tiles.len() > 1 && tile_idx < self.config.cc_tiles.len() {
-                                    self.config.cc_tiles.remove(tile_idx);
-                                    if let Some(cc)=self.control_center.as_mut(){cc.nav.sizes=shell_protocol::cc_tile_sizes(&self.config.cc_tiles,&self.config.cc_sizes);}
-                                    let _ = self.config_store.save(&self.config);
-                                    self.relayout_control_center_window(false);
-                                    let _ = self.render_control_center_internal();
-                                }
-                            }
-                            2 => self.enter_cc_edit_mode(),
-                            3 => {
+                            1 => self.enter_cc_edit_mode(),
+                            2 => {
                                 self.dismiss_parent_popups_for_menu_action();
                                 self.open_cc_tile_settings(other);
                             }
@@ -15668,7 +15701,7 @@ fn run_windows_host() {
                     "\x1f设置…".to_string(),
                     "恢复常用系统磁贴".into(),
                 ],
-                ContextMenuMode::CcTile { id, tile_idx, editing } => {
+                ContextMenuMode::CcTile { id, tile_idx, editing,level_style } => {
                     let qs = self.qs_state.lock().ok();
                     let wifi_on = qs.as_ref().map(|s| s.wifi_enabled).unwrap_or(true);
                     let bt_on = qs.as_ref().map(|s| s.bt_enabled).unwrap_or(true);
@@ -15713,20 +15746,24 @@ fn run_windows_host() {
                         ],
                         _ => vec![
                             format!("执行 {}", cc_tiles_catalog::meta(id).1),
-                            "从控制中心取消固定".to_string(),
                             "编辑控制中心".to_string(),
                             if id=="settings" {"\x1f右键菜单设置".to_string()} else {"\x1f设置…".to_string()},
                         ],
                     };
-                    let sizes=self.control_center.as_ref().filter(|c|c.edit_active)
-                        .map(|c|shell_protocol::cc_tile_sizes(&c.edit_cc_draft,&c.edit_sizes))
-                        .unwrap_or_else(||shell_protocol::cc_tile_sizes(&self.config.cc_tiles,&self.config.cc_sizes));
-                    let current=ControlLayout::size(sizes,*tile_idx);
+                    let cell=self.control_center.as_ref().and_then(|cc|if *editing{cc.edit_nav.board}else{cc.nav.board})
+                        .and_then(|b|b.cells.get(*tile_idx).copied()).unwrap_or_default();
+                    if *tile_idx>=12{
+                        rows=if id=="volume"{vec![if self.state.audio.muted{"取消静音".into()}else{"静音".into()},"打开音量混合器".into(),"声音设置…".into()]}
+                            else{vec!["重置亮度 (80%)".into(),if self.config.merge_brightness{"取消多屏亮度同步".into()}else{"合并多屏亮度".into()},"显示设置…".into()]};
+                    }
                     if *editing {rows.clear();}
                     if let Some(first)=rows.first_mut(){first.insert(0,'\x1f');}
-                    for (size,name) in [(3,"大卡"),(2,"宽卡"),(1,"小圆钮")] {
-                        rows.insert(0,format!("{}{}",if current==size {"✓  "}else{"    "},name));
+                    if *level_style{rows.insert(0,format!("调整显示样式 · 切换为{}",if cell.fill(){"线形进度"}else{"整卡填充"}));}
+                    for span in [4,2,1]{
+                        rows.insert(0,format!("{}1 × {}",if cell.w==span && cell.h==1 {"✓  "}else{"    "},span));
                     }
+                    rows.insert(0,"移除".into());
+                    rows.insert(0,format!("调整   {} × {}",cell.h,cell.w));
                     rows
                 }
                 ContextMenuMode::CcSlider { is_volume, .. } => {
@@ -25276,7 +25313,7 @@ fn run_windows_host() {
                                 let mut pt=windows::Win32::Foundation::POINT{x:(lparam.0&0xffff) as i16 as i32,y:(lparam.0>>16) as i16 as i32};
                                 let _=windows::Win32::Graphics::Gdi::ScreenToClient(hwnd,&mut pt);
                                 if pt.y as f32*scale>=luma_ui::control_center::Gallery::main_height(h){
-                                    let count=cc_tiles_catalog::pool_for_draft(&cc.edit_cc_draft).len();
+                                    let count=cc_pool(cc).len();
                                     let g=luma_ui::control_center::Gallery::new(cc.surface.width_px as f32*scale,h,count,0.);
                                     let scroll=&mut cc.edit_nav.gallery_scroll;
                                     let to=(scroll.target.clamp(0.,g.max)-delta*76./120.).clamp(0.,g.max);
@@ -25389,6 +25426,19 @@ fn run_windows_host() {
                         if let Ok(mut guard) = cell.try_borrow_mut()
                             && let Some(app) = guard.as_mut()
                         {
+                            if let Some(cc)=app.control_center.as_ref(){
+                                let sc=96./cc.surface.dpi.max(96.);
+                                let (w,h)=(cc.surface.width_px as f32*sc,cc.surface.height_px as f32*sc);
+                                let l=if cc.edit_active{app.live_edit_layout(cc,w,h)}else{
+                                    ControlLayout::new(w,h,app.config.cc_tiles.len(),cc.level_keys.len().saturating_sub(1),app.qs_state.lock().is_ok_and(|s|!s.media_title.is_empty()),app.config.topbar_bottom).with_nav(&cc.nav)
+                                };
+                                if let Some(b)=l.board && l.viewport().contains(x_px*sc,y_px*sc)
+                                    && let Some(i)=(12..b.cells.len()).find(|i|b.cells[*i].w>0&&l.tile(*i).contains(x_px*sc,y_px*sc))
+                                    && let Some(id)=cc.level_keys.get(i-12).cloned(){
+                                    app.open_context_menu_at(ContextMenuMode::CcTile{level_style:!b.cells[i].small(),id,tile_idx:i,editing:cc.edit_active},pt.x,pt.y);
+                                    return;
+                                }
+                            }
                             if let Some(edit)=app.build_cc_edit_visual() {
                                 let cc=app.control_center.as_ref().unwrap();
                                 let scale=96.0/cc.surface.dpi.max(96.0);
@@ -25396,7 +25446,7 @@ fn run_windows_host() {
                                     .hit(x_px*scale,y_px*scale);
                                 if let Some((ControlCenterAction::EditCcGridItem(i),_,_))=hit {
                                     let id=cc.edit_cc_draft[i].clone();
-                                    app.open_context_menu_at(ContextMenuMode::CcTile{id,tile_idx:i,editing:true},pt.x,pt.y);
+                                    app.open_context_menu_at(ContextMenuMode::CcTile{level_style:false,id,tile_idx:i,editing:true},pt.x,pt.y);
                                 }
                                 return;
                             }
@@ -25412,7 +25462,7 @@ fn run_windows_host() {
                                 ControlCenterAction::CcGridTile(idx)
                                 | ControlCenterAction::CcTileArrow(idx) => {
                                     if let Some(tid) = app.config.cc_tiles.get(idx).cloned() {
-                                        ContextMenuMode::CcTile { id: tid, tile_idx: idx, editing:false }
+                                        ContextMenuMode::CcTile { level_style:false,id: tid, tile_idx: idx, editing:false }
                                     } else {
                                         ContextMenuMode::CcChrome { kind: CcChromeKind::Background }
                                     }
@@ -25836,6 +25886,9 @@ fn run_windows_host() {
                                                         cc.edit_cc_draft.insert(ins.min(cc.edit_cc_draft.len()),item);
                                                     }
                                                 }
+                                            } else if cc.level_keys.contains(&drag_id){
+                                                if (layout.view.contains(cx,cy)||layout.hit(cx,cy).is_some_and(|t|matches!(t.0,ControlCenterAction::EditCcPoolItem(j) if edit_vis.cc_pool_items.get(j).is_some_and(|v|v.0==drag_id))))
+                                                    && let Some(saved)=cc.edit_grid.get_mut(&drag_id){saved[4]&=!2;}
                                             } else if cc.edit_cc_draft.len()<12 && !cc.edit_cc_draft.contains(&drag_id)
                                                 && (slot.is_some() || (dist<8.0 && layout.hit(cx,cy).is_some_and(|t|matches!(t.0,ControlCenterAction::EditCcPoolItem(j) if edit_vis.cc_pool_items.get(j).is_some_and(|v|v.0==drag_id))))) {
                                                 let i=slot.unwrap_or(cc.edit_cc_draft.len()).min(cc.edit_cc_draft.len());
@@ -25905,7 +25958,9 @@ fn run_windows_host() {
                                         app.ensure_anim_running();
                                     }
                                     ControlCenterAction::EditCcPoolItem(i) if activated.is_some() => {
-                                        if let Some(cc)=&mut app.control_center && cc.edit_cc_draft.len()<12
+                                        if let Some(cc)=&mut app.control_center && let Some(item)=edit_vis.cc_pool_items.get(i) && cc.level_keys.contains(&item.0){
+                                            if let Some(saved)=cc.edit_grid.get_mut(&item.0){saved[4]&=!2;}
+                                        }else if let Some(cc)=&mut app.control_center && cc.edit_cc_draft.len()<12
                                             && let Some(item)=edit_vis.cc_pool_items.get(i)
                                             && !cc.edit_cc_draft.contains(&item.0)
                                         {

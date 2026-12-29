@@ -485,7 +485,7 @@ impl EditLayout {
         for i in 0..self.grid {
             targets.push((A::EditCcGridItem(i), self.cell(i, false), 11.0));
         }
-        if self.grid < 12 {
+        if self.grid < 12 || self.gallery.is_some() {
             for i in 0..self.pool {
                 targets.push((A::EditCcPoolItem(i), self.cell(i, true), 10.0));
             }

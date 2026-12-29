@@ -1908,6 +1908,18 @@ pub fn render_luma_control_center_edit(
                     canvas.draw_line(r.x+4.,r.y+8.,r.x+12.,r.y+8.,1.6,palette.card_bg.mul_alpha(a));
                 }
             }
+            if let Some(i)=edit.nav.adjust.filter(|i|b.cells.get(*i).is_some_and(|c|c.w>0)){
+                let r=l.tile(i);
+                let rad=if i<12&&b.cells[i].w>1{12.}else if i>=12{10.}else{9.};
+                canvas.stroke_rounded(r.inset(1.,1.),rad-1.,1.4,palette.accent.mul_alpha(a));
+                canvas.push_clip(RectF::new(r.right()-21.,r.bottom()-21.,22.,22.));
+                canvas.stroke_rounded(r.inset(2.5,2.5),rad-2.5,5.,palette.text_primary.mul_alpha(a));
+                canvas.pop_clip();
+                let label=format!("{} × {}",b.cells[i].h,b.cells[i].w);
+                let badge=RectF::new(r.right()-58.,r.bottom()-30.,42.,19.);
+                canvas.fill_rounded(badge,5.,palette.accent.mul_alpha(a));
+                canvas.draw_text_centered(&label,badge,TextStyle::Caption,palette.text_on_accent.mul_alpha(a));
+            }
             if let Some((i,_,_,_,_))=edit.nav.gesture{
                 let r=l.tile(i);
                 canvas.stroke_rounded(r.inset(1.,1.),9.,2.,palette.accent.mul_alpha(a));
@@ -1920,7 +1932,7 @@ pub fn render_luma_control_center_edit(
         if let Some(g)=layout.gallery{
             let area=RectF::new(1.,l.height+4.,w-2.,(h-l.height-5.).max(0.));
             canvas.draw_flyout_glass_shell(area,14.,palette,a);
-            let full=layout.grid>=12;
+            let full=layout.grid>=12&&edit.cc_pool_items.is_empty();
             let title=if full{"已满 · 请先移除磁贴"}else if edit.cc_pool_items.is_empty(){"已添加全部控件"}else{"添加控件"};
             canvas.draw_text(title,RectF::new(16.,area.y+6.,w-32.,22.),TextStyle::Body,palette.text_primary.mul_alpha(a));
             canvas.push_clip(g.view);
@@ -1933,7 +1945,10 @@ pub fn render_luma_control_center_edit(
                 let bg=palette.card_bg.lerp(palette.card_hover,t);
                 canvas.fill_rounded(r,9.,bg.mul_alpha(alpha));
                 canvas.draw_proximity_reveal(r,9.,palette,alpha,false);
-                draw_shell_tile_icon(canvas,id,r.x+r.w*0.5,r.y+22.,21.,palette.accent.mul_alpha(alpha));
+                let cx=r.x+r.w*0.5;
+                if id=="volume"{draw_luma_icon(canvas,LumaIcon::Volume,cx,r.y+22.,21.,palette.accent.mul_alpha(alpha));}
+                else if id.starts_with("brightness:"){crate::icons::d2d::draw_sun_icon(canvas,cx,r.y+22.,21.,0.7,palette.accent.mul_alpha(alpha),palette.text_secondary.mul_alpha(alpha));}
+                else{draw_shell_tile_icon(canvas,id,cx,r.y+22.,21.,palette.accent.mul_alpha(alpha));}
                 canvas.draw_text_centered(label,RectF::new(r.x+1.,r.y+40.,r.w-2.,20.),TextStyle::Caption,palette.text_primary.mul_alpha(alpha));
                 if edit.nav.focus==Some(ControlCenterAction::EditCcPoolItem(i)){canvas.stroke_rounded(r,9.,1.5,palette.accent.mul_alpha(a));}
             }

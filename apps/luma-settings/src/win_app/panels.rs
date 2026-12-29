@@ -501,9 +501,22 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
     rows.push(Row::new(4,"文件夹选项","启动位置、单击打开、同类视图、搜索索引与右键菜单",
         Widget::Button("打开选项",Action::FolderOptions)).at(Page::Layout)
         .aliases("文件管理器 资源管理器 文件夹设置 文件夹选项 索引 文件视图 explorer folder options"));
+    rows.push(Row::new(3,"自动补位","控制中心 · 移除磁贴后自动填补空位",Widget::Toggle(s.cc_auto_fill,
+        Action::Set(Area::Shell,"cc_auto_fill",json!(!s.cc_auto_fill)))).at(Page::Bar));
     let sizes = shell_protocol::cc_tile_sizes(&s.cc_tiles, &s.cc_sizes);
     for (i, id) in s.cc_tiles.iter().take(12).enumerate() {
         let Some(&(_,_,name))=shell_protocol::CC_CATALOG.iter().find(|t|t.0==id) else { continue };
+        if let Some([_,_,w,h,_])=s.cc_grid.get(id).copied(){
+            let choices=["1×1","1×2","1×4"].into_iter().enumerate().map(|(j,label)|{
+                let mut map=s.cc_grid.clone();
+                if let Some(slot)=map.get_mut(id){slot[2]=[1,2,4][j];slot[3]=1;}
+                (label,Action::Set(Area::Shell,"cc_grid",json!(map)))
+            }).collect();
+            let active=match (h,w){(1,1)=>0,(1,2)=>1,(1,4)=>2,_=>3};
+            rows.push(Row::new(3,name,&format!("控制中心 · {h}×{w} · 右键调整其他尺寸"),Widget::Choices(active,choices))
+                .at(Page::Bar).aliases("控制中心 快捷磁贴 大小 调整"));
+            continue
+        }
         let choices=["1×1","1×2","1×4"].into_iter().enumerate().map(|(j,label)| {
             let mut map=s.cc_sizes.clone();
             map.insert(id.clone(),j as u8+1);
