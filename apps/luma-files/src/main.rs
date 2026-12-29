@@ -6312,7 +6312,11 @@ mod win_app {
                     }
                     if let Some(cmd)=ctx.guarded_action.take() && choice==luma_ui::DialogHit::Confirm{
                         if matches!(cmd,WorkerCmd::CommitZipEdit(_)){ctx.zip_busy=true;}
-                        let msg=if matches!(cmd,WorkerCmd::Portable{..}){"正在核对设备项目，可从「更多」取消删除"}else{"正在更新 ZIP…"};
+                        let msg = match &cmd {
+                            WorkerCmd::Portable{..} => "正在核对设备项目，可从「更多」取消删除",
+                            WorkerCmd::CloudAction{..} => "正在设置云文件夹及其内容，可从「更多」取消",
+                            _ => "正在更新 ZIP…",
+                        };
                         ctx.engine.send(cmd);
                         set_toast(ctx,msg);
                     }
@@ -8111,8 +8115,35 @@ mod win_app {
                                         }
                                     }
                                 }
+                                WorkerEvent::CloudFolderReady { tab, pane, path, task } => {
+                                    let current = ctx.state.current_tab();
+                                    if task.cancelled() || tab != current.id || pane != current.active_pane
+                                        || selected_path_list(ctx) != [path.clone()] || ctx.guarded_action.is_some()
+                                        || ctx.state.conflict_dialog.open
+                                        || (ctx.state.active_popup != ActivePopup::None && !ctx.state.closing_ctx_menu)
+                                    {
+                                        set_toast(ctx, "操作已取消，未更改云文件夹");
+                                        continue;
+                                    }
+                                    let keep = task.action == crate::cloud::Action::KeepTree;
+                                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                    let impact = if keep { "可能下载大量文件并占用本机空间。" }
+                                        else { "释放空间后，离线时可能无法打开文件。" };
+                                    let message = format!("文件夹  {name}\n设置会应用到此文件夹及全部子项。\n{impact}\n中途取消不会撤销已生效的设置。");
+                                    let label = if keep { "确认保留" } else { "应用设置" };
+                                    ctx.state.clear_input_focus();
+                                    ctx.state.open_popup(ActivePopup::ConflictModal);
+                                    ctx.state.conflict_dialog.open_guarded(task.action.label(), message, label);
+                                    ctx.state.conflict_dialog.tone = luma_ui::DialogTone::Warning;
+                                    ctx.guarded_action = Some(WorkerCmd::CloudAction { task, paths: vec![path] });
+                                    if motion_timer_ms(ctx.state.motion_level).is_none() { ctx.state.conflict_dialog.anim.snap(1.); }
+                                    kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
+                                    repaint(ctx.hwnd);
+                                }
                                 WorkerEvent::CloudChanged(updates) => {
                                     let changed = ctx.state.apply_cloud_updates(&updates);
+                                    let jobs = ctx.state.cloud_folder_refresh_jobs(&updates);
+                                    if !jobs.is_empty() { refresh_listings(ctx, jobs); }
                                     tracing::debug!(target:"luma_files::cloud", observed=updates.len(), changed, "原位更新云文件状态");
                                 }
                                 WorkerEvent::PortableChanged(changed) => {
@@ -13426,6 +13457,25 @@ URL=https://
                     }
                     "device_delete"=>dispatch_delete_selected(ctx,paths,true),
                     "folder_sharing" if paths.len()==1 => ctx.engine.send(WorkerCmd::ShowProperties{path:paths[0].clone(),owner_hwnd:ctx.hwnd.0 as isize,page:Some("共享".into())}),
+                    "cloud_keep_tree" | "cloud_release_tree" if paths.len() == 1 => {
+                        use crate::cloud::{Action, Task};
+                        if ctx.state.cloud_task.0.upgrade().is_some() {
+                            set_toast(ctx, "本窗口已有云文件操作，可从「更多」取消");
+                            return;
+                        }
+                        let action = if act == "cloud_keep_tree" { Action::KeepTree } else { Action::ReleaseTree };
+                        let task = Task::new(action, 1);
+                        ctx.state.cloud_task.0 = std::sync::Arc::downgrade(&task);
+                        let events = ctx.engine.event_handle();
+                        let tab = ctx.state.current_tab().id;
+                        let path = paths[0].clone();
+                        if std::thread::Builder::new().name("luma-cloud-check".into()).spawn(move || {
+                            events.send(match crate::cloud::prepare_folder(&path, &task) {
+                                Ok(()) => WorkerEvent::CloudFolderReady { tab, pane, path, task },
+                                Err(message) => WorkerEvent::Toast(message.into()),
+                            });
+                        }).is_err() { set_toast(ctx, "无法启动文件夹核对"); }
+                    }
                     "cloud_keep"|"cloud_release"|"cloud_download" if !paths.is_empty() => {
                         use crate::cloud::{Action,Task};
                         if ctx.state.cloud_task.0.upgrade().is_some(){

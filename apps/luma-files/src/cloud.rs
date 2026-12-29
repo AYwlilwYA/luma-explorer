@@ -15,6 +15,7 @@ use windows::Win32::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Status {
+    pub directory: bool,
     remote: bool,
     pinned: bool,
     synced: bool,
@@ -32,6 +33,7 @@ pub fn classify(attrs: u32, tag: u32) -> Option<Status> {
         return None;
     }
     Some(Status {
+        directory: attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
         remote: attrs
             & (FILE_ATTRIBUTE_OFFLINE.0
                 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
@@ -44,6 +46,13 @@ pub fn classify(attrs: u32, tag: u32) -> Option<Status> {
 }
 impl Status {
     pub fn label(self) -> &'static str {
+        if self.directory {
+            return match (self.synced, self.pinned) {
+                (false, _) => "文件夹尚未同步",
+                (true, true) => "已设置文件夹保留",
+                (true, false) => "云文件夹",
+            };
+        }
         match (self.synced, self.pinned, self.remote) {
             (false, _, _) => "尚未同步",
             (true, true, true) => "等待下载",
@@ -69,13 +78,21 @@ pub enum Action {
     Keep,
     Release,
     Download,
+    KeepTree,
+    ReleaseTree,
 }
 impl Action {
+    pub fn folder(self) -> bool {
+        matches!(self, Self::KeepTree | Self::ReleaseTree)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Keep => "始终保留在此设备上",
             Self::Release => "释放空间",
             Self::Download => "立即下载",
+            Self::KeepTree => "保留文件夹及其内容",
+            Self::ReleaseTree => "取消保留文件夹及其内容",
         }
     }
 }
@@ -86,6 +103,7 @@ pub struct Task {
     finished: AtomicUsize,
     cancelled: AtomicBool,
     waiting: AtomicBool,
+    folder: std::sync::OnceLock<(PathBuf, u64, [u8; 16])>,
 }
 impl Task {
     pub fn new(action: Action, total: usize) -> Arc<Self> {
@@ -95,6 +113,7 @@ impl Task {
             finished: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
+            folder: Default::default(),
         })
     }
     pub fn cancel(&self) {
@@ -177,6 +196,10 @@ fn failure(stage: &str, e: windows::core::Error) -> &'static str {
     }
 }
 fn read_status(handle: HANDLE) -> Result<(Status, CF_PIN_STATE), &'static str> {
+    read_kind(handle, false)
+}
+
+fn read_kind(handle: HANDLE, folder: bool) -> Result<(Status, CF_PIN_STATE), &'static str> {
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     unsafe {
         GetFileInformationByHandleEx(
@@ -187,8 +210,8 @@ fn read_status(handle: HANDLE) -> Result<(Status, CF_PIN_STATE), &'static str> {
         )
     }
     .map_err(|e| failure("attributes", e))?;
-    if info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
-        return Err("不支持批量更改目录内容");
+    if (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != folder {
+        return Err("项目类型已变化，请刷新后重试");
     }
     let mut status = classify(info.FileAttributes, info.ReparseTag).ok_or("目标不是云文件")?;
     // 预留文件标识尾部空间，按 8 字节对齐。
@@ -213,6 +236,12 @@ fn read_status(handle: HANDLE) -> Result<(Status, CF_PIN_STATE), &'static str> {
 }
 // 异步下载只改变内容可用性，保留同步应用的长期固定策略。
 fn hydrate(handle: HANDLE, task: &Task) -> windows::core::Result<()> {
+    wait_cloud(handle, task, |ov| unsafe {
+        CfHydratePlaceholder(handle, 0, -1, CF_HYDRATE_FLAG_NONE, Some(ov))
+    })
+}
+
+fn wait_cloud(handle: HANDLE, task: &Task, submit: impl FnOnce(*mut windows::Win32::System::IO::OVERLAPPED) -> windows::core::Result<()>) -> windows::core::Result<()> {
     use windows::Win32::{
         Foundation::{CloseHandle, ERROR_IO_PENDING, WAIT_TIMEOUT},
         System::{
@@ -225,8 +254,7 @@ fn hydrate(handle: HANDLE, task: &Task) -> windows::core::Result<()> {
         hEvent: event,
         ..Default::default()
     };
-    let mut result =
-        unsafe { CfHydratePlaceholder(handle, 0, -1, CF_HYDRATE_FLAG_NONE, Some(&mut ov)) };
+    let mut result = submit(&mut ov);
     if result
         .as_ref()
         .is_err_and(|e| e.code() == ERROR_IO_PENDING.to_hresult())
@@ -234,7 +262,7 @@ fn hydrate(handle: HANDLE, task: &Task) -> windows::core::Result<()> {
         let start = std::time::Instant::now();
         while unsafe { WaitForSingleObject(event, 150) } == WAIT_TIMEOUT {
             if start.elapsed().as_secs() >= 15 && !task.waiting.swap(true, Ordering::Relaxed) {
-                tracing::debug!(target:"luma_files::cloud","下载仍在等待同步应用");
+                tracing::debug!(target:"luma_files::cloud","仍在等待同步应用");
             }
             if task.cancelled() {
                 unsafe {
@@ -329,7 +357,67 @@ fn apply(path: &Path, task: &Task) -> Result<Outcome, &'static str> {
     apply_observed(path, task, |_| {})
 }
 
+fn folder_handle(path: &Path) -> Result<File, &'static str> {
+    if !path.is_absolute() || path.parent().is_none() {
+        return Err("请选择云盘中的子文件夹");
+    }
+    File::options().access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+            | FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_OVERLAPPED).0)
+        .open(path).map_err(|_| "无法打开云文件夹，请检查权限或刷新")
+}
+
+fn folder_key(handle: HANDLE, path: &Path) -> Result<(PathBuf, u64, [u8; 16]), &'static str> {
+    let mut id = FILE_ID_INFO::default();
+    unsafe {
+        GetFileInformationByHandleEx(handle, FileIdInfo, std::ptr::from_mut(&mut id).cast(),
+            size_of_val(&id) as u32)
+    }.map_err(|_| "无法确认文件夹身份，请刷新")?;
+    Ok((path.to_owned(), id.VolumeSerialNumber, id.FileId.Identifier))
+}
+
+pub fn prepare_folder(path: &Path, task: &Task) -> Result<(), &'static str> {
+    if !task.action.folder() || task.total != 1 || task.cancelled() { return Err("无法核对文件夹"); }
+    let _metadata = file_engine::PlaceholderMetadata::expose();
+    let file = folder_handle(path)?;
+    let handle = HANDLE(file.as_raw_handle());
+    let (before, _) = read_kind(handle, true)?;
+    if task.action == Action::ReleaseTree && !before.synced { return Err("文件夹尚未同步，请稍后重试"); }
+    task.folder.set(folder_key(handle,path)?).map_err(|_| "此请求已核对")
+}
+
+fn apply_folder(path: &Path, task: &Task, observed: impl FnOnce(Status)) -> Result<Outcome, &'static str> {
+    let _metadata = file_engine::PlaceholderMetadata::expose();
+    let file = folder_handle(path)?;
+    let handle = HANDLE(file.as_raw_handle());
+    if task.folder.get() != Some(&folder_key(handle,path)?) {
+        return Err("文件夹已被替换，请重新选择");
+    }
+    let (before, _) = read_kind(handle, true)?;
+    let pin = if task.action == Action::KeepTree {
+        CF_PIN_STATE_PINNED
+    } else {
+        if !before.synced { return Err("文件夹尚未同步，请稍后重试"); }
+        CF_PIN_STATE_UNPINNED
+    };
+    if task.cancelled() { return Ok(Outcome::Stopped); }
+    let result = wait_cloud(handle,task,|ov| unsafe {
+        CfSetPinState(handle,pin,CF_SET_PIN_FLAG_RECURSE | CF_SET_PIN_FLAG_RECURSE_STOP_ON_ERROR,Some(ov))
+    });
+    let check = read_kind(handle,true);
+    if let Ok((state,_)) = &check { observed(*state); }
+    if let Err(err) = result {
+        failure("tree",err);
+        return Err(if task.cancelled() { "已请求取消，部分子项可能已更改，请刷新核对" }
+            else { "未能设置全部子项，请检查同步应用和权限，部分设置可能已生效" });
+    }
+    let (_,after) = check.map_err(|_| "已提交，无法核对目录状态，请刷新")?;
+    if after != pin { return Err("同步应用未确认文件夹策略，请刷新"); }
+    Ok(Outcome::Complete)
+}
+
 fn apply_observed(path: &Path, task: &Task, observed: impl FnOnce(Status)) -> Result<Outcome, &'static str> {
+    if task.action.folder() { return apply_folder(path, task, observed); }
     let keep = task.action == Action::Keep;
     let download = task.action == Action::Download;
     if !path.is_absolute() {
@@ -442,12 +530,16 @@ pub fn perform(paths: Vec<PathBuf>, task: &Task, mut publish: impl FnMut(Updates
     }
     if !updates.is_empty() { publish(updates); }
     let destination = match task.action {
+        Action::KeepTree => "文件夹保留策略，文件下载由同步应用处理",
+        Action::ReleaseTree => "文件夹保留策略，空间释放由同步应用处理",
         Action::Keep => "云盘保留策略",
         Action::Release => "云盘同步应用",
         Action::Download => "当前设备（不更改保留策略）",
     };
     tracing::debug!(target:"luma_files::cloud",action=?task.action,processed=outcomes.len(),total=paths.len(),"云文件回读");
-    let reason = if task.cancelled() {
+    let reason = if task.action.folder() && first.is_some() {
+        first.map(String::from)
+    } else if task.cancelled() {
         Some("已请求取消，已完成的操作仍然保留".into())
     } else {
         first.map(String::from)
@@ -468,6 +560,7 @@ mod tests {
     #[test]
     fn release_needs_confirmed_empty_residency() {
         let status = Status {
+            directory: false,
             remote: true,
             synced: true,
             pinned: false,
@@ -523,6 +616,7 @@ mod tests {
     #[test]
     fn states() {
         let local = Status {
+            directory: false,
             remote: false,
             pinned: false,
             synced: true,
@@ -665,6 +759,14 @@ fn cloud_guest_roundtrip() {
     // 本地受控提供程序。取消第一笔取数，第二笔交付可核对的固定内容。
     static FETCHES: AtomicUsize = AtomicUsize::new(0);
     static SENT: AtomicBool = AtomicBool::new(false);
+    // CfExecute 返回前，读取端可能已经拿到文件。单独等待提供程序回调的结果。
+    fn wait_for_delivery() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !SENT.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "provider did not confirm delivery");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
     const DATA: [u8; 8192] = [0x6d; 8192];
     unsafe extern "system" fn fetch(cb: *const CF_CALLBACK_INFO, _: *const CF_CALLBACK_PARAMETERS) {
         if cb.is_null() {
@@ -743,7 +845,7 @@ fn cloud_guest_roundtrip() {
         FETCHES.load(Ordering::SeqCst)
     );
     assert_eq!(result, Ok(Outcome::Complete));
-    assert!(SENT.load(Ordering::SeqCst));
+    wait_for_delivery();
     let state = observe();
     assert!(!state.remote() && !state.pinned && state.synced);
     assert!(std::fs::read(&path).unwrap().as_slice() == DATA);
@@ -774,8 +876,61 @@ fn cloud_guest_roundtrip() {
     let result = report.outcomes[0];
     let count = FETCHES.load(Ordering::SeqCst);
     println!("keep={result:?} fetch_delta={} reported_local=true", count - previous);
-    assert!(count > previous && SENT.load(Ordering::SeqCst));
+    assert!(count > previous);
+    wait_for_delivery();
     assert_eq!(apply(&keep_path, &Task::new(Action::Keep, 1)), Ok(Outcome::Skipped));
     assert_eq!(std::fs::read(&keep_path).unwrap().as_slice(), DATA);
     assert_eq!(FETCHES.load(Ordering::SeqCst), count);
+
+    let folder = dir.join("album");
+    let child = folder.join("photo.txt");
+    let create = |parent: &Path, directory: bool, id: [u8;4]| {
+        let mut entry = CF_PLACEHOLDER_CREATE_INFO {
+            RelativeFileName: if directory { w!("album") } else { w!("photo.txt") },
+            FileIdentity: id.as_ptr().cast(),
+            FileIdentityLength: 4,
+            Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+            ..Default::default()
+        };
+        entry.FsMetadata.BasicInfo.FileAttributes = if directory { FILE_ATTRIBUTE_DIRECTORY.0 } else { FILE_ATTRIBUTE_NORMAL.0 };
+        if directory {
+            entry.Flags |= CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION;
+        } else {
+            entry.FsMetadata.FileSize=8192;
+        }
+        println!("create directory={directory}");
+        unsafe { CfCreatePlaceholders(&HSTRING::from(parent.as_os_str()), std::slice::from_mut(&mut entry), CF_CREATE_FLAG_NONE, None) }.unwrap();
+        entry.Result.ok().unwrap();
+    };
+    create(&dir,true,[11,12,13,14]);
+    create(&folder,false,[21,22,23,24]);
+    let pinned = |path: &Path, is_folder| {
+        let file=folder_handle(path).unwrap();
+        read_kind(HANDLE(file.as_raw_handle()),is_folder).unwrap().1
+    };
+    let task=Task::new(Action::KeepTree,1);
+    assert!(prepare_folder(&path,&task).is_err());
+    assert!(prepare_folder(&dir,&task).is_err());
+    prepare_folder(&folder,&task).unwrap();
+    task.cancel();
+    assert_eq!(apply(&folder,&task),Ok(Outcome::Stopped));
+    assert_ne!(pinned(&child,false),CF_PIN_STATE_PINNED);
+    for (action,expected) in [(Action::KeepTree,CF_PIN_STATE_PINNED),(Action::ReleaseTree,CF_PIN_STATE_UNPINNED)] {
+        let task=Task::new(action,1);
+        prepare_folder(&folder,&task).unwrap();
+        let mut observed = Updates::new();
+        let report=perform(vec![folder.clone()],&task,|items| observed.extend(items));
+        println!("tree={action:?} result={:?} root={:?} child={:?}",report.outcomes,pinned(&folder,true),pinned(&child,false));
+        assert_eq!(report.outcomes,[Outcome::Complete]);
+        assert!(observed[&folder].directory);
+        assert_eq!(pinned(&folder,true),expected);
+        assert_eq!(pinned(&child,false),expected);
+    }
+    let task = Task::new(Action::KeepTree,1);
+    prepare_folder(&folder,&task).unwrap();
+    std::fs::rename(&folder,dir.join("old-album")).unwrap();
+    create(&dir,true,[31,32,33,34]);
+    assert_eq!(apply(&folder,&task),Err("文件夹已被替换，请重新选择"));
+    assert_ne!(pinned(&folder,true),CF_PIN_STATE_PINNED);
+    println!("tree replacement rejected");
 }

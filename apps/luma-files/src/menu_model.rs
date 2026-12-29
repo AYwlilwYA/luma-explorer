@@ -919,6 +919,16 @@ pub fn build_item_menu(
     }
 
     if !drives && !in_recycle && !is_archive_virtual_path(active_path) {
+        if let [path] = selected.as_slice()
+            && let Some(row) = p.entries.iter().find(|r| r.full_path == std::path::Path::new(path))
+            && row.is_dir && row.full_path.is_absolute() && row.cloud.is_some_and(|s| s.directory)
+        {
+            for (action, label) in [("cloud_release_tree", "取消保留文件夹及其内容…"), ("cloud_keep_tree", "保留文件夹及其内容…")] {
+                let pos = 1.min(core.len());
+                builtin_keys.insert(pos, (action,false));
+                core.insert(pos,core_command(action,label,"",false,CommandSource::Object,HitTarget::CtxAction(action)));
+            }
+        }
         let (keep,release,download)=crate::cloud::options(&p.entries,&selected);
         for (allowed,action,label) in [(release,"cloud_release","释放空间"),(keep,"cloud_keep","始终保留在此设备上"),(download,"cloud_download","立即下载")] {
             if allowed {
@@ -1882,6 +1892,30 @@ mod tests {
         assert!(has(&st));
         st.current_tab_mut().left.selected_paths.insert(r"F:\test\more.pdf".into());
         assert!(!has(&st));
+    }
+
+    #[test]
+    fn cloud_tree_menu_requires_one_real_cloud_directory() {
+        let mut st = item_state();
+        let dir = r"F:\test\dir";
+        st.ctx_menu_primary_is_dir = true;
+        st.ctx_menu_target_path = Some(dir.into());
+        let p = &mut st.current_tab_mut().left;
+        p.selected_paths.clear();
+        p.selected_paths.insert(dir.into());
+        p.primary_selected = Some(dir.into());
+        let tree = |st: &LumaFilesState| {
+            let menu = build_item_menu(st, PaneId::Left, None);
+            assert!(menu.find_by_id("core:cloud_download").is_none());
+            let keep = menu.find_by_id("core:cloud_keep_tree").is_some();
+            assert_eq!(keep,menu.find_by_id("core:cloud_release_tree").is_some());
+            keep
+        };
+        assert!(!tree(&st));
+        st.current_tab_mut().left.entries[1].cloud=crate::cloud::classify(0x401630,0x9000401a);
+        assert!(tree(&st));
+        st.current_tab_mut().left.selected_paths.insert(r"F:\test\a.txt".into());
+        assert!(!tree(&st));
     }
 
     #[test]

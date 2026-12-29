@@ -3906,8 +3906,8 @@ impl LumaFilesState {
         for tab in &mut self.tabs {
             for pane in [&mut tab.left, &mut tab.right] {
                 for row in &mut pane.entries {
-                    if row.is_dir { continue; }
                     let Some(&status) = updates.get(&row.full_path) else { continue };
+                    if row.is_dir != status.directory { continue; }
                     if row.cloud != Some(status) || row.cloud_placeholder != status.remote() {
                         row.cloud = Some(status);
                         row.cloud_placeholder = status.remote();
@@ -3917,6 +3917,23 @@ impl LumaFilesState {
             }
         }
         changed
+    }
+
+    // 只刷新已经打开的下级目录。搜索结果与正在交接的标签沿用原来的保护。
+    pub fn cloud_folder_refresh_jobs(&mut self, updates: &crate::cloud::Updates) -> Vec<(u64, PaneId, String)> {
+        let roots = updates.iter().filter(|(_, status)| status.directory)
+            .map(|(path, _)| normalize_path_key(&path.to_string_lossy())).collect::<Vec<_>>();
+        if roots.is_empty() { return vec![]; }
+        let mut changed = HashSet::new();
+        for tab in &self.tabs {
+            for pane in [&tab.left, &tab.right] {
+                let key = normalize_path_key(&pane.current_path);
+                if roots.iter().any(|root| key == *root || key.strip_prefix(root.as_str()).is_some_and(|tail| tail.starts_with('\\'))) {
+                    changed.insert(key);
+                }
+            }
+        }
+        self.portable_refresh_jobs(&changed)
     }
 
     pub fn portable_refresh_jobs(&mut self, changed: &HashSet<String>) -> Vec<(u64, PaneId, String)> {
@@ -4423,6 +4440,29 @@ mod tests {
             drive_used_ratio: None,
             tag,
         }
+    }
+
+    #[test]
+    fn cloud_folder_refresh_preserves_search_and_excludes_siblings() {
+        let mut s = LumaFilesState::new(r"C:\Synced\Album".into());
+        s.tabs[0].left.loading = false;
+        s.tabs.push(TabState::new(51, r"C:\synced\album\photos", r"C:\Synced\Album2", true));
+        s.tabs[1].left.loading = false;
+        s.tabs[1].right.loading = false;
+        let status = crate::cloud::classify(0x401630,0x9000401a).unwrap();
+        assert!(status.directory);
+        let changes = crate::cloud::Updates::from([(PathBuf::from(r"C:\Synced\Album"), status)]);
+        assert!(s.cloud_folder_refresh_jobs(&changes).is_empty());
+        s.tabs[0].left.pending_navigation = false;
+        s.tabs[1].left.pending_navigation = false;
+        s.tabs[1].right.pending_navigation = false;
+        assert_eq!(s.tabs[0].ready_portable_refreshes().len(), 1);
+        assert_eq!(s.tabs[1].ready_portable_refreshes(), [(51,PaneId::Left,r"C:\synced\album\photos".into())]);
+        let jobs = s.cloud_folder_refresh_jobs(&changes);
+        assert_eq!(jobs.len(),2);
+        assert!(jobs.iter().all(|(_,side,_)| *side==PaneId::Left));
+        s.tabs[0].left.search_active = true;
+        assert_eq!(s.cloud_folder_refresh_jobs(&changes), [(51,PaneId::Left,r"C:\synced\album\photos".into())]);
     }
 
     #[test]

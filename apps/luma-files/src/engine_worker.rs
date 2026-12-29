@@ -429,6 +429,7 @@ pub mod win {
         RefreshPane(PaneId),
         PortableChanged(std::collections::HashSet<String>),
         CloudChanged(crate::cloud::Updates),
+        CloudFolderReady { tab: u64, pane: PaneId, path: PathBuf, task: Arc<crate::cloud::Task> },
         UndoSummary(Option<String>, Option<String>),
         CrossVolumeBackupsLoaded(Vec<CrossVolumeBackupUi>),
         DirSizeResolved {
