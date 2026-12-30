@@ -1932,6 +1932,9 @@ pub struct DesktopIconRenderItem {
     pub span_rows: u16,
     pub is_resizing: bool,
     pub resize_handle_hover: f32,
+    pub resize_grip: luma_ui::grid_resize::Grip,
+    pub resize_rect: Option<luma_ui::RectF>,
+    pub resize_frame: u64,
     pub is_renaming: bool,
     pub rename_text: String,
     pub is_merge_target: bool,
@@ -1957,6 +1960,7 @@ impl DesktopIconRenderItem {
             self.page_slide_x.to_bits().hash(&mut stamp);
             self.is_resizing.hash(&mut stamp);
             self.resize_handle_hover.to_bits().hash(&mut stamp);
+            self.resize_frame.hash(&mut stamp);
             self.is_renaming.hash(&mut stamp);
             self.rename_text.hash(&mut stamp);
             for child in &self.children {
@@ -3007,9 +3011,9 @@ pub fn radial_hit_test(
 }
 
 pub const CTX_MENU_WIDTH_DIP: f32 = 264.0;
-pub const CTX_MENU_ROW_H_DIP: f32 = 34.0;
-pub const CTX_MENU_ROW_GAP_DIP: f32 = 4.0;
-pub const CTX_MENU_PAD_DIP: f32 = 8.0;
+pub const CTX_MENU_ROW_H_DIP: f32 = luma_ui::menu::COMMAND_HEIGHT;
+pub const CTX_MENU_ROW_GAP_DIP: f32 = luma_ui::menu::COMMAND_GAP;
+pub const CTX_MENU_PAD_DIP: f32 = luma_ui::menu::COMMAND_PAD;
 
 pub fn compute_context_menu_height_dip(item_count: usize) -> f32 {
     let n = item_count.max(1) as f32;
@@ -3409,7 +3413,7 @@ pub fn hit_test_monitor_picker(
 pub const SM2_RAIL_W_DIP: f32 = 52.0;
 pub const SM2_LEFT_X_DIP: f32 = 64.0;
 pub const SM2_WIDTH_DIP: f32 = 808.0;
-pub const SM2_HEIGHT_DIP: f32 = 528.0;
+pub const SM2_HEIGHT_DIP: f32 = 624.0;
 pub const SM2_PAD_DIP: f32 = 16.0;
 pub const SM2_SEARCH_H_DIP: f32 = 40.0;
 pub const SM2_CLIP_H_DIP: f32 = 34.0;
@@ -3442,7 +3446,10 @@ pub struct StartMenu2AlphaRowVisual {
 pub struct StartMenu2TileVisual {
     pub title: String,
     pub subtitle: String,
-    pub is_wide: bool,
+    pub span: (u8,u8),
+    pub editing: bool,
+    pub grip: luma_ui::grid_resize::Grip,
+    pub previous: Option<(luma_ui::RectF,f32)>,
     pub icon_key: Option<u64>,
     pub is_hovered: bool,
 }
@@ -3487,64 +3494,19 @@ pub fn compute_sm2_rail_rects_dip() -> [(f32, f32, f32, f32); 5] {
     ]
 }
 
-/// Ordered power/session actions shown in the Start Menu Power flyout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sm2PowerAction {
-    Sleep,
-    Hibernate,
-    Lock,
-    Restart,
-    Shutdown,
-    RestartExplorer,
-    SafeExit,
+pub use luma_ui::menu::start_frame::power::{PowerAction as Sm2PowerAction, actions as sm2_power_menu_actions};
+
+fn power_button_dip() -> luma_ui::RectF {
+    let (l,t,r,b)=compute_sm2_rail_rects_dip()[4];
+    luma_ui::RectF::new(l,t,r-l,b-t)
 }
 
-/// Returns the Start Menu Power flyout action list based on live Windows hibernate capability.
-pub fn sm2_power_menu_actions(show_hibernate: bool) -> Vec<Sm2PowerAction> {
-    if show_hibernate {
-        vec![
-            Sm2PowerAction::Sleep,
-            Sm2PowerAction::Hibernate,
-            Sm2PowerAction::Lock,
-            Sm2PowerAction::Restart,
-            Sm2PowerAction::Shutdown,
-            Sm2PowerAction::RestartExplorer,
-            Sm2PowerAction::SafeExit,
-        ]
-    } else {
-        vec![
-            Sm2PowerAction::Sleep,
-            Sm2PowerAction::Lock,
-            Sm2PowerAction::Restart,
-            Sm2PowerAction::Shutdown,
-            Sm2PowerAction::RestartExplorer,
-            Sm2PowerAction::SafeExit,
-        ]
-    }
-}
-
-/// Computes the centered Power & Session dialog rect and its dynamic item rects inside Start Menu
-/// (6 items normally, or 7 items when Windows hibernation is enabled on this system).
 pub fn compute_sm2_power_menu_dip(
     show_hibernate: bool,
 ) -> ((f32, f32, f32, f32), Vec<(f32, f32, f32, f32)>) {
-    let count = if show_hibernate { 7 } else { 6 };
-    let mw = 232.0f32;
-    let hdr_h = 30.0f32;
-    let row_h = 34.0f32;
-    let pad = 8.0f32;
-    let mh = pad * 2.0 + hdr_h + row_h * (count as f32);
-    let area_cx = (SM2_LEFT_X_DIP + SM2_WIDTH_DIP - SM2_PAD_DIP) * 0.5;
-    let area_cy = SM2_HEIGHT_DIP * 0.5;
-    let ml = (area_cx - mw * 0.5).round();
-    let mt = (area_cy - mh * 0.5).round();
-    let mb = mt + mh;
-    let mut rows = Vec::with_capacity(count);
-    for i in 0..count {
-        let rt = mt + pad + hdr_h + (i as f32) * row_h;
-        rows.push((ml + pad, rt + 1.0, ml + mw - pad, rt + row_h - 1.0));
-    }
-    ((ml, mt, ml + mw, mb), rows)
+    let layout=luma_ui::menu::start_frame::power::PowerLayout::new(power_button_dip(),show_hibernate,1.);
+    let edges=|r:luma_ui::RectF|(r.x,r.y,r.right(),r.bottom());
+    (edges(layout.panel),layout.rows.iter().map(|(_,r)|edges(*r)).collect())
 }
 
 /// Computes the 2-column grid of Luma Files shortcut cards in Start Menu Right Tab 1.
@@ -3624,13 +3586,20 @@ pub fn compute_sm2_tile_rects_dip(
     pane_top: f32,
     pane_w: f32,
 ) -> Vec<(f32, f32, f32, f32)> {
-    luma_ui::start_tiles::layout(tiles.iter().map(|t| t.is_wide), pane_left, pane_top, pane_w)
-        .into_iter().map(|r| (r.x, r.y, r.right(), r.y + r.h)).collect()
+    luma_ui::start_tiles::grid(tiles.iter().map(|t| t.span),0.,0.,pane_w)
+        .into_iter().zip(tiles).map(|(mut r,t)| {
+            if let Some((old,k))=t.previous {
+                let f=1.-k;
+                r.x+=(old.x-r.x)*f; r.y+=(old.y-r.y)*f;
+                r.w+=(old.w-r.w)*f; r.h+=(old.h-r.h)*f;
+            }
+            (pane_left+r.x,pane_top+r.y,pane_left+r.right(),pane_top+r.bottom())
+        }).collect()
 }
 
 pub fn start_tile_scroll_limit(tiles: &[StartMenu2TileVisual], viewport: f32) -> f32 {
     let width = SM2_WIDTH_DIP - SM2_PAD_DIP - SM2_LEFT_X_DIP - SM2_LEFT_W_DIP - SM2_COL_GAP_DIP;
-    let height = compute_sm2_tile_rects_dip(tiles, 0., 0., width).last().map_or(0., |r| r.3);
+    let height = compute_sm2_tile_rects_dip(tiles, 0., 0., width).into_iter().map(|r|r.3).fold(0f32,f32::max);
     (height - viewport + SM2_RIGHT_HDR_H_DIP + 8.).max(0.)
 }
 
@@ -3843,6 +3812,7 @@ pub fn hit_test_start_menu_v2_full(
             }
             return StartMenu2Hit::None;
         }
+        return if power_button_dip().contains(x_dip,y_dip) {StartMenu2Hit::RailAction(4)}else{StartMenu2Hit::None};
     }
     // 0b. Far-left Windows classic rail (0..SM2_RAIL_W_DIP)
     if x_dip <= SM2_RAIL_W_DIP {
@@ -3856,15 +3826,13 @@ pub fn hit_test_start_menu_v2_full(
     }
     let clip_top = SM2_PAD_DIP + SM2_SEARCH_H_DIP + 8.0;
     if clip_action_count > 0 && y_dip >= clip_top && y_dip <= clip_top + SM2_CLIP_H_DIP {
-        let btn_w = 72.0f32;
-        let gap = 6.0f32;
-        let mut rx = SM2_WIDTH_DIP - SM2_PAD_DIP;
         for i in (0..clip_action_count).rev() {
-            let bl = rx - btn_w;
-            if x_dip >= bl && x_dip <= rx {
+            let r = luma_ui::menu::start_frame::StartPane::clipboard_rect(
+                SM2_WIDTH_DIP - SM2_PAD_DIP, clip_top, SM2_CLIP_H_DIP, clip_action_count - 1 - i,
+            );
+            if r.contains(x_dip, y_dip) {
                 return StartMenu2Hit::ClipboardAction(i);
             }
-            rx = bl - gap;
         }
         return StartMenu2Hit::None;
     }
@@ -4187,7 +4155,7 @@ pub fn compute_dock_visual_slots_dip(
         let has_headroom = capsule_top >= 8.0;
         let lift = if has_headroom { ht * 16.0 } else { ht * 6.0 };
         let vis_scale = 0.65 + 0.35 * p;
-        let mag = 1.0 + 0.56 * ht;
+        let mag = 1.0 + 0.46 * ht;
         let grow = slot_w * 0.16 * ht;
         let vis_w = (slot_w + grow) * vis_scale;
         let cx = slot_left + slot_w * 0.5 + off_x;
@@ -4196,7 +4164,7 @@ pub fn compute_dock_visual_slots_dip(
         // Hover highlight card stays neatly inside the slim glass capsule.
         let card_top = capsule_top + 4.0;
         let card_bottom = (pill_h - 5.0).max(card_top + 24.0);
-        // Magnified icon scales smoothly (+56% at peak) and pops cleanly above the Dock capsule edge.
+        // Magnified icon scales smoothly (+46% at peak) and pops cleanly above the Dock capsule edge.
         let base_icon = (capsule_h - 14.0).clamp(24.0, 30.0);
         let max_icon = if has_headroom { 52.0 } else { (capsule_h - 4.0).max(24.0) };
         let icon_sz = (base_icon * vis_scale * mag).clamp(12.0, max_icon);
@@ -5920,7 +5888,7 @@ mod win_impl {
         /// Disabled low-contrast, Focus #60A5FA ring) for shell surfaces.
         unsafe fn draw_control_feedback(&self, rc: &D2D1_ROUNDED_RECT, st: super::ControlFeedbackState) {
             let dc = &self.dev.d2d_context;
-            let dy = if !st.disabled && st.pressed && st.hovered { 1.0 } else { 0.0 };
+            let dy = 0.0;
             let draw_rc = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: rc.rect.left,
@@ -6611,7 +6579,7 @@ mod win_impl {
                     };
                     let mhov = hovered_hit == TopbarControlHit::SystemModule(i);
                     let mprs = mhov && super::shell_pointer_pressed();
-                    let mdy = if mprs { 1.0 } else { 0.0 };
+                    let mdy = 0.0;
                     let mhov_t = crate::luma_popups::win_luma_popups::smooth_hover(7, 200 + i as u32, mhov);
                     self.luma_canvas.borrow().draw_flat_feedback(
                         luma_ui::RectF::new(l, t, r - l, b - t), mrc.radiusX,
@@ -6699,7 +6667,7 @@ mod win_impl {
                     } else if m.id == "notif" {
                         draw_tb_icon(luma_ui::icons::LumaIcon::Bell, cx, cy, 15.5, icon_col);
                     } else if m.id == "control_center" {
-                        draw_tb_icon(luma_ui::icons::LumaIcon::ControlCenter, cx, cy, 15.5, icon_col);
+                        draw_tb_icon(luma_ui::icons::LumaIcon::ControlCenter, cx, cy, 17.0, icon_col);
                     } else if m.id == "mic" {
                         draw_tb_icon(luma_ui::icons::LumaIcon::Mic, cx, cy, 15.5, icon_col);
                     } else if m.id == "snip" {
@@ -7113,7 +7081,7 @@ mod win_impl {
                 };
                 let meta_hov = hovered_hit == TopbarControlHit::MetaPill;
                 let meta_prs = meta_hov && super::shell_pointer_pressed();
-                let meta_dy = if meta_prs { 1.0 } else { 0.0 };
+                let meta_dy = 0.0;
                 dc.FillRoundedRectangle(&meta_pill, &self.dev.pill_bg_brush);
                 if meta_hov {
                     self.draw_control_feedback(
@@ -7156,7 +7124,7 @@ mod win_impl {
                 };
                 let cc_hov = hovered_hit == TopbarControlHit::ControlCenterPill;
                 let cc_prs = cc_hov && super::shell_pointer_pressed();
-                let cc_dy = if cc_prs { 1.0 } else { 0.0 };
+                let cc_dy = 0.0;
                 dc.FillRoundedRectangle(
                     &cc_pill,
                     if cc_active { &self.dev.pill_active_brush } else { &self.dev.pill_bg_brush },
@@ -7204,7 +7172,7 @@ mod win_impl {
                     };
                     let n_hov = hovered_hit == TopbarControlHit::NotificationButton;
                     let n_prs = n_hov && super::shell_pointer_pressed();
-                    let n_dy = if n_prs { 1.0 } else { 0.0 };
+                    let n_dy = 0.0;
                     dc.FillRoundedRectangle(
                         &n_pill,
                         if notif_active { &self.dev.pill_active_brush } else { &self.dev.pill_bg_brush },
@@ -7260,7 +7228,7 @@ mod win_impl {
                 };
                 let clk_hov = hovered_hit == TopbarControlHit::ClockPill;
                 let clk_prs = clk_hov && super::shell_pointer_pressed();
-                let clk_dy = if clk_prs { 1.0 } else { 0.0 };
+                let clk_dy = 0.0;
                 dc.FillRoundedRectangle(
                     &clock_pill,
                     if clock_active { &self.dev.pill_active_brush } else { &self.dev.pill_bg_brush },
@@ -7414,7 +7382,7 @@ mod win_impl {
             pressed: bool,
             cursor_dip: Option<(f32, f32)>,
             open_progress: f32,
-            ripples: &luma_ui::RipplePool,
+            ripples: &luma_ui::RipplePool, scrollbar: &luma_ui::scrollbar::ScrollBar,
         ) -> Result<(), GpuError> {
             let from_bot = self.open_from_bottom.get();
             let show_back = self.show_back_arrow.get();
@@ -7437,7 +7405,7 @@ mod win_impl {
                     open_progress,
                     from_bot,
                     show_back,
-                    ripples,
+                    ripples, scrollbar,
                 );
             })
         }
@@ -7493,6 +7461,7 @@ mod win_impl {
             tab_t: f32,
             ripples: &luma_ui::RipplePool,
             subpage: Option<&ControlCenterSubpageVisual<'_>>,
+            overlay: impl FnOnce(&luma_ui::LumaCanvas, &luma_ui::LumaPalette),
         ) -> Result<(), GpuError> {
             let from_bot = self.open_from_bottom.get();
             self.render_with_luma_canvas(surface, cursor_dip, |canvas, palette, w, h| {
@@ -7518,6 +7487,7 @@ mod win_impl {
                     ripples,
                     subpage,
                 );
+                overlay(canvas, palette);
             })
         }
 
@@ -9043,7 +9013,7 @@ mod win_impl {
                                 }
                             }
                             // Desktop hover: no outer border/box, smoothly scale icon up slightly instead!
-                            let hover_mul = if it.is_folder && (it.span_cols > 1 || it.span_rows > 1) {
+                            let hover_mul = if it.is_folder && (it.is_resizing || it.span_cols > 1 || it.span_rows > 1) {
                                 1.0
                             } else {
                                 1.0 + 0.11 * it.hover.clamp(0.0, 1.2)
@@ -9082,7 +9052,9 @@ mod win_impl {
                                 let title_band = 24.0f32;
                                 let card_rad = if is_large { 22.0 } else { 15.0 * s };
                                 let glass_rr = D2D1_ROUNDED_RECT {
-                                    rect: if is_large {
+                                    rect: if let Some(rect) = it.resize_rect {
+                                        rect.to_d2d()
+                                    } else if is_large {
                                         D2D_RECT_F {
                                             left: bx + 4.0,
                                             top: by + 4.0,
@@ -9248,35 +9220,10 @@ mod win_impl {
                                     }
                                 }
 
-                                // ColorOS 15 curved white quarter-circle arc handle hugging bottom-right corner!
-                                if it.is_resizing {
-                                    let rh = it.resize_handle_hover.clamp(0.0, 1.2);
-                                    let arc_r = (card_rad + 3.0 + 2.6 * rh).clamp(16.0, 30.0);
-                                    let acx = glass_rr.rect.right - card_rad;
-                                    let acy = glass_rr.rect.bottom - card_rad;
-                                    if let Ok(wb) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.98 }, None) {
-                                        let segs = 12usize;
-                                        let a0 = 0.08f32;
-                                        let a1 = std::f32::consts::FRAC_PI_2 - 0.08;
-                                        for k in 0..segs {
-                                            let t0 = a0 + (a1 - a0) * (k as f32 / segs as f32);
-                                            let t1 = a0 + (a1 - a0) * ((k + 1) as f32 / segs as f32);
-                                            let mut p0 = D2D1_ELLIPSE::default().point;
-                                            p0.X = acx + arc_r * t0.cos();
-                                            p0.Y = acy + arc_r * t0.sin();
-                                            let mut p1 = D2D1_ELLIPSE::default().point;
-                                            p1.X = acx + arc_r * t1.cos();
-                                            p1.Y = acy + arc_r * t1.sin();
-                                            dc.DrawLine(p0, p1, &wb, 3.6, None);
-                                        }
-                                        // Rounded end-caps
-                                        for ang in [a0, a1] {
-                                            let mut cap_pt = D2D1_ELLIPSE::default().point;
-                                            cap_pt.X = acx + arc_r * ang.cos();
-                                            cap_pt.Y = acy + arc_r * ang.sin();
-                                            dc.FillEllipse(&D2D1_ELLIPSE { point: cap_pt, radiusX: 1.8, radiusY: 1.8 }, &wb);
-                                        }
-                                    }
+                                {
+                                    let r = glass_rr.rect;
+                                    let rect = luma_ui::RectF::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+                                    it.resize_grip.draw_with_radius(&self.luma_canvas.borrow(), rect, &self.current_palette(), 1.,card_rad);
                                 }
                                 continue;
                             }
@@ -10843,7 +10790,7 @@ mod win_impl {
             power_menu_t: f32,
             power_show_hibernate: bool,
             pending_power_confirm: Option<usize>,
-            user_name: &str,
+            _user_name: &str,
             user_avatar_icon_key: Option<u64>,
             task_manager_icon_key: Option<u64>,
             tab_t: f32,
@@ -10940,17 +10887,20 @@ mod win_impl {
                         },
                         &self.dev.border_brush,
                     );
-                    let user_initial: String = user_name
-                        .chars()
-                        .next()
-                        .map(|c| c.to_uppercase().to_string())
-                        .unwrap_or_else(|| "U".to_string());
                     let rail_rects = compute_sm2_rail_rects_dip();
                     for (ri, &(rl, rt, rr, rb)) in rail_rects.iter().enumerate() {
+                        if ri==0 {
+                            let r=luma_ui::menu::start_frame::avatar::bounds(luma_ui::RectF::new(ox+rl,oy+rt,rr-rl,rb-rt));
+                            frame.push(StartMenu2Hit::RailAction(0),r,r.w*0.5);
+                            let cache=self.icon_cache.borrow();
+                            pane.draw_avatar(&self.luma_canvas.borrow(),&self.current_palette(),r,
+                                user_avatar_icon_key.and_then(|k|cache.get(&k)),panel_alpha);
+                            continue;
+                        }
                         let rrc = D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F { left: ox + rl, top: oy + rt, right: ox + rr, bottom: oy + rb },
-                            radiusX: if ri == 0 { 18.0 } else { 9.0 },
-                            radiusY: if ri == 0 { 18.0 } else { 9.0 },
+                            radiusX: 9.0,
+                            radiusY: 9.0,
                         };
                         frame.push_rounded(StartMenu2Hit::RailAction(ri), &rrc);
                         if ri == 1 {
@@ -10961,26 +10911,7 @@ mod win_impl {
                         let rhov = hovered_hit == StartMenu2Hit::RailAction(ri);
                         let ract = ri == 4 && power_menu_t > 0.05;
                         let rprs = rhov && super::shell_pointer_pressed();
-                        if ri == 0 {
-                            dc.FillRoundedRectangle(&rrc, &self.dev.pill_active_brush);
-                            let av_dst = D2D_RECT_F {
-                                left: rrc.rect.left + 2.0,
-                                top: rrc.rect.top + 2.0,
-                                right: rrc.rect.right - 2.0,
-                                bottom: rrc.rect.bottom - 2.0,
-                            };
-                            let _ = &user_initial;
-                            if !self.draw_cached_icon(user_avatar_icon_key, &av_dst, 1.0) {
-                                let acx = (rrc.rect.left + rrc.rect.right) * 0.5;
-                                let acy = (rrc.rect.top + rrc.rect.bottom) * 0.5;
-                                let mk_p = |x: f32, y: f32| { let mut p = D2D1_ELLIPSE::default().point; p.X = x; p.Y = y; p };
-                                let head = D2D1_ELLIPSE { point: mk_p(acx, acy - 4.0), radiusX: 4.2, radiusY: 4.2 };
-                                let body = D2D1_ELLIPSE { point: mk_p(acx, acy + 7.0), radiusX: 7.5, radiusY: 5.5 };
-                                dc.DrawEllipse(&head, &self.dev.text_brush, 1.4, None);
-                                dc.DrawEllipse(&body, &self.dev.text_brush, 1.4, None);
-                            }
-                            dc.DrawRoundedRectangle(&rrc, &self.dev.accent_brush, 1.15, None);
-                        } else {
+                        {
                             if ract || rhov {
                                 dc.FillRoundedRectangle(&rrc, &self.dev.pill_active_brush);
                             }
@@ -11135,36 +11066,14 @@ mod win_impl {
                             cr.rect.left - 1., sr.rect.bottom + 2., cr.rect.right - cr.rect.left + 2.,
                             clip_top_base + SM2_CLIP_H_DIP - sr.rect.bottom,
                         ));
-                        let mut rx = cr.rect.right - 6.0;
-                        for (i, act_lbl) in c.actions.iter().enumerate().rev() {
-                            let bl = rx - btn_w;
-                            let br = D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: bl, top: clip_top + 4.0, right: rx, bottom: clip_top + SM2_CLIP_H_DIP - 4.0 },
-                                radiusX: 6.0,
-                                radiusY: 6.0,
-                            };
-                            frame.push_rounded(StartMenu2Hit::ClipboardAction(i), &br);
-                            let hov = hovered_hit == StartMenu2Hit::ClipboardAction(i);
-                            let prs = hov && super::shell_pointer_pressed();
-                            let dy = if prs { 1.0 } else { 0.0 };
-                            dc.FillRoundedRectangle(&br, if hov { &self.dev.accent_brush } else { &self.dev.pill_active_brush });
-                            if prs {
-                                self.draw_control_feedback(
-                                    &br,
-                                    super::ControlFeedbackState { hovered: true, pressed: true, disabled: false, focused: false },
-                                );
-                            }
-                            let au16: Vec<u16> = act_lbl.encode_utf16().collect();
-                            let a_rc = D2D_RECT_F { left: br.rect.left, top: br.rect.top + dy, right: br.rect.right, bottom: br.rect.bottom + dy };
-                            dc.DrawText(
-                                &au16,
-                                &self.typo.dock_format,
-                                &a_rc,
-                                &self.dev.text_brush,
-                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                                DWRITE_MEASURING_MODE_NATURAL,
+                        for (i, label) in c.actions.iter().enumerate() {
+                            let r = luma_ui::menu::start_frame::StartPane::clipboard_rect(
+                                cr.rect.right, clip_top, SM2_CLIP_H_DIP, c.actions.len() - 1 - i,
                             );
-                            rx = bl - gap;
+                            frame.push(StartMenu2Hit::ClipboardAction(i), r, 7.);
+                            pane.draw_clipboard_action(
+                                &self.luma_canvas.borrow(), r, &self.current_palette(), i, label, panel_alpha,
+                            );
                         }
                         dc.PopAxisAlignedClip();
                     }
@@ -11397,19 +11306,9 @@ mod win_impl {
                                 let tb = mcy + hh;
 
                                 let hov = tile.is_hovered || hovered_hit == StartMenu2Hit::PinnedTile(i);
-                                let prs = hov && super::shell_pointer_pressed();
+                                let prs = !tile.editing && hov && super::shell_pointer_pressed();
                                 let hov_t = crate::luma_popups::win_luma_popups::smooth_hover(3, 500u32 + i as u32, hov);
                                 let prs_t = crate::luma_popups::win_luma_popups::smooth_hover(3, 600u32 + i as u32, prs);
-                                let lift = -prs_t;
-                                let extra_sc = 1.0 - prs_t * 0.035;
-                                let c_cx = (tl + tr) * 0.5;
-                                let c_cy = (tt + tb) * 0.5 - lift;
-                                let c_hw = (tr - tl) * 0.5 * extra_sc;
-                                let c_hh = (tb - tt) * 0.5 * extra_sc;
-                                let tl = c_cx - c_hw;
-                                let tr = c_cx + c_hw;
-                                let tt = c_cy - c_hh;
-                                let tb = c_cy + c_hh;
                                 let tile_r = luma_ui::RectF::new(tl, tt, (tr - tl).max(16.0), (tb - tt).max(16.0));
                                 let pal = self.current_palette();
                                 let mut lc = self.luma_canvas.borrow_mut();
@@ -11420,6 +11319,7 @@ mod win_impl {
                                             left: r.x, top: r.y, right: r.right(), bottom: r.y + r.h
                                         }, te)
                                     });
+                                tile.grip.draw_with_radius(&lc,tile_r,&pal,te,7.);
                             }
                             self.luma_canvas.borrow().draw_tile_scroll(luma_ui::RectF::new(
                                 right_x, tile_top, right_w + 2., body_top + body_h - tile_top
@@ -11445,95 +11345,10 @@ mod win_impl {
                     }
 
                     self.luma_canvas.borrow().draw_ink_layer(ripples, &self.current_palette(), p, luma_ui::RippleLayer::Top);
-                    // 4. Centered Animated Power & Session Dialog with dimmed scrim & solid opaque backdrop
-                    let pt = power_menu_t.clamp(0.0, 1.0);
-                    if pt > 0.02 {
-                        frame.begin_power();
-                        let pe = 1.0 - (1.0 - pt).powi(3);
-                        if let Ok(scrim) = dc.CreateSolidColorBrush(
-                            &D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.44 * pe },
-                            None,
-                        ) {
-                            dc.FillRoundedRectangle(&panel, &scrim);
-                        }
-                        let ((ml, mt, mr, mb), prows) = compute_sm2_power_menu_dip(power_show_hibernate);
-                        let dcx = ox + (ml + mr) * 0.5;
-                        let dcy = oy + (mt + mb) * 0.5 + (1.0 - pe) * 14.0;
-                        let sc_p = 0.90 + 0.10 * pe;
-                        let hw = (mr - ml) * 0.5 * sc_p;
-                        let hh = (mb - mt) * 0.5 * sc_p;
-                        let pop = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F { left: dcx - hw, top: dcy - hh, right: dcx + hw, bottom: dcy + hh },
-                            radiusX: 13.0,
-                            radiusY: 13.0,
-                        };
-                        if let Ok(solid_bg) = dc.CreateSolidColorBrush(
-                            &if self.light_theme.get() {
-                                D2D1_COLOR_F { r: 0.96, g: 0.97, b: 0.99, a: 0.985 * pe }
-                            } else {
-                                D2D1_COLOR_F { r: 0.10, g: 0.115, b: 0.15, a: 0.985 * pe }
-                            },
-                            None,
-                        ) {
-                            dc.FillRoundedRectangle(&pop, &solid_bg);
-                    ink_panel(&mut frame, &pop);
-                        }
-                        dc.DrawRoundedRectangle(&pop, &self.dev.border_brush, 1.1, None);
-                        if pe > 0.35 {
-                            let dy_p = (1.0 - pe) * 14.0;
-                            let hdr_u16: Vec<u16> = "电源与会话选项".encode_utf16().collect();
-                            dc.DrawText(
-                                &hdr_u16,
-                                &self.typo.dock_format,
-                                &D2D_RECT_F { left: ox + ml + 10.0, top: oy + mt + 8.0 + dy_p, right: ox + mr - 10.0, bottom: oy + mt + 30.0 + dy_p },
-                                &self.dev.muted_brush,
-                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                                DWRITE_MEASURING_MODE_NATURAL,
-                            );
-                            let pactions = sm2_power_menu_actions(power_show_hibernate);
-                            for (pi, &(rl, rt, rr, rb)) in prows.iter().enumerate() {
-                                let label = match pactions.get(pi).copied() {
-                                    Some(Sm2PowerAction::Sleep) => "睡眠",
-                                    Some(Sm2PowerAction::Hibernate) => "休眠",
-                                    Some(Sm2PowerAction::Lock) => "锁定",
-                                    Some(Sm2PowerAction::Restart) => {
-                                        if pending_power_confirm == Some(pi) { "再次点击确认重启" } else { "重启" }
-                                    }
-                                    Some(Sm2PowerAction::Shutdown) => {
-                                        if pending_power_confirm == Some(pi) { "再次点击确认关机" } else { "关机" }
-                                    }
-                                    Some(Sm2PowerAction::RestartExplorer) => "重启资源管理器",
-                                    Some(Sm2PowerAction::SafeExit) => {
-                                        if pending_power_confirm == Some(pi) { "再次点击安全退出" } else { "安全退出壳层" }
-                                    }
-                                    None => "",
-                                };
-                                let rrc = D2D1_ROUNDED_RECT {
-                                    rect: D2D_RECT_F { left: ox + rl, top: oy + rt + dy_p, right: ox + rr, bottom: oy + rb + dy_p },
-                                    radiusX: 8.0,
-                                    radiusY: 8.0,
-                                };
-                                frame.push_rounded(StartMenu2Hit::PowerAction(pi), &rrc);
-                                let phov = hovered_hit == StartMenu2Hit::PowerAction(pi);
-                                let armed = pending_power_confirm == Some(pi);
-                                if armed {
-                                    dc.FillRoundedRectangle(&rrc, &self.dev.pill_active_brush);
-                                    dc.DrawRoundedRectangle(&rrc, &self.dev.accent_brush, 1.15, None);
-                                } else if phov {
-                                    dc.FillRoundedRectangle(&rrc, &self.dev.pill_active_brush);
-                                }
-                                self.draw_reveal_highlight(&rrc, cursor_dip, 110.0, 0.14, 0.56);
-                                let pu16: Vec<u16> = label.encode_utf16().collect();
-                                dc.DrawText(
-                                    &pu16,
-                                    &self.typo.dock_format,
-                                    &rrc.rect,
-                                    if armed { &self.dev.accent_brush } else { &self.dev.text_brush },
-                                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                                    DWRITE_MEASURING_MODE_NATURAL,
-                                );
-                            }
-                        }
+                    if power_menu_t > 0.002 {
+                        pane.draw_power(&self.luma_canvas.borrow(), &self.current_palette(), &mut frame,
+                            super::power_button_dip().translate(ox,oy), power_show_hibernate,
+                            power_menu_t, panel_alpha, pending_power_confirm);
                     }
 
                     if !ripples.ripples.is_empty() {
@@ -13128,8 +12943,8 @@ mod tests {
     #[test]
     fn start_menu_v2_dual_column_jump_grid_and_tiles_hit_testing() {
         let tiles = vec![
-            StartMenu2TileVisual { title: "Edge".into(), subtitle: "".into(), is_wide: false, icon_key: None, is_hovered: false },
-            StartMenu2TileVisual { title: "VS Code".into(), subtitle: "编辑器".into(), is_wide: true, icon_key: None, is_hovered: false },
+            StartMenu2TileVisual { title: "Edge".into(), subtitle: "".into(), span:(1,1),editing:false,grip:Default::default(),previous:None, icon_key: None, is_hovered: false },
+            StartMenu2TileVisual { title: "VS Code".into(), subtitle: "编辑器".into(), span:(2,1),editing:false,grip:Default::default(),previous:None, icon_key: None, is_hovered: false },
         ];
         let rows = vec![
             StartMenu2AlphaRowVisual { is_header: true, is_folder: false, folder_expanded: false, indented: false, expand_t: 1.0, label: "A".into(), icon_key: None },
@@ -13440,7 +13255,7 @@ mod icon_cache_tests {
         }
         assert_eq!(
             hit_test_control_center_modular_ex(30.0, h - 24.0, CONTROL_CENTER_WIDTH_DIP, h, 0, 8, 2, false, true),
-            ControlCenterAction::None
+            ControlCenterAction::OpenSystemSettings
         );
         assert_eq!(
             hit_test_control_center_modular_ex(CONTROL_CENTER_WIDTH_DIP - 24.0, h - 24.0, CONTROL_CENTER_WIDTH_DIP, h, 0, 8, 2, false, true),
@@ -13547,7 +13362,7 @@ mod icon_cache_tests {
         );
         let capsule_top = COMPACT_DOCK_HEIGHT_DIP - COMPACT_DOCK_CAPSULE_HEIGHT_DIP;
         assert_eq!(COMPACT_DOCK_CAPSULE_HEIGHT_DIP, 44.0);
-        assert!(slots[2].icon_sz > rest_slots[2].icon_sz * 1.5, "hovered icon should magnify >50%");
+        assert!(slots[2].icon_sz > rest_slots[2].icon_sz * 1.44, "hovered icon should magnify >44%");
         assert!(slots[2].icon_y < capsule_top, "hovered icon should pop above the Dock capsule");
         assert!(slots[2].icon_y >= 1.0, "hovered icon must not clip past window top");
         assert!(slots[1].icon_sz > rest_slots[1].icon_sz * 1.25, "immediate neighbor should magnify");
@@ -13627,7 +13442,7 @@ mod icon_cache_tests {
             assert_eq!(at(443., top + 66.), StartMenu2Hit::FileShortcut(0));
             assert_eq!(at(561., top + 66.), StartMenu2Hit::None);
             assert_eq!(at(678., top + 66.), StartMenu2Hit::FileShortcut(1));
-            assert_eq!(at(26., 374.), StartMenu2Hit::RailAction(1));
+            assert_eq!(at(26., SM2_HEIGHT_DIP-154.), StartMenu2Hit::RailAction(1));
             for hit in [StartMenu2Hit::RightTab(0), StartMenu2Hit::RightTab(1), StartMenu2Hit::FileShortcut(2)] {
                 let (x, y, w, h, _) = sm2_hit_surface_dip(hit, &[], clips != 0, 0., &[], &[], false).unwrap();
                 assert_eq!(at(x + w * 0.5, y + h * 0.5), hit);

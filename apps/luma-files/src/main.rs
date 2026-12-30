@@ -445,7 +445,10 @@ mod win_app {
         ole_drag_active: bool,
         ole_sources: Vec<PathBuf>,
         ole_src_pane: PaneId,
-        pendulum: shell_core::anim::PendulumState,
+        pendulum: luma_ui::drag_capsule::Pendant,
+        canvas: Option<LayerCanvas>,
+        tab_hint: bool,
+        exit: Option<(Instant, POINT, bool)>,
         last_cursor_x: Option<i32>,
         last_tick: Instant,
     }
@@ -675,7 +678,7 @@ mod win_app {
         }
     }
 
-    fn present_drag_capsule(dc: &DragCapsuleCtx, pt: POINT, work: RECT, dpi: u32) {
+    fn present_drag_capsule(dc: &mut DragCapsuleCtx, pt: POINT, work: RECT, dpi: u32) {
         let angle = if shell_core::anim::effective_motion_level() == 0 {
             0.
         } else {
@@ -684,12 +687,20 @@ mod win_app {
         let ((x, y), (w, h), capsule) = luma_ui::drag_capsule::Capsule::overlay(
             (pt.x, pt.y), (work.left, work.top, work.right, work.bottom), dpi, &dc.label, angle,
         );
-        let _ = present_layered_d2d_overlay(&mut None, dc.hwnd, &dc.d2d_factory, x, y, w, h, dpi, |rt| {
-            capsule.draw(rt, &dc.font_center, &dc.label, dc.is_copy);
+        let (exit, retract) = dc.exit.map_or((0.,false),|(start,_,retract)|{
+            let t=(start.elapsed().as_secs_f32()/0.125).min(1.);
+            (1.-(1.-t).powi(3),retract)
+        });
+        let _ = present_layered_d2d_overlay(&mut dc.canvas, dc.hwnd, &dc.d2d_factory, x, y, w, h, dpi, |rt| {
+            capsule.draw_phase(rt, &dc.font_center, &dc.label, dc.is_copy,exit,retract);
         });
     }
 
     fn show_global_drag_capsule(label: &str, is_copy: bool) {
+        show_drag_hint(label,is_copy,false);
+    }
+
+    fn show_drag_hint(label: &str, is_copy: bool, tab:bool) {
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
             return;
@@ -701,7 +712,10 @@ mod win_app {
                 if !dc.visible {
                     tracing::debug!(target: "luma_files::drag", dpi, ole = dc.ole_drag_active, "显示拖动提示");
                 }
-                dc.label = label.to_string();
+                dc.tab_hint=tab;
+                dc.exit=None;
+                dc.label.clear();
+                dc.label.push_str(label);
                 dc.is_copy = is_copy;
                 dc.visible = true;
                 let now_p = Instant::now();
@@ -834,8 +848,19 @@ mod win_app {
                     return;
                 }
                 if dc.visible {
+                    if !force && dc.tab_hint && shell_core::anim::effective_motion_level()>0 {
+                        if dc.exit.is_some(){return;}
+                        let mut pt=POINT::default();
+                        if unsafe {GetCursorPos(&mut pt)}.is_ok()
+                            && unsafe {SetTimer(Some(dc.hwnd), TIMER_DRAG_CAPSULE_PENDULUM, 8, None)} != 0 {
+                            dc.exit=Some((Instant::now(),pt,unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(1) } < 0));
+                            return;
+                        }
+                    }
                     dc.visible = false;
-                    dc.pendulum = shell_core::anim::PendulumState::rest();
+                    dc.canvas=None;
+                    dc.exit=None;
+                    dc.pendulum = Default::default();
                     dc.last_cursor_x = None;
                     unsafe {
                         let _ = KillTimer(Some(dc.hwnd), TIMER_DRAG_CAPSULE_PENDULUM);
@@ -934,8 +959,7 @@ mod win_app {
         ctx.tab_drag = None;
         ctx.state.pressed_pos = None;
         ctx.state.tile_motion.set_pressed(None);
-        ctx.state.drag_tab_idx = None;
-        ctx.state.drag_tab_offset_x = 0.0;
+        land_tab(ctx);
         ctx.drag_start = None;
         ctx.pending_collapse_click = None;
         ctx.marquee_start = None;
@@ -1006,6 +1030,9 @@ mod win_app {
 
     #[derive(Debug, Clone, Copy)]
     struct TabDragState {
+        tab_id: u64,
+        pointer_x: f32,
+        anchor: f32,
         tab_idx: usize,
         start_x: f32,
         start_y: f32,
@@ -1027,12 +1054,15 @@ mod win_app {
         },
     }
 
-    fn start_tab_drag(hwnd: HWND, tab_idx: usize, x: f32, y: f32) -> TabDragState {
+    fn start_tab_drag(ctx: &AppContext, tab_idx: usize, x: f32, y: f32) -> TabDragState {
         let mut pt = POINT::default();
         let _ = unsafe { GetCursorPos(&mut pt) };
         let mut wr = RECT::default();
-        let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+        let _ = unsafe { GetWindowRect(ctx.hwnd, &mut wr) };
         TabDragState {
+            tab_id: ctx.state.tabs.get(tab_idx).map_or(u64::MAX,|t|t.id),
+            pointer_x: x,
+            anchor: ctx.renderer.tab_rects.get(tab_idx).map_or(0., |r|x-r.0),
             tab_idx,
             start_x: x,
             start_y: y,
@@ -1041,6 +1071,68 @@ mod win_app {
             start_screen: pt,
             grab_offset: (pt.x - wr.left, pt.y - wr.top),
         }
+    }
+
+    fn advance_tab_drag(ctx:&mut AppContext, drag:&mut TabDragState, dt:f32) -> bool {
+        let (left, _, right, _) = ctx.renderer.tab_strip_rect;
+        let width = (right-left).max(120.);
+        let state = &mut ctx.state;
+        let count = state.tabs.len();
+        let Some(from) = state.tabs.iter().position(|t|t.id == drag.tab_id) else {return false};
+        let layout = luma_ui::tab_bar::compute_tab_strip_layout(width, count, state.tab_scroll_x);
+        state.tab_scroll_x = layout.scroll_edge(drag.pointer_x-left, width, dt);
+        let frame = luma_ui::tab_bar::compute_tab_strip_layout(width, count, state.tab_scroll_x);
+        let (to, offset) = frame.drag_slot(drag.pointer_x-left-drag.anchor, width, count);
+        let animate = motion_timer_ms(state.motion_level).is_some();
+        if from != to {
+            if animate {
+                let sign = if to > from { 1. } else { -1. };
+                for tab in &state.tabs[from.min(to)..=from.max(to)] {
+                    if tab.id != drag.tab_id {state.tab_slides.shift(tab.id, sign*frame.pitch());}
+                }
+            }
+            state.move_tab(from,to);
+            tracing::debug!(target:"luma_files::drag",from,to,"标签让位");
+        }
+        drag.tab_idx = to;
+        state.drag_tab_idx = Some(to);
+        state.drag_tab_offset_x = offset;
+        state.tab_scroll_x != layout.clamped_scroll_x
+    }
+
+    // 交接回执可能晚于新的拖动，按稳定 ID 还原旧画面中的起点。
+    fn tab_positions(ctx:&AppContext) -> Vec<(u64,f32)> {
+        if motion_timer_ms(ctx.state.motion_level).is_none() {return Vec::new();}
+        let (left,_,right,_)=ctx.renderer.tab_strip_rect;
+        let layout=luma_ui::tab_bar::compute_tab_strip_layout(right-left,ctx.state.tabs.len(),ctx.state.tab_scroll_x);
+        ctx.state.tabs.iter().enumerate().map(|(i,t)| {
+            let x=i as f32 * layout.pitch()-layout.clamped_scroll_x+ctx.state.tab_slides.offset(t.id);
+            (t.id,x)
+        }).collect()
+    }
+
+    fn reflow_tabs(ctx:&mut AppContext, positions:Vec<(u64,f32)>, arrival:Option<f32>) {
+        if positions.is_empty(){return;}
+        let (left,_,right,_)=ctx.renderer.tab_strip_rect;
+        let layout=luma_ui::tab_bar::compute_tab_strip_layout(right-left,ctx.state.tabs.len(),ctx.state.tab_scroll_x);
+        let old:std::collections::HashMap<_,_>=positions.into_iter().collect();
+        for (i,tab) in ctx.state.tabs.iter().enumerate() {
+            let to=i as f32*layout.pitch()-layout.clamped_scroll_x;
+            let from=old.get(&tab.id).copied().or_else(||arrival.map(|x|
+                (x-left-layout.tab_width*0.5).clamp(0.,(right-left-layout.tab_width).max(0.))));
+            if let Some(x)=from {ctx.state.tab_slides.release(tab.id,x-to);}
+        }
+        kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
+    }
+
+    fn land_tab(ctx:&mut AppContext) {
+        if let Some(idx)=ctx.state.drag_tab_idx.take()
+            && let Some(tab)=ctx.state.tabs.get(idx)
+            && motion_timer_ms(ctx.state.motion_level).is_some() {
+            ctx.state.tab_slides.release(tab.id,ctx.state.drag_tab_offset_x);
+            kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
+        }
+        ctx.state.drag_tab_offset_x = 0.;
     }
 
     fn build_merge_tab_payload(
@@ -1207,6 +1299,8 @@ mod win_app {
         pending_high_surrogate: Option<u16>,
         ctx_menu_hwnd: HWND,
         floating_ctx_hits: Vec<crate::renderer::win::HitRegion>,
+        menu_pointer_dirty: bool,
+        menu_last_present: Option<Instant>,
         floating_menu_bars: luma_ui::file_menu::FileMenuBars,
         floating_ctx_max_scroll: f32,
         menu_aim: luma_ui::menu_aim::MenuAim,
@@ -2922,6 +3016,8 @@ mod win_app {
                     player:None,
                     view_wheel_remainder: 0,
                     floating_ctx_hits: Vec::new(),
+                    menu_pointer_dirty: false,
+                    menu_last_present: None,
                     floating_menu_bars: Default::default(),
                     floating_ctx_max_scroll: 0.0,
                     menu_aim: Default::default(),
@@ -2963,14 +3059,15 @@ mod win_app {
                         *dc.borrow_mut() = Some(DragCapsuleCtx {
                             hwnd: drag_capsule_hwnd,
                             d2d_factory: ctx.renderer.d2d_factory().clone(),
-                            font_center: ctx.renderer.font_center().clone(),
+                            font_center: ctx.renderer.drag_font().clone(),
                             label: String::new(),
                             is_copy: false,
                             visible: false,
                             ole_drag_active: false,
                             ole_sources: Vec::new(),
                             ole_src_pane: PaneId::Left,
-                            pendulum: shell_core::anim::PendulumState::rest(),
+                            pendulum: Default::default(),
+                            canvas: None, tab_hint:false, exit:None,
                             last_cursor_x: None,
                             last_tick: Instant::now(),
                         });
@@ -3299,6 +3396,8 @@ mod win_app {
         ctx.floating_child_scroll = 0.;
         ctx.floating_ctx_hover = (-1., -1.);
         reset_menu_pointer(ctx);
+        ctx.menu_last_present = None;
+        ctx.menu_pointer_dirty = false;
         ctx.floating_menu_bars = Default::default();
         ctx.state.reset_submenu();
     }
@@ -3358,9 +3457,14 @@ mod win_app {
             .map(|(_, x, y, _)| (x, y));
         let motion = shell_core::anim::effective_motion_level().min(ctx.state.motion_level as u8);
         let (menu, actions, children) = FilesRenderer::floating_model(&ctx.state);
-        let screen = menu.on_screen([work.left, work.top, work.right, work.bottom], dpi,
+        let mut screen = menu.on_screen([work.left, work.top, work.right, work.bottom], dpi,
             (sx, sy), previous, ctx.state.ctx_menu_scroll_y, ctx.floating_child_scroll,
             &ctx.state.ctx_menu_anim, &ctx.state.submenu_anim, motion);
+        ctx.menu_pointer_dirty = false;
+        if let Some(last) = ctx.menu_last_present.replace(Instant::now()) {
+            ctx.floating_menu_bars.tick(last.elapsed().as_secs_f32());
+        }
+        ctx.floating_menu_bars.animate_layout(&mut screen.layout,session,motion);
         let layout = &screen.layout;
         let origin = (screen.x, screen.y);
         if ctx.floating_origin != Some(origin) || ctx.floating_ctx_dpi != dpi {
@@ -3390,6 +3494,8 @@ mod win_app {
                 .map(|(_, r)| (r.x + r.w / 2., r.y + r.h / 2.)).unwrap_or((-1., -1.));
         }
         ctx.floating_menu_bars.sync(layout);
+        ctx.floating_menu_bars.track_rows(layout,ctx.floating_ctx_hover,motion);
+        if ctx.floating_menu_bars.is_animating(){kick_motion_timer(ctx.hwnd,ctx.state.motion_level);}
         ctx.floating_ctx_dpi = dpi;
         let d2d = ctx.renderer.d2d_factory().clone();
         let hits = present_layered_d2d_overlay(
@@ -3417,6 +3523,13 @@ mod win_app {
                     targets = target_count, scope = target_scope, "menu first frame");
             }
             ctx.state.ctx_menu_locked_win_pos = Some((session, screen.root.0, screen.root.1, screen.left));
+            if hits.is_some() && std::env::var_os("LUMA_MENU_DIAG").is_some() {
+                for child in [false,true] {
+                    if let Some((y,goal,opacity)) = ctx.floating_menu_bars.highlight_sample(child) {
+                        tracing::debug!(target:"luma_files::menu",session,child,y,goal,opacity,"menu glide");
+                    }
+                }
+            }
             ctx.floating_ctx_hits = hits.unwrap_or_default();
             if std::env::var_os("LUMA_MENU_DIAG").is_some() {
                 let scale = ctx.floating_ctx_dpi.max(96) as f32 / 96.0;
@@ -3473,13 +3586,27 @@ mod win_app {
     ) -> LRESULT {
         if msg == WM_TIMER && wparam.0 == TIMER_DRAG_CAPSULE_PENDULUM {
             let mut pt = POINT::default();
-            let got_pt = unsafe { GetCursorPos(&mut pt) }.is_ok();
+            let mut got_pt = unsafe { GetCursorPos(&mut pt) }.is_ok();
             let mut kill_timer = false;
             DRAG_CAPSULE.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() && let Some(dc) = guard.as_mut() {
                     if !dc.visible {
                         kill_timer = true;
                         return;
+                    }
+                    if let Some((start,anchor,_))=dc.exit {
+                        if start.elapsed().as_millis() >= 125 {
+                            kill_timer=true;
+                            dc.visible=false;
+                            dc.canvas=None;
+                            dc.exit=None;
+                            dc.last_cursor_x=None;
+                            dc.pendulum=Default::default();
+                            unsafe { let _=ShowWindow(dc.hwnd,SW_HIDE); }
+                            return;
+                        }
+                        pt=anchor;
+                        got_pt=true;
                     }
                     let now_p = Instant::now();
                     let dt_p = now_p.duration_since(dc.last_tick).as_secs_f32().clamp(0.004, 0.05);
@@ -3495,7 +3622,7 @@ mod win_app {
                         }
                     }
                     let still_swinging = dc.pendulum.step(dt_p);
-                    if !still_swinging {
+                    if !still_swinging && dc.exit.is_none() {
                         kill_timer = true;
                     }
                     if got_pt {
@@ -3780,7 +3907,15 @@ mod win_app {
                             if !inside_child && hit_t.is_some() {
                                 change_submenu(ctx, next);
                             }
-                            sync_floating_ctx_menu(ctx);
+                            // 输入持续到达时也推进动画，末次移动由定时器补画。
+                            if motion_timer_ms(ctx.state.motion_level).is_some()
+                                && ctx.menu_last_present.is_some_and(|t| t.elapsed().as_millis() < 8)
+                            {
+                                ctx.menu_pointer_dirty = true;
+                                kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
+                            } else {
+                                sync_floating_ctx_menu(ctx);
+                            }
                         }
                     }
                 });
@@ -5629,11 +5764,9 @@ mod win_app {
         let (sl, _, sr, _) = ctx.renderer.tab_strip_rect;
         let strip_w = (sr - sl).max(120.0);
         let n = ctx.state.tabs.len().max(1);
-        let gap = 6.0f32;
-        let tw = ((strip_w - gap * (n.saturating_sub(1) as f32)) / n as f32).clamp(118.0, 168.0);
-        let total_w = n as f32 * tw + (n.saturating_sub(1) as f32) * gap;
-        let max_scroll = (total_w - strip_w).max(0.0);
-        let mut sx = ctx.state.tab_scroll_x.clamp(0.0, max_scroll);
+        let layout = luma_ui::tab_bar::compute_tab_strip_layout(strip_w,n,ctx.state.tab_scroll_x);
+        let (gap,tw,max_scroll) = (layout.tab_gap,layout.tab_width,layout.max_scroll_x);
+        let mut sx = layout.clamped_scroll_x;
         let idx = ctx.state.active_tab_idx.min(n - 1);
         let tab_l = idx as f32 * (tw + gap);
         let tab_r = tab_l + tw;
@@ -6006,11 +6139,8 @@ mod win_app {
         match action {
             Toggle => {
                 ctx.state.toggle_sidebar_group(crate::state::SidebarGroup::Tags);
-                let count = ctx.state.tag_catalog.names.len() + crate::state::FileTag::ALL.len();
-                let extra = luma_ui::file_tags::height(count, true) - luma_ui::file_tags::height(count, false);
-                if ctx.state.tags_collapsed {
-                    ctx.state.sidebar_scroll_y = ctx.state.sidebar_scroll_y.min((ctx.renderer.sidebar_max_scroll - extra).max(0.));
-                } else { reveal_tags(ctx); }
+                if !ctx.state.tags_collapsed {reveal_tags(ctx);}
+                kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
                 return;
             }
             Filter(_) | ClearFilter => {
@@ -7401,7 +7531,7 @@ mod win_app {
                             }
                             let dt = visual_frame_delta(dt);
                             let was_hint = !ctx.state.hint_anim.is_settled();
-                            let bar_act = ctx.floating_menu_bars.tick(dt);
+                            let bar_act = ctx.menu_pointer_dirty || ctx.floating_menu_bars.is_animating();
                             let was_animating = ctx.state.ctx_menu_anim.active;
                             let ctx_act = ctx.state.ctx_menu_anim.step(dt);
                             let was_closing = !ctx.state.submenu_anim.opening;
@@ -7422,6 +7552,10 @@ mod win_app {
                             }
                             if hint_act {
                                 still_active = true;
+                            }
+                            if let Some(mut drag)=ctx.tab_drag && !drag.detached && ctx.state.drag_tab_idx.is_some() {
+                                if advance_tab_drag(ctx,&mut drag,dt) { still_active=true; overlay_only=false; }
+                                ctx.tab_drag=Some(drag);
                             }
                             if ctx.state.step_ui_anims(dt) || ctx.state.ripples.is_animating() || ctx.renderer.has_active_thumb_fade || ctx.renderer.has_deferred_icons {
                                 overlay_only = false;
@@ -7761,6 +7895,22 @@ mod win_app {
                                         ctx.state.address_input.set_all(text, false);
                                     } else {
                                         set_toast(ctx, "未找到匹配的文件或目录");
+                                    }
+                                }
+                                WorkerEvent::TreeChildren{key,request,result}=>{
+                                    if ctx.state.pending_dirs.get(&key)!=Some(&request){continue}
+                                    tracing::debug!(target:"luma_files::tree",request,ok=result.is_ok(),count=result.as_ref().map_or(0,Vec::len),"directory");
+                                    match result{
+                                        Ok(rows)=>{
+                                            let empty=rows.is_empty();
+                                            ctx.state.finish_sidebar_dir(key,request,rows);
+                                            if empty {set_toast(ctx,"没有可展开的子文件夹");}
+                                            kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
+                                        }
+                                        Err(message)=>{
+                                            ctx.state.pending_dirs.remove(&key);
+                                            set_toast(ctx,&format!("无法展开文件夹 · {message}"));
+                                        }
                                     }
                                 }
                                 WorkerEvent::SidebarBranch { tab_id, pane, path, tree } => {
@@ -8673,6 +8823,9 @@ mod win_app {
                         }
                         let ink_pressed = trigger_click_ripple(ctx, x, y, pre_hit_rect.as_ref());
                         ctx.state.pressed_pos = Some((x, y));
+                        if pre_hit.is_some() {
+                            kick_motion_timer(hwnd,ctx.state.motion_level);
+                        }
                         let tile = match &pre_hit {
                             Some(HitTarget::FileRow { pane, idx } | HitTarget::FileNameZone { pane, idx }
                                 | HitTarget::FileCheckbox { pane, idx }) => Some((*pane, *idx)),
@@ -8784,7 +8937,7 @@ mod win_app {
                         if (matches!(ctx.state.active_popup, ActivePopup::None) || ctx.state.closing_ctx_menu)
                             && let Some(HitTarget::Tab(ti)) = pre_hit
                         {
-                            ctx.tab_drag = Some(start_tab_drag(hwnd, ti, x, y));
+                            ctx.tab_drag = Some(start_tab_drag(ctx, ti, x, y));
                             ctx.pending_tab_click = Some(ti);
                             handled_selected_row_drag = true;
                         } else if (matches!(ctx.state.active_popup, ActivePopup::None) || ctx.state.closing_ctx_menu)
@@ -8893,7 +9046,7 @@ mod win_app {
                                     }
                                 }
                                 Some(HitTarget::Tab(ti)) => {
-                                    ctx.tab_drag = Some(start_tab_drag(hwnd, ti, x, y));
+                                    ctx.tab_drag = Some(start_tab_drag(ctx, ti, x, y));
                                 }
                                 Some(HitTarget::FileCheckbox { .. }) => {}
                                 Some(HitTarget::FileNameZone { pane, .. }) => {
@@ -9122,6 +9275,11 @@ mod win_app {
                                 need_paint = true;
                             }
                         } else if let Some(mut drag) = ctx.tab_drag {
+                            drag.pointer_x=x;
+                            let Some(current)=ctx.state.tabs.iter().position(|t|t.id==drag.tab_id) else {
+                                ctx.tab_drag=None;ctx.pending_tab_click=None;land_tab(ctx);hide_global_drag_capsule();return;
+                            };
+                            drag.tab_idx=current;
                             if ctx.state.tabs.len() <= 1 {
                                 let mut cur_pt = POINT::default();
                                 let _ = unsafe { GetCursorPos(&mut cur_pt) };
@@ -9141,7 +9299,7 @@ mod win_app {
                                         let title = ctx.state.tabs.get(drag.tab_idx)
                                             .map(|t| t.active().display_title())
                                             .unwrap_or_else(|| "标签页".to_string());
-                                        show_global_drag_capsule(&format!("松开以合并到目标窗口 → {title}"), false);
+                                        show_drag_hint(&format!("合并窗口 · {title}"), false,true);
                                     } else {
                                         hide_global_drag_capsule();
                                     }
@@ -9149,50 +9307,28 @@ mod win_app {
                             } else {
                                 let dx = x - drag.start_x;
                                 let dy = y - drag.start_y;
-                                let detached = y < -18.0 || y > 58.0 || dy.abs() > 38.0;
+                                let detached = y < -18.0 || y > 58.0 || dy.abs() > 38.0 || x < -24. || x > ctx.width + 24.;
+                                let returning = drag.detached && !detached;
                                 drag.detached = detached;
                                 if detached {
                                     ctx.pending_tab_click = None;
-                                    ctx.state.drag_tab_idx = Some(drag.tab_idx);
-                                    ctx.state.drag_tab_offset_x = 0.0;
+                                    land_tab(ctx);
                                     let mut cur_pt = POINT::default();
                                     let _ = unsafe { GetCursorPos(&mut cur_pt) };
                                     let title = ctx.state.tabs.get(drag.tab_idx)
                                         .map(|t| t.active().display_title())
                                         .unwrap_or_else(|| "标签页".to_string());
                                     if find_merge_target_window(hwnd, cur_pt).is_some() {
-                                        show_global_drag_capsule(&format!("松开以合并到目标窗口 → {title}"), false);
+                                        show_drag_hint(&format!("合并窗口 · {title}"), false,true);
                                     } else {
-                                        show_global_drag_capsule(&format!("拖出为独立窗口 → {title}"), false);
+                                        show_drag_hint(&format!("独立窗口 · {title}"), false,true);
                                     }
                                 } else {
                                     hide_global_drag_capsule();
-                                    if dx.abs() >= 6.0 || ctx.state.drag_tab_idx.is_some() {
+                                    if returning || dx.abs() >= 6.0 || ctx.state.drag_tab_idx.is_some() {
                                         ctx.pending_tab_click = None;
-                                        ctx.state.drag_tab_idx = Some(drag.tab_idx);
-                                        ctx.state.drag_tab_offset_x = dx;
-                                        if let Some(&(cur_l, cur_w)) = ctx.renderer.tab_rects.get(drag.tab_idx) {
-                                            let cur_center = cur_l + cur_w * 0.5 + dx;
-                                            if dx < 0.0 && drag.tab_idx > 0
-                                                && let Some(&(pl, pw)) = ctx.renderer.tab_rects.get(drag.tab_idx - 1)
-                                                && cur_center < pl + pw * 0.5
-                                                && ctx.state.move_tab(drag.tab_idx, drag.tab_idx - 1)
-                                            {
-                                                drag.tab_idx -= 1;
-                                                drag.start_x -= pw + 6.0;
-                                                ctx.state.drag_tab_idx = Some(drag.tab_idx);
-                                                ctx.state.drag_tab_offset_x = x - drag.start_x;
-                                            } else if dx > 0.0 && drag.tab_idx + 1 < ctx.state.tabs.len()
-                                                && let Some(&(nl, nw)) = ctx.renderer.tab_rects.get(drag.tab_idx + 1)
-                                                && cur_center > nl + nw * 0.5
-                                                && ctx.state.move_tab(drag.tab_idx, drag.tab_idx + 1)
-                                            {
-                                                drag.tab_idx += 1;
-                                                drag.start_x += nw + 6.0;
-                                                ctx.state.drag_tab_idx = Some(drag.tab_idx);
-                                                ctx.state.drag_tab_offset_x = x - drag.start_x;
-                                            }
-                                        }
+                                        advance_tab_drag(ctx,&mut drag,0.);
+                                        kick_motion_timer(hwnd,ctx.state.motion_level);
                                     }
                                 }
                             }
@@ -9587,10 +9723,16 @@ mod win_app {
                             let saved = ctx.state.save_directory_layout(|c| c.extra_col_widths = ewidths); check_saved(ctx, saved);
                             need_paint = true;
                         }
-                        if let Some(drag) = ctx.tab_drag.take() {
-                            ctx.state.drag_tab_idx = None;
-                            ctx.state.drag_tab_offset_x = 0.0;
-                            // r128 P2: Always repaint on tab drag release so highlight/offset resets immediately!
+                        if let Some(mut drag) = ctx.tab_drag.take() {
+                            let Some(current)=ctx.state.tabs.iter().position(|t|t.id==drag.tab_id) else {
+                                land_tab(ctx);return;
+                            };
+                            drag.tab_idx=current;
+                            if ctx.state.drag_tab_idx.is_some() && !drag.detached {
+                                drag.pointer_x=x;
+                                advance_tab_drag(ctx,&mut drag,0.);
+                            }
+                            land_tab(ctx);
                             need_paint = true;
                             if drag.window_moving && ctx.state.tabs.len() == 1 {
                                 let mut cur_pt = POINT::default();
@@ -9615,6 +9757,7 @@ mod win_app {
                                     });
                                 }
                             } else if let Some(armed_ti) = pending_tab
+                                && armed_ti == drag.tab_idx
                                 && ctx.renderer.hit_test(x, y) == Some(HitTarget::Tab(armed_ti))
                             {
                                 dispatch_hit_target(ctx, HitTarget::Tab(armed_ti), x, y);
@@ -10587,6 +10730,8 @@ mod win_app {
                         let left_path = payload.left_path.clone();
                         let right_path = payload.right_path.clone();
                         let dual_pane = payload.dual_pane;
+                        let positions=tab_positions(ctx);
+                        let arrival=payload.insert_ratio_x.filter(|v|v.is_finite()).map(|x|x*ctx.width);
                         ctx.state.insert_tab_at(
                             insert_idx,
                             left_path.clone(),
@@ -10601,6 +10746,7 @@ mod win_app {
                         ctx.state.sort_field = payload.sort_col;
                         ctx.state.sort_asc = payload.sort_asc;
                         sync_tab_controls(ctx);
+                        reflow_tabs(ctx,positions,arrival);
                         ctx.state.current_tab_mut().pane_mut(PaneId::Left).start_loading();
                         arm_loading_watchdog(ctx.hwnd);
                         send_navigate(ctx, PaneId::Left, left_path, None);
@@ -12002,8 +12148,11 @@ mod win_app {
 
     fn close_file_tab(ctx: &mut AppContext, i: usize) {
         if let Some(tab_id) = ctx.state.tabs.get(i).map(|t| t.id) && ctx.state.tabs.len() > 1 {
+            let positions=tab_positions(ctx);
             ctx.engine.send(WorkerCmd::CloseTab { tab_id });
             ctx.state.close_tab(i);
+            ensure_active_tab_visible(ctx);
+            reflow_tabs(ctx,positions,None);
         }
     }
 
@@ -12147,8 +12296,10 @@ mod win_app {
         let state = &mut ctx.state;
         state.show_nav_pane = true;
         state.this_pc_collapsed = false;
+        state.sidebar_folds.snap();
         state.sync_panel_anim_targets();
         for (key, children) in tree {
+            state.pending_dirs.remove(&key);
             state.sidebar_dir_children.insert(key.clone(), children);
             state.sidebar_expanded_dirs.insert(key.clone());
             state.sidebar_tree_anim.remove(&key);
@@ -12379,9 +12530,23 @@ mod win_app {
                 let value = ctx.state.preview_open;
                 check_saved(ctx, crate::config::update_config_field_atomic(|c| { c.preview_open = value; c.details_mode = details; }));
             }
-            HitTarget::ToggleSidebarGroup(g) => ctx.state.toggle_sidebar_group(g),
+            HitTarget::ToggleSidebarGroup(g) => {
+                ctx.state.toggle_sidebar_group(g);
+                kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
+            }
             HitTarget::ToggleSidebarDir(path) => {
-                let _ = ctx.state.toggle_sidebar_dir(&path);
+                if let Some((key,request))=ctx.state.toggle_sidebar_dir(&path){
+                    let hidden=ctx.state.show_hidden;
+                    let events=ctx.engine.event_handle();
+                    let pending=key.clone();
+                    if std::thread::Builder::new().name("files-tree".into()).spawn(move||{
+                        let result=crate::navigation::directory(std::path::Path::new(&path),hidden).map_err(|err|err.to_string());
+                        events.send(WorkerEvent::TreeChildren{key,request,result});
+                    }).is_err(){
+                        ctx.state.pending_dirs.remove(&pending);
+                        set_toast(ctx,"无法读取子目录");
+                    }
+                }
                 kick_motion_timer(ctx.hwnd, ctx.state.motion_level);
             }
             HitTarget::FolderShortcut(pane, path) => {
@@ -12873,6 +13038,10 @@ mod win_app {
                 let saved = ctx.state.save_directory_layout(|c| c.group_by = g); check_saved(ctx, saved);
             }
             HitTarget::GroupHeaderToggle(lbl) => {
+                if let Some(key)=["文件夹","设备和驱动器","网络位置"].into_iter().find(|s|*s==lbl) {
+                    ctx.state.device_folds.set(key,ctx.state.collapsed_groups.contains(&lbl),motion_timer_ms(ctx.state.motion_level).is_some());
+                    kick_motion_timer(ctx.hwnd,ctx.state.motion_level);
+                }
                 if !ctx.state.collapsed_groups.remove(&lbl) {
                     ctx.state.collapsed_groups.insert(lbl);
                 }

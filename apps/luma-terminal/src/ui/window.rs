@@ -671,6 +671,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         let _ = ReleaseCapture();
                     }
                 }
+                WM_MOUSEWHEEL if a.menu => {
+                    let mut at=p;
+                    let _=ScreenToClient(hwnd,&mut at);
+                    a.profile_menu.handle_wheel(at.x as f32/a.scale,at.y as f32/a.scale,(wp.0>>16) as i16 as f32*0.5);
+                }
                 WM_MOUSEWHEEL => {
                     if a.pending.is_some() || a.menu || a.gesturing() {
                         return Some(LRESULT(0));

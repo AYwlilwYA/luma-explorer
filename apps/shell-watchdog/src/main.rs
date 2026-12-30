@@ -130,6 +130,7 @@ fn run_watchdog(cfg: WatchdogArgs) {
             let hwnd = HWND(cfg.host_hwnd as *mut c_void);
             let matched =
                 GetWindowThreadProcessId(hwnd, Some(&mut owner)) != 0 && owner == host_pid;
+            if matched { platform_win32::top_strip::listen(hwnd); }
             let signaled = matched && SetEvent(ready).is_ok();
             let _ = CloseHandle(ready);
             if !signaled {
@@ -142,6 +143,7 @@ fn run_watchdog(cfg: WatchdogArgs) {
 
         let mut emergency_triggered = false;
         let mut monitor = Heartbeat::new(Instant::now());
+        let mut strip = platform_win32::top_strip::Lease::default();
 
         loop {
             let handles = [host_handle];
@@ -165,6 +167,9 @@ fn run_watchdog(cfg: WatchdogArgs) {
             // Drain any pending WM_HOTKEY messages.
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == platform_win32::top_strip::UPDATE {
+                    strip.sync(HWND(cfg.host_hwnd as *mut c_void), host_pid);
+                }
                 if msg.message == WM_HOTKEY && msg.wParam.0 == EMERGENCY_HOTKEY_ID as usize {
                     tracing::warn!("Emergency Ctrl+Alt+Q triggered in watchdog! Terminating host.");
                     emergency_triggered = true;
@@ -304,6 +309,10 @@ fn main() {
     #[cfg(windows)]
     if let Some(code) = session_win::dispatch() {
         std::process::exit(code);
+    }
+    #[cfg(windows)]
+    if let Err(e) = platform_win32::win32_impl::verify_or_enable_dpi_awareness() {
+        tracing::warn!("TopStrip DPI awareness unavailable {e:?}");
     }
     let cfg = parse_args();
     run_watchdog(cfg);

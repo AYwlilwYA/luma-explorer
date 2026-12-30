@@ -59,7 +59,7 @@ jobs:
           name: Luma-Windows-x64
           if-no-files-found: error
           path: |
-            dist/Luma-Setup-x64.exe
+            dist/*.exe
             dist/SHA256SUMS.txt
             dist/payload.sha256
 
@@ -74,7 +74,7 @@ jobs:
         with:
           name: Luma-Windows-x64
           path: dist
-      - name: Publish verified installer
+      - name: Publish verified installer, portable and component EXEs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -84,4 +84,4 @@ jobs:
             echo "Release already exists. Preserving its assets."
             exit 0
           fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Luma $GITHUB_REF_NAME" --generate-notes Luma-Setup-x64.exe SHA256SUMS.txt payload.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Luma $GITHUB_REF_NAME" --generate-notes ./*.exe SHA256SUMS.txt payload.sha256

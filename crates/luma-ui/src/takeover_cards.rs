@@ -47,14 +47,14 @@ impl<A: Clone> PanelPainter<'_, A> {
         let id = row.id;
         let hover = self.hover_deck.hover_amount(id);
         let press = self.hover_deck.press_amount(id);
-        let frame = r.inset(press * 1.4, press);
-        let on = matches!(&row.widget, W::Toggle(true, _) | W::PendingToggle(true, _));
-        let warn = matches!(&row.widget, W::Warning | W::Confirm { .. });
+        let frame = r;
+        let on = matches!(&row.widget, W::Toggle(true, _) | W::PendingToggle(true, _) | W::Confirm{origin:super::confirm_pill::Origin::Switch(true),..});
+        let warn = matches!(&row.widget, W::Warning);
         let bg = if on { 0.085 } else { 0. };
         c.fill_rounded(
             frame,
             15.,
-            p.card_bg.lerp(p.accent, bg + hover * 0.065).mul_alpha(a),
+            p.card_bg.lerp(p.accent, bg + hover * 0.065 + press * 0.06).mul_alpha(a),
         );
         c.stroke_rounded(
             frame,
@@ -71,7 +71,7 @@ impl<A: Clone> PanelPainter<'_, A> {
         feedback.draw(c, p, frame, 15., a);
         let x = r.x + 18.;
         let w = r.w - 36.;
-        let top = r.y + 13. + press;
+        let top = r.y + 13.;
         c.draw_text_vcenter(
             &row.title,
             RectF::new(x, top, w, 23.),
@@ -108,6 +108,7 @@ impl<A: Clone> PanelPainter<'_, A> {
             )
         };
         let pill = RectF::new(right - 44., y + 4., 44., 24.);
+        if self.split_confirm((c,p,a),id,&row.widget,pill,RectF::new(right-80.,y,80.,32.)){ return; }
         match row.widget {
             W::Link(icon, act) => {
                 draw_icon(c, icon, x + 10., y + 16., 20., p.accent.mul_alpha(a));
@@ -136,24 +137,6 @@ impl<A: Clone> PanelPainter<'_, A> {
                 label("正在切换并核对…", p.text_secondary);
                 let (progress, stretch) = self.hover_deck.toggle_state(id, on);
                 c.draw_pending_toggle(pill, p, progress, stretch, phase, a);
-            }
-            W::Confirm { cancel, accept } => {
-                self.button(
-                    (c, p, a),
-                    RectF::new(right - 152., y, 72., 32.),
-                    id + 5,
-                    "取消",
-                    ButtonTone::Secondary,
-                    cancel,
-                );
-                self.button(
-                    (c, p, a),
-                    RectF::new(right - 72., y, 72., 32.),
-                    id + 6,
-                    "确认",
-                    ButtonTone::Primary,
-                    accept,
-                );
             }
             W::Button(title, act) => self.button(
                 (c, p, a),

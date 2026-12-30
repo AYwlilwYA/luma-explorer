@@ -89,7 +89,7 @@ impl ControlLayout {
             return Some(PopupInk::new(m, 14., RippleLayer::Base));
         }
         if self.board.is_some(){
-            for i in 0..=self.monitors{let r=self.tile(12+i);if self.viewport().contains(x,y)&&r.contains(x,y){return Some(PopupInk::new(r,10.,RippleLayer::Mid))}}
+            for i in 0..=self.monitors{let r=self.tile(BASE+i);if self.viewport().contains(x,y)&&r.contains(x,y){return Some(PopupInk::new(r,10.,RippleLayer::Mid))}}
             return Some(PopupInk::panel(panel))
         }
         let card = self.slider_card();
@@ -192,16 +192,14 @@ impl VolumeLayout {
         let y = self.session_view.y + i as f32*self.mixer_pitch;
         let row = RectF::new(self.master.x,y,self.master.w,self.mixer_pitch-4.);
         let mute = RectF::new(row.x+1.,row.y+(row.h-34.)*0.5,34.,34.);
-        let slider = RectF::new(mute.right()+11.,row.y+20.,(row.w-60.).max(40.),(row.h-20.).min(22.));
+        let slider = RectF::new(mute.right()+11.,row.y+20.,(row.w-68.).max(40.),(row.h-20.).min(22.));
         (row,mute,slider)
     }
 
-    pub fn scroll_thumb(self, offset:usize, visible:usize, total:usize) -> Option<RectF> {
-        let v=self.session_view;
-        if visible==0 || visible>=total || v.h<12. {return None;}
-        let h=(v.h*visible as f32/total as f32).max(12.).min(v.h);
-        let pos=offset.min(total-visible) as f32/(total-visible) as f32;
-        Some(RectF::new(v.right()-3.,v.y+pos*(v.h-h),3.,h))
+    pub fn mixer_metrics(self,offset:usize,visible:usize,total:usize)->crate::scrollbar::ScrollMetrics {
+        let pitch=self.session_view.h/visible.max(1) as f32;
+        let max=if visible==0{0}else{total.saturating_sub(visible)};
+        crate::scrollbar::ScrollMetrics::vertical(self.session_view,max as f32*pitch,offset.min(max) as f32*pitch).with_padding(0.)
     }
 
     pub fn slider_ratio(r: RectF, x: f32) -> f32 {
@@ -555,7 +553,23 @@ mod tests {
                 assert!(l.session_view.bottom()<l.foot.y);
                 assert_eq!(l.target(slider.right(),slider.y+8.,false,devices,visible).0,VolumePart::SessionSlider(visible-1,1.));
                 assert_eq!(l.target(l.foot.x+10.,l.foot.y+3.,false,devices,visible).0,VolumePart::Settings);
-                let thumb=l.scroll_thumb(24-visible, visible,24).unwrap();
+                let bottom=l.mixer_metrics(24-visible,visible,24);
+                let top=l.mixer_metrics(0,visible,24);
+                assert!(top.is_scrollable() && bottom.is_scrollable());
+                assert!(!l.mixer_metrics(0,visible,visible).is_scrollable());
+                assert!(!l.mixer_metrics(0,0,24).is_scrollable());
+                assert!(slider.right()<bottom.hit_rect().x);
+                let thumb=bottom.bounds(10.);
+                let mut bar=crate::scrollbar::ScrollBar::default();
+                let x=thumb.x+5.;
+                let y=thumb.y+thumb.h*0.5;
+                bar.move_to(bottom,x,y);
+                bar.tick(0.15);
+                assert!(bar.is_hovered());
+                assert!(bar.press(bottom,x,y).is_some());
+                assert_eq!(bar.move_to(bottom,x,l.session_view.y),Some(0.));
+                bar.release();
+                assert!(!bar.dragging());
                 assert!((thumb.bottom()-l.session_view.bottom()).abs()<0.01);
             }
         }

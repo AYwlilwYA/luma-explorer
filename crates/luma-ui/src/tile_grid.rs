@@ -25,6 +25,8 @@ pub struct LumaTileItem {
     pub accent: Rgba,
     pub x_spring: SpringValue,
     pub y_spring: SpringValue,
+    pub width_spring: SpringValue,
+    pub height_spring: SpringValue,
     pub scale_spring: SpringValue,
     pub initialized: bool,
 }
@@ -38,6 +40,8 @@ impl LumaTileItem {
             accent,
             x_spring: SpringValue::snappy(0.0),
             y_spring: SpringValue::snappy(0.0),
+            width_spring: SpringValue::snappy(0.),
+            height_spring: SpringValue::snappy(0.),
             scale_spring: SpringValue::snappy(1.0),
             initialized: false,
         }
@@ -47,6 +51,15 @@ impl LumaTileItem {
         self.x_spring.snap(x);
         self.y_spring.snap(y);
         self.initialized = true;
+    }
+
+    pub fn fly_rect(&mut self, r: RectF) -> RectF {
+        let initial = !self.initialized || effective_motion_level() == 0;
+        self.fly_to(r.x,r.y);
+        for (s,to) in [(&mut self.width_spring,r.w),(&mut self.height_spring,r.h)] {
+            if initial { s.snap(to); } else { s.set_target(to); }
+        }
+        RectF::new(self.x_spring.value,self.y_spring.value,self.width_spring.value.max(1.),self.height_spring.value.max(1.))
     }
 
     pub fn fly_to(&mut self, x: f32, y: f32) {
@@ -315,6 +328,8 @@ impl LumaReorderBoard {
     pub fn tick(&mut self, dt: f32) -> bool {
         let mut active = false;
         for it in self.active_items.iter_mut().chain(self.pool_items.iter_mut()) {
+            active |= it.width_spring.step(dt);
+            active |= it.height_spring.step(dt);
             if it.x_spring.step(dt) { active = true; }
             if it.y_spring.step(dt) { active = true; }
             if it.scale_spring.step(dt) { active = true; }
@@ -328,7 +343,7 @@ impl LumaReorderBoard {
     pub fn is_animating(&self) -> bool {
         self.drag.is_some()
             || self.active_items.iter().chain(self.pool_items.iter()).any(|it| {
-                !it.x_spring.is_settled() || !it.y_spring.is_settled() || !it.scale_spring.is_settled()
+                !it.width_spring.is_settled() || !it.height_spring.is_settled() || !it.x_spring.is_settled() || !it.y_spring.is_settled() || !it.scale_spring.is_settled()
             })
     }
 }

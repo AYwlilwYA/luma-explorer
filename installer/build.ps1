@@ -69,7 +69,18 @@ try {
     & $Compiler "/O$Out" "$Out\Luma.iss" *> "$Out\installer.log"
     if ($LASTEXITCODE) {Get-Content "$Out\installer.log" -Tail 8;throw 'Inno compile failed'}
     $package=Get-Item "$Out\Luma-Setup-x64.exe"
-    (Get-FileHash $package.FullName).Hash+'  '+$package.Name|Set-Content -Encoding ascii "$Out\SHA256SUMS.txt"
-    $package|Select-Object FullName,Length
+    $version = (Select-String '^AppVersion=(.+)$' "$Out\Luma.iss").Matches.Groups[1].Value
+    if ($version -notmatch '^\d+\.\d+$') {throw 'Invalid package version'}
+    Get-Content -Encoding utf8 "$PSScriptRoot\Portable.iss"|Set-Content -Encoding utf8BOM "$Out\Portable.iss"
+    & $Compiler "/O$Out" "/DLumaVersion=$version" "$Out\Portable.iss" *> "$Out\portable.log"
+    if ($LASTEXITCODE) {Get-Content "$Out\portable.log" -Tail 8;throw 'Portable compile failed'}
+    $artifacts = @($package, (Get-Item "$Out\Luma-Portable-x64.exe"), (Get-Item "$Out\payload.sha256"))
+    foreach ($app in $apps) {
+        $name = $app.BaseName+'.exe'
+        Copy-Item -LiteralPath $files[$name] -Destination "$Out\$name"
+        $artifacts += Get-Item "$Out\$name"
+    }
+    $artifacts | ForEach-Object { (Get-FileHash $_.FullName).Hash+'  '+$_.Name } | Set-Content -Encoding ascii "$Out\SHA256SUMS.txt"
+    $artifacts | Select-Object Name,Length
 } finally { Pop-Location }
 

@@ -4,6 +4,12 @@
 
 ## 下载安装
 
+**下载选择（Windows x64）**
+
+- 直接体验整套桌面请下载 **Luma-Portable-x64.exe**。运行后展开到 `%LOCALAPPDATA%\LumaPortable\266.76`，打开体验入口，选择临时体验即可。展开本身不创建快捷方式和卸载记录，之后可直接从该目录运行 `Luma-Setup.exe`。退出所有相关程序后可将该版本目录移到回收站。
+- 长期使用请下载 **Luma-Setup-x64.exe**，支持系统卸载。已有安装时请先退出并卸载旧版。
+- 其余 EXE 为同版组件，供按需取用。部分功能依赖同目录的运行库或配套进程。无后缀版本标记的 `Luma-Setup.exe` 是组件入口，单独下载不能完成安装。校验值见 `SHA256SUMS.txt`。
+
 从 [Releases](https://github.com/AYwlilwYA/luma-explorer/releases/latest) 下载 **Luma-Setup-x64.exe**。安装程序面向当前账户，安装后进入 15 分钟体验。首次使用建议保留 Windows 桌面登录入口。按 Ctrl+Alt+Q 退出本次接管，长期登录模式可在 Luma 设置中切回 Windows 桌面。支持从 Windows 已安装的应用卸载。
 
 最低安装版本为 Windows 10 x64 1809。完全接管时，部分依赖系统桌面会话的应用可能无法激活。需要 Microsoft Store 等应用时可使用混合模式。测试新桌面前请保存工作。

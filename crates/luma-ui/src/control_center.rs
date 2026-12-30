@@ -1,3 +1,4 @@
+use self::grid::BASE;
 #[derive(Debug, Clone)]
 pub struct ControlCenterTelemetry {
     pub cpu_available: bool,
@@ -454,7 +455,7 @@ impl ControlCenterEditVisual {
                 .map(|i| active.remove(i))
                 .or_else(|| self.cc_pool_items.iter().find(|v| &v.0 == id).cloned());
             if let Some(item) = item
-                && active.len() < 12
+                && active.len() < BASE
             {
                 active.insert(slot.min(active.len()), item);
             }
@@ -563,7 +564,7 @@ pub use navigation::{Gallery, CenterNav, CenterPage, EditLayout, KeyAction};
 pub struct ControlLayout {
     pub detail:Option<usize>,
     pub board:Option<grid::Board>,
-    pub sizes: [u8; 12],
+    pub sizes: [u8; BASE],
     pub modules: u8,
     pub width: f32,
     pub height: f32,
@@ -578,6 +579,38 @@ pub struct ControlLayout {
     pub columns: usize,
     pub audio_unavailable: bool,
     pub media_disabled: [bool; 3],
+}
+
+/// 紧凑卡片的图标、箭头、标题共用同一套坐标。二级入口只占上排。
+#[derive(Clone, Copy)]
+struct CompactTile {
+    icon: (f32, f32),
+    title: RectF,
+    subtitle: Option<RectF>,
+    arrow: RectF,
+}
+
+fn compact_tile(r: RectF, split: bool) -> Option<CompactTile> {
+    if r.w >= 114. { return None; }
+    let tall = r.h > 88.;
+    let mid = r.x + r.w * 0.5;
+    let gap = if split { (r.w * 0.19).clamp(12., 17.) } else { 0. };
+    let cy = r.y + r.h * 0.5 - if tall { 20. } else { 10. };
+    let title = RectF::new(r.x + 3., cy + if tall { 16. } else { 12. }, (r.w-6.).max(1.), 19.);
+    Some(CompactTile {
+        icon: (mid-gap, cy),
+        title,
+        subtitle: tall.then(|| RectF::new(title.x, title.bottom(), title.w, 17.)),
+        arrow: RectF::new(mid+gap-14., cy-12., 28., 24.),
+    })
+}
+
+fn detail_target(r: RectF) -> RectF {
+    if let Some(tile)=compact_tile(r,true) { return tile.arrow; }
+    if r.h>88. && (r.w < 211. || r.h > r.w * 0.8) {
+        return RectF::new(r.right()-31., r.y+2., 29., 29.);
+    }
+    RectF::new(r.right()-29.,r.y,29.,r.h)
 }
 
 pub fn tile_has_subpage(id: &str) -> bool {
@@ -596,7 +629,7 @@ impl ControlLayout {
         media: bool,
         bottom: bool,
     ) -> Self {
-        Self::configured(width, height, tiles, monitors, media, bottom, [0; 12], 0)
+        Self::configured(width, height, tiles, monitors, media, bottom, [0; BASE], 0)
     }
     fn configured(
         width: f32,
@@ -605,7 +638,7 @@ impl ControlLayout {
         monitors: usize,
         media: bool,
         bottom: bool,
-        sizes: [u8; 12],
+        sizes: [u8; BASE],
         modules: u8,
     ) -> Self {
         let columns = Self::columns_for(width);
@@ -633,7 +666,7 @@ impl ControlLayout {
             sizes,
             modules,
             detail:None,board:None,
-            tiles: tiles.min(12),
+            tiles: tiles.min(BASE),
             monitors,
             bottom,
             main_h,
@@ -650,7 +683,7 @@ impl ControlLayout {
         if width < 330.0 { 1 } else { 2 }
     }
     pub fn full_height(width: f32, tiles: usize, monitors: usize, media: bool) -> f32 {
-        Self::sized_height(width, tiles, monitors, media, [0; 12], 0)
+        Self::sized_height(width, tiles, monitors, media, [0; BASE], 0)
     }
     fn quick_columns(width: f32) -> usize {
         if width >= 350.0 {
@@ -662,14 +695,14 @@ impl ControlLayout {
         }
     }
     fn grid_height(width: f32, tiles: usize) -> f32 {
-        Self::pack(width, tiles, 0, [0; 12], 0).2
+        Self::pack(width, tiles, 0, [0; BASE], 0).2
     }
     pub fn sized_height(
         width: f32,
         tiles: usize,
         monitors: usize,
         media: bool,
-        sizes: [u8; 12],
+        sizes: [u8; BASE],
         modules: u8,
     ) -> f32 {
         114.0
@@ -677,7 +710,7 @@ impl ControlLayout {
             + (monitors + 1) as f32 * 44.0
             + if media { 72.0 } else { 0.0 }
     }
-    pub fn size(sizes: [u8; 12], i: usize) -> u8 {
+    pub fn size(sizes: [u8; BASE], i: usize) -> u8 {
         match sizes.get(i).copied().unwrap_or(0) {
             n @ 1..=3 => n,
             _ if i < 2 => 2,
@@ -689,17 +722,17 @@ impl ControlLayout {
         width: f32,
         tiles: usize,
         monitors: usize,
-        sizes: [u8; 12],
+        sizes: [u8; BASE],
         modules: u8,
-    ) -> ([RectF; 12], f32, f32) {
-        let n = tiles.min(12);
+    ) -> ([RectF; BASE], f32, f32) {
+        let n = tiles.min(BASE);
         let boundary = match (modules >> 2) & 3 {
             1 => 0,
             2 => n,
             _ => n.min(2),
         };
         let cols = Self::quick_columns(width);
-        let mut cells = [RectF::default(); 12];
+        let mut cells = [RectF::default(); BASE];
         let mut y = 0.0;
         let mut slider = 0.0;
         for (start, end) in [(0, boundary), (boundary, n)] {
@@ -759,7 +792,7 @@ impl ControlLayout {
         );
         if let Some(b)=nav.board {
             self.board=Some(b);
-            let wanted=114.+b.height();
+            let wanted=68.+b.height();
             let media=self.media_y.is_some();
             self.main_h=wanted.min(self.height-if media{72.}else{0.});
             self.max_scroll=(wanted-self.main_h).max(0.);
@@ -768,15 +801,15 @@ impl ControlLayout {
             self.media_y=media.then_some(if first{self.main_y-72.}else{self.main_h+10.});
         }
         if let (Some(i),Some(mut b))=(nav.detail,self.board) && i<=self.monitors
-            && b.cells.get(i+12).is_some_and(|c|c.small()){
+            && b.cells.get(i+BASE).is_some_and(|c|c.small()){
             self.detail=Some(i);
             self.tiles=0;
             self.main_h=self.height;
             self.main_y=0.;
             self.media_y=None;
-            b.cells=Default::default();
+            b.cells.fill(Default::default());
             b.rows=1;
-            b.cells[i+12]=grid::Cell{w:b.cols,h:1,..Default::default()};
+            b.cells[i+BASE]=grid::Cell{w:b.cols,h:1,..Default::default()};
             self.board=Some(b);
             self.max_scroll=0.;
         }
@@ -788,27 +821,27 @@ impl ControlLayout {
     pub fn viewport(self) -> RectF {
         RectF::new(
             0.0,
-            self.main_y + if self.bottom { 0.0 } else { 46.0 },
+            self.main_y + if self.bottom || self.board.is_some() { 0.0 } else { 46.0 },
             self.width,
             (self.main_h - 46.0).max(0.0),
         )
     }
     pub fn header(self) -> f32 {
-        if self.bottom {
+        if self.bottom || self.board.is_some() {
             self.main_y + self.main_h - 42.0
         } else {
             self.main_y + 12.0
         }
     }
     pub fn shift(self) -> f32 {
-        (if self.bottom {
+        (if self.bottom || self.board.is_some() {
             self.main_y - 42.0
         } else {
             self.main_y
         }) - self.scroll
     }
     pub fn tile(self, i: usize) -> RectF {
-        if self.detail.is_some_and(|idx|idx+12==i){
+        if self.detail.is_some_and(|idx|idx+BASE==i){
             let view=self.viewport();
             let h=(view.h-58.).clamp(76.,280.);
             return RectF::new(CONTROL_CENTER_PAD_DIP,view.y+(view.h-h-38.).max(0.)*0.5,self.width-2.*CONTROL_CENTER_PAD_DIP,h)
@@ -821,23 +854,23 @@ impl ControlLayout {
             self.sizes,
             self.modules,
         )
-        .0[i.min(11)]
+        .0[i.min(BASE-1)]
         .translate(0.0, self.shift() + 54.0)
     }
     pub fn level_ratio(self,i:usize,x:f32,y:f32)->f32{
         let r=self.slider(i);
-        if self.board.is_some_and(|b|b.cells.get(i+12).is_some_and(|c|c.vertical())){
+        if self.board.is_some_and(|b|b.presentation(i+BASE).vertical()){
             ((r.bottom()-y)/r.h.max(1.)).clamp(0.,1.)
         }else{((x-r.x)/r.w.max(1.)).clamp(0.,1.)}
     }
     pub fn slider(self, i: usize) -> RectF {
         if let Some(b)=self.board{
-            let r=self.tile(i+12);
-            let c=b.cells.get(i+12).copied().unwrap_or_default();
+            let r=self.tile(i+BASE);
+            let c=b.presentation(i+BASE);
             if c.w==0||c.small()||c.fill(){return r}
             if self.detail==Some(i){return RectF::new(r.x+18.,r.y+r.h*0.76-11.,r.w-36.,22.)}
-            return if c.vertical(){RectF::new(r.x+r.w*0.5-12.,r.y+48.,24.,r.h-64.)}
-                else{RectF::new(r.x+12.,r.y+r.h*0.62-7.,r.w-24.,22.)}
+            return if c.vertical(){RectF::new(r.x+r.w*0.5-12.,r.y+48.,24.,(r.h-64.).max(1.))}
+                else{RectF::new(r.x+12.,r.y+r.h*0.76-11.,r.w-24.,22.)}
         }
         let slot = if self.modules & 2 == 0 {
             i
@@ -860,8 +893,8 @@ impl ControlLayout {
         RectF::new(20.0, y, (self.width - 40.0).max(40.0), 22.0)
     }
     pub fn footer_y(self) -> f32 {
-        if let Some(i)=self.detail{return self.tile(12+i).bottom()+6.}
-        if let Some(b)=self.board{return self.shift()+66.+b.rows as f32*b.pitch}
+        if let Some(i)=self.detail{return self.tile(BASE+i).bottom()+6.}
+        if let Some(b)=self.board{return self.shift()+66.+b.height()}
         self.shift()
             + Self::sized_height(
                 self.width,
@@ -884,6 +917,10 @@ impl ControlLayout {
     pub fn ratio(self, x: f32) -> f32 {
         let s = self.slider(0);
         ((x - s.x) / s.w).clamp(0.0, 1.0)
+    }
+    pub fn utility_buttons(self)->[RectF;2]{
+        let w=((self.width-2.*CONTROL_CENTER_PAD_DIP-76.)*0.5).clamp(1.,116.);
+        [RectF::new(CONTROL_CENTER_PAD_DIP,self.header(),w,30.),RectF::new(CONTROL_CENTER_PAD_DIP+w+4.,self.header(),w,30.)]
     }
     fn all_controls(self) -> Vec<(ControlCenterAction, RectF, f32)> {
         use ControlCenterAction as A;
@@ -908,9 +945,9 @@ impl ControlLayout {
         }
         if let Some(b)=self.board{
             for i in 0..=self.monitors{
-                let Some(c)=b.cells.get(12+i) else{continue};
+                let c=b.presentation(BASE+i);
                 if c.w==0{continue}
-                let r=self.tile(12+i);
+                let r=self.tile(BASE+i);
                 if c.small(){v.push((A::LevelPage(Some(i)),r,9.));continue;}
                 let a=if i==self.monitors{A::VolumeSlider(0.)}else{A::MonitorBrightnessSlider(i,0.)};
                 if i==self.monitors && !c.small() && !c.vertical(){
@@ -936,18 +973,9 @@ impl ControlLayout {
         ));
         v.push((A::VolumeSlider(0.0), vol, 10.0));
         }
-        let fy = self.footer_y();
-        let fw = ((self.width - 40.0) * 0.5).clamp(1.0, 130.0);
-        v.push((
-            A::OpenSystemSettings,
-            RectF::new(CONTROL_CENTER_PAD_DIP, fy, fw, 32.0),
-            10.0,
-        ));
-        v.push((
-            A::LockScreen,
-            RectF::new(end - fw.min(116.0), fy, fw.min(116.0), 32.0),
-            10.0,
-        ));
+        let [settings,lock]=self.utility_buttons();
+        v.push((A::OpenSystemSettings,settings,9.));
+        v.push((A::LockScreen,lock,9.));
         if self.detail.is_some(){v.retain(|(a,_,_)|!matches!(a,A::OpenSystemSettings|A::LockScreen));}
         if self.audio_unavailable {
             v.retain(|(a, _, _)| !matches!(a, A::VolumeSlider(_) | A::ToggleVolumeMute));
@@ -977,7 +1005,8 @@ impl ControlLayout {
             .into_iter()
             .find(|(_, r, _)| r.contains(x, y))?;
         let action = match action {
-            A::CcGridTile(i) if x >= r.right() - 29.0 => A::CcTileArrow(i),
+            A::CcGridTile(i) if self.board.is_none_or(|b| b.split.get(i).copied().unwrap_or(false))
+                && detail_target(self.tile(i)).contains(x,y) => A::CcTileArrow(i),
             A::VolumeSlider(_) => A::VolumeSlider(self.level_ratio(self.monitors,x,y)),
             A::MonitorBrightnessSlider(i, _) => A::MonitorBrightnessSlider(i, self.level_ratio(i,x,y)),
             other => other,
@@ -1071,6 +1100,34 @@ pub fn brightness_commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tile157_arrow_never_steals_title_or_toggle() {
+        use ControlCenterAction::{CcTileArrow,CcGridTile};
+        let sample = compact_tile(RectF::new(0.,0.,80.,54.),true).unwrap();
+        assert!(sample.title.w >= 72. && sample.arrow.bottom() <= sample.title.y);
+        for id in ["accessibility", "wifi", "night_light"] {
+            for (w,h) in [(1,1),(1,2),(2,1),(2,2),(4,1),(4,2)] {
+                let mut nav=CenterNav::default();
+                let mut saved=grid::Saved::default();
+                saved.insert(id.into(),[0,0,w,h,0]);
+                nav.board=Some(grid::Board::resolve(372., &[id.into()], &[], &saved, [0;BASE],0,false));
+                let l=ControlLayout::new(372.,480.,1,0,false,false).with_nav(&nav);
+                let r=l.tile(0);
+                let arrow=detail_target(r);
+                let hit=|x,y|l.hit(x,y).unwrap().0;
+                let split=tile_has_subpage(id);
+                assert_eq!(hit(arrow.x+arrow.w*0.5,arrow.y+arrow.h*0.5),if split{CcTileArrow(0)}else{CcGridTile(0)});
+                if split {
+                    assert_eq!(l.page(&[0]).focus_rect(Some(CcTileArrow(0))).unwrap().0,arrow);
+                }
+                if let Some(slots)=compact_tile(r,split) {
+                    assert_eq!(hit(slots.icon.0,slots.icon.1),CcGridTile(0));
+                    assert_eq!(hit(slots.title.right()-2.,slots.title.y+2.),CcGridTile(0));
+                }
+            }
+        }
+    }
+
     #[test]
     fn volume_and_individual_drag_never_broadcast_brightness() {
         assert_eq!(brightness_commit(false, Some(0), true, 0.6), None);

@@ -75,6 +75,17 @@ fn native_windows_alpha_bucket(name: &str) -> &'static str {
     shell_core::app_alpha_bucket(name)
 }
 
+fn auxiliary_entry(lower:&str)->bool {
+    lower.split(|c:char| !c.is_alphanumeric()).any(|word|matches!(word,"help"|"about"|"readme"|"uninstall"|"uninstaller"))
+        || lower.contains("卸载") || lower.ends_with("帮助") || lower.starts_with("关于 ") || lower.starts_with("自述文件")
+}
+
+#[test]
+fn filters_auxiliary_shortcuts_only(){
+    for s in ["uninstall demo","example - help","about app","readme.txt","卸载软件"] {assert!(auxiliary_entry(s));}
+    for s in ["helper","helpdesk","readmeeditor","abouttime"] {assert!(!auxiliary_entry(s));}
+}
+
 /// Recursively scans a directory for `.lnk` / `.exe` entries, preserving top-level subfolder grouping.
 pub fn scan_directory_for_apps(dir: &Path, out: &mut Vec<AppEntry>, depth: usize) {
     scan_directory_with_folder(dir, out, depth, None);
@@ -109,9 +120,7 @@ fn scan_directory_with_folder(
         {
             let lower = stem.to_lowercase();
             // Skip uninstallers and help links from cluttering the launcher.
-            if lower.contains("uninstall") || lower.contains("卸载") {
-                continue;
-            }
+            if auxiliary_entry(&lower){continue;}
             let bucket_src = top_folder.unwrap_or(stem);
             let bucket = Some(native_windows_alpha_bucket(bucket_src));
             out.push(AppEntry::with_folder_and_bucket(
@@ -253,9 +262,7 @@ fn scan_uwp_apps_folder(out: &mut Vec<AppEntry>) {
                     continue;
                 }
                 let lower = trimmed.to_lowercase();
-                if lower.contains("uninstall") || lower.contains("卸载") {
-                    continue;
-                }
+                if auxiliary_entry(&lower){continue;}
                 if seen_names.contains(&lower) {
                     continue;
                 }

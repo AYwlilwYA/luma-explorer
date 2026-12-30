@@ -378,7 +378,7 @@ mod paint {
             return;
         }
         let t = hover.clamp(0., 1.);
-        let r = if pressed { r.inset(1., 1.) } else { r };
+        let t=if pressed {t*0.75} else {t};
         let g = Card::new(r);
         c.draw_card_rounded(r, 9., p, t, 0., 1.);
         if selected {

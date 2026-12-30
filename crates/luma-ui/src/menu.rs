@@ -46,11 +46,11 @@ pub struct LumaMenuVisualTokens {
 impl LumaMenuVisualTokens {
     pub fn from_palette(p: &LumaPalette) -> Self {
         Self {
-            panel_bg: p.card_bg.mul_alpha(0.985),
-            border: p.card_border_hover,
-            hover_bg: p.card_hover.lerp(p.accent, p.accent_soft.a * 0.55),
-            active_bg: p.accent_soft,
-            divider: p.divider,
+            panel_bg: p.card_bg.with_alpha(0.995),
+            border: p.text_primary.with_alpha(if p.is_dark { 0.095 } else { 0.13 }),
+            hover_bg: p.text_primary.with_alpha(if p.is_dark { 0.078 } else { 0.064 }),
+            active_bg: p.text_primary.with_alpha(if p.is_dark { 0.13 } else { 0.105 }),
+            divider: p.text_primary.with_alpha(if p.is_dark {0.155}else{0.135}),
             specular_top: p.specular_top,
             text_primary: p.text_primary,
             text_secondary: p.text_secondary,
@@ -321,12 +321,16 @@ pub struct MenuPanel {
     pub anchor_x: f32,
     pub anchor_y: f32,
     pub retire_chain_id: u64,
+    dropdown: Option<u32>,
     pub title: Cow<'static, str>,
     pub items: Vec<LumaMenuItem>,
     pub hovered_idx: Option<usize>,
     pub pressed_idx: Option<usize>,
     pub opened_child_idx: Option<usize>,
     pub hover_pill: SlideIndicator,
+    // 分隔线和行间留白不响应点击，但不能重置滑块的位置。
+    last_hover: Option<usize>,
+    hover_opacity: f32,
     pub open_spring: SpringValue,
     pub scroll: SpringScroll,
     pub tab_colors: Option<Box<tab_menu::TabColors>>,
@@ -396,12 +400,32 @@ impl MenuPanel {
         y
     }
 
+    fn glide(&mut self,dt:f32)->bool{
+        let mut moving=step_highlight(&mut self.hover_pill.pos,dt) | self.hover_pill.extent.step(dt);
+        if let Some(i)=self.hovered_idx {self.last_hover=Some(i);}
+        let target=if self.hovered_idx.is_some(){1.}else{0.};
+        if self.hover_opacity!=target {
+            let step=if effective_motion_level()==0{1.}else{dt.max(0.)/if target>0.{0.07}else{0.14}};
+            self.hover_opacity+= (target-self.hover_opacity).clamp(-step,step);
+            if (target-self.hover_opacity).abs()<0.001 {self.hover_opacity=target;}
+            moving=true;
+        }
+        if self.hover_opacity==0. && self.hovered_idx.is_none(){self.last_hover=None;}
+        moving
+    }
+    fn popup_row_offset(&self) -> f32 {
+        if self.dropdown.is_none() { return 0.; }
+        let direction = if self.anchor_y > self.y { 5. } else { -5. };
+        (1. - self.open_spring.value.clamp(0., 1.)) * direction
+    }
+
     fn hit_item(&self, mx: f32, my: f32) -> Option<(usize, f32)> {
         let lv = self.list_viewport();
         if !lv.contains(mx, my) {
             return None;
         }
         let sy = self.scroll.offset();
+        let dy = self.popup_row_offset();
         let mut cy = 4.0f32;
         for (i, item) in self.items.iter().enumerate() {
             let ih = match item.kind {
@@ -410,8 +434,8 @@ impl MenuPanel {
                 MenuItemKind::Normal | MenuItemKind::Danger => 31.0,
             };
             if item.is_interactive() {
-                let screen_y = lv.y + cy - sy;
-                let r = RectF::new(self.x + 6.0, screen_y, self.width - 12.0, 28.0);
+                let screen_y = lv.y + cy - sy + dy;
+                let r = RectF::new(self.x + 6.0, screen_y, self.width - if self.dropdown.is_some() && self.is_scrollable(){19.}else{12.}, 28.0);
                 if r.contains(mx, my) {
                     return Some((i, cy));
                 }
@@ -444,12 +468,14 @@ impl MenuPanel {
             anchor_x: x,
             anchor_y: y,
             retire_chain_id: 0,
+            dropdown: None,
             title,
             items,
             hovered_idx: None,
             pressed_idx: None,
             opened_child_idx: None,
             hover_pill: SlideIndicator::new(4.0, 28.0),
+            last_hover:None,hover_opacity:0.,
             open_spring: SpringValue::snappy(0.0),
             scroll: SpringScroll::new(),
             tab_colors: None,
@@ -495,7 +521,8 @@ pub struct EmbeddedMenu {
 
 impl EmbeddedMenu {
     pub fn tick(&mut self, dt: f32) -> bool {
-        self.panel.as_mut().is_some_and(|p| p.hover_pill.tick(dt) | p.scroll.tick(dt))
+        let dt = frame_delta(dt);
+        self.panel.as_mut().is_some_and(|p| p.glide(dt) | p.scroll.tick(dt))
     }
 
     pub fn wheel(&mut self, x: f32, y: f32, delta: f32, reduced: bool) -> bool {
@@ -574,6 +601,8 @@ impl EmbeddedMenu {
             p.scroll = old.scroll.clone();
             p.scroll.set_max_scroll((p.content_height() - p.list_viewport().h).max(0.0));
             p.hover_pill = old.hover_pill.clone();
+            p.last_hover=old.hovered_idx.or(old.last_hover);
+            p.hover_opacity=old.hover_opacity;
         }
         p.open_spring.snap(if reduced { 1.0 } else { progress.clamp(0.0, 1.0) });
         p.opened_child_idx = selected;
@@ -584,7 +613,7 @@ impl EmbeddedMenu {
         };
         if let Some((idx, y)) = locate(&p, pointer.0, pointer.1) {
             p.hovered_idx = Some(idx);
-            if reduced || same.and_then(|old| old.hovered_idx).is_none() { p.hover_pill.snap(y, 28.0); }
+            if reduced || p.last_hover.is_none() { p.hover_pill.snap(y, 28.0); }
             else { p.hover_pill.set_target(y, 28.0); }
             p.pressed_idx = pressed.and_then(|(x, y)| locate(&p, x, y)).map(|(i, _)| i).filter(|&i| i == idx);
         }
@@ -647,7 +676,95 @@ pub struct LumaMenu {
     aim_depth: usize,
 }
 
+/// 设置项按钮的绘制和菜单展开共用箭头坐标。
+pub fn dropdown_arrow(rect: RectF) -> (f32, f32) {
+    (rect.right() - 16., rect.y + 0.5 * rect.h)
+}
+
+pub(crate) fn dropdown_angle(t:f32)->f32 {
+    std::f32::consts::FRAC_PI_2 - std::f32::consts::PI*t.clamp(0.,1.)
+}
+
 impl LumaMenu {
+    pub fn command_row_at(&self,x:f32,y:f32)->Option<RectF>{
+        let p=self.panels.first()?;
+        let (_,dy)=p.hit_item(x,y)?;
+        Some(RectF::new(p.x+6.,p.list_viewport().y+dy-p.scroll.offset()+p.popup_row_offset(),p.width-12.,28.))
+    }
+    pub fn dropdown_open(&self)->bool {
+        self.open && self.panels.first().is_some_and(|p|p.dropdown.is_some())
+    }
+
+    /// 返回被确认的选项；导航和取消沿用浮层的焦点及滚动状态。
+    pub fn dropdown_key(&mut self,key:u16,repeat:bool)->Option<String> {
+        if !self.dropdown_open(){return None;}
+        let panel=self.panels.first_mut()?;
+        let choices:Vec<_>=panel.items.iter().enumerate()
+            .filter(|(_,it)|!it.disabled && matches!(it.kind,MenuItemKind::Normal|MenuItemKind::Danger))
+            .map(|(i,_)|i).collect();
+        let current=panel.hovered_idx.or_else(||panel.items.iter().position(|it|it.checked||it.radio_selected));
+        let pos=current.and_then(|idx|choices.iter().position(|&v|v==idx));
+        match key {
+            0x1b|0x09=>self.close(),
+            0x0d|0x20 if !repeat=>{
+                let id=panel.items[*choices.get(pos?)?].id.to_string();
+                self.close();
+                return Some(id);
+            }
+            0x26|0x28|0x24|0x23 if !choices.is_empty()=>{
+                let n=choices.len();
+                let i = choices[match key {
+                    0x26 => (pos.unwrap_or(0) + n - 1) % n,
+                    0x28 => pos.map_or(0, |v| (v + 1) % n),
+                    0x24 => 0,
+                    _ => n - 1,
+                }];
+                let y=panel.item_y_rel(i);
+                panel.hovered_idx=Some(i);
+                panel.hover_pill.set_target(y,28.);
+                let top=panel.scroll.offset().min(y).max(y+31.-panel.list_viewport().h);
+                panel.scroll.jump_to(top);
+            }
+            _=>{}
+        }
+        None
+    }
+
+    /// 从箭头同列的按钮边缘展开。只改变动画支点，命中始终根据最终位置计算。
+    pub fn show_dropdown(&mut self, owner:u32, button:RectF, viewport:RectF, items:Vec<LumaMenuItem>) {
+        self.aim.reset();
+        self.retire_panels_from(0);
+        self.viewport=viewport;
+        self.open=true;
+        let width=button.w.max(168.).min((viewport.w-28.).max(1.));
+        let x=(button.right()-width).clamp(viewport.x+14.,(viewport.right()-14.-width).max(viewport.x+14.));
+        let mut root=MenuPanel::new_positioned(0,x,button.bottom(),width,viewport,"".into(),items,None,1);
+        let below=viewport.bottom()-19.-button.bottom()-4.;
+        let above=button.y-4.-viewport.y-13.;
+        let upward=root.content_height()>below && above>below;
+        root.max_height=(if upward{above}else{below}).max(40.);
+        root.x=x;
+        root.y=if upward{button.y-4.-root.display_height()}else{button.bottom()+4.};
+        root.anchor_x=dropdown_arrow(button).0.clamp(x,x+width);
+        root.anchor_y=if upward{root.rect().bottom()}else{root.y};
+        root.dropdown=Some(owner);
+        root.scroll.set_max_scroll((root.content_height()-root.list_viewport().h).max(0.));
+        if let Some(i)=root.items.iter().position(|item|item.checked){
+            root.scroll.jump_to((root.item_y_rel(i)+31.-root.list_viewport().h).max(0.));
+        }
+        if effective_motion_level()!=0 && let Some(i)=self.closing_panels.iter().rposition(|p|p.dropdown==Some(owner)){
+            root.open_spring=self.closing_panels.remove(i).open_spring;
+            root.open_spring.set_target(1.);
+        }
+        self.panels.push(root);
+    }
+
+    pub fn dropdown_progress(&self,owner:u32)->f32 {
+        self.panels.iter().chain(self.closing_panels.iter().rev())
+            .find(|p|p.dropdown==Some(owner))
+            .map_or(0.,|p|p.open_spring.value.clamp(0.,1.))
+    }
+
     /// Moves `self.panels[start_depth..]` into `self.closing_panels` so they animate closed smoothly
     /// in parallel rather than vanishing instantaneously.
     fn retire_panels_from(&mut self, start_depth: usize) {
@@ -701,6 +818,7 @@ impl LumaMenu {
     }
 
     pub fn tick(&mut self, dt: f32) -> bool {
+        let dt = frame_delta(dt);
         let mut active = false;
         if let Some((x,y)) = self.aim.due(std::time::Instant::now()) {
             active |= self.update_hover(x,y);
@@ -710,7 +828,7 @@ impl LumaMenu {
             if p.open_spring.step(dt) {
                 active = true;
             }
-            if p.hover_pill.tick(dt) {
+            if p.glide(dt) {
                 active = true;
             }
             if p.scroll.tick(dt) {
@@ -721,7 +839,7 @@ impl LumaMenu {
             if p.open_spring.step(dt) {
                 active = true;
             }
-            if p.hover_pill.tick(dt) {
+            if p.glide(dt) {
                 active = true;
             }
             if p.scroll.tick(dt) {
@@ -737,7 +855,7 @@ impl LumaMenu {
 
     pub fn is_animating(&self) -> bool {
         self.aim.pending() || self.panels.iter().chain(self.closing_panels.iter()).any(|p| {
-            !p.open_spring.is_settled() || p.hover_pill.is_animating() || p.scroll.is_animating()
+            !p.open_spring.is_settled() || p.hover_opacity!=if p.hovered_idx.is_some(){1.}else{0.} || p.hover_pill.is_animating() || p.scroll.is_animating()
         })
     }
 
@@ -846,6 +964,9 @@ impl LumaMenu {
         }
         let Some(pi) = hit_panel else {
             self.aim.reset();
+            if self.dropdown_open() {
+                return self.panels[0].hovered_idx.take().is_some();
+            }
             return false;
         };
 
@@ -872,7 +993,7 @@ impl LumaMenu {
             let new_idx = found.map(|(i, _)| i);
             if new_idx != p.hovered_idx {
                 if let Some((_, rel_y)) = found {
-                    if p.hovered_idx.is_none() {
+                    if effective_motion_level()==0 || (p.hovered_idx.is_none() && p.last_hover.is_none()) {
                         p.hover_pill.snap(rel_y, 28.0);
                     } else {
                         p.hover_pill.set_target(rel_y, 28.0);
@@ -943,6 +1064,65 @@ fn shortcut_opacity(width:f32, full:f32, available:f32)->f32{
     ((width/full.max(1.)-0.88)/0.12).clamp(0.,1.)*((available-36.)/24.).clamp(0.,1.)
 }
 
+pub const COMMAND_PAD: f32 = 8.;
+pub const COMMAND_HEIGHT: f32 = 34.;
+pub const COMMAND_GAP: f32 = 4.;
+
+/// 界面线程越过多个刷新周期时，保留展开、收起和高亮的中间帧。
+// 菜单滑块独立于命中。长距离换行限制速度，反向时不越过新的目标。
+pub fn step_highlight(s: &mut crate::motion::SpringValue, dt: f32) -> bool {
+    let before = s.value;
+    s.stiffness = 900.;
+    s.damping = 60.;
+    let dt = frame_delta(dt);
+    let distance = s.target - before;
+    if distance * s.velocity < 0. { s.velocity = 0.; }
+    let active = s.step(dt);
+    if effective_motion_level() != 0 {
+        // 低帧率或连续跨行时，单帧也不能直接越过一行。
+        let limit = (1740. * dt).min(18.);
+        let step = (s.value - before).clamp(-limit, limit);
+        s.value = before + step;
+        s.velocity = s.velocity.clamp(-1740., 1740.);
+        if (s.target - s.value) * distance <= 0. { s.snap(s.target); }
+    }
+    active || before != s.value || !s.is_settled()
+}
+
+#[test]
+fn menu162_reversal_and_long_frame_keep_highlight_in_bounds() {
+    let mut s = crate::motion::SpringValue::smooth(12.);
+    for target in [530., 35., 94., 6., 110.] {
+        s.set_target(target);
+        for dt in [0.016, 0.08, 0.008, 0.016] {
+            let before = s.value;
+            step_highlight(&mut s, dt);
+            assert!((before.min(target)..=before.max(target)).contains(&s.value));
+            assert!((before - s.value).abs() <= 18.01);
+        }
+    }
+    for _ in 0..120 { step_highlight(&mut s, 0.016); }
+    assert_eq!(s.value, 110.);
+}
+
+pub fn frame_delta(dt:f32)->f32 { dt.clamp(0.,1./40.) }
+
+pub fn cascade_x(parent: (i32,i32), width:i32, bounds:(i32,i32), scale:f32)->(i32,bool) {
+    let gap=(5.*scale).round() as i32;
+    let right=parent.1+gap;
+    let left=parent.0-width-gap;
+    let opens_right=right+width <= bounds.1 ||
+        (left < bounds.0 && bounds.1-parent.1 >= parent.0-bounds.0);
+    let x=if opens_right {right} else {left};
+    (x.clamp(bounds.0,(bounds.1-width).max(bounds.0)),opens_right)
+}
+
+fn command_parts(label:&str)->(&str,&str){
+    if let Some((title,hint))=label.split_once('\t'){return (title,hint)}
+    if let Some(title)=label.strip_suffix(['▸','›']){return (title.trim_end(),"›")}
+    (label,"")
+}
+
 #[cfg(windows)]
 pub mod d2d {
     use super::{LumaMenu, LumaMenuVisualTokens, MenuItemKind, MenuPanel};
@@ -950,12 +1130,215 @@ pub mod d2d {
     use crate::widgets::d2d::LumaCanvas;
     use crate::widgets::{RectF, TextStyle};
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_luma_context_menu(
+        canvas: &LumaCanvas,
+        palette: &LumaPalette,
+        w: f32,
+        h: f32,
+        labels: &[String],
+        hovered_idx: Option<usize>,
+        highlight_y_dip: Option<f32>,
+        open_progress: f32,
+        fold_from_top: bool,
+        fold_from_left: bool,
+    ) {
+        let raw_t = open_progress.clamp(0.0, 1.08);
+        let fold_t = raw_t.clamp(0.0, 1.0);
+        if fold_t <= 0.03 {
+            return;
+        }
+        // Smooth organic alpha curve (prevents harsh guillotine pop on collapse)
+        let alpha = fold_t.powf(0.82).clamp(0.0, 1.0);
+        // Gentle scale from cursor anchor corner (0.82 -> 1.0 + tiny spring overshoot)
+        let scale_w = (0.82 + 0.18 * raw_t).clamp(0.70, 1.02);
+        let scale_h = (0.68 + 0.32 * raw_t).clamp(0.45, 1.02);
+        let vis_w = (w * scale_w).max(24.0).min(w);
+        let vis_h = (h * scale_h).max(16.0).min(h);
+        let x0 = if fold_from_left { 0.0 } else { (w - vis_w).max(0.0) };
+        let y0 = if fold_from_top { 0.0 } else { (h - vis_h).max(0.0) };
+        // Subtle 5 DIP directional glide toward/away from cursor origin
+        let lift_y = (1.0 - fold_t) * if fold_from_top { -5.0 } else { 5.0 };
+
+        use super::{COMMAND_PAD as CTX_MENU_PAD_DIP, COMMAND_HEIGHT as CTX_MENU_ROW_H_DIP, COMMAND_GAP as CTX_MENU_ROW_GAP_DIP};
+        let tokens=LumaMenuVisualTokens::from_palette(palette);
+        let shell = RectF::new(
+            x0 + 1.0,
+            y0 + 1.0,
+            (vis_w - 2.0).max(20.0),
+            (vis_h - 2.0).max(12.0),
+        );
+        canvas.draw_command_surface(shell,&tokens,alpha);
+        // D9: Lower early-frame cutoff so opening/hovered context menus never flash empty.
+        if fold_t < 0.05 {
+            return;
+        }
+
+        canvas.push_clip(shell);
+        let content_alpha = ((fold_t - 0.04) / 0.96).clamp(0.0, 1.0);
+        let content_x = x0;
+        let content_w = vis_w;
+
+        // Smooth gliding hover highlight pill + glowing left accent bar
+        if let Some(hy) = highlight_y_dip {
+            let hl_y = y0 + hy + lift_y;
+            let hl = RectF::new(
+                content_x + CTX_MENU_PAD_DIP - 1.0,
+                hl_y,
+                (content_w - (CTX_MENU_PAD_DIP - 1.0) * 2.0).max(32.0),
+                CTX_MENU_ROW_H_DIP,
+            );
+            canvas.draw_command_highlight(hl,&tokens,content_alpha,0.,false);
+        }
+
+        let stride = CTX_MENU_ROW_H_DIP + CTX_MENU_ROW_GAP_DIP;
+        for (i, raw_label) in labels.iter().enumerate() {
+            let top = y0 + CTX_MENU_PAD_DIP + (i as f32) * stride + lift_y;
+            let (sep_before, label_full) = if let Some(rest) = raw_label.strip_prefix('\x1f') {
+                (true, rest)
+            } else {
+                (false, raw_label.as_str())
+            };
+            if sep_before && i > 0 {
+                canvas.fill_rect(
+                    RectF::new(
+                        content_x + CTX_MENU_PAD_DIP + 8.0,
+                        top - 2.0,
+                        (content_w - (CTX_MENU_PAD_DIP + 8.0) * 2.0).max(24.0),
+                        1.0,
+                    ),
+                    tokens.divider.mul_alpha(content_alpha),
+                );
+            }
+
+            let (label,hint)=super::command_parts(label_full);
+            let hov_t=if hovered_idx == Some(i) {
+                highlight_y_dip.map_or(1.,|hy| (1.-((top-y0-lift_y-hy)/stride).abs()).clamp(0.,1.))
+            } else {0.};
+            let text=if label.starts_with('✓') {tokens.accent} else {tokens.text_primary};
+            let row=RectF::new(content_x+CTX_MENU_PAD_DIP,top,content_w-2.*CTX_MENU_PAD_DIP,CTX_MENU_ROW_H_DIP);
+            let columns=crate::file_menu::file_row_columns(row,hint);
+            let label_x=row.x+13.;
+            let text_rect=RectF::new(label_x,top,(columns.title.right()-label_x).max(0.),row.h);
+            canvas.draw_text_vcenter(label,text_rect,TextStyle::Body,text.mul_alpha(content_alpha));
+            canvas.draw_command_hint(hint,columns.hint,tokens.text_muted
+                .lerp(tokens.text_secondary,hov_t).mul_alpha(content_alpha));
+        }
+        canvas.pop_clip();
+    }
+
     impl LumaCanvas {
+        pub(crate) fn draw_command_shadow(&self,mr:RectF,corner_radius:f32,palette:&LumaPalette,t:f32) {
+                // 同心圆角渐变在面板裁切前绘制；外缘收至透明。
+                let density=if palette.is_dark {0.050}else{0.028};
+                for i in (1..=14).rev(){
+                    let spread=i as f32;
+                    let strength=1.-spread/15.;
+                    self.fill_rounded(mr.inset(-spread,-spread).translate(0.,4.),
+                        corner_radius+spread,Rgba::new(0.,0.,0.,density*strength*t));
+                }
+        }
+
+        pub(crate) fn draw_command_surface(&self, r:RectF, t:&LumaMenuVisualTokens, alpha:f32) {
+            self.fill_rounded(r,t.corner_radius,t.panel_bg.mul_alpha(alpha));
+            self.stroke_rounded(r,t.corner_radius,1.,t.border.mul_alpha(alpha));
+            let pad=(t.corner_radius+2.).min(r.w*0.4);
+            self.fill_rect(RectF::new(r.x+pad,r.y+0.8,(r.w-2.*pad).max(0.),1.),t.specular_top.mul_alpha(alpha*0.66));
+        }
+
+        pub(crate) fn draw_command_highlight(&self,r:RectF,t:&LumaMenuVisualTokens,alpha:f32,press:f32,danger:bool) {
+            if alpha<=0.002 {return}
+            let tone=if danger {t.danger} else {t.accent};
+            let bg=if danger {t.danger_soft} else {t.hover_bg.lerp(t.active_bg,press.clamp(0.,1.))};
+            self.fill_rounded(r,7.,bg.mul_alpha(alpha));
+            self.fill_rounded(RectF::new(r.x+3.,r.y+7.,3.,(r.h-14.).max(5.)),1.5,tone.mul_alpha(alpha));
+        }
+
+        pub(crate) fn draw_command_hint(&self,hint:&str,rect:RectF,color:Rgba){
+            if hint.is_empty()||rect.w<4.||color.a<=0.002{return}
+            if matches!(hint,"▸"|"›"|"▶") {
+                let x=rect.right()-7.;
+                let y=rect.y+rect.h*0.5;
+                self.draw_line(x-2.,y-3.5,x+1.5,y,1.35,color);
+                self.draw_line(x+1.5,y,x-2.,y+3.5,1.35,color);
+                return;
+            }
+            unsafe {
+                use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_TRAILING;
+                let alignment=self.fmt_caption.GetTextAlignment();
+                let _=self.fmt_caption.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                self.draw_text_vcenter(hint,rect,TextStyle::Caption,color);
+                let _=self.fmt_caption.SetTextAlignment(alignment);
+            }
+        }
+
         pub fn draw_embedded_menu(&self, menu: &super::EmbeddedMenu, palette: &LumaPalette, interactive: bool) {
             if let Some(panel) = &menu.panel {
                 let tokens = LumaMenuVisualTokens::from_palette(palette);
                 self.draw_single_menu_panel(panel, tokens.corner_radius, palette, &tokens, interactive, true, 0.0, 0.0);
             }
+        }
+
+        /// 选项列表沿用下拉按钮材质和右侧选中标记，文字按最终宽度测量。
+        fn draw_popup_options(&self,panel:&MenuPanel,mr:RectF,p:&LumaPalette,t:f32,interactive:bool) {
+            let radius=11.;
+            self.draw_command_shadow(mr,radius,p,t);
+            let body=p.card_bg.lerp(p.window_bg,0.22).with_alpha(0.985*t);
+            self.fill_rounded(mr,radius,body);
+            self.stroke_rounded(mr.inset(0.5,0.5),radius,1.,p.card_border.mul_alpha(0.7*t));
+            self.fill_rounded(RectF::new(mr.x+radius,mr.y+1.,(mr.w-2.*radius).max(0.),1.),
+                0.5,p.specular_top.mul_alpha(t));
+            self.draw_proximity_reveal(mr,radius,p,t*0.20,false);
+            self.push_clip(mr.inset(3.,3.));
+            let view=panel.list_viewport();
+            let sy=panel.scroll.offset();
+            let scrollable=panel.is_scrollable();
+            let width=(view.w-if scrollable{19.}else{12.}).max(1.);
+            let x=view.x+6.;
+            let opacity=((t-0.2)/0.8).clamp(0.,1.);
+            let inset=panel.popup_row_offset();
+            let top=view.y-sy+inset;
+            if interactive && panel.hover_opacity>0.{
+                let pill=RectF::new(x,top+panel.hover_pill.pos.value,width,28.);
+                let pressed=panel.pressed_idx.is_some() && panel.pressed_idx==panel.hovered_idx;
+                self.fill_rounded(pill,7.,p.text_primary.with_alpha(if pressed{0.115}else{0.065}).mul_alpha(opacity*panel.hover_opacity));
+            }
+            let mut y=top+4.;
+            for item in &panel.items {
+                let height:f32=match item.kind{MenuItemKind::Separator=>9.,MenuItemKind::Header=>24.,_=>31.};
+                let row=RectF::new(x,y,width,(height-3.).max(1.));
+                y+=height;
+                if row.y>mr.bottom(){break;}
+                if row.bottom()<mr.y{continue;}
+                if item.kind==MenuItemKind::Separator {
+                    self.fill_rect(RectF::new(x+6.,row.y+4.,(width-12.).max(1.),1.),LumaMenuVisualTokens::from_palette(p).divider.mul_alpha(opacity));
+                    continue;
+                }
+                let selected=item.checked||item.radio_selected;
+                if selected{self.fill_rounded(row,7.,p.accent_soft.mul_alpha(0.78*opacity));}
+                let style=if selected {TextStyle::BodyBold} else if item.kind==MenuItemKind::Header {TextStyle::Caption} else {TextStyle::Body};
+                let fg=if item.disabled || item.kind==MenuItemKind::Header{p.text_muted}else if selected{p.accent}else{p.text_primary};
+                let hint=if item.shortcut.is_empty(){0.}else{(self.measure_text_width(&item.shortcut,TextStyle::Caption)+12.).min(width*0.55)};
+                let label=RectF::new(x+9.,row.y,(width-hint-if selected{38.}else{18.}).max(1.),row.h);
+                if hint>0.{
+                    self.draw_text_vcenter(&self.fit_label(&item.shortcut,hint-10.,TextStyle::Caption),RectF::new(label.right()+10.,row.y,hint-10.,row.h),TextStyle::Caption,p.text_secondary.mul_alpha(opacity));
+                }
+                self.draw_text_vcenter(&self.fit_label(&item.label,label.w,style),label,style,fg.mul_alpha(opacity));
+                if selected {
+                    let (cx,cy)=(row.right()-14.,row.y+14.);
+                    self.draw_line(cx-5.,cy,cx-1.5,cy+3.5,1.7,fg.mul_alpha(opacity));
+                    self.draw_line(cx-1.5,cy+3.5,cx+5.,cy-4.,1.7,fg.mul_alpha(opacity));
+                }
+            }
+            if scrollable {
+                let total=panel.content_height();
+                let length=(view.h-12.).max(1.);
+                let h=(length*view.h/total).max(14.).min(length);
+                let frac=(sy/(total-view.h).max(1.)).clamp(0.,1.);
+                self.fill_rounded(RectF::new(view.right()-8.,view.y+6.+(length-h)*frac,3.,h),
+                    1.5,p.text_muted.mul_alpha(0.52*opacity));
+            }
+            self.pop_clip();
         }
 
         fn draw_single_menu_panel(
@@ -965,7 +1348,7 @@ pub mod d2d {
             palette: &LumaPalette,
             tokens: &LumaMenuVisualTokens,
             interactive: bool,
-            embedded: bool,
+            _embedded: bool,
             cascade_dx: f32,
             cascade_dy: f32,
         ) -> Option<RectF> {
@@ -976,24 +1359,19 @@ pub mod d2d {
             // Exact cursor-pivot 2D bloom + inherited parent cascade motion!
             let mr = panel.animated_rect(cascade_dx, cascade_dy);
 
-            // Soft drop shadow
-            self.fill_rounded(
-                RectF::new(mr.x - 2.0, mr.y + 4.0, mr.w + 4.0, mr.h + 4.0),
-                corner_radius + 2.0,
-                Rgba::new(0.0, 0.0, 0.0, 0.36 * t),
-            );
+            if panel.dropdown.is_some() {
+                self.draw_popup_options(panel,mr,palette,t,interactive);
+                return Some(mr);
+            } else {
+                self.fill_rounded(
+                    RectF::new(mr.x - 2.0, mr.y + 4.0, mr.w + 4.0, mr.h + 4.0),
+                    corner_radius + 2.0,
+                    Rgba::new(0.0, 0.0, 0.0, 0.36 * t),
+                );
+            }
 
             self.push_clip(mr);
-            self.fill_rounded(mr, corner_radius, tokens.panel_bg.mul_alpha(t));
-            self.stroke_rounded(mr, corner_radius, 1.05, tokens.border.mul_alpha(t));
-            let pad = (corner_radius + 2.0).min(mr.w * 0.4);
-            self.fill_rect(
-                RectF::new(mr.x + pad, mr.y + 0.8, (mr.w - pad * 2.0).max(0.0), 1.0),
-                tokens.specular_top.mul_alpha(t),
-            );
-            if interactive {
-                self.draw_proximity_reveal(mr, corner_radius, palette, t, false);
-            }
+            self.draw_command_surface(mr,tokens,t);
 
             let hh = panel.header_height();
             if hh > 0.0 {
@@ -1022,8 +1400,8 @@ pub mod d2d {
             let text_left = if panel.tab_colors.is_some() { 33.0 } else if has_left_gutter { 26.0 } else { 10.0 };
             let shortcut_width = if panel.tab_colors.is_some() { 98.0 } else { 56.0 };
 
-            if interactive && let Some(active_i) = panel.hovered_idx.or(panel.opened_child_idx) {
-                let pill_y = if panel.hovered_idx.is_some() {
+            if interactive && let Some(active_i) = panel.hovered_idx.or(panel.opened_child_idx).or(panel.last_hover) {
+                let pill_y = if panel.hovered_idx.is_some() || panel.opened_child_idx.is_none() {
                     lv.y + panel.hover_pill.pos.value - sy
                 } else {
                     lv.y + panel.item_y_rel(active_i) - sy
@@ -1035,23 +1413,8 @@ pub mod d2d {
                     .map(|it| it.kind == MenuItemKind::Danger)
                     .unwrap_or(false);
                 let pressed = panel.pressed_idx == Some(active_i);
-                let pcol = if is_danger {
-                    tokens.danger_soft
-                } else if pressed || panel.opened_child_idx == Some(active_i) {
-                    tokens.active_bg
-                } else {
-                    tokens.hover_bg
-                };
-                let pill_r = pill_r.translate(0.0, if pressed { 1.0 } else { 0.0 });
-                self.fill_rounded(pill_r, (corner_radius - 3.0).max(4.0), pcol.mul_alpha(t));
-                self.stroke_rounded(pill_r, (corner_radius - 3.0).max(4.0), 1.0,
-                    if is_danger { tokens.danger.mul_alpha(0.35 * t) }
-                    else { tokens.border.mul_alpha(if pressed { t } else { t * 0.55 }) });
-                if embedded {
-                    self.draw_file_reveal(pill_r, (corner_radius - 3.0).max(4.0), palette, 1., t);
-                } else {
-                    self.draw_proximity_reveal(pill_r, (corner_radius - 3.0).max(4.0), palette, t, false);
-                }
+                let active=pressed || panel.opened_child_idx==Some(active_i);
+                self.draw_command_highlight(pill_r,tokens,t*if active{1.}else{panel.hover_opacity},if active {1.} else {0.},is_danger);
             }
 
             let mut cy = 4.0f32;
@@ -1081,7 +1444,6 @@ pub mod d2d {
                     }
                     MenuItemKind::Normal | MenuItemKind::Danger => {
                         let rr = RectF::new(mr.x + 6.0, lv.y + cy - sy, mr.w - 6.0 - right_pad, 28.0);
-                        let rr = rr.translate(0.0, if interactive && panel.pressed_idx == Some(i) { 1.0 } else { 0.0 });
                         if rr.bottom() >= lv.y && rr.y <= lv.bottom() {
                             let is_hov = interactive
                                 && (panel.hovered_idx == Some(i) || panel.opened_child_idx == Some(i));
@@ -1138,19 +1500,13 @@ pub mod d2d {
                                 fg.mul_alpha(t),
                             );
 
+                            let hint_r=RectF::new(rr.right()-shortcut_width-6.,rr.y,shortcut_width,28.);
                             if !item.shortcut.is_empty() && hint>0. {
-                                self.draw_text(
-                                    &item.shortcut,
-                                    RectF::new(rr.right() - shortcut_width - 6., rr.y + 5., shortcut_width, 18.),
-                                    TextStyle::Caption,
-                                    tokens.text_muted.mul_alpha(t * hint * if item.disabled { 0.45 } else { 0.85 }),
-                                );
+                                self.draw_command_hint(&item.shortcut,hint_r,tokens.text_muted.mul_alpha(
+                                    t * hint * if item.disabled {0.45} else {0.85}
+                                ));
                             } else if item.has_submenu() {
-                                let cx = rr.right() - 12.0;
-                                let cy_m = rr.y + 14.0;
-                                let fg = if is_hov && !item.disabled { tokens.accent } else { fg };
-                                self.draw_line(cx - 2.5, cy_m - 3.5, cx + 1.5, cy_m, 1.5, fg.mul_alpha(t * 0.85));
-                                self.draw_line(cx + 1.5, cy_m, cx - 2.5, cy_m + 3.5, 1.5, fg.mul_alpha(t * 0.85));
+                                self.draw_command_hint("›",hint_r,tokens.text_muted.mul_alpha(t));
                             }
                         }
                         cy += 31.0;
@@ -1247,14 +1603,124 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dropdown_glides_across_inert_gaps() {
+        for dropdown in [false,true] {
+            let mut menu=LumaMenu::default();
+            let vp=RectF::new(0.,0.,680.,520.);
+            let items=vec![LumaMenuItem::action("test","首项","");3];
+            if dropdown {menu.show_dropdown(1,RectF::new(50.,40.,250.,32.),vp,items);}
+            else {menu.show(50.,40.,vp,"",items);}
+            menu.panels[0].open_spring.snap(1.);
+            let r=menu.panels[0].list_viewport();
+            let x=r.x+30.;
+            menu.update_hover(x,r.y+12.);
+            menu.tick(0.08);
+            let start=menu.panels[0].hover_pill.pos.value;
+            menu.update_hover(x,r.y+33.);
+            assert!(menu.command_row_at(x,r.y+33.).is_none());
+            menu.tick(0.008);
+            menu.update_hover(x,r.y+42.);
+            assert_eq!(menu.panels[0].hovered_idx,Some(1));
+            if effective_motion_level()!=0 {
+                assert_eq!(menu.panels[0].hover_pill.pos.value,start);
+                menu.tick(0.016);
+                let y=menu.panels[0].hover_pill.pos.value;
+                assert!(y>start && y<start+31.);
+            }
+        }
+    }
+
+    #[test]
+    fn dropdown_keyboard_skips_disabled_and_ignores_repeated_confirmation() {
+        let mut menu = LumaMenu::default();
+        let button = RectF::new(60., 40., 140., 32.);
+        let viewport = RectF::new(0., 0., 360., 300.);
+        let items = vec![
+            LumaMenuItem::action("a", "A", "").with_checked(true),
+            LumaMenuItem::action("b", "B", "").with_disabled(true),
+            LumaMenuItem::action("c", "C", ""),
+        ];
+        menu.show_dropdown(220, button, viewport, items.clone());
+        assert_eq!(dropdown_angle(0.5), 0.);
+        assert_eq!(menu.dropdown_key(0x28, false), None);
+        assert_eq!(menu.panels[0].hovered_idx, Some(2));
+        assert_eq!(menu.dropdown_key(0x0d, true), None);
+        assert!(menu.dropdown_open());
+        assert_eq!(menu.dropdown_key(0x0d, false).as_deref(), Some("c"));
+        menu.show_dropdown(220, button, viewport, items);
+        assert_eq!(menu.dropdown_key(0x1b, false), None);
+        assert!(!menu.dropdown_open());
+    }
+    #[test]
+    fn dropdown_arrow_and_panel_are_collinear_on_both_sides() {
+        let mut menu=LumaMenu::default();
+        let vp=RectF::new(0.,35.,640.,560.);
+        for (y,above) in [(92.,false),(535.,true)]{
+            let button=RectF::new(506.,y,108.,34.);
+            let items=vec![LumaMenuItem::action("test","首项","");5];
+            menu.show_dropdown(42,button,vp,items);
+            let root=&mut menu.panels[0];
+            let (cx,cy)=dropdown_arrow(button);
+            assert_eq!(cy,y+17.);
+            assert_eq!(root.anchor_x,cx);
+            let edge=if above{button.y-4.}else{button.bottom()+4.};
+            assert_eq!(root.anchor_y,edge);
+            assert!(root.rect().right()+14.<=vp.right());
+            assert!(root.y-13.>=vp.y && root.rect().bottom()+19.<=vp.bottom());
+            root.open_spring.snap(0.45);
+            let mr=root.animated_rect(0.,0.);
+            assert!(((if above{mr.bottom()}else{mr.y})-edge).abs()<0.01);
+            assert!(mr.x<cx && cx<mr.right());
+            assert_eq!(root.hit_item(root.x+14.,root.y+15.).unwrap().0,0);
+            assert_eq!(menu.dropdown_progress(42),0.45);
+            assert_eq!(menu.dropdown_progress(41),0.);
+            menu.close();
+            if effective_motion_level()!=0 {
+                menu.show_dropdown(42,button,vp,vec![LumaMenuItem::action("test","首项","");5]);
+                assert_eq!(menu.dropdown_progress(42),0.45);
+                assert!(menu.closing_panels.is_empty());
+            }
+            menu=LumaMenu::default();
+        }
+    }
+
+    #[test]
+    fn dropdown_keeps_selected_choice_in_view_when_constrained() {
+        let mut menu=LumaMenu::default();
+        let vp=RectF::new(0.,36.,480.,300.);
+        let button=RectF::new(320.,171.,132.,34.);
+        let mut items=vec![LumaMenuItem::action("test","选择","");12];
+        items[11].checked=true;
+        menu.show_dropdown(5,button,vp,items);
+        let panel=&menu.panels[0];
+        assert!(panel.is_scrollable());
+        let point=panel.y+panel.item_y_rel(11)-panel.scroll.offset()+12.;
+        assert_eq!(panel.hit_item(panel.x+12.,point).unwrap().0,11);
+        assert!(panel.rect().bottom()+19.<=vp.bottom());
+    }
+
+    #[test]
+    fn cascade_leaves_a_scaled_gap_and_flips_at_the_work_area_edge() {
+        assert_eq!(frame_delta(0.1),0.025);
+        assert_eq!(frame_delta(0.008),0.008);
+        assert_eq!(cascade_x((20,244),224,(0,980),1.),(249,true));
+        assert_eq!(cascade_x((-320,-96),224,(-1024,0),2.),(-554,false));
+        assert_eq!(command_parts("刷新\tF5"),("刷新","F5"));
+        assert_eq!(command_parts("排序方式  ▸"),("排序方式","›"));
+    }
+
+    #[test]
     fn menu_highlights_follow_the_current_palette_in_both_modes() {
         for p in [LumaPalette::dark(), LumaPalette::light()] {
             let violet = p.with_accent(Rgba::from_u8(151, 84, 195, 255));
             let green = p.with_accent(Rgba::from_u8(15, 146, 85, 255));
             let first = LumaMenuVisualTokens::from_palette(&violet);
             let next = LumaMenuVisualTokens::from_palette(&green);
-            assert_ne!(first.hover_bg, next.hover_bg);
-            assert_eq!(next.active_bg, green.accent_soft);
+            assert_eq!(first.hover_bg, next.hover_bg);
+            assert_eq!(first.active_bg, next.active_bg);
+            assert_eq!(next.accent,green.accent);
+            assert_eq!(first.border,next.border);
+            assert!(next.panel_bg.a >= 0.99 && next.border.a < 0.15);
             assert_eq!(first.danger_soft, next.danger_soft);
             assert_eq!(first.text_primary, next.text_primary);
         }

@@ -243,8 +243,8 @@ pub struct DesktopDragSession {
 #[derive(Debug, Clone)]
 pub struct FolderResizeDrag {
     pub folder_idx: usize,
-    pub preview_cols: u16,
-    pub preview_rows: u16,
+    pub origin: (f32, f32),
+    pub initial: (u16, u16),
 }
 
 #[derive(Debug, Clone)]
@@ -312,6 +312,11 @@ impl DesktopGridState {
     }
 
     fn next_free_rect(&self, occupied: &HashSet<(u16, u16)>, sc: u16, sr: u16) -> (u16, u16) {
+        self.try_free_rect(occupied, sc, sr).unwrap_or((0, 0))
+    }
+
+    fn try_free_rect(&self, occupied: &HashSet<(u16, u16)>, sc: u16, sr: u16) -> Option<(u16, u16)> {
+        if sc > self.metrics.cols || sr > self.metrics.rows { return None; }
         let max_c = self.metrics.cols.saturating_sub(sc.max(1));
         let max_r = self.metrics.rows.saturating_sub(sr.max(1));
         for c in 0..=max_c {
@@ -326,11 +331,49 @@ impl DesktopGridState {
                     }
                 }
                 if ok {
-                    return (c, r);
+                    return Some((c, r));
                 }
             }
         }
-        (0, 0)
+        None
+    }
+
+    /// 先排完整布局再提交，节点下标保持不变，保留焦点、选中和动画。
+    pub fn sort_desktop(&mut self, by_type: bool) -> bool {
+        if self.drag.is_some() || self.resize_drag.is_some() { return false; }
+        let mut order: Vec<_> = (0..self.nodes.len()).collect();
+        order.sort_by_cached_key(|&idx| {
+            let n = &self.nodes[idx];
+            (by_type && !n.is_folder, by_type && !n.is_dir, n.label.to_lowercase())
+        });
+        let pack = |indices: &[usize]| {
+            let mut occupied = HashSet::new();
+            let mut plan = Vec::with_capacity(indices.len());
+            for &i in indices {
+                let n = &self.nodes[i];
+                let (x, y) = self.try_free_rect(&occupied, n.span_cols, n.span_rows)?;
+                Self::mark_occupied(&mut occupied, x, y, n.span_cols, n.span_rows);
+                plan.push((i, x, y));
+            }
+            Some(plan)
+        };
+        // 空间紧张时先安排大分组，单格按原排序填空，无法容纳则保留原布局。
+        let plan = pack(&order).or_else(|| {
+            order.sort_by_key(|&i| {
+                let n = &self.nodes[i];
+                std::cmp::Reverse(u32::from(n.span_cols) * u32::from(n.span_rows))
+            });
+            pack(&order)
+        });
+        let Some(plan) = plan else { return false };
+        for (i, x, y) in plan {
+            let n = &mut self.nodes[i];
+            (n.col, n.row) = (x, y);
+            let (tx, ty) = self.metrics.cell_origin(x, y);
+            n.pos_x.set_target(tx);
+            n.pos_y.set_target(ty);
+        }
+        true
     }
 
     fn mark_occupied(occupied: &mut HashSet<(u16, u16)>, col: u16, row: u16, sc: u16, sr: u16) {
@@ -593,15 +636,9 @@ impl DesktopGridState {
         if let Some(fidx) = self.resizing_folder_idx
             && let Some(n) = self.nodes.get(fidx)
         {
-            let nx = n.pos_x.value + n.wave_x.value;
-            let ny = n.pos_y.value + n.wave_y.value;
-            let nw = n.width_spring.value;
-            let nh = n.height_spring.value;
-            // Align generous 34x34 DIP hit zone directly over the drawn curved white corner arc
-            // (for large folders, glass card bottom sits 24 DIP above node bottom due to title band)
-            let is_large = n.span_cols > 1 || n.span_rows > 1;
-            let handle_x = nx + nw - 4.0;
-            let handle_y = if is_large { (ny + nh - 24.0).max(ny + 40.0) } else { ny + nh - 12.0 };
+            let (x,y,w,h) = Self::folder_glass_origin_rect(n);
+            let handle_x = x + w;
+            let handle_y = y + h;
             if x_dip >= handle_x - 24.0 && x_dip <= handle_x + 16.0 && y_dip >= handle_y - 24.0 && y_dip <= handle_y + 18.0 {
                 return DesktopHit::FolderResizeHandle(fidx);
             }
@@ -788,60 +825,25 @@ impl DesktopGridState {
         idx
     }
 
-    /// Resizes a folder to `(new_sc, new_sr)`, cleanly displacing any overlapped neighbors
-    /// to nearby free cells and firing a radial shockwave ripple!
-    pub fn set_folder_span(&mut self, folder_idx: usize, new_sc: u16, new_sr: u16) -> bool {
-        let Some(f) = self.nodes.get(folder_idx) else {
+    /// 先校验整个矩形。超过可用区域或占用邻格时保持最后合法尺寸。
+    pub fn set_folder_span(&mut self, folder_idx: usize, sc: u16, sr: u16) -> bool {
+        let Some(f) = self.nodes.get(folder_idx) else { return false };
+        if !f.is_folder || sc == 0 || sr == 0
+            || sc > self.metrics.cols.saturating_sub(f.col)
+            || sr > self.metrics.rows.saturating_sub(f.row)
+            || self.nodes.iter().enumerate().any(|(i,n)|
+                i != folder_idx && n.overlaps_rect(f.col, f.row, sc, sr))
+        {
             return false;
-        };
-        if !f.is_folder {
-            return false;
         }
-        let sc = new_sc.clamp(1, self.metrics.cols.max(1));
-        let sr = new_sr.clamp(1, self.metrics.rows.max(1));
-        let col = f.col.min(self.metrics.cols.saturating_sub(sc));
-        let row = f.row.min(self.metrics.rows.saturating_sub(sr));
-        let (tx, ty) = self.metrics.cell_origin(col, row);
-        let (tw, th) = self.metrics.span_size(sc, sr);
-        if let Some(fm) = self.nodes.get_mut(folder_idx) {
-            fm.col = col;
-            fm.row = row;
-            fm.span_cols = sc;
-            fm.span_rows = sr;
-            fm.clamp_page();
-            fm.pos_x.set_target(tx);
-            fm.pos_y.set_target(ty);
-            fm.width_spring.set_target(tw);
-            fm.height_spring.set_target(th);
+        if (sc, sr) != (f.span_cols, f.span_rows) {
+            let (tw, th) = self.metrics.span_size(sc, sr);
+            let node = &mut self.nodes[folder_idx];
+            (node.span_cols, node.span_rows) = (sc, sr);
+            node.clamp_page();
+            node.width_spring.set_target(tw);
+            node.height_spring.set_target(th);
         }
-
-        // Displace any overlapping nodes to nearest free cells
-        let mut occupied: HashSet<(u16, u16)> = HashSet::new();
-        Self::mark_occupied(&mut occupied, col, row, sc, sr);
-        let mut overlapped = Vec::new();
-        for (i, n) in self.nodes.iter().enumerate() {
-            if i == folder_idx {
-                continue;
-            }
-            if n.overlaps_rect(col, row, sc, sr) {
-                overlapped.push(i);
-            } else {
-                Self::mark_occupied(&mut occupied, n.col, n.row, n.span_cols, n.span_rows);
-            }
-        }
-        for oi in overlapped {
-            let (osc, osr) = (self.nodes[oi].span_cols, self.nodes[oi].span_rows);
-            let (nc, nr) = self.next_free_rect(&occupied, osc, osr);
-            Self::mark_occupied(&mut occupied, nc, nr, osc, osr);
-            let (nx, ny) = self.metrics.cell_origin(nc, nr);
-            if let Some(on) = self.nodes.get_mut(oi) {
-                on.col = nc;
-                on.row = nr;
-                on.pos_x.set_target(nx);
-                on.pos_y.set_target(ny);
-            }
-        }
-        self.emit_shockwave(folder_idx, col, row, sc, sr);
         true
     }
 
@@ -1003,6 +1005,9 @@ impl DesktopGridState {
 
     /// Pulls a child icon straight out of a folder and starts dragging it on the desktop!
     pub fn extract_child_for_drag(&mut self, folder_idx: usize, child_global_idx: usize, x_dip: f32, y_dip: f32) -> bool {
+        if !self.is_folder_overlay_open() || self.open_folder_idx != Some(folder_idx) {
+            return false;
+        }
         let Some(cid) = self
             .nodes
             .get(folder_idx)
@@ -1012,6 +1017,8 @@ impl DesktopGridState {
         else {
             return false;
         };
+        let Some(it) = self.all_items.get(&cid).cloned() else { return false };
+        self.snap_folder_closed();
         if let Some(f) = self.nodes.get_mut(folder_idx) {
             f.folder_item_ids.remove(child_global_idx);
             f.clamp_page();
@@ -1021,9 +1028,6 @@ impl DesktopGridState {
                 self.resizing_folder_idx = None;
             }
         }
-        let Some(it) = self.all_items.get(&cid).cloned() else {
-            return false;
-        };
         let (col, row) = self.metrics.point_to_cell(x_dip, y_dip);
         let (tw, th) = self.metrics.span_size(1, 1);
         let nx = x_dip - tw * 0.5;
@@ -1138,81 +1142,28 @@ impl DesktopGridState {
         false
     }
 
-    /// Starts dragging the smartphone-style bottom-right folder resize handle.
-    pub fn begin_folder_resize_drag(&mut self, folder_idx: usize) {
+    pub fn begin_folder_resize_drag(&mut self, folder_idx: usize, x: f32, y: f32) {
         if let Some(f) = self.nodes.get(folder_idx)
-            && f.is_folder
+            && self.resizing_folder_idx == Some(folder_idx) && f.is_folder
         {
             self.resize_drag = Some(FolderResizeDrag {
                 folder_idx,
-                preview_cols: f.span_cols,
-                preview_rows: f.span_rows,
+                origin: (x,y),
+                initial: (f.span_cols, f.span_rows),
             });
         }
     }
 
-    /// Live-updates folder dimensions as the user drags the bottom-right handle,
-    /// pushing neighbors away with wave repulsion!
-    pub fn update_folder_resize_drag(&mut self, x_dip: f32, y_dip: f32) -> bool {
-        let Some(rd) = &mut self.resize_drag else {
-            return false;
-        };
-        let fidx = rd.folder_idx;
-        let Some(f) = self.nodes.get(fidx) else {
-            return false;
-        };
-        let (ox, oy) = self.metrics.cell_origin(f.col, f.row);
-        let pitch_x = self.metrics.cell_w + self.metrics.gap_x;
-        let pitch_y = self.metrics.cell_h + self.metrics.gap_y;
-        let raw_w = (x_dip - ox).max(self.metrics.cell_w * 0.7);
-        let raw_h = (y_dip - oy).max(self.metrics.cell_h * 0.7);
-        let next_sc = ((raw_w / pitch_x).round() as u16).clamp(1, self.metrics.cols.saturating_sub(f.col).max(1));
-        let next_sr = ((raw_h / pitch_y).round() as u16).clamp(1, self.metrics.rows.saturating_sub(f.row).max(1));
-        rd.preview_cols = next_sc;
-        rd.preview_rows = next_sr;
-
-        let (tw, th) = self.metrics.span_size(next_sc, next_sr);
-        let center_x = ox + tw * 0.5;
-        let center_y = oy + th * 0.5;
-        if let Some(fm) = self.nodes.get_mut(fidx) {
-            // Update span_cols/span_rows live so inner folder icons reflow in real time during resize!
-            fm.span_cols = next_sc;
-            fm.span_rows = next_sr;
-            fm.width_spring.set_target(tw);
-            fm.height_spring.set_target(th);
-        }
-        // Wave-repel surrounding icons as the folder grows!
-        let radius = pitch_x * 3.0;
-        for (i, n) in self.nodes.iter_mut().enumerate() {
-            if i == fidx {
-                continue;
-            }
-            let (cx, cy) = self.metrics.node_center(n.col, n.row, n.span_cols, n.span_rows);
-            let dx = cx - center_x;
-            let dy = cy - center_y;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist > 1.0 && dist < radius {
-                let falloff = (1.0 - dist / radius).powi(2);
-                let push = 20.0 * falloff;
-                n.wave_x.set_target((dx / dist) * push);
-                n.wave_y.set_target((dy / dist) * push);
-            } else {
-                n.wave_x.set_target(0.0);
-                n.wave_y.set_target(0.0);
-            }
-        }
-        true
+    pub fn update_folder_resize_drag(&mut self, dx: i32, dy: i32) -> bool {
+        let Some(rd) = &self.resize_drag else { return false };
+        let (Ok(sc),Ok(sr)) = (u16::try_from(i32::from(rd.initial.0).saturating_add(dx)),
+                                u16::try_from(i32::from(rd.initial.1).saturating_add(dy)))
+            else { return false };
+        self.resizing_folder_idx == Some(rd.folder_idx) && self.set_folder_span(rd.folder_idx, sc, sr)
     }
 
     pub fn end_folder_resize_drag(&mut self) -> bool {
-        let Some(rd) = self.resize_drag.take() else {
-            return false;
-        };
-        for n in &mut self.nodes {
-            n.wave_x.set_target(0.0);
-            n.wave_y.set_target(0.0);
-        }
-        self.set_folder_span(rd.folder_idx, rd.preview_cols, rd.preview_rows)
+        self.resize_drag.take().is_some()
     }
 
     pub fn begin_drag(&mut self, idx: usize, x_dip: f32, y_dip: f32) {
@@ -1609,10 +1560,16 @@ impl DesktopGridState {
     }
 
     fn folder_glass_origin_rect(n: &DesktopNode) -> (f32, f32, f32, f32) {
+        Self::glass_rect(n, n.width_spring.value, n.height_spring.value)
+    }
+
+    pub fn folder_glass_target_rect(n: &DesktopNode) -> (f32, f32, f32, f32) {
+        Self::glass_rect(n, n.width_spring.target, n.height_spring.target)
+    }
+
+    fn glass_rect(n: &DesktopNode, bw:f32, bh:f32) -> (f32, f32, f32, f32) {
         let bx = n.pos_x.value + n.wave_x.value;
         let by = n.pos_y.value + n.wave_y.value - n.hover.value * 4.0;
-        let bw = n.width_spring.value;
-        let bh = n.height_spring.value;
         let is_large = n.span_cols > 1 || n.span_rows > 1;
         if is_large {
             let bottom = (by + bh - 24.0).max(by + 40.0);
@@ -1749,6 +1706,51 @@ mod tests {
     }
 
     #[test]
+    fn folder_resize_rejects_occupied_or_offscreen_targets() {
+        let mut g = DesktopGridState::new(600., 500.);
+        let folder = DesktopFolderInput {
+            id: "folder:a".into(), title: "A".into(), col: 0, row: 0,
+            span_cols: 1, span_rows: 1, item_ids: vec!["item-0".into()],
+        };
+        g.sync_items(sample_items(2), &HashMap::new(), &[folder], false);
+        assert_eq!((g.nodes[1].col, g.nodes[1].row), (0,1));
+        g.resizing_folder_idx=Some(0);
+        g.begin_folder_resize_drag(0,70.,50.);
+        assert!(g.update_folder_resize_drag(1,0));
+        for (x,y) in [(1,1),(-1,0),(10,0),(0,10)] {
+            assert!(!g.update_folder_resize_drag(x,y));
+            assert_eq!((g.nodes[0].span_cols, g.nodes[0].span_rows), (2,1));
+            assert_eq!((g.nodes[1].col, g.nodes[1].row), (0,1));
+        }
+        assert!(g.update_folder_resize_drag(0,0));
+        assert!(g.end_folder_resize_drag());
+        assert_eq!((g.nodes[0].span_cols, g.nodes[0].span_rows), (1,1));
+    }
+
+    #[test]
+    fn desktop_sort_reserves_all_cells_and_never_partially_commits() {
+        let mut g = DesktopGridState::new(490., 440.);
+        let folders = [(2, 2, "App 3B"), (3, 1, "App 7B")].map(|(w, h, name)| DesktopFolderInput {
+            id: format!("folder:{name}"), title: name.into(), col: 0, row: 0,
+            span_cols: w, span_rows: h, item_ids: vec![if w == 2 { "item-0" } else { "item-1" }.into()],
+        });
+        g.sync_items(sample_items(10), &HashMap::new(), &folders, false);
+        assert_eq!((g.metrics.cols, g.metrics.rows), (4, 3));
+        g.metrics.cols = 5;
+        for by_type in [false,true] {
+            assert!(g.sort_desktop(by_type));
+            for (i, n) in g.nodes.iter().enumerate() {
+                assert!(n.col+n.span_cols<=g.metrics.cols && n.row+n.span_rows<=g.metrics.rows);
+                assert!(!g.nodes[..i].iter().any(|other|other.overlaps_rect(n.col,n.row,n.span_cols,n.span_rows)));
+            }
+        }
+        let before = g.nodes.iter().map(|n|(n.col,n.row)).collect::<Vec<_>>();
+        g.metrics.cols = 4;
+        assert!(!g.sort_desktop(false));
+        assert_eq!(before, g.nodes.iter().map(|n|(n.col,n.row)).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn drag_wave_repels_neighbors_and_drop_emits_phased_shockwave() {
         let mut g = DesktopGridState::new(1920.0, 1080.0);
         g.sync_items(sample_items(4), &HashMap::new(), &[], false);
@@ -1864,7 +1866,7 @@ mod tests {
     #[test]
     fn folder_merge_corner_resize_and_inner_direct_hit_test() {
         let mut g = DesktopGridState::new(1920.0, 1080.0);
-        g.sync_items(sample_items(5), &HashMap::new(), &[], false);
+        g.sync_items(sample_items(2), &HashMap::new(), &[], false);
         // Drag item 0 onto item 1 center -> merges into a 1x1 folder!
         let (x0, y0) = g.metrics.cell_center(0, 0);
         let (x1, y1) = g.metrics.cell_center(0, 1);
@@ -1878,11 +1880,11 @@ mod tests {
         g.resizing_folder_idx = Some(fidx);
         let (fx, fy) = g.metrics.cell_origin(g.nodes[fidx].col, g.nodes[fidx].row);
         assert_eq!(
-            g.hit_test_detailed(fx + g.metrics.cell_w - 6.0, fy + g.metrics.cell_h - 6.0),
+            g.hit_test_detailed(fx + 72.0, fy + 60.0),
             DesktopHit::FolderResizeHandle(fidx)
         );
-        g.begin_folder_resize_drag(fidx);
-        g.update_folder_resize_drag(fx + 190.0, fy + 200.0);
+        g.begin_folder_resize_drag(fidx, fx + 72., fy + 60.);
+        assert!(g.update_folder_resize_drag(1, 1));
         assert!(g.end_folder_resize_drag());
         assert_eq!((g.nodes[fidx].span_cols, g.nodes[fidx].span_rows), (2, 2));
 

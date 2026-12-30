@@ -1355,6 +1355,7 @@ pub enum DisplayItem {
 #[derive(Debug, Clone)]
 pub struct RowLayout {
     pub device_sections: Option<Vec<luma_ui::device_grid::Section>>,
+    pub retiring_drives:Vec<usize>,
     len: usize,
     query: String,
     tag: Option<FileTag>,
@@ -2331,6 +2332,11 @@ pub struct LumaFilesState {
     pub details_mode: bool,
     pub startup: u8,
     pub motion_level: MotionLevel,
+    pub device_folds:luma_ui::side_nav::Folds<&'static str>,
+    pub sidebar_folds:luma_ui::side_nav::Folds<SidebarGroup>,
+    pub control_press:std::cell::RefCell<luma_ui::HoverDeck<u64>>,
+    pub pending_dirs:HashMap<String,u64>,
+    pub tree_seq:u64,
     pub quick_access_collapsed: bool,
     pub this_pc_collapsed: bool,
     pub tags_collapsed: bool,
@@ -2496,6 +2502,7 @@ pub struct LumaFilesState {
     /// Horizontal scroll offset (DIP) for the tab strip when tabs exceed bar width.
     pub tab_scroll_x: f32,
     /// Currently dragged tab index and horizontal drag delta (DIP) for visual feedback.
+    pub tab_slides:luma_ui::tab_bar::TabSlides,
     pub drag_tab_idx: Option<usize>,
     pub drag_tab_offset_x: f32,
     /// True when main window was hidden during an active transfer so process auto-exits on finish.
@@ -2561,6 +2568,8 @@ impl LumaFilesState {
             details_mode: false,
             startup: 0,
             motion_level: MotionLevel::Full,
+            device_folds:Default::default(),sidebar_folds:Default::default(),
+            pending_dirs:Default::default(),tree_seq:0,control_press:Default::default(),
             quick_access_collapsed: false,
             this_pc_collapsed: false,
             tags_collapsed: false,
@@ -2693,6 +2702,7 @@ impl LumaFilesState {
             toast_anim: shell_core::anim::TimedAnim::new(1.0),
             skeleton_phase: 0.0,
             tab_scroll_x: 0.0,
+            tab_slides: Default::default(),
             drag_tab_idx: None,
             drag_tab_offset_x: 0.0,
             main_hidden_for_transfer: false,
@@ -3211,6 +3221,8 @@ impl LumaFilesState {
 
     /// Immediately snaps all Q16-P2 animations to their settled targets (used on OS reduce-motion / startup).
     pub fn snap_all_ui_anims(&mut self) {
+        self.tab_slides=Default::default();
+        self.device_folds.snap();self.sidebar_folds.snap();
         self.header.snap();
         self.sidebar_width_anim.snap(if self.show_nav_pane { 196.0 } else { 0.0 });
         self.preview_width_anim.snap(if self.preview_open { 268.0 } else { 0.0 });
@@ -3292,8 +3304,18 @@ impl LumaFilesState {
         }
     }
 
+    pub fn control_press_t(&self,key:u64,pressed:bool)->f32{
+        let mut deck=self.control_press.borrow_mut();
+        if pressed{deck.set_pressed(Some(key));}
+        deck.press_amount(key)
+    }
+
     pub fn step_ui_anims(&mut self, dt_secs: f32) -> bool {
         let mut active = false;
+        if self.pressed_pos.is_none(){self.control_press.get_mut().set_pressed(None);}
+        active |= self.control_press.get_mut().tick(dt_secs);
+        active |= self.tab_slides.tick(dt_secs);
+        active |= self.device_folds.tick(dt_secs) | self.sidebar_folds.tick(dt_secs);
         active |= self.header.tick(dt_secs);
         active |= self.tile_motion.tick(dt_secs);
         if let Some(pm) = &mut self.properties_modal {
@@ -3479,43 +3501,54 @@ impl LumaFilesState {
     }
 
     /// Expands or collapses a drive or folder node in the left sidebar tree (Windows-style `▸`/`▾`).
-    /// Loads immediate child subdirectories on expand (capped at 48, sorted naturally) and animates over 200ms/160ms.
-    pub fn toggle_sidebar_dir(&mut self, dir_path: &str) -> bool {
-        let key = normalize_path_key(dir_path);
-        if self.sidebar_expanded_dirs.remove(&key) {
-            let anim = self
-                .sidebar_tree_anim
-                .entry(key)
-                .or_insert_with(|| shell_core::anim::TimedAnim::new(1.0));
-            anim.animate_to(0.0, 160.0, true);
-            return false;
-        }
-        let mut children: Vec<(String, String)> = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(dir_path) {
-            for ent in rd.flatten() {
-                if let Ok(ft) = ent.file_type()
-                    && ft.is_dir()
-                {
-                    let name = ent.file_name().to_string_lossy().into_owned();
-                    if !self.show_hidden && (name.starts_with('.') || name.starts_with('$') || name.eq_ignore_ascii_case("System Volume Information")) {
-                        continue;
-                    }
-                    let full = ent.path().to_string_lossy().into_owned();
-                    children.push((name, full));
-                    if children.len() >= 48 {
-                        break;
-                    }
+    pub fn tree_branch<'a>(&'a self,items:&'a [(String,String)],depth:usize,amount:f32)->luma_ui::side_nav::TreeBranch<'a>{
+        let mut branches=Vec::new();
+        if depth<crate::navigation::MAX_DEPTH && amount>0. {
+            for (i,(_,path)) in items.iter().enumerate() {
+                let key=normalize_path_key(path);
+                let progress=self.tree_progress(&key);
+                if progress<=0. {continue}
+                if let Some(kids)=self.sidebar_dir_children.get(&key){
+                    let nested=self.sidebar_tree_anim.keys().chain(self.sidebar_expanded_dirs.iter())
+                        .any(|k|k.strip_prefix(&key).is_some_and(|tail|tail.starts_with('\\')));
+                    let branch=if nested {self.tree_branch(kids,depth+1,progress)}
+                        else {luma_ui::side_nav::TreeBranch::new(kids,Vec::new(),progress)};
+                    branches.push((i,branch));
                 }
             }
         }
-        children.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
-        self.sidebar_dir_children.insert(key.clone(), children);
+        luma_ui::side_nav::TreeBranch::new(items,branches,amount)
+    }
+
+    pub fn tree_progress(&self,key:&str)->f32{
+        self.sidebar_tree_anim.get(key).map_or_else(||if self.sidebar_expanded_dirs.contains(key){1.}else{0.},|v|v.value.clamp(0.,1.))
+    }
+
+    pub fn toggle_sidebar_dir(&mut self,path:&str)->Option<(String,u64)>{
+        let key=normalize_path_key(path);
+        if self.pending_dirs.remove(&key).is_some(){return None}
+        if self.sidebar_expanded_dirs.remove(&key) {
+            let anim=self.sidebar_tree_anim.entry(key).or_insert_with(||shell_core::anim::TimedAnim::new(1.));
+            anim.animate_to(0.,if self.motion_level==MotionLevel::Off{0.}else{175.},false);
+            return None
+        }
+        if let Some(anim)=self.sidebar_tree_anim.get_mut(&key) && anim.active {
+            anim.animate_to(1.,205.,false);
+            self.sidebar_expanded_dirs.insert(key);
+            return None
+        }
+        self.tree_seq=self.tree_seq.wrapping_add(1);
+        self.pending_dirs.insert(key.clone(),self.tree_seq);
+        Some((key,self.tree_seq))
+    }
+
+    pub fn finish_sidebar_dir(&mut self,key:String,request:u64,children:Vec<(String,String)>)->bool{
+        if self.pending_dirs.get(&key)!=Some(&request){return false}
+        self.pending_dirs.remove(&key);
+        self.sidebar_dir_children.insert(key.clone(),children);
         self.sidebar_expanded_dirs.insert(key.clone());
-        let anim = self
-            .sidebar_tree_anim
-            .entry(key)
-            .or_insert_with(|| shell_core::anim::TimedAnim::new(0.0));
-        anim.animate_to(1.0, 200.0, false);
+        let anim=self.sidebar_tree_anim.entry(key).or_insert_with(||shell_core::anim::TimedAnim::new(0.));
+        anim.animate_to(1.,if self.motion_level==MotionLevel::Off{0.}else{205.},false);
         true
     }
 
@@ -3563,7 +3596,7 @@ impl LumaFilesState {
     }
 
     pub fn has_active_ui_anims(&self) -> bool {
-        self.header.animating() || self.sidebar_width_anim.active
+        self.tab_slides.active() || self.control_press.borrow().is_animating() || self.device_folds.active() || self.sidebar_folds.active() || self.sidebar_tree_anim.values().any(|v|v.active) || self.header.animating() || self.sidebar_width_anim.active
             || self.settings_scrollbar.borrow().is_animating()
             || self.preferences.borrow().active()
             || self.share_controls.borrow().active()
@@ -3630,6 +3663,8 @@ impl LumaFilesState {
             SidebarGroup::ThisPc => self.this_pc_collapsed = !self.this_pc_collapsed,
             SidebarGroup::Tags => self.tags_collapsed = !self.tags_collapsed,
         }
+        let open=match group{SidebarGroup::QuickAccess=>!self.quick_access_collapsed,SidebarGroup::ThisPc=>!self.this_pc_collapsed,SidebarGroup::Tags=>!self.tags_collapsed};
+        self.sidebar_folds.set(group,open,self.motion_level!=MotionLevel::Off);
     }
 
     pub fn tag_for_row(&self, row: &FileRow) -> Option<FileTag> {
@@ -3800,7 +3835,7 @@ impl LumaFilesState {
         let folders = Section { label: "文件夹", folders: true,
             count: if rows.query.is_empty() && rows.tag.is_none() { self.sidebar_places.len() } else { 0 },
             collapsed: self.collapsed_groups.contains("文件夹") };
-        Some(DeviceGrid::new(width, std::iter::once(folders).chain(sections.iter().copied())))
+        Some(DeviceGrid::animated(width, std::iter::once(folders).chain(sections.iter().copied()), |s|self.device_folds.amount(&s.label,!s.collapsed)))
     }
 
     // 普通目录直接按下标访问，筛选或分组时缓存行索引。
@@ -3829,7 +3864,7 @@ impl LumaFilesState {
         let filtered = (!q.is_empty() || self.tag_filter.is_some()).then(|| pane.entries.iter()
             .enumerate().filter_map(|(i, r)| row_matches(r, &q, self.tag_filter, &self.tags).then_some(i)).collect());
         let mut layout = RowLayout {
-            device_sections: None,
+            device_sections: None, retiring_drives:Vec::new(),
             len: pane.entries.len(), query: pane.search_query.clone(), tag: self.tag_filter,
             group, row_height, minute: now / 60, filtered, grouped: Vec::new(), height: 0.0,
         };
@@ -3844,7 +3879,7 @@ impl LumaFilesState {
                 if items.is_empty() { continue; }
                 let collapsed = self.collapsed_groups.contains(label);
                 sections.push(luma_ui::device_grid::Section { label, count: items.len(), collapsed, folders: false });
-                if !collapsed { visible.extend(items); }
+                if !collapsed { visible.extend(items); } else { layout.retiring_drives.extend(items); }
             }
             layout.filtered = Some(visible);
             layout.device_sections = Some(sections);
@@ -5064,6 +5099,20 @@ mod tests {
     }
 
     #[test]
+    fn tree157_late_result_cannot_reopen_cancelled_node(){
+        let mut st=LumaFilesState::new("shell:ThisPc".to_string());
+        let path="C:\\folder";
+        let (k,old)=st.toggle_sidebar_dir(path).unwrap();
+        assert!(st.toggle_sidebar_dir(path).is_none());
+        let (_,fresh)=st.toggle_sidebar_dir(path).unwrap();
+        assert!(!st.finish_sidebar_dir(k.clone(),old,vec![]));
+        let children=(0..73).map(|i|(format!("{i}"),format!("{path}\\{i}"))).collect();
+        assert!(st.finish_sidebar_dir(k.clone(),fresh,children));
+        assert_eq!(st.sidebar_dir_children[&k].len(),73);
+        assert!(st.pending_dirs.is_empty());
+    }
+
+    #[test]
     fn sidebar_drive_tree_expand_collapse_and_level_0_snap() {
         let tmp = std::env::temp_dir().join(format!("luma_sb_tree_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -5077,7 +5126,8 @@ mod tests {
         let p = tmp.to_string_lossy().into_owned();
         let key = normalize_path_key(&p);
 
-        assert!(st.toggle_sidebar_dir(&p));
+        let (k,id)=st.toggle_sidebar_dir(&p).unwrap();
+        assert!(st.finish_sidebar_dir(k,id,crate::navigation::directory(&tmp,false).unwrap()));
         assert!(st.sidebar_expanded_dirs.contains(&key));
         let kids = st.sidebar_dir_children.get(&key).unwrap();
         assert_eq!(kids.len(), 2);
@@ -5089,7 +5139,7 @@ mod tests {
 
         // Collapse with OS reduce-motion => instant snap & prune
         shell_core::anim::set_os_reduce_motion(true);
-        assert!(!st.toggle_sidebar_dir(&p));
+        assert!(st.toggle_sidebar_dir(&p).is_none());
         assert!(!st.sidebar_expanded_dirs.contains(&key));
         assert!(!st.step_ui_anims(1.0 / 60.0));
         assert!(!st.sidebar_tree_anim.contains_key(&key));

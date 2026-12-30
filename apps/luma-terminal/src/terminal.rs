@@ -17,6 +17,7 @@ pub(crate) fn title_char(c: char) -> bool {
 #[derive(Default)]
 pub struct Responses {
     title: String,
+    pub cwd: Option<String>,
     pub bytes: Vec<u8>,
     pub focus_events: bool,
     sync: Option<std::time::Instant>,
@@ -132,6 +133,16 @@ impl vt100::Callbacks for Responses {
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        if let [b"9", b"9", parts @ ..] = params {
+            let bytes=parts.join(&b';');
+            if let Ok(path)=std::str::from_utf8(&bytes){
+                let path=path.trim_matches('"');
+                if !path.is_empty() && path.len()<=4096 && path.chars().all(|c|!c.is_control()){
+                    self.cwd=Some(path.to_owned());
+                }
+            }
+            return;
+        }
         // 还原标题正文中被解析器拆开的分号。
         if let [b"0" | b"2", parts @ ..] = params {
             self.update_title(parts);
@@ -1181,4 +1192,14 @@ mod tests {
         assert_eq!(char_input_bytes("V", true), vec![0x1b, 0x56]);
         assert_eq!(char_input_bytes("\x01", false), vec![0x01]);
     }
+}
+
+#[test]
+fn osc_directory_tracks_fragmented_updates(){
+    let mut p=vt100::Parser::new_with_callbacks(3,40,0,Responses::default());
+    p.process(b"\x1b]9;9;F:\\One;");
+    p.process("文档\x07".as_bytes());
+    assert_eq!(p.callbacks().cwd.as_deref(),Some("F:\\One;文档"));
+    p.process(b"\x1b]9;9;D:\\Two\x1b\\");
+    assert_eq!(p.callbacks().cwd.as_deref(),Some("D:\\Two"));
 }

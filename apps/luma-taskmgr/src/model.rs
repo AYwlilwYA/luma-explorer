@@ -483,12 +483,12 @@ impl Default for Table {
             ("cmdline", "命令行", 20., 120., false, false),
             ("cpu", "CPU", 9., 60., true, true),
             ("mem", "内存", 11., 76., true, true),
-            ("disk", "磁盘", 11., 76., true, true),
-            ("net", "网络", 9., 66., true, true),
+            ("disk", "磁盘", 11., 102., true, true),
+            ("net", "网络", 9., 104., true, true),
             ("gpu", "GPU", 8., 56., true, true),
             ("gpu_engine", "GPU 引擎", 10., 76., false, false),
-            ("power", "电源使用情况", 10., 80., true, false),
-            ("power_trend", "电源使用情况趋势", 11., 92., false, false),
+            ("power", "电源使用情况", 10., 124., true, false),
+            ("power_trend", "电源使用情况趋势", 11., 138., false, false),
         ];
         let mut list = LumaListView::new(
             cols.into_iter()

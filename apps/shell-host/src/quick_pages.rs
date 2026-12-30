@@ -62,6 +62,8 @@ impl WifiFormState {
 }
 
 pub(super) struct Update {
+    pub(super) bt_radio: Option<bool>,
+    pub(super) scanning:bool,
     pub(super) mode: QuickListMode,
     pub(super) items: Vec<QuickFlyoutEntry>,
     pub(super) adapters: Vec<String>,
@@ -341,6 +343,7 @@ mod tests {
         );
         p.items = vec![row("lab"), row("other")];
         let mut u = Update {
+            bt_radio:None,scanning:false,
             mode: p.mode,
             items: p.items.clone(),
             adapters: vec![],
@@ -357,6 +360,7 @@ mod tests {
         p.wifi_form = Some(form());
         p.wifi_adapters = vec!["old".into()];
         p.apply_update(Update {
+            bt_radio:None,scanning:false,
             mode: QuickListMode::Wifi,
             items: vec![row("lab")],
             adapters: vec!["new".into()],

@@ -259,14 +259,8 @@ impl FileGrid {
             );
         }
         c.draw_file_reveal(cell, 7., p, tile.hover, 1.);
-        let mut picture = self.image_rect(cell);
-        // 照片和视频保持构图及命中区稳定，按压反馈由卡片底色、边框与微光承担。
-        let thumbnail = tile.bitmap.is_some() && tile.icon_scale.is_none();
-        if !thumbnail && crate::current_motion_budget().allows_physics_transform {
-            picture.y += pressed - tile.hover * 1.5 * (1. - pressed);
-        }
-        // 位图按比例留白时，右键仍覆盖图标的布局槽，且悬停位移不会挪走热区。
-        let image_hit = self.image_rect(cell);
+        let picture=self.image_rect(cell);
+        let image_hit=picture;
         if let Some((bmp, alpha)) = tile.bitmap {
             let sz = unsafe { bmp.GetPixelSize() };
             if let Some(dst) = fit_bitmap(picture, sz.width, sz.height, tile.icon_scale) {

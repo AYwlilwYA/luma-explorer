@@ -99,16 +99,16 @@ pub(super) fn labels(rows: &[Row], truncate: fn(&str, usize) -> String) -> Vec<S
         let mut label = match &row.item {
             View => "查看  ▸".into(),
             Sort => "排序方式  ▸".into(),
-            Refresh => "刷新".into(),
+            Refresh => "刷新\tF5".into(),
             New => "新建  ▸".into(),
             Terminal => "在终端中打开".into(),
             Display => "显示设置".into(),
             Personalize => "个性化".into(),
-            Settings => "LumaShell 设置".into(),
+            Settings => "Luma 设置".into(),
             Open => "打开".into(),
             OpenLocation => "打开文件所在位置".into(),
             CopyPath => "复制路径".into(),
-            Rename => "重命名 (F2)".into(),
+            Rename => "重命名\tF2".into(),
             Extension(e) => truncate(&e.label.replace(['\x1f', '\r', '\n', '\t'], " "), 22),
         };
         if index != 0 && row.before { label.insert(0, '\x1f'); }
@@ -153,6 +153,9 @@ mod tests {
         assert_eq!(rows[0].item, Extension(ext));
         assert_eq!(rows[1].item, View);
         assert_eq!(rows[4].item, New);
+        let captions=labels(&rows, |s,_|s.into());
+        assert!(captions.iter().any(|s|s.ends_with("刷新\tF5")));
+        assert!(captions.iter().any(|s|s.ends_with("Luma 设置")));
         assert_eq!(labels(&rows, |s, _| s.into())[1], "\x1f查看  ▸");
         let y = gpu_raw::CTX_MENU_PAD_DIP + gpu_raw::CTX_MENU_ROW_H_DIP;
         assert!(!separator_at(&rows, 0, y - 1.));

@@ -5,6 +5,8 @@ pub(super) enum Widget {
     Link(LumaIcon, Action),
     Info,
     Network(wireless::Item),
+    BluetoothMaster(Option<bool>, Action),
+    BluetoothDevice(Option<bool>, Action),
     Endpoint { main: bool, comm: bool, default: Action, communication: Action },
     Secret,
     Group(&'static str),
@@ -21,6 +23,7 @@ pub(super) struct Row {
     pub title: String,
     pub detail: String,
     pub widget: Widget,
+    pub module: Option<(&'static str, bool, Action)>,
     pub mute: Option<(bool, Action)>,
     pub id: u32,
     index: String,
@@ -58,10 +61,15 @@ impl Row {
             title,
             detail,
             widget,
+            module: None,
             mute: None,
             id: 0,
             index,
         }
+    }
+    fn module(mut self,id:&'static str,shown:bool,change:Action)->Self {
+        self.module=Some((id,shown,change));
+        self.at(Page::QuickTiles)
     }
     fn aliases(mut self, words: &str) -> Self {
         self.index.push(' ');
@@ -164,6 +172,7 @@ impl Row {
     pub(super) fn key(&self) -> String {
         match &self.widget {
             Widget::Range(c) => c.id.clone(),
+            Widget::BluetoothDevice(_, Action::Bluetooth(bluetooth::Event::More(id))) => id.clone(),
             Widget::Toggle(_, Action::Change(id, ..))
             | Widget::Endpoint { default: Action::Change(id, ..), .. } => id.clone(),
             Widget::Toggle(_, Action::SetMenuItem(item, _)) => item.id(),
@@ -200,6 +209,8 @@ impl Row {
     pub fn action_ref(&self) -> Option<&Action> {
         match &self.widget {
             Widget::Extension(a) | Widget::Link(_, a) | Widget::Toggle(_, a) | Widget::Button(_, a) => Some(a),
+            Widget::BluetoothMaster(Some(_),a) | Widget::BluetoothDevice(_,a) => Some(a),
+            Widget::BluetoothMaster(None,_) => Some(&Action::SystemUi(SystemUi::AddDevice)),
             Widget::Network(item) => item.action.as_ref(),
             Widget::Endpoint { default, .. } => Some(default),
             Widget::Group(_) => Some(&Action::Wireless(wireless::Event::Scan)),
@@ -387,7 +398,7 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
     choices(
         "theme_mode",
         "界面主题",
-        "顶栏、Dock 和设置窗口",
+        "状态栏、Dock 和设置窗口",
         json!(s.theme_mode),
         &[
             ("深色", json!(ThemeMode::Dark)),
@@ -397,22 +408,22 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
     );
     choices(
         "topbar_bottom",
-        "顶栏位置",
-        "选择工作区边缘",
+        "状态栏位置",
+        "",
         json!(s.topbar_bottom),
         &[("顶部", json!(false)), ("底部", json!(true))],
     );
     choices(
         "start_anchor",
         "开始菜单位置",
-        "自动时，点击徽标从按钮展开，按 Win 从 Dock 上方展开",
+        "自动时按 Win 从 Dock 上方展开",
         json!(s.start_anchor),
         &[("自动", json!("auto")), ("Dock 上方", json!("dock")), ("开始按钮旁", json!("button"))],
     );
     choices(
         "dock_style",
         "Dock 任务栏",
-        "应用图标和标签的排列方式",
+        "",
         json!(s.dock_style),
         &[
             ("合并", json!(DockStyle::MergedCompact)),
@@ -423,7 +434,7 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
     choices(
         "dock_maximize_mode",
         "窗口最大化时 Dock 行为",
-        "悬浮缩小透明（默认不预留工作区，悬停恢复）、预留工作区（对齐原生任务栏）或最大化时隐藏（真全屏始终隐藏）",
+        "全屏时始终隐藏",
         json!(s.dock_maximize_mode),
         &[
             (
@@ -443,7 +454,7 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
     choices(
         "secondary_dock_delay_ms",
         "副屏底边唤出邻屏 Dock",
-        "在底边左半或右半停留，显示对应邻屏的 Dock。无邻屏、全屏或底边拼接处不触发。",
+        "按停留方向显示相邻屏幕的 Dock",
         json!(s.secondary_dock_delay_ms),
         &[
             ("关闭", json!(0)),
@@ -455,7 +466,7 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
     choices(
         "peek_occlusion_mode",
         "预览时其他窗口",
-        "悬停缩略图预览目标窗口时，隐藏或变淡其他遮挡窗口",
+        "",
         json!(s.peek_occlusion_mode),
         &[
             ("隐藏（推荐）", json!(shell_protocol::PeekOcclusionMode::Hide)),
@@ -501,20 +512,27 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
     rows.push(Row::new(4,"文件夹选项","启动位置、单击打开、同类视图、搜索索引与右键菜单",
         Widget::Button("打开选项",Action::FolderOptions)).at(Page::Layout)
         .aliases("文件管理器 资源管理器 文件夹设置 文件夹选项 索引 文件视图 explorer folder options"));
-    rows.push(Row::new(3,"自动补位","控制中心 · 移除磁贴后自动填补空位",Widget::Toggle(s.cc_auto_fill,
-        Action::Set(Area::Shell,"cc_auto_fill",json!(!s.cc_auto_fill)))).at(Page::Bar));
+    rows.push(Row::new(3,"自动补位","移除磁贴后填补空位",Widget::Toggle(s.cc_auto_fill,
+        Action::Set(Area::Shell,"cc_auto_fill",json!(!s.cc_auto_fill)))).at(Page::QuickTiles));
+    let first_tile=rows.len();
     let mut devices=vec![("volume".to_owned(),"音量".to_owned())];
-    for key in s.cc_grid.keys().filter(|k|k.starts_with("brightness:")){
-        let name=if key=="brightness:merged"{"合并亮度".to_owned()}else{
-            let slot=s.cc_grid[key];
-            format!("亮度 · 第 {} 行第 {} 列",slot[1] as usize+1,slot[0] as usize+1)
-        };
-        devices.push((key.clone(),name));
+    if s.merge_brightness {
+        devices.push(("brightness:merged".into(),"合并亮度".into()));
+    } else {
+        for (key,name) in &data.level_names {
+            devices.push((key.clone(),format!("亮度 · {name}")));
+        }
+        for key in s.cc_grid.keys().filter(|k|k.starts_with("brightness:") && *k!="brightness:merged"){
+            if !devices.iter().any(|(id,_)|id==key) {
+                let label=key.split('#').nth(1).unwrap_or("显示器");
+                devices.push((key.clone(),format!("亮度 · {label}（未连接）")));
+            }
+        }
     }
     if devices.len()==1{devices.push(("brightness.default".into(),"显示器亮度".into()));}
     for (key,name) in devices{
         let id=if key=="volume"&&!s.cc_grid.contains_key("volume"){"volume.default"}else{&key};
-        let dims=s.cc_grid.get(id).copied().unwrap_or([0,0,4,1,0]);
+        let dims=s.cc_grid.get(id).or_else(||if key!="volume"{s.cc_grid.get("brightness.default")}else{None}).copied().unwrap_or([0,0,4,1,0]);
         let mut layout=s.cc_grid.clone();
         let options=[("1×1",1,1),("1×2",2,1),("1×4",4,1),("2×1",1,2),("4×1",1,4)];
         let active=options.iter().position(|(_,w,h)|(*w,*h)==(dims[2],dims[3])).unwrap_or(options.len());
@@ -522,30 +540,42 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
             layout.insert(id.to_string(),[dims[0],dims[1],w,h,dims[4]&1]);
             (label,Action::Set(Area::Shell,"cc_grid",json!(layout)))
         }).collect();
-        rows.push(Row::new(3,name,format!("控制中心 · {}×{}{}",dims[3],dims[2],if dims[4]&2!=0{" · 选择尺寸后恢复显示"}else{""}),Widget::Choices(active,choices)).at(Page::Bar));
+        let mut flipped=dims;
+        flipped[4]^=2;
+        layout.insert(id.to_string(),flipped);
+        rows.push(Row::new(3,name,format!("{}×{}",dims[3],dims[2]),Widget::Choices(active,choices))
+            .module(if key=="volume"{"volume"}else{"brightness"},dims[4]&2==0,Action::Set(Area::Shell,"cc_grid",json!(layout))));
     }
-    let sizes = shell_protocol::cc_tile_sizes(&s.cc_tiles, &s.cc_sizes);
-    for (i, id) in s.cc_tiles.iter().take(12).enumerate() {
-        let Some(&(_,_,name))=shell_protocol::CC_CATALOG.iter().find(|t|t.0==id) else { continue };
-        if let Some([_,_,w,h,_])=s.cc_grid.get(id).copied(){
-            let choices=["1×1","1×2","1×4"].into_iter().enumerate().map(|(j,label)|{
-                let mut map=s.cc_grid.clone();
-                if let Some(slot)=map.get_mut(id){slot[2]=[1,2,4][j];slot[3]=1;}
+    let sizes=shell_protocol::cc_tile_sizes(&s.cc_tiles,&s.cc_sizes);
+    for (i,id) in s.cc_tiles.iter().take(sizes.len()).enumerate() {
+        let Some(&(glyph,_,name))=shell_protocol::CC_CATALOG.iter().find(|t|t.0==id) else { continue };
+        let dim=s.cc_grid.get(id);
+        let (w,h)=dim.map(|slot|(slot[2],slot[3])).unwrap_or(([1,2,4][sizes[i].saturating_sub(1).min(2) as usize],1));
+        let choices=["1×1","1×2","1×4"].into_iter().enumerate().map(|(j,label)|{
+            let mut map=s.cc_grid.clone();
+            if let Some(slot)=map.get_mut(id){
+                slot[2]=[1,2,4][j];slot[3]=1;
                 (label,Action::Set(Area::Shell,"cc_grid",json!(map)))
-            }).collect();
-            let active=match (h,w){(1,1)=>0,(1,2)=>1,(1,4)=>2,_=>3};
-            rows.push(Row::new(3,name,&format!("控制中心 · {h}×{w} · 右键调整其他尺寸"),Widget::Choices(active,choices))
-                .at(Page::Bar).aliases("控制中心 快捷磁贴 大小 调整"));
-            continue
-        }
-        let choices=["1×1","1×2","1×4"].into_iter().enumerate().map(|(j,label)| {
-            let mut map=s.cc_sizes.clone();
-            map.insert(id.clone(),j as u8+1);
-            (label,Action::Set(Area::Shell,"cc_sizes",json!(map)))
+            } else {
+                let mut map=s.cc_sizes.clone();
+                map.insert(id.clone(),j as u8+1);
+                (label,Action::Set(Area::Shell,"cc_sizes",json!(map)))
+            }
         }).collect();
-        rows.push(Row::new(3,name,"控制中心 · 磁贴大小",Widget::Choices((sizes[i]-1) as usize,choices))
-            .at(Page::Bar).aliases("控制中心 快捷磁贴 大小 调整"));
+        let active=match (h,w){(1,1)=>0,(1,2)=>1,(1,4)=>2,_=>3};
+        let mut ids=s.cc_tiles.clone();
+        ids.retain(|v|v!=id);
+        rows.push(Row::new(3,name,format!("{h}×{w}"),Widget::Choices(active,choices))
+            .module(glyph,true,Action::Set(Area::Shell,"cc_tiles",json!(ids))).aliases("控制中心 快捷磁贴 大小 调整"));
     }
+    for &(id,_,name) in shell_protocol::CC_CATALOG {
+        if s.cc_tiles.iter().any(|v|v==id) {continue;}
+        let mut ids=s.cc_tiles.clone();
+        ids.push(id.to_owned());
+        let add=Action::Set(Area::Shell,"cc_tiles",json!(ids));
+        rows.push(Row::new(3,name,"",Widget::Button("添加",add.clone())).module(id,false,add));
+    }
+    rows[first_tile..].sort_by_key(|r| !r.module.as_ref().is_some_and(|(_,shown,_)|*shown));
     let mut toggles = |tab, area, items: &[(&'static str, &str, &str, bool)]| {
         for &(key, title, detail, value) in items {
             rows.push(
@@ -585,26 +615,26 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
         &[
             (
                 "monitor_on_topbar",
-                "在顶栏显示实时数据",
+                "在状态栏显示实时数据",
                 "关闭后保留监控图标，点击可查看全部数据",
                 s.monitor_on_topbar && s.topbar_modules.iter().any(|id| id == "monitor"),
             ),
             (
                 "monitor_show_cpu",
                 "显示 CPU 占用",
-                "在顶栏监控中包含处理器负载",
+                "在状态栏监控中包含处理器负载",
                 s.monitor_show_cpu,
             ),
             (
                 "monitor_show_ram",
                 "显示内存占用",
-                "在顶栏监控中包含物理内存用量",
+                "在状态栏监控中包含物理内存用量",
                 s.monitor_show_ram,
             ),
             (
                 "monitor_show_net",
                 "显示实时网速",
-                "在顶栏监控中包含上传和下载速率",
+                "在状态栏监控中包含上传和下载速率",
                 s.monitor_show_net,
             ),
             (
@@ -622,19 +652,19 @@ pub(super) fn catalog(data: &Data, s: &ShellConfig, f: &FilesPrefs) -> Vec<Row> 
             (
                 "clock_show_seconds",
                 "时钟显示秒数",
-                "在状态栏固定时钟中显示秒数（不可拖拽）",
+                "",
                 s.clock_show_seconds,
             ),
             (
                 "clock_show_date",
                 "时钟显示日期",
-                "在状态栏时钟下方显示当前日期（双行堆叠样式）",
+                "显示在时间下方",
                 s.clock_show_date,
             ),
             (
                 "clock_show_year",
                 "日期显示年份",
-                "开启后显示完整年份（如 2026/12/18），关闭仅显示月/日",
+                "关闭后只显示月和日",
                 s.clock_show_year,
             ),
             (
@@ -873,6 +903,7 @@ fn read(tab: usize, displays: bool) -> Result<Data, String> {
             }
         }
         1 => d.media = media::read(displays),
+        3 => d.level_names = media::level_names(),
         2 => {
             d.startups = sys_backend::list_startup_apps();
             d.installed = sys_backend::list_installed_apps();
@@ -883,6 +914,7 @@ fn read(tab: usize, displays: bool) -> Result<Data, String> {
         }
         UPDATE => d.windows = windows_pages::read(),
         6 => d.inputs = native::input_controls(),
+        bluetooth::LANE => d.bt = Some(bluetooth::read()),
         7 if displays => d.details = device::details(),
         7 => {
             d.proxy = Some(sys_backend::read_system_proxy());
@@ -921,6 +953,10 @@ fn stream_levels(
 fn write(action: Action) -> Result<String, String> {
     match action {
         Action::Workspace(command) => return crate::workspace::run(command),
+        Action::Bluetooth(event) => return bluetooth::write(event),
+        Action::Change(id,v,_) if id==bluetooth::RADIO => {
+            bluetooth::radio(v!=0)?;
+        }
         Action::Change(id, v, plan) => {
             let actual = if id.starts_with("appearance/") {
                 appearance_write(&id, v)
@@ -995,7 +1031,7 @@ const TRAY_SWITCHES: &[(&str, &str, &str, &str)] = &[
     ("tray_show_monitor", "monitor", "实时监控入口", "保留性能面板入口，数字显示可在实时监控中调整"),
 ];
 
-fn tray_module(key: &str) -> Option<&'static str> {
+pub(super) fn tray_module(key: &str) -> Option<&'static str> {
     TRAY_SWITCHES.iter().find(|t| t.0 == key).map(|t| t.1)
 }
 
@@ -1096,6 +1132,7 @@ fn pending_action_key(action: &Action) -> Option<String> {
         Action::SetMenuItem(item, _) => Some(format!("extension/{}", item.id())),
         Action::Arrange(edit) => Some(format!("arrange/{}", edit.id)),
         Action::ReloadFiles => Some("reload-files".into()),
+        Action::Bluetooth(bluetooth::Event::Save(id,_)|bluetooth::Event::Link(id,_)|bluetooth::Event::Remove(id)) => Some(format!("bt/{id}")),
         Action::Change(id, role, _) if endpoint(id) =>
             Some(format!("{}/role/{role}", id.split_once("/device/")?.0)),
         Action::Change(id, ..) => Some(id.clone()),
@@ -1138,6 +1175,7 @@ fn action_tab(action: &Action) -> usize {
         Action::Change(id, ..) if id.starts_with("personal/") || id.starts_with("appearance/") => ACCOUNT,
         Action::Change(id, ..) if id.starts_with("sys/") => UPDATE,
         Action::Change(id, ..) if id.starts_with("input/") => 6,
+        Action::Change(id, ..) if id==bluetooth::RADIO => bluetooth::LANE,
         Action::Change(id, ..) if id.starts_with("device/") => 7,
         Action::Change(id, ..) if id.starts_with("power/") => 0,
         _ => 1,
@@ -1208,6 +1246,9 @@ fn config_matches(raw: &Value, action: &Action) -> bool {
 fn verify_readback(data: &Data, action: &Action) -> Result<(), String> {
     let confirmed = match action {
         Action::Proxy(on) => data.proxy.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|p| p.enabled == *on)),
+        Action::Change(id, expected, _) if id==bluetooth::RADIO =>
+            data.bt.as_ref().and_then(|b|b.snapshot.enabled)==Some(*expected!=0),
+        Action::Bluetooth(e) => bluetooth::verify(data,e),
         Action::Change(id, expected, _) if endpoint(id) || id.starts_with("device/")
             || requested_toggle(action).is_some() && !audio_level(id) && !id.starts_with("display/") => {
             let observed = [&data.devices, &data.media, &data.inputs, &data.windows, &data.personal,
@@ -1250,7 +1291,7 @@ impl AppState {
         if layout.kind == luma_ui::control_panel::PanelKind::About { return false; }
         layout.visible(self.scroll.offset()).any(|n| {
             let row = self.visible.get(n).and_then(|&i| self.rows.get(i));
-            matches!(row.map(|r| &r.widget), Some(Widget::Toggle(_, action))
+            matches!(row.map(|r| &r.widget), Some(Widget::Toggle(_, action)|Widget::BluetoothMaster(_,action))
                 if self.pending_toggle(action).is_some())
         })
     }
@@ -1339,6 +1380,7 @@ impl AppState {
         }
     }
     pub(super) fn schedule_live(&mut self) {
+        if matches!(self.page,Page::Category(6)|Page::Bluetooth) { self.start_job(bluetooth::LANE,None); }
         if self.page == Page::Printers { self.refresh_printers(); }
         if matches!(self.page, Page::Wifi | Page::SavedWifi) {
             self.wifi_snapshot();
@@ -1355,7 +1397,7 @@ impl AppState {
     }
     pub(super) fn live_refresh(&mut self) {
         if let Some((tab, _)) = self.page.live_source()
-            && self.confirm.is_none()
+            && self.confirm.is_none() && !self.bluetooth.dialog.open && !self.search_menu.open
             && self.search.text.is_empty()
             && self.pressed_id.is_none()
             && self.dragging.is_none()
@@ -1376,9 +1418,11 @@ impl AppState {
     }
     pub(super) fn refresh_system_data(&mut self) {
         self.rebuild();
+        self.queue_job(3, None, false);
         self.queue_job(1, None, false);
         self.queue_job(1, None, true);
         self.queue_job(7, None, true);
+        if matches!(self.page,Page::Category(6)|Page::Bluetooth) { self.start_job(bluetooth::LANE,None); }
         for tab in [0, 6, 7, 2, ACCOUNT, UPDATE] {
             self.start_job(tab, None);
         }
@@ -1530,7 +1574,7 @@ impl AppState {
             let tab = job.tab;
             let displays = job.displays;
             let writing = job.write;
-            let label = if tab == CONFIG_LANE { "配置" } else { tab_title(tab) };
+            let label = if tab == CONFIG_LANE { "配置" } else if tab==bluetooth::LANE {"蓝牙"} else { tab_title(tab) };
             if matches!(result, Err(std::sync::mpsc::TryRecvError::Empty)) {
                 if job.timed_out || job.start.elapsed().as_secs() < JOB_TIMEOUT_SECS { continue; }
                 if writing {
@@ -1562,6 +1606,7 @@ impl AppState {
                 && !displays
                 && matches!(&result,Ok(v) if v.is_empty())
                 && ((tab == 1 && self.data.media == d.media)
+                    || (tab == bluetooth::LANE && self.data.bt == d.bt)
                     || (tab == 7 && self.data.devices == d.devices && self.data.proxy == d.proxy))
             {
                 continue;
@@ -1592,6 +1637,7 @@ impl AppState {
                 }
                 1 if displays => self.data.displays = d.media,
                 1 => self.data.media = d.media,
+                        3 => self.data.level_names = d.level_names,
                 2 => {
                     self.popup.panel.close();
                     self.data.installed = d.installed;
@@ -1600,6 +1646,7 @@ impl AppState {
                     self.data.startups = d.startups;
                 }
                 6 => self.data.inputs = d.inputs,
+                bluetooth::LANE => self.data.bt = d.bt,
                 7 if displays => self.data.details = d.details,
                 7 => {
                     self.data.devices = d.devices;
@@ -1678,6 +1725,20 @@ impl AppState {
     }
 
     pub(super) fn execute_action(&mut self, action: Action) {
+        if let Action::Choose(id,current,options)=action {
+            let Some(anchor)=self.hits.iter().find(|h|h.id==id).map(|h|h.rect.translate(0.,TITLE_BAR_H)) else{return};
+            let items=options.iter().enumerate().map(|(i,(label,_))|{
+                let mut item=luma_ui::LumaMenuItem::action_owned(format!("choice:{i}"),*label,"");
+                item.checked=i==current;
+                item
+            }).collect();
+            self.choice_actions=options.into_iter().map(|(_,act)|act).collect();
+            self.scroll.jump_to(self.scroll.offset());
+            self.search_menu.show_dropdown(id,anchor,RectF::new(0.,TITLE_BAR_H,self.width_dip,self.height_dip-TITLE_BAR_H),items);
+            self.ensure_anim_timer();
+            self.render();
+            return;
+        }
         if matches!(&action, Action::Change(id, ..) if id == windows_pages::updates::CHECK) {
             if unsafe { SetTimer(Some(self.hwnd), ID_UPDATE_TIMER, 1000, None) } == 0 {
                 self.report(Err("无法跟踪更新检查，请重试".into()));
@@ -1696,7 +1757,7 @@ impl AppState {
             }
         }
         if self.pending_toggle(&action).is_some()
-            && self.rows.iter().any(|row| matches!(&row.widget, Widget::Toggle(_, a) if a == &action)) {
+            && self.rows.iter().any(|row| matches!(&row.widget, Widget::Toggle(_, a)|Widget::BluetoothMaster(_,a) if a == &action)) {
             return;
         }
         if !matches!(action, Action::Search | Action::Clear) {
@@ -1804,6 +1865,7 @@ impl AppState {
                 self.clear_query();
                 self.focus_search(true);
             }
+            Action::Bluetooth(event) => self.bluetooth_action(event),
             Action::Workspace(_) => self.start_job(5, Some(action)),
             Action::Refresh => {
                 self.selected = None;
@@ -1841,6 +1903,18 @@ impl AppState {
     fn move_device(&mut self, key: u16, ctrl: bool) -> bool {
         use luma_ui::control_panel::{PanelKind, device_panel::grid_shape};
         let layout = self.panel_layout();
+        if let PanelKind::DevicesHome(on,_)=layout.kind && can_adjust(self.search.focused,&self.search.text)
+            && layout.content().2>=604. && let Some(i)=self.selected && (1..=on).contains(&i) {
+            let next=match key {
+                0x25 if i%2==0=>i-1,
+                0x27 if i%2==1 && i<on=>i+1,
+                0x26=>i.saturating_sub(2),
+                0x28=>(i+2).min(on+1),
+                _=>return false,
+            };
+            if next<self.visible.len(){ self.selected=Some(next); self.show_selected(next); }
+            return true;
+        }
         if !matches!(layout.kind, PanelKind::Devices | PanelKind::Integration) || !can_adjust(self.search.focused, &self.search.text) {
             return false;
         }
@@ -1879,6 +1953,16 @@ impl AppState {
         shift: bool,
         repeat: bool,
     ) -> bool {
+        if self.search_menu.dropdown_open() {
+            if msg==WM_KEYDOWN {
+                if let Some(id)=self.search_menu.dropdown_key(key,repeat){
+                    self.handle_search_menu_action(&id);
+                }
+                self.ensure_anim_timer();
+                self.render();
+            }
+            return true;
+        }
         if self.default_input(msg,key,ctrl,shift,repeat) { return true; }
         if self.wifi_input(msg, key, ctrl, repeat) { return true; }
         let old = self.search.text.clone();
@@ -1891,6 +1975,16 @@ impl AppState {
         if msg == WM_KEYDOWN && key == 0x1b && self.confirm.take().is_some() {
             self.render();
             return true;
+        }
+        if msg == WM_KEYDOWN && key == 0x0d {
+            if let Some(action) = self.confirm.clone() {
+                if !repeat && !ctrl && !shift && !self.search.focused
+                    && self.hits.iter().any(|hit| hit.action == action)
+                    && self.visible.iter().any(|&i|self.rows[i].action_ref()==Some(&action)) {
+                    self.execute_action(action);
+                }
+                return true;
+            }
         }
         if msg == WM_KEYDOWN && key != 0x0d {
             self.confirm = None;
@@ -1946,7 +2040,13 @@ impl AppState {
                         .selected
                         .and_then(|n| self.visible.get(n))
                         .and_then(|&idx| match &self.rows[idx].widget {
-                            Widget::Endpoint { communication, .. } if ctrl => Some(communication.clone()),
+                            _ if self.rows[idx].module.as_ref().is_some_and(|(_,shown,_)| !shown || ctrl) =>
+                        self.rows[idx].module.as_ref().map(|(_,_,a)|a.clone()),
+                    Widget::Choices(active,choices) if choices.len()>3 || self.rows[idx].module.is_some()
+                        || choices.iter().any(|(label,_)|label.chars().count()>4) =>
+                        Some(Action::Choose(self.rows[idx].id,*active,choices.clone())),
+                    Widget::BluetoothMaster(..) if ctrl => Some(Action::SystemUi(SystemUi::AddDevice)),
+                    Widget::Endpoint { communication, .. } if ctrl => Some(communication.clone()),
                             _ => self.rows[idx].action(),
                         })
                     {
@@ -2040,6 +2140,19 @@ impl AppState {
         }
     }
     pub(super) fn handle_search_menu_action(&mut self, id: &str) {
+        if let Some(i)=id.strip_prefix("bt:").and_then(|v|v.parse::<usize>().ok()) {
+            let actions=std::mem::take(&mut self.bluetooth.menu_actions);
+            if matches!(self.page,Page::Category(6)|Page::Bluetooth) && self.search.text.trim().is_empty()
+                && let Some(action)=actions.get(i).cloned() { self.execute_action(action); }
+            return;
+        }
+        if let Some(i)=id.strip_prefix("choice:").and_then(|v|v.parse::<usize>().ok()){
+            if let Some(action)=self.choice_actions.get(i).cloned(){
+                self.choice_actions.clear();
+                self.execute_action(action);
+            }
+            return;
+        }
         let old = self.search.text.clone();
         match id {
             "settings_search:cut" => {
@@ -2230,10 +2343,28 @@ mod tests {
         let mut config=ShellConfig::default();
         config.cc_grid.insert("volume".into(),[2,3,1,2,3]);
         let rows=catalog(&Data::default(),&config,&FilesPrefs::default());
-        let row=rows.iter().find(|r|r.title=="音量"&&r.page==Page::Bar).unwrap();
+        let row=rows.iter().find(|r|r.title=="音量"&&r.page==Page::QuickTiles).unwrap();
         let Widget::Choices(3,options)=&row.widget else{panic!()};
         let Action::Set(Area::Shell,"cc_grid",map)=&options[0].1 else{panic!()};
         assert_eq!(map["volume"],json!([2,3,1,1,1]));
+    }
+    #[test]
+    fn quick_tile_editor_lists_each_module_once_and_keeps_saved_order() {
+        let mut config=ShellConfig::default();
+        config.cc_tiles=vec!["wifi".into(),"theme".into()];
+        config.merge_brightness=false;
+        let mut data=Data::default();
+        data.level_names.push(("brightness:ABC".into(),"主屏 · U2723".into()));
+        let rows=catalog(&data,&config,&FilesPrefs::default());
+        let tiles=rows.iter().filter(|r|r.page==Page::QuickTiles).collect::<Vec<_>>();
+        assert!(tiles[0].module.is_none());
+        assert!(tiles.iter().any(|r|r.title=="亮度 · 主屏 · U2723"));
+        for &(id,_,_) in shell_protocol::CC_CATALOG{
+            assert_eq!(tiles.iter().filter(|r|r.module.as_ref().is_some_and(|(key,_,_)|*key==id)).count(),1);
+        }
+        let (_,_,Action::Set(_,"cc_tiles",ids))=tiles.iter().find(|r|r.title=="WLAN").unwrap().module.as_ref().unwrap() else{panic!()};
+        assert_eq!(ids,&json!(["theme"]));
+        assert!(rows.iter().filter(|r|r.page==Page::TrayIcons).count()>=TRAY_SWITCHES.len());
     }
     #[test]
     fn control_center_sizes_follow_ids_and_keep_other_tiles() {
@@ -2241,7 +2372,7 @@ mod tests {
         config.cc_tiles=vec!["theme".into(),"wifi".into()];
         config.cc_sizes.insert("theme".into(),3);
         let rows=catalog(&Data::default(),&config,&FilesPrefs::default());
-        let wifi=rows.iter().find(|r|r.title=="WLAN" && r.page==Page::Bar).unwrap();
+        let wifi=rows.iter().find(|r|r.title=="WLAN" && r.page==Page::QuickTiles).unwrap();
         let Widget::Choices(active,options)=&wifi.widget else{panic!()};
         assert_eq!(*active,1);
         let Action::Set(Area::Shell,"cc_sizes",map)=&options[0].1 else{panic!()};
@@ -2267,7 +2398,7 @@ mod tests {
         assert!(config.topbar_modules.iter().any(|v| v == "pen"));
         assert!(!config.topbar_modules.iter().any(|v| v == "touch_kb"));
         let rows = catalog(&Data::default(), &config, &FilesPrefs::default());
-        assert!(rows.iter().any(|r| r.page == Page::Bar && r.action() == Some(Action::Set(Area::Shell,"tray_show_touch_keyboard",json!(true)))));
+        assert!(rows.iter().any(|r| r.page == Page::TrayIcons && r.action() == Some(Action::Set(Area::Shell,"tray_show_touch_keyboard",json!(true)))));
         assert_eq!(Page::entry(shell_protocol::settings_page::STATS), Page::Stats);
     }
 

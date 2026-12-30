@@ -1157,19 +1157,76 @@ impl LumaNotificationCenter {
     }
 }
 
+#[cfg(any(test,windows))]
+fn distinct_title<'a>(app: &str, title: &'a str) -> Option<&'a str> {
+    let t = title.trim();
+    (!t.is_empty() && t != app.trim()).then_some(t)
+}
+
+#[cfg(windows)]
+fn body_layout(
+    factory: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
+    font: &windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,
+    body: &str,
+    rect: RectF,
+) -> windows::core::Result<Vec<(String, f32)>> {
+    use windows::Win32::Graphics::DirectWrite::*;
+    // DirectWrite 对显式换行不会自动在上一段末尾加省略号，先测实际行高。
+    let mut chars = body.trim_end().chars();
+    let mut sample: String = chars.by_ref().take(2048).collect();
+    if chars.next().is_some() { sample.push('…'); }
+    let wide: Vec<_> = sample.encode_utf16().collect();
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    let mut count = 0;
+    let mut lines;
+    unsafe {
+        let layout = factory.CreateTextLayout(&wide, font, rect.w, 131072.)?;
+        layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+        layout.GetMetrics(&mut metrics)?;
+        lines = vec![DWRITE_LINE_METRICS::default(); metrics.lineCount as usize];
+        layout.GetLineMetrics(Some(&mut lines), &mut count)?;
+    }
+    let mut output: Vec<(String, f32)> = Vec::new();
+    let mut room = rect.h;
+    let mut start = 0;
+    for l in lines.iter().take(count as usize) {
+        if room + 0.01 < l.height && let Some((last, _)) = output.last_mut() {
+            if !last.ends_with('…') { last.push('…'); }
+            break;
+        }
+        let end = (start + l.length as usize).min(wide.len());
+        let mut text = String::from_utf16_lossy(&wide[start..end]);
+        text.truncate(text.trim_end().len());
+        output.push((text, l.height));
+        room -= l.height;
+        start = end;
+    }
+    Ok(output)
+}
+
 #[cfg(windows)]
 impl crate::widgets::d2d::LumaCanvas {
+    pub(super) fn notification_label(&self, text: &str, rect: RectF, style: TextStyle, color: Rgba) {
+        let normalized = text.contains(['\r','\n']).then(|| text.split_whitespace().collect::<Vec<_>>().join(" "));
+        let label = self.fit_label(normalized.as_deref().unwrap_or(text), rect.w, style);
+        self.draw_text(&label, rect, style, color);
+    }
+
     pub(super) fn draw_notification_body(&self, body: &str, rect: RectF, color: Rgba) {
-        if rect.h < 29. {
-            self.draw_text(body, rect, TextStyle::Caption, color);
+        if body.is_empty() || rect.w <= 0. || rect.h < 15. || color.a <= 0.002 { return; }
+        let Ok(lines) = body_layout(&self.dwrite, &self.fmt_caption, body, rect) else {
+            self.notification_label(body, rect, TextStyle::Caption, color);
             return;
-        }
-        use windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_WRAP;
-        unsafe {
-            let previous = self.fmt_caption.GetWordWrapping();
-            let _ = self.fmt_caption.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            self.draw_text(body, rect, TextStyle::Caption, color);
-            let _ = self.fmt_caption.SetWordWrapping(previous);
+        };
+        let mut y = rect.y;
+        for (line, height) in lines {
+            let area = RectF::new(rect.x, y, rect.w, height);
+            if line.ends_with('…') {
+                self.notification_label(&line, area, TextStyle::Caption, color);
+            } else {
+                self.draw_text(&line, area, TextStyle::Caption, color);
+            }
+            y += height;
         }
     }
 
@@ -1487,7 +1544,7 @@ impl crate::widgets::d2d::LumaCanvas {
                         self.stroke_rounded(frame_r, radius, 0.9, palette.card_border.mul_alpha(alpha * 0.72));
 
                         let hdr_y = top_y + 4.0;
-                        self.draw_text(
+                        self.notification_label(
                             &format!("{} · {} 条通知", g.app, g.active_count),
                             RectF::new(card_x + 4.0, hdr_y + 1.0, card_w - 134.0, 18.0),
                             TextStyle::Caption,
@@ -1670,36 +1727,31 @@ impl crate::widgets::d2d::LumaCanvas {
                 self.stroke_rounded(badge_r, 8.0, 1.0, tone_col.with_alpha(0.45 * ca));
                 self.draw_text_centered(&item.app_badge, badge_r, TextStyle::BodyBold, tone_col.mul_alpha(ca));
 
-                // App name + time / stack count pill
                 let tx = badge_r.right() + 10.0;
-                let tw = (cr.right() - tx - 14.0).max(60.0);
-                self.draw_text(
-                    &item.app,
-                    RectF::new(tx, cr.y + 9.0, tw * 0.55, 16.0),
-                    TextStyle::Caption,
-                    tone_col.lerp(palette.text_secondary, 0.35).mul_alpha(ca),
-                );
-
+                let tw = (cr.right() - tx - 14.0).max(0.0);
                 let mut expand_button = RectF::default();
-                if stack_count > 1 {
-                    let sp_r = RectF::new(cr.right() - 108.0, cr.y + 8.0, 76.0, 17.0);
-                    expand_button = sp_r;
-                    self.fill_rounded(sp_r, 8.5, tone_col.with_alpha(0.18 * ca));
-                    self.stroke_rounded(sp_r, 8.5, 0.8, tone_col.with_alpha(0.48 * ca));
-                    self.draw_text_centered(
-                        &format!("共 {stack_count} 条 · 展开"),
-                        sp_r,
-                        TextStyle::Badge,
-                        tone_col.mul_alpha(ca),
-                    );
+                let meta_right = cr.right() - 32.;
+                let meta_max = (meta_right - tx).max(0.) * 0.58;
+                let meta_left = if stack_count > 1 {
+                    let label = format!("共 {stack_count} 条 · 展开");
+                    let width = (self.measure_text_width(&label, TextStyle::Caption).ceil() + 12.).min(meta_max);
+                    let r = RectF::new(meta_right - width, cr.y + 6., width, 21.);
+                    expand_button = r;
+                    if cursor.is_some_and(|(x,y)| r.contains(x,y)) {
+                        self.fill_rounded(r, 5., palette.text_primary.with_alpha(0.055 * ca * hov_t));
+                    }
+                    let label = self.fit_label(&label, (width - 6.).max(0.), TextStyle::Caption);
+                    self.draw_text_centered(&label, r, TextStyle::Caption, palette.text_muted.mul_alpha(ca));
+                    r.x
                 } else {
-                    self.draw_text(
-                        if item.expanded { "未打开" } else { &item.time_label },
-                        RectF::new(cr.right() - 80.0, cr.y + 9.0, 52.0, 16.0),
-                        TextStyle::Caption,
-                        palette.text_muted.mul_alpha(ca),
-                    );
-                }
+                    let time = if item.expanded { "未打开" } else { &item.time_label };
+                    let width = self.measure_text_width(time, TextStyle::Caption).ceil().min(meta_max);
+                    self.notification_label(time, RectF::new(meta_right - width, cr.y + 9., width, 16.),
+                        TextStyle::Caption, palette.text_muted.mul_alpha(ca));
+                    meta_right - width
+                };
+                self.notification_label(&item.app, RectF::new(tx, cr.y + 9., (meta_left - tx - 6.).max(0.), 16.),
+                    TextStyle::Caption, tone_col.lerp(palette.text_secondary, 0.35).mul_alpha(ca));
 
                 // Hover-revealed close button (`×`)
                 let close_r = RectF::new(cr.right() - 28.0, cr.y + 7.0, 20.0, 20.0);
@@ -1722,20 +1774,16 @@ impl crate::widgets::d2d::LumaCanvas {
                     );
                 }
 
-                // Title & Body
-                self.draw_text(
-                    &item.title,
-                    RectF::new(tx, cr.y + 25.0, tw, 19.0),
-                    TextStyle::BodyBold,
-                    palette.text_primary.mul_alpha(ca),
-                );
+                let title = distinct_title(&item.app, &item.title);
+                if let Some(text) = title {
+                    self.notification_label(text, RectF::new(tx, cr.y + 25., tw, 19.),
+                        TextStyle::BodyBold, palette.text_primary.mul_alpha(ca));
+                }
                 let content_h = cr.h - banner::extra_height(item.actions.len(), item.thumbnail_key.is_some());
-                let body_height = if item.progress.is_some() { 18. } else { (content_h - 58.).clamp(18., 58.) };
-                self.draw_notification_body(
-                    &item.body,
-                    RectF::new(tx, cr.y + 45.0, tw, body_height),
-                    palette.text_secondary.mul_alpha(ca),
-                );
+                let body_top = if title.is_some() { 45. } else { 26. };
+                let body_end = if item.progress.is_some() { 63. } else { content_h - 8. };
+                self.draw_notification_body(&item.body, RectF::new(tx, cr.y + body_top, tw, body_end - body_top),
+                    palette.text_secondary.mul_alpha(ca));
 
                 // Live animated progress bar with sweeping specular shimmer
                 if let Some(prog) = item.progress {
@@ -1798,6 +1846,33 @@ impl crate::widgets::d2d::LumaCanvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_notification_title_frees_a_line() {
+        assert_eq!(distinct_title("Antigravity", "Antigravity "), None);
+        assert_eq!(distinct_title("A", ""), None);
+        assert_eq!(distinct_title("A", "a"), Some("a"));
+        assert_eq!(distinct_title("A", "A · 进度"), Some("A · 进度"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn notification_body_trims_last_visible_line_only() -> windows::core::Result<()> {
+        use windows::Win32::Graphics::DirectWrite::*;
+        use windows::core::w;
+        let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let font = unsafe { factory.CreateTextFormat(w!("Microsoft YaHei UI"), None,
+            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11.5, w!("zh-CN"))? };
+        for (text, truncated) in [("第一行\n第二行", false), ("第一行\n第二行\n第三行", true),
+            ("清单 193\nAnd Continue with a long notification beyond the available width", true)] {
+            let lines = body_layout(&factory, &font, text, RectF::new(0., 0., 110., 38.))?;
+            assert_eq!(lines.len(), 2);
+            assert!(!lines[0].0.ends_with('…'));
+            assert_eq!(lines[1].0.ends_with('…'), truncated);
+            assert!(lines.iter().map(|line| line.1).sum::<f32>() <= 38.);
+        }
+        Ok(())
+    }
 
     #[test]
     fn notification_progress_follows_accent_but_alerts_preserve_their_color() {

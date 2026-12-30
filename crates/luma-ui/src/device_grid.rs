@@ -21,6 +21,9 @@ pub enum Item {
 pub struct Cell {
     pub rect: RectF,
     pub item: Item,
+    clip_bottom:f32,
+    pub retiring:Option<usize>,
+    pub progress:f32,
 }
 
 impl Cell {
@@ -39,6 +42,7 @@ impl Cell {
     pub fn place(mut self, x: f32, y: f32, entrance: f32) -> Self {
         self.rect.x += x;
         self.rect.y += y;
+        self.clip_bottom += y;
         if let Item::Drive(i) = self.item {
             let delay = i.min(6) as f32 * 0.06;
             let remaining = ((1. - entrance) / (1. - delay)).clamp(0., 1.);
@@ -49,7 +53,7 @@ impl Cell {
 
     pub fn hit(self, top: f32, bottom: f32) -> Option<RectF> {
         let y = self.rect.y.max(top);
-        let h = self.rect.bottom().min(bottom) - y;
+        let h = self.rect.bottom().min(bottom).min(self.clip_bottom) - y;
         (h > 0.).then_some(RectF::new(self.rect.x, y, self.rect.w, h))
     }
 }
@@ -63,29 +67,37 @@ pub struct DeviceGrid {
 
 impl DeviceGrid {
     pub fn new(width: f32, sections: impl IntoIterator<Item = Section>) -> Self {
+        Self::animated(width,sections,|s| if s.collapsed {0.} else {1.})
+    }
+
+    pub fn animated(width:f32, sections:impl IntoIterator<Item=Section>, amount: impl Fn(Section)->f32)->Self{
+        let mut retired=0;
         let mut layout = Self { cells: vec![], drives: vec![], height: 6. };
         let available = (width - 32.).max(1.);
         for s in sections {
             if s.count == 0 { continue; }
             let rect = RectF::new(10., layout.height, available, 30.);
-            layout.cells.push(Cell { item: Item::Heading(s), rect });
+            let progress=amount(s).clamp(0.,1.);
+            layout.cells.push(Cell { item: Item::Heading(s), rect, clip_bottom:f32::INFINITY, retiring:None, progress });
             layout.height += 34.;
-            if !s.collapsed {
+            if !s.collapsed || progress>0. {
                 let preferred = if s.folders { 182. } else { 254. };
                 let cols = ((available + 8.) / preferred).floor().max(1.) as usize;
                 let step = ((available + 8.) / cols as f32).min(preferred + 46.);
                 let h = if s.folders { 52. } else { 80. };
+                let clip_bottom=layout.height + s.count.div_ceil(cols) as f32 * h * progress;
                 for i in 0..s.count {
                     let rect = RectF::new(10. + (i % cols) as f32 * step,
                         layout.height + (i / cols) as f32 * h, (step - 8.).max(1.), h - 6.);
-                    let item = if s.folders { Item::Folder(i) } else {
+                    let item = if s.folders { Item::Folder(i) } else if s.collapsed { Item::Drive(i) } else {
                         layout.drives.push(rect);
                         Item::Drive(layout.drives.len() - 1)
                     };
-                    layout.cells.push(Cell { item, rect });
+                    layout.cells.push(Cell { item, rect, clip_bottom, retiring:s.collapsed.then_some(retired+i),progress });
                 }
-                layout.height += s.count.div_ceil(cols) as f32 * h;
+                layout.height = clip_bottom;
             }
+            if s.collapsed && !s.folders {retired+=s.count;}
             layout.height += 6.;
         }
         layout
@@ -119,17 +131,27 @@ impl DeviceGrid {
 impl Cell {
     pub fn draw(self, c: &crate::LumaCanvas, p: &crate::LumaPalette, name: &str, capacity: &str,
         ratio: Option<f32>, icon: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
-        selected: bool, hover: f32, pressed: bool) {
+        selected: bool, hover: f32, press: f32) {
+        let Some(clip)=self.hit(self.rect.y,self.rect.bottom()) else {return};
+        c.push_clip(clip);
+        self.content(c,p,name,capacity,ratio,icon,selected,hover,press);
+        c.pop_clip();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn content(self,c:&crate::LumaCanvas,p:&crate::LumaPalette,name:&str,capacity:&str,ratio:Option<f32>,
+        icon:Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,selected:bool,hover:f32,press:f32) {
         use crate::icons::{LumaIcon, d2d::draw_icon};
         use crate::TextStyle::{Body, Caption};
         let r = self.rect;
-        let alpha = if selected { 0.21 } else { 0. } + 0.1 * hover + if pressed { 0.06 } else { 0. };
+        let alpha = if selected { 0.21 } else { 0. } + 0.1 * hover + 0.08*press;
         c.fill_rounded(r, 6., p.accent.with_alpha(alpha));
         c.draw_file_reveal(r, 6., p, hover, 1.);
         if selected { c.stroke_rounded(r, 6., 1., p.accent); }
         if let Item::Heading(s) = self.item {
-            let title = format!("{}  {} ({})", if s.collapsed { "▸" } else { "▾" }, s.label, s.count);
-            c.draw_text_vcenter(&title, RectF::new(r.x + 5., r.y, (r.w - 6.).max(1.), r.h), Body, p.accent);
+            c.draw_disclosure(r.x+10.,r.y+15.,self.progress,p.accent);
+            let title = format!("{} ({})", s.label, s.count);
+            c.draw_text_vcenter(&title, RectF::new(r.x + 22., r.y, (r.w - 24.).max(1.), r.h), Body, p.accent);
             if r.w > 178. { c.draw_line(r.x + 166., r.y + 15., r.right(), r.y + 15., 1., p.card_border_hover); }
             return;
         }
@@ -165,6 +187,22 @@ impl Cell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree157_reflow_clips_and_keeps_drive_identity(){
+        let a=Section{label:"a",count:3,folders:false,collapsed:true};
+        let b=Section{label:"b",count:1,folders:false,collapsed:false};
+        let make=|k|DeviceGrid::animated(550.,[a,b],|s|if s.collapsed{k}else{1.});
+        let half=make(0.25);
+        assert_eq!(half.cells[1].retiring,Some(0));
+        assert_eq!(half.cells[1].hit(0.,800.).unwrap().h,40.);
+        assert!(half.cells[3].hit(0.,800.).is_none());
+        assert!(matches!(half.cells[5].item,Item::Drive(0)));
+        assert_eq!(half.cells[5].retiring,None);
+        assert_eq!(half.drives.len(),1);
+        assert_eq!(half.height-make(0.).height,40.);
+        assert_eq!(make(1.).height-half.height,120.);
+    }
 
     #[test]
     fn sections_wrap_clip_and_skip_collapsed_drives() {

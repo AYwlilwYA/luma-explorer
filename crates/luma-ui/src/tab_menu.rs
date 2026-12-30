@@ -275,7 +275,8 @@ impl TabColors {
             } else {
                 0.
             };
-            let pad = 4.5 - hover + press;
+            let pad = 4.5 - hover;
+            let t=t*(1.-0.18*press);
             let b = a.inset(pad, pad);
             if i == 0 {
                 c.stroke_rounded(b, 9., 1.3, p.text_secondary.mul_alpha(t));

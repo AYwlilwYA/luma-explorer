@@ -62,16 +62,23 @@ impl Press {
                 .get(&self.child_id)
                 .is_some_and(|item| item.path == self.path)
     }
-    pub fn outside(&self, grid: &DesktopGridState, x: f32, y: f32) -> bool {
-        if self.overlay { return false; }
-        let Some(n) = grid.nodes.get(self.folder) else { return false };
-        let dx = x - n.pos_x.value - n.wave_x.value;
-        let dy = y - n.pos_y.value - n.wave_y.value;
-        dx < -8. || dy < -8. || dx > n.width_spring.value + 8. || dy > n.height_spring.value + 8.
+    /// 收起时命中的是快捷入口，拖动交给整组。展开后才可移出成员。
+    pub fn transfer_drag(&self, grid: &mut DesktopGridState, outside_overlay: bool, x: f32, y: f32) -> bool {
+        if !self.dragging || !self.valid(grid) { return false; }
+        if !self.overlay {
+            if grid.open_folder_idx.is_some() { return false; }
+            if !grid.nodes[self.folder].selected { grid.select_only(Some(self.folder)); }
+            grid.begin_drag(self.folder, self.origin.0, self.origin.1);
+            return true;
+        }
+        if !outside_overlay { return false; }
+        let Some(index) = grid.nodes[self.folder].folder_item_ids.iter()
+            .position(|id| *id == self.child_id) else { return false; };
+        grid.extract_child_for_drag(self.folder, index, x, y)
     }
 
     pub fn preview<T>(&self, items: &mut Vec<T>, hit: Option<(usize, usize)>, overlay: bool) {
-        if self.dragging && self.overlay == overlay
+        if self.dragging && self.overlay && overlay
             && let Some((folder, to)) = hit
             && folder == self.folder && to != self.slot && self.slot.max(to) < items.len()
         {
@@ -82,7 +89,8 @@ impl Press {
 
     pub fn reorder(&self, grid: &mut DesktopGridState, hit: Option<(usize, usize)>) -> bool {
         let Some((folder, slot)) = hit else { return false };
-        if !self.dragging || folder != self.folder || slot == self.slot || !self.valid(grid) {
+        if !self.overlay || !grid.is_folder_overlay_open() || grid.open_folder_idx != Some(self.folder)
+            || !self.dragging || folder != self.folder || slot == self.slot || !self.valid(grid) {
             return false;
         }
         let Some(id) = Self::child(grid, folder, slot, self.overlay) else { return false };
@@ -257,7 +265,21 @@ mod tests {
             assert!(press().finish(&g, Some((0, 1)), 10., 10.).is_none());
             assert!(press().finish(&g, Some((0, 0)), 20., 10.).is_none());
         }
-        for expanded in [false, true] {
+        let mut closed = Press::begin(&g, 0, 0, false, (10., 10.)).unwrap();
+        closed.dragging = true;
+        let mut closed_view = vec!["a", "b"];
+        closed.preview(&mut closed_view, Some((0, 1)), false);
+        assert_eq!(closed_view, ["a", "b"]);
+        assert!(!closed.reorder(&mut g, Some((0, 1))));
+        assert!(!g.extract_child_for_drag(0, 0, 600., 200.));
+        assert!(closed.transfer_drag(&mut g, true, 600., 200.));
+        g.update_drag(600., 200.);
+        assert_eq!(g.drag.as_ref().unwrap().node_idx, 0);
+        assert!(g.end_drag());
+        assert_eq!(g.export_folders()[0].item_ids, ["a", "b"]);
+        g.open_folder_animated(0);
+        {
+            let expanded = true;
             let mut drag = Press::begin(&g, 0, 0, expanded, (10., 10.)).unwrap();
             drag.dragging = true;
             let mut view = vec!["a", "b"];
@@ -278,6 +300,12 @@ mod tests {
         assert!(!press.valid(&g));
         g.all_items.remove("b");
         assert_eq!(Press::child(&g, 0, 0, true).map(String::as_str), Some("a"));
+        let mut open = Press::begin(&g, 0, 0, true, (10., 10.)).unwrap();
+        open.dragging = true;
+        assert!(!open.transfer_drag(&mut g, false, 100., 100.));
+        assert!(open.transfer_drag(&mut g, true, 400., 400.));
+        assert_eq!(g.nodes[g.drag.as_ref().unwrap().node_idx].id, "a");
+        assert!(!g.is_folder_overlay_open());
     }
     fn waiting() -> FollowUp {
         FollowUp::Waiting {

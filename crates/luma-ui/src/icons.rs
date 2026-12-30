@@ -48,6 +48,7 @@ pub enum LumaIcon {
     Volume,
     VolumeMuted,
     FocusMoon,
+    Wallpaper, ColorWheel, SparkleLight, MouseArrow, ScreenLock,
     ControlCenter,
     Monitor,
     ShowDesktop,
@@ -880,12 +881,26 @@ pub mod d2d {
                     line(target, brush, cx + c0 * r, cy + s0 * r, mx, my, sw * 0.9);
                     line(target, brush, mx, my, cx + c1 * r, cy + s1 * r, sw * 0.9);
                 }
+                LumaIcon::Wallpaper | LumaIcon::ColorWheel | LumaIcon::SparkleLight | LumaIcon::MouseArrow | LumaIcon::ScreenLock => {
+                    let stroke=|x:f32,y:f32,u:f32,v:f32|line(target,brush,cx+x*h,cy+y*h,cx+u*h,cy+v*h,sw);
+                    let frame=|x:f32,y:f32,w:f32,z:f32,r:f32|stroke_rr(target,brush,cx+x*h,cy+y*h,cx+w*h,cy+z*h,r*h,sw);
+                    match icon {
+                        LumaIcon::Wallpaper=>{frame(-0.83,-0.64,0.83,0.64,0.15);stroke(-0.8,0.38,-0.22,-0.16);stroke(-0.22,-0.16,0.48,0.61);dot_rt(target,brush,cx+h*0.4,cy-h*0.25,h*0.14);}
+                        LumaIcon::ScreenLock=>{frame(-0.66,-0.12,0.66,0.76,0.14);frame(-0.4,-0.78,0.4,-0.12,0.29);stroke(0.,0.22,0.,0.42);}
+                        LumaIcon::MouseArrow=>{let pts=[(-0.62,-0.78),(0.72,0.12),(0.15,0.16),(0.49,0.72),(0.19,0.84),(-0.15,0.29),(-0.5,0.66),(-0.62,-0.78)];for w in pts.windows(2){stroke(w[0].0,w[0].1,w[1].0,w[1].1);}}
+                        LumaIcon::ColorWheel=>{frame(-0.8,-0.8,0.8,0.8,0.8);for (dx,dy) in [(-0.38,-0.1),(0.,-0.43),(0.38,-0.1),(0.,0.36)]{dot_rt(target,brush,cx+h*dx,cy+h*dy,h*0.12);}}
+                        _=>{for d in [-1.,1.]{for e in [-1.,1.]{stroke(0.,d*0.85,e*0.26,d*0.26);stroke(e*0.26,d*0.26,e*0.85,0.);}}}
+                    }
+                }
                 LumaIcon::ControlCenter => {
-                    // Modern macOS/Win11 two stacked slider-toggle tracks
-                    stroke_rr(target, brush, cx - h * 0.66, cy - h * 0.50, cx + h * 0.66, cy - h * 0.08, h * 0.20, sw);
-                    dot_rt(target, brush, cx + h * 0.36, cy - h * 0.29, h * 0.13);
-                    stroke_rr(target, brush, cx - h * 0.66, cy + h * 0.10, cx + h * 0.66, cy + h * 0.52, h * 0.20, sw);
-                    dot_rt(target, brush, cx - h * 0.36, cy + h * 0.31, h * 0.13);
+                    let pen=(h*0.17).clamp(1.1,2.2);
+                    for d in [-1.,1.] {
+                        let y=cy+d*h*0.39;
+                        let x=cx-d*h*0.30;
+                        line(target,brush,cx-h*0.82,y,x-h*0.24,y,pen);
+                        line(target,brush,x+h*0.24,y,cx+h*0.82,y,pen);
+                        dot_rt(target,brush,x,y,h*0.255);
+                    }
                 }
                 LumaIcon::Monitor => {
                     fill_rr(target, brush, cx - h * 0.60, cy - h * 0.10, cx - h * 0.30, cy + h * 0.56, 1.0);

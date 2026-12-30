@@ -180,6 +180,10 @@ pub struct QuickSettingsState {
     pub has_bluetooth_adapter: bool,
     pub bt_enabled: bool,
     pub bt_device: String,
+    pub bt_known: bool,
+    pub bt_pending: bool,
+    pub bt_revision: u64,
+    pub bt_error: Option<&'static str>,
     pub airplane_mode: bool,
     pub energy_saver: bool,
     pub live_captions: bool,
@@ -2402,332 +2406,7 @@ mod win_flyout {
     }
 
     pub fn list_bluetooth_devices_ex(issue_inquiry: bool) -> Vec<QuickFlyoutEntry> {
-        use std::ffi::c_void;
-        use windows::core::{s, w};
-        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-
-        #[repr(C)]
-        struct BtDeviceSearchParams {
-            dw_size: u32,
-            f_return_authenticated: i32,
-            f_return_remembered: i32,
-            f_return_unknown: i32,
-            f_return_connected: i32,
-            f_issue_inquiry: i32,
-            c_timeout_multiplier: u8,
-            _pad: [u8; 3],
-            h_radio: *mut c_void,
-        }
-
-        #[repr(C)]
-        struct BtDeviceInfo {
-            dw_size: u32,
-            _pad0: u32,
-            address: u64,
-            ul_class_of_device: u32,
-            f_connected: i32,
-            f_remembered: i32,
-            f_authenticated: i32,
-            st_last_seen: [u16; 8],
-            st_last_used: [u16; 8],
-            sz_name: [u16; 248],
-        }
-
-        type FindFirstFn = unsafe extern "system" fn(*const BtDeviceSearchParams, *mut BtDeviceInfo) -> *mut c_void;
-        type FindNextFn = unsafe extern "system" fn(*mut c_void, *mut BtDeviceInfo) -> i32;
-        type FindCloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
-
-        let mut out = Vec::new();
-        unsafe {
-            let Ok(hmod) = LoadLibraryW(w!("bthprops.cpl")) else {
-                return out;
-            };
-            let (Some(p_first), Some(p_next), Some(p_close)) = (
-                GetProcAddress(hmod, s!("BluetoothFindFirstDevice")),
-                GetProcAddress(hmod, s!("BluetoothFindNextDevice")),
-                GetProcAddress(hmod, s!("BluetoothFindDeviceClose")),
-            ) else {
-                return out;
-            };
-            let find_first: FindFirstFn = std::mem::transmute(p_first);
-            let find_next: FindNextFn = std::mem::transmute(p_next);
-            let find_close: FindCloseFn = std::mem::transmute(p_close);
-
-            let params = BtDeviceSearchParams {
-                dw_size: std::mem::size_of::<BtDeviceSearchParams>() as u32,
-                f_return_authenticated: 1,
-                f_return_remembered: 1,
-                f_return_unknown: 0,
-                f_return_connected: 1,
-                f_issue_inquiry: 0,
-                c_timeout_multiplier: 1,
-                _pad: [0; 3],
-                h_radio: std::ptr::null_mut(),
-            };
-            let mut info: BtDeviceInfo = std::mem::zeroed();
-            info.dw_size = std::mem::size_of::<BtDeviceInfo>() as u32;
-
-            let handle = find_first(&params, &mut info);
-            if !handle.is_null() {
-                loop {
-                    let end = info.sz_name.iter().position(|&c| c == 0).unwrap_or(info.sz_name.len());
-                    let name = String::from_utf16_lossy(&info.sz_name[..end]).trim().to_string();
-                    if !name.is_empty() {
-                        let connected = info.f_connected != 0;
-                        out.push(QuickFlyoutEntry {
-                            id: format!("{:012X}", info.address),
-                            title: name,
-                            subtitle: if connected { "已连接".to_string() } else { "已配对".to_string() },
-                            active: connected,
-                            wifi: None,
-                            secondary_action: None,
-                        });
-                    }
-                    if out.len() >= 10 || find_next(handle, &mut info) == 0 {
-                        break;
-                    }
-                }
-                let _ = find_close(handle);
-            }
-        }
-        // Merge BLE & Battery % info via native cfgmgr32.dll (<5ms in-process, zero PowerShell spawn!)
-        // Reads exact PnP DevNode properties: FriendlyName, IsConnected ({83DA6326-...} 15), Battery ({104EA319-...} 2)
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct DevPropKey {
-            fmtid: windows::core::GUID,
-            pid: u32,
-        }
-        type CmGetListSizeW = unsafe extern "system" fn(*mut u32, *const u16, u32) -> u32;
-        type CmGetListW = unsafe extern "system" fn(*const u16, *mut u16, u32, u32) -> u32;
-        type CmLocateDevNodeW = unsafe extern "system" fn(*mut u32, *const u16, u32) -> u32;
-        type CmGetDevNodePropW = unsafe extern "system" fn(u32, *const DevPropKey, *mut u32, *mut u8, *mut u32, u32) -> u32;
-
-        const CM_GETIDLIST_FILTER_ENUMERATOR: u32 = 0x0000_0001;
-        const CM_LOCATE_DEVNODE_PHANTOM: u32 = 0x0000_0001;
-        const KEY_FRIENDLY_NAME: DevPropKey = DevPropKey {
-            fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
-            pid: 14,
-        };
-        const KEY_IS_CONNECTED: DevPropKey = DevPropKey {
-            fmtid: windows::core::GUID::from_u128(0x83da6326_97a6_4088_9453_a1923f573b29),
-            pid: 15,
-        };
-        const KEY_BT_BATTERY: DevPropKey = DevPropKey {
-            fmtid: windows::core::GUID::from_u128(0x104ea319_6ee2_4701_bd47_8ddbf425bbe5),
-            pid: 2,
-        };
-
-        unsafe {
-            if let Ok(cfg_mod) = LoadLibraryW(w!("cfgmgr32.dll"))
-                && let (Some(p_sz), Some(p_lst), Some(p_loc), Some(p_prop)) = (
-                    GetProcAddress(cfg_mod, s!("CM_Get_Device_ID_List_SizeW")),
-                    GetProcAddress(cfg_mod, s!("CM_Get_Device_ID_ListW")),
-                    GetProcAddress(cfg_mod, s!("CM_Locate_DevNodeW")),
-                    GetProcAddress(cfg_mod, s!("CM_Get_DevNode_PropertyW")),
-                )
-            {
-                let get_size: CmGetListSizeW = std::mem::transmute(p_sz);
-                let get_list: CmGetListW = std::mem::transmute(p_lst);
-                let locate: CmLocateDevNodeW = std::mem::transmute(p_loc);
-                let get_prop: CmGetDevNodePropW = std::mem::transmute(p_prop);
-
-                for enum_name in ["BTH", "BTHLE"] {
-                    let filter_w: Vec<u16> = enum_name.encode_utf16().chain(std::iter::once(0)).collect();
-                    let mut list_len: u32 = 0;
-                    if get_size(&mut list_len, filter_w.as_ptr(), CM_GETIDLIST_FILTER_ENUMERATOR) != 0 || list_len <= 1 {
-                        continue;
-                    }
-                    let mut buf = vec![0u16; list_len as usize];
-                    if get_list(filter_w.as_ptr(), buf.as_mut_ptr(), list_len, CM_GETIDLIST_FILTER_ENUMERATOR) != 0 {
-                        continue;
-                    }
-                    for slice in buf.split(|&c| c == 0) {
-                        if slice.is_empty() {
-                            continue;
-                        }
-                        let inst_id = String::from_utf16_lossy(slice);
-                        let upper = inst_id.to_ascii_uppercase();
-                        if !upper.starts_with("BTH\\DEV_") && !upper.starts_with("BTHLE\\DEV_") {
-                            continue;
-                        }
-                        let mut id_w: Vec<u16> = slice.to_vec();
-                        id_w.push(0);
-                        let mut devinst: u32 = 0;
-                        if locate(&mut devinst, id_w.as_ptr(), CM_LOCATE_DEVNODE_PHANTOM) != 0 {
-                            continue;
-                        }
-                        // 1. FriendlyName
-                        let mut ptype: u32 = 0;
-                        let mut name_buf = [0u8; 512];
-                        let mut name_sz: u32 = name_buf.len() as u32;
-                        if get_prop(devinst, &KEY_FRIENDLY_NAME, &mut ptype, name_buf.as_mut_ptr(), &mut name_sz, 0) != 0 || name_sz < 2 {
-                            continue;
-                        }
-                        let u16_cnt = (name_sz as usize) / 2;
-                        let mut wchars = Vec::with_capacity(u16_cnt);
-                        for k in 0..u16_cnt {
-                            let ch = u16::from_le_bytes([name_buf[k * 2], name_buf[k * 2 + 1]]);
-                            if ch == 0 {
-                                break;
-                            }
-                            wchars.push(ch);
-                        }
-                        let name = String::from_utf16_lossy(&wchars).trim().to_string();
-                        if name.is_empty() {
-                            continue;
-                        }
-                        // 2. IsConnected (DEVPROP_TYPE_BOOLEAN: 1 byte, 0xFF = true)
-                        let mut conn_val = [0u8; 4];
-                        let mut conn_sz: u32 = conn_val.len() as u32;
-                        let connected = get_prop(devinst, &KEY_IS_CONNECTED, &mut ptype, conn_val.as_mut_ptr(), &mut conn_sz, 0) == 0
-                            && conn_sz >= 1
-                            && conn_val[0] != 0;
-                        // 3. Battery % (DEVPROP_TYPE_BYTE: 0..=100)
-                        let mut bat_val = [0u8; 4];
-                        let mut bat_sz: u32 = bat_val.len() as u32;
-                        let bat_suffix = if get_prop(devinst, &KEY_BT_BATTERY, &mut ptype, bat_val.as_mut_ptr(), &mut bat_sz, 0) == 0
-                            && bat_sz >= 1
-                            && bat_val[0] <= 100
-                        {
-                            format!(" · 电量 {}%", bat_val[0])
-                        } else {
-                            String::new()
-                        };
-                        let kind_str = if upper.starts_with("BTHLE\\") { "BLE" } else { "经典" };
-                        if let Some(existing) = out.iter_mut().find(|e| e.title.eq_ignore_ascii_case(&name)) {
-                            if connected {
-                                existing.active = true;
-                            }
-                            existing.subtitle = if existing.active {
-                                format!("已连接{bat_suffix}")
-                            } else {
-                                format!("已配对 · 未连接{bat_suffix}")
-                            };
-                            existing.secondary_action = Some(if existing.active { "断开".to_string() } else { "连接".to_string() });
-                        } else {
-                            out.push(QuickFlyoutEntry {
-                                id: format!("bt:{name}"),
-                                title: name,
-                                subtitle: if connected {
-                                    format!("{kind_str} · 已连接{bat_suffix}")
-                                } else {
-                                    format!("{kind_str} · 未连接{bat_suffix}")
-                                },
-                                active: connected,
-                                wifi: None,
-                                secondary_action: Some(if connected { "断开".to_string() } else { "连接".to_string() }),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        for e in &mut out {
-            if e.secondary_action.is_none() {
-                e.secondary_action = Some(if e.active { "断开".to_string() } else { "连接".to_string() });
-            }
-        }
-        out.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.title.cmp(&b.title)));
-
-        // Optional inquiry pass for nearby unpaired Bluetooth devices (「发现的设备」)
-        let mut discovered: Vec<QuickFlyoutEntry> = Vec::new();
-        if issue_inquiry {
-            unsafe {
-                if let Ok(hmod) = LoadLibraryW(w!("bthprops.cpl"))
-                    && let (Some(p_first), Some(p_next), Some(p_close)) = (
-                        GetProcAddress(hmod, s!("BluetoothFindFirstDevice")),
-                        GetProcAddress(hmod, s!("BluetoothFindNextDevice")),
-                        GetProcAddress(hmod, s!("BluetoothFindDeviceClose")),
-                    )
-                {
-                    let find_first: FindFirstFn = std::mem::transmute(p_first);
-                    let find_next: FindNextFn = std::mem::transmute(p_next);
-                    let find_close: FindCloseFn = std::mem::transmute(p_close);
-                    let params = BtDeviceSearchParams {
-                        dw_size: std::mem::size_of::<BtDeviceSearchParams>() as u32,
-                        f_return_authenticated: 0,
-                        f_return_remembered: 0,
-                        f_return_unknown: 1,
-                        f_return_connected: 0,
-                        f_issue_inquiry: 1,
-                        c_timeout_multiplier: 2,
-                        _pad: [0; 3],
-                        h_radio: std::ptr::null_mut(),
-                    };
-                    let mut info: BtDeviceInfo = std::mem::zeroed();
-                    info.dw_size = std::mem::size_of::<BtDeviceInfo>() as u32;
-                    let handle = find_first(&params, &mut info);
-                    if !handle.is_null() {
-                        loop {
-                            let end = info.sz_name.iter().position(|&c| c == 0).unwrap_or(info.sz_name.len());
-                            let name = String::from_utf16_lossy(&info.sz_name[..end]).trim().to_string();
-                            if !name.is_empty() && !out.iter().any(|e| e.title.eq_ignore_ascii_case(&name)) {
-                                discovered.push(QuickFlyoutEntry {
-                                    id: format!("bt_new:{:012X}", info.address),
-                                    title: name,
-                                    subtitle: "未配对 · 点击前往配对".to_string(),
-                                    active: false,
-                                    wifi: None,
-                                    secondary_action: Some("配对".to_string()),
-                                });
-                            }
-                            if discovered.len() >= 10 || find_next(handle, &mut info) == 0 {
-                                break;
-                            }
-                        }
-                        let _ = find_close(handle);
-                    }
-                }
-            }
-        }
-
-        let mut grouped = Vec::with_capacity(out.len() + discovered.len() + 4);
-        grouped.push(QuickFlyoutEntry {
-            id: "sec:bt_paired".to_string(),
-            title: "已配对的设备".to_string(),
-            subtitle: String::new(),
-            active: false,
-            wifi: None,
-            secondary_action: None,
-        });
-        if out.is_empty() {
-            grouped.push(QuickFlyoutEntry {
-                id: "sec:bt_paired_empty".to_string(),
-                title: "暂无已配对的蓝牙设备".to_string(),
-                subtitle: String::new(),
-                active: false,
-                wifi: None,
-                secondary_action: None,
-            });
-        } else {
-            grouped.extend(out);
-        }
-        grouped.push(QuickFlyoutEntry {
-            id: "sec:bt_discovered".to_string(),
-            title: "发现的设备".to_string(),
-            subtitle: String::new(),
-            active: false,
-            wifi: None,
-            secondary_action: None,
-        });
-        if discovered.is_empty() {
-            grouped.push(QuickFlyoutEntry {
-                id: "bt:__add__".to_string(),
-                title: "＋ 添加或配对新设备".to_string(),
-                subtitle: if issue_inquiry {
-                    "附近未发现可配对设备 · 打开系统配对".to_string()
-                } else {
-                    "正在扫描附近蓝牙设备...".to_string()
-                },
-                active: false,
-                wifi: None,
-                secondary_action: None,
-            });
-        } else {
-            grouped.extend(discovered);
-        }
-        grouped
+        crate::bluetooth::list(issue_inquiry)
     }
 
     // ---- Stage K r149: Native Windows 11 TSF COM Input Method Enumeration & Global Switching ----
@@ -3857,13 +3536,12 @@ mod win_flyout {
             }
         }
 
-        // 2. Bluetooth enabled + first connected device name
-        let bt_list = list_bluetooth_devices();
-        if !bt_list.is_empty() {
-            st.bt_enabled = true;
-            if let Some(conn) = bt_list.iter().find(|d| d.active) {
-                st.bt_device = conn.title.clone();
-            }
+        let radio=crate::bluetooth::radio(None).ok();
+        st.bt_known=radio.is_some();
+        st.bt_enabled=radio==Some(true);
+        st.has_bluetooth_adapter |= st.bt_known;
+        if st.bt_enabled && let Some(conn)=list_bluetooth_devices().into_iter().find(|d|d.active){
+            st.bt_device=conn.title;
         }
 
         // 3. Airplane mode
@@ -3970,13 +3648,7 @@ mod win_flyout {
     }
 
     pub fn toggle_bluetooth_radio_async(enable: bool) {
-        std::thread::spawn(move || {
-            let state = if enable { "On" } else { "Off" };
-            let ps = format!(
-                "Add-Type -AssemblyName System.Runtime.WindowsRuntime;                  $null = [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime];                  $op = [Windows.Devices.Radios.Radio]::GetRadiosAsync();                  while ($op.Status -eq 0) {{ Start-Sleep -Milliseconds 20 }};                  $radios = $op.GetResults();                  foreach ($r in $radios) {{ if ($r.Kind -eq 2) {{ $null = $r.SetStateAsync('{state}') }} }}"
-            );
-            run_hidden_cmd("powershell.exe", &["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps]);
-        });
+        std::thread::spawn(move || { let _=crate::bluetooth::radio(Some(enable)); });
     }
 
     pub fn toggle_airplane_mode_async() {
@@ -4329,10 +4001,11 @@ mod win_flyout {
         });
     }
 
-    /// Opens Bluetooth settings / manages device connection on a background thread.
-    pub fn toggle_bluetooth_device_async(_device_name: String, _connect: bool) {
-        std::thread::spawn(|| {
-            open_ms_settings_uri("ms-settings:bluetooth");
+    /// 使用列表行的设备标识，避免同名设备误操作。
+    pub fn toggle_bluetooth_device_async(device_id: String, connect: bool) {
+        std::thread::spawn(move || {
+            let result = crate::bluetooth::set_audio_link(&device_id, connect);
+            tracing::debug!(target:"platform_win32::bluetooth", connect, ?result, "设备连接回读");
         });
     }
 

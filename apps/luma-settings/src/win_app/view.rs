@@ -88,6 +88,14 @@ impl AppState {
     pub(super) fn panel_layout(&self) -> PanelLayout {
         let kind = if self.on_home() {
             PanelKind::Home
+        } else if matches!(self.page,Page::Category(6)|Page::Bluetooth) && self.search.text.trim().is_empty() {
+            PanelKind::DevicesHome(self.bluetooth.online,self.bluetooth.standby)
+        } else if self.page == Page::QuickTiles && self.search.text.trim().is_empty() {
+            PanelKind::QuickTiles(self.visible.iter().filter(|&&i|self.rows[i].module.as_ref().is_some_and(|(_,on,_)|*on)).count())
+        } else if self.page == Page::TrayIcons && self.search.text.trim().is_empty() {
+            PanelKind::TrayIcons
+        } else if self.page == Page::Bar && self.search.text.trim().is_empty() {
+            PanelKind::Bar
         } else if matches!(self.page, Page::Wifi | Page::SavedWifi)
             && self.search.text.trim().is_empty()
         {
@@ -111,8 +119,7 @@ impl AppState {
         } else if self.search.text.trim().is_empty()
             && matches!(
                 self.page,
-                Page::Category(6)
-                    | Page::Printers
+                Page::Printers
                     | Page::Output
                     | Page::Input
                     | Page::Sound
@@ -325,6 +332,11 @@ impl AppState {
         };
         let widget = if let Some(accept) = confirm {
             PanelWidget::Confirm {
+                origin: match &row.widget {
+                    Widget::Toggle(on,_)=>luma_ui::control_panel::confirm_pill::Origin::Switch(*on),
+                    Widget::Button(label,_)=>luma_ui::control_panel::confirm_pill::Origin::Button(label),
+                    _=>luma_ui::control_panel::confirm_pill::Origin::Button("确认"),
+                },
                 cancel: Action::Cancel,
                 accept: accept.clone(),
             }
@@ -338,6 +350,20 @@ impl AppState {
                     field: self.defaults.field.clone(), focus:focus.clone(),
                     submit:Action::Defaults(defaults::Event::Submit),
                     presets:defaults::PRESETS.map(|ext|(ext, Action::Defaults(defaults::Event::Preset(ext)))),
+                },
+                Widget::BluetoothMaster(enabled,toggle)=>PanelWidget::BluetoothMaster {
+                    enabled:*enabled, toggle:toggle.clone(), add:Action::SystemUi(SystemUi::AddDevice),
+                    pending:self.pending_toggle(toggle),
+                },
+                Widget::BluetoothDevice(connected,action)=>PanelWidget::BluetoothDevice{
+                    connected:*connected, action:action.clone(),
+                    link: match action {
+                        Action::Bluetooth(bluetooth::Event::More(id)) => self.data.bt.as_ref()
+                            .and_then(|b| b.snapshot.devices.iter().find(|d| &d.id == id))
+                            .and_then(|d| platform_win32::bluetooth::link_label(d))
+                            .map(|label| (label.into(), Action::Bluetooth(bluetooth::Event::Link(id.clone(),*connected!=Some(true))))),
+                        _ => None,
+                    }
                 },
                 Widget::Info => PanelWidget::Info,
                 Widget::Network(item) => item.widget(),
@@ -413,6 +439,31 @@ impl AppState {
                 }
             }
         };
+        let widget=match widget {
+            _ if !searching && row.module.is_some() => {
+                let (glyph,added,change)=row.module.as_ref().unwrap();
+                let resize=if let Widget::Choices(active,choices)=&row.widget {
+                    Some(Action::Choose(row.id,*active,choices.clone()))
+                }else{None};
+                PanelWidget::Module{glyph,added:*added,change:change.clone(),resize,progress:self.search_menu.dropdown_progress(row.id)}
+            }
+            PanelWidget::Choices(active,choices) if choices.len()>3 || choices.iter().any(|(s,_)|s.chars().count()>4) => {
+                let label=choices.get(active).map(|v|v.0).unwrap_or("自定义");
+                PanelWidget::Dropdown(label,Action::Choose(row.id,active,choices),self.search_menu.dropdown_progress(row.id))
+            }
+            other if !searching && self.page==Page::TrayIcons => {
+                let glyph=match &row.widget {
+                    Widget::Toggle(_,Action::Set(_,key,_))=>panels::tray_module(key).unwrap_or("notif"),
+                    _=>"notif"
+                };
+                match other {
+                    PanelWidget::Toggle(on,action)=>PanelWidget::Tray(glyph,on,Some(action),0.),
+                    PanelWidget::PendingToggle(on,phase)=>PanelWidget::Tray(glyph,on,None,phase),
+                    other=>other,
+                }
+            }
+            other=>other,
+        };
         let (title, detail) = if let Widget::Endpoint { .. } = row.widget
             && !searching
         {
@@ -427,7 +478,7 @@ impl AppState {
                 format!("#{:06X}  ·  调色板、HEX 或 RGB 输入",self.accent_value())
             } else { detail },
             widget,
-            selected: self.selected == Some(n),
+            selected: self.keyboard_focus && self.selected == Some(n),
             locate: (searching && !app_sort::is_control(row)).then_some(Action::Locate(index)),
         }
     }
@@ -463,7 +514,8 @@ impl AppState {
                 | Page::Connections
                 | Page::Disk(_)
                 | Page::Adapter(_) => j.tab == 7 && j.displays,
-                Page::Wifi | Page::Bluetooth | Page::Proxy => j.tab == 7 && !j.displays,
+                Page::Category(6)|Page::Bluetooth => j.tab==bluetooth::LANE && self.data.bt.is_none(),
+                Page::Wifi | Page::Proxy => j.tab == 7 && !j.displays,
                 Page::Display(..) | Page::Displays => j.tab == 1 && j.displays,
                 Page::Sound | Page::Input | Page::Output | Page::Mixer => j.tab == 1 && !j.displays,
                 Page::Personalize(_)
@@ -568,7 +620,7 @@ impl AppState {
             status,
             cursor: self
                 .cursor_pos
-                .filter(|_| !self.popup.panel.visible() && !self.search_menu.is_visible())
+                .filter(|_| !self.popup.panel.visible() && !self.search_menu.is_visible() && !self.bluetooth.dialog.is_visible())
                 .map(|(x, y)| (x, y - TITLE_BAR_H)),
             offset,
             transition: (self.page_transition.opacity(), transition_y),
@@ -623,6 +675,9 @@ impl AppState {
         }
         if self.search_menu.is_visible() {
             c.draw_luma_menu(&self.search_menu, 10.0, &p);
+        }
+        if self.bluetooth.dialog.is_visible() {
+            c.draw_dialog(RectF::new(0.,0.,self.width_dip,self.height_dip),&self.bluetooth.dialog,self.cursor_pos,&p);
         }
         if let Some(picker)=self.picker.as_ref() {
             picker.draw(&c,&p,self.width_dip,self.height_dip);

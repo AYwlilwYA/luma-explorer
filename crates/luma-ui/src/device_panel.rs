@@ -205,17 +205,17 @@ impl<A: Clone> PanelPainter<'_, A> {
         let hover = self.hover_deck.hover_amount(id);
         let press = self.hover_deck.press_amount(id);
         let bg = if hot { 0.095 } else { 0. };
-        let frame = r.inset(press * 1.5, press);
+        let frame = r;
         let x = r.x + 17.;
         let w = r.w - 34.;
-        let y = r.y + 16. + press;
+        let y = r.y + 16.;
         let accent = p.accent.mul_alpha(a);
         let fg = p.text_primary.mul_alpha(a);
         let muted = p.text_secondary.mul_alpha(a);
         c.fill_rounded(
             frame,
             15.,
-            p.card_bg.lerp(p.accent, bg + hover * 0.055).mul_alpha(a),
+            p.card_bg.lerp(p.accent, bg + hover * 0.055 + press * 0.06).mul_alpha(a),
         );
         c.stroke_rounded(
             frame,

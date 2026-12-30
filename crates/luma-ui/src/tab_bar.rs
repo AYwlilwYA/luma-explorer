@@ -75,9 +75,65 @@ pub fn compute_tab_strip_layout(strip_w: f32, tab_count: usize, scroll_x: f32) -
     }
 }
 
+/// 用标签 ID 保存位移，这样一帧跨过多个标签或中途反向都能从当前画面接续。
+#[derive(Default, Debug, Clone)]
+pub struct TabSlides(std::collections::HashMap<u64, SpringValue>);
+
+impl TabSlides {
+    pub fn offset(&self, id: u64) -> f32 {
+        self.0.get(&id).map_or(0., |s| s.value)
+    }
+    pub fn shift(&mut self, id: u64, delta: f32) {
+        let spring = self.0.entry(id).or_insert_with(|| SpringValue::snappy(0.));
+        spring.value += delta;
+        spring.stiffness = 560.;
+        spring.damping = 43.;
+    }
+    pub fn release(&mut self, id: u64, offset: f32) {
+        self.0.remove(&id);
+        if offset.abs() > 0.01 { self.shift(id, offset); }
+    }
+    pub fn active(&self) -> bool { !self.0.is_empty() }
+    pub fn tick(&mut self, dt: f32) -> bool {
+        let redraw = self.active();
+        self.0.retain(|_, s| s.step(dt));
+        redraw
+    }
+}
+
+impl TabStripLayout {
+    pub fn pitch(self) -> f32 { self.tab_width + self.tab_gap }
+    /// 目标按标签中心越过相邻槽位的中线换位，不依赖事件频率。
+    pub fn drag_slot(self, local_left: f32, viewport: f32, count: usize) -> (usize, f32) {
+        let left = local_left.clamp(0., (viewport.min(self.total_width) - self.tab_width).max(0.));
+        let x = left + self.clamped_scroll_x;
+        let index = ((x / self.pitch()).round() as usize).min(count.saturating_sub(1));
+        (index, x - index as f32 * self.pitch())
+    }
+    pub fn scroll_edge(self, pointer: f32, viewport: f32, dt: f32) -> f32 {
+        let speed = ((pointer - viewport + 26.) / 26.).clamp(0.,1.) - ((26. - pointer) / 26.).clamp(0.,1.);
+        (self.clamped_scroll_x + speed * dt.min(0.04) * 740.).clamp(0., self.max_scroll_x)
+    }
+}
+
+#[test]
+fn tab157_skips_slots_without_covering_add_or_jumping_on_reverse() {
+    let layout = compute_tab_strip_layout(1250., 5, 0.);
+    assert_eq!(layout.drag_slot(540., 1250., 5), (3, 0.));
+    assert_eq!(layout.drag_slot(1500., 1250., 5), (4, 0.));
+    let mut motion = TabSlides::default();
+    motion.shift(11, layout.pitch());
+    motion.shift(11, -layout.pitch());
+    assert_eq!(motion.offset(11), 0.);
+    let narrow = compute_tab_strip_layout(360., 10, 0.);
+    assert!(narrow.scroll_edge(359., 360., 0.016) > 0.);
+    let (i, dx) = narrow.drag_slot(500., 360., 10);
+    assert_eq!(i as f32 * narrow.pitch() + dx + narrow.tab_width, 360.);
+}
+
 /// 以实际绘制的标签中心为分界，包含水平滚动后移出视口的标签。
 pub fn drop_index(rects: &[(f32, f32)], x: f32) -> usize {
-    rects.partition_point(|&(left, width)| left + width * 0.5 <= x)
+    rects.iter().filter(|&&(left, width)| left + width * 0.5 <= x).count()
 }
 
 #[test]
@@ -382,13 +438,17 @@ pub mod d2d {
         /// Draws the unified standard connected `LumaTabBar` inside `bar_rect` and returns hit regions.
         /// Every tab has crisp top-rounded individual borders, and the active tab fuses seamlessly
         /// with the content panel directly beneath `bar_rect.bottom()`.
-        pub fn draw_tab_bar(
+        pub fn draw_tab_bar(&self,bar:&mut LumaTabBar,rect:RectF,palette:&LumaPalette,cursor:Option<(f32,f32)>,alpha:f32)->Vec<TabBarHit>{
+            self.draw_tab_strip(bar,rect,palette,cursor,alpha,None)
+        }
+        pub fn draw_tab_strip(
             &self,
             bar: &mut LumaTabBar,
             bar_rect: RectF,
             palette: &LumaPalette,
             cursor: Option<(f32, f32)>,
             alpha: f32,
+            content_bg:Option<Rgba>,
         ) -> Vec<TabBarHit> {
             let mut hits = Vec::new();
             let tokens = LumaTabVisualTokens::from_palette(palette);
@@ -400,6 +460,7 @@ pub mod d2d {
 
             // Continuous bottom seam line along the base of the tab strip;
             // the active tab drawn on top seamlessly erases & bridges over its own span!
+            if content_bg.is_none(){
             let base_y = bar_rect.bottom() - 0.5;
             self.draw_line(
                 bar_rect.x,
@@ -410,6 +471,7 @@ pub mod d2d {
                 palette.card_border_hover.mul_alpha(0.75 * alpha),
             );
 
+            }
             // Allow active tab to extend 3px below bar_rect.bottom() to fuse seamlessly into the content panel!
             self.push_clip(RectF::new(
                 strip_left - 2.0,
@@ -470,7 +532,7 @@ pub mod d2d {
                         );
                     }
                     // Solid connected fill matching the content panel below — erases the seam line!
-                    self.fill_rounded(extended_r, rad, tokens.active_bg.mul_alpha(alpha * p));
+                    self.fill_rounded(extended_r, rad, content_bg.unwrap_or(tokens.active_bg).mul_alpha(alpha * p));
                     // Crisp left, top, and right border (no bottom border so it merges cleanly below)
                     self.stroke_rounded(
                         extended_r,
@@ -482,12 +544,14 @@ pub mod d2d {
                             palette.card_border_hover.mul_alpha(0.95 * alpha * p)
                         },
                     );
+                    if content_bg.is_none(){
                     // Crisp top accent bar on active tab
                     self.fill_rounded(
                         RectF::new(tr.x + 10.0, tr.y + 1.0, (tr.w - 20.0).max(12.0), 2.2),
                         1.1,
                         tokens.accent.mul_alpha(0.92 * alpha * p),
                     );
+                    }
                     self.pop_clip();
                 } else {
                     // Inactive tab: clear individual outline (left/top/right border + recessed fill)
@@ -516,11 +580,14 @@ pub mod d2d {
                     TabIconKind::Network => Rgba::from_u8(167, 139, 250, 255),
                     TabIconKind::Folder => palette.accent_hover,
                 };
+                if content_bg.is_none(){
                 self.fill_rounded(icon_r, 3.5, icon_col.mul_alpha(if active { 0.28 } else { 0.16 } * alpha * p));
                 self.fill_rounded(icon_r.inset(4.0, 4.0), 2.0, icon_col.mul_alpha(alpha * p));
 
+                }
                 // Title
-                let title_w = (tr.w - 50.0).max(20.0);
+                let lead=if content_bg.is_some(){12.}else{29.};
+                let title_w = (tr.w - lead - 21.).max(20.0);
                 let fg = if active || is_dragged {
                     tokens.text_active
                 } else {
@@ -528,7 +595,7 @@ pub mod d2d {
                 };
                 self.draw_text(
                     &tab.title,
-                    RectF::new(tr.x + 29.0, tr.y + (tr.h - 16.0) * 0.5, title_w, 16.0),
+                    RectF::new(tr.x + lead, tr.y + (tr.h - 16.0) * 0.5, title_w, 16.0),
                     if active { TextStyle::BodyBold } else { TextStyle::Caption },
                     fg.mul_alpha(alpha * p),
                 );

@@ -403,6 +403,7 @@ pub mod win {
         font_small: IDWriteTextFormat,
         font_small_wrap: IDWriteTextFormat,
         font_center: IDWriteTextFormat,
+        font_drag: IDWriteTextFormat,
         font_right: IDWriteTextFormat,
         menu_canvas: Option<luma_ui::LumaCanvas>,
         target: ID2D1HwndRenderTarget,
@@ -619,6 +620,7 @@ pub mod win {
                 };
                 let font_small = make_font(&dw_factory, 11.0 * text_factor, false, false, false, false)?;
                 let font_small_wrap = make_font(&dw_factory, 11.5 * text_factor, false, false, false, true)?;
+                let font_drag = make_font(&dw_factory, 11.5 * text_factor, false, true, false, false)?;
                 let font_center = make_font(&dw_factory, 12.0 * text_factor, false, true, false, false)?;
                 let font_right = make_font(&dw_factory, 11.5 * text_factor, false, false, true, false)?;
 
@@ -635,6 +637,7 @@ pub mod win {
                     font_small,
                     font_small_wrap,
                     font_center,
+                    font_drag,
                     font_right,
                     hits: Vec::with_capacity(256),
                     headers: Vec::new(),
@@ -1199,12 +1202,12 @@ pub mod win {
 
         fn draw_luma_pc_icon(&self, x: f32, y: f32, sz: f32) {
             let pal = crate::appearance::palette();
-            self.draw_ui_icon(luma_ui::icons::LumaIcon::ThisPc, x + sz * 0.5, y + sz * 0.5, sz, pal.accent.to_d2d());
+            self.draw_ui_icon(luma_ui::icons::LumaIcon::ThisPc, x + sz * 0.5, y + sz * 0.5, sz, pal.text_secondary.to_d2d());
         }
 
         fn draw_luma_printer_icon(&self, x: f32, y: f32, sz: f32) {
             let pal = crate::appearance::palette();
-            self.draw_ui_icon(luma_ui::icons::LumaIcon::Printer, x + sz * 0.5, y + sz * 0.5, sz, pal.accent.to_d2d());
+            self.draw_ui_icon(luma_ui::icons::LumaIcon::Printer, x + sz * 0.5, y + sz * 0.5, sz, pal.text_secondary.to_d2d());
         }
 
         fn get_drive_native_icon_bitmap(&mut self, drive_root: &str, large: bool) -> Option<ID2D1Bitmap> {
@@ -1240,13 +1243,26 @@ pub mod win {
 
         fn draw_luma_network_icon(&self, x: f32, y: f32, sz: f32) {
             let pal = crate::appearance::palette();
-            self.draw_ui_icon(luma_ui::icons::LumaIcon::Network, x + sz * 0.5, y + sz * 0.5, sz, pal.accent.to_d2d());
+            self.draw_ui_icon(luma_ui::icons::LumaIcon::Network, x + sz * 0.5, y + sz * 0.5, sz, pal.text_secondary.to_d2d());
         }
 
         /// Unified `luma-ui` Fluent Folder Vector Icon
+        fn nav_bitmap(&mut self,path:&str,folder:bool)->Option<ID2D1Bitmap>{
+            if path.starts_with("shell:") || path.starts_with("archive:"){return None}
+            let key=format!("nav:{folder}:{}",normalize_path_key(path));
+            if let Some(icon)=self.icon_cache.get(&key){return icon.clone()}
+            self.icon_jobs.request(key,Job{path:path.into(),large:false,source:if folder{Source::Drive(16)}else{Source::File}});
+            None
+        }
+        fn draw_shell_folder(&mut self,path:&str,x:f32,y:f32,size:f32,alpha:f32){
+            if let Some(bmp)=self.nav_bitmap(path,true){
+                unsafe{self.target.DrawBitmap(&bmp,Some(&rect_f(x,y,x+size,y+size)),alpha,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,None);}
+            }else{self.draw_luma_folder_icon(x,y,size);}
+        }
+
         fn draw_luma_folder_icon(&self, x: f32, y: f32, sz: f32) {
             let pal = crate::appearance::palette();
-            self.draw_ui_icon(luma_ui::icons::LumaIcon::Folder, x + sz * 0.5, y + sz * 0.5, sz, pal.accent.to_d2d());
+            self.draw_ui_icon(luma_ui::icons::LumaIcon::Folder, x + sz * 0.5, y + sz * 0.5, sz, pal.text_secondary.to_d2d());
         }
 
         /// Unified `luma-ui` fallback vector file icon
@@ -1835,15 +1851,18 @@ pub mod win {
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 );
             }
-            for (i, tab) in state.tabs.iter().enumerate() {
-                let base_tx = strip_left + (i as f32) * (tw + tab_gap) - scroll_x;
-                let drag_dx = if state.drag_tab_idx == Some(i) {
-                    state.drag_tab_offset_x.clamp(-tw * 0.8, tw * 0.8)
+            self.tab_rects.resize(n_tabs, (0.,0.));
+            let held = state.drag_tab_idx.filter(|&i|i < state.tabs.len());
+            let limit = (strip_w.min(total_tabs_w) - tw).max(0.);
+            for i in (0..state.tabs.len()).filter(|i| Some(*i) != held).chain(held) {
+                let tab = &state.tabs[i];
+                let base_tx = strip_left + i as f32 * (tw + tab_gap) - scroll_x;
+                let tx = if held == Some(i) {
+                    (base_tx + state.drag_tab_offset_x).clamp(strip_left, strip_left + limit)
                 } else {
-                    0.0
+                    base_tx + state.tab_slides.offset(tab.id)
                 };
-                let tx = base_tx + drag_dx;
-                self.tab_rects.push((base_tx, tw));
+                self.tab_rects[i] = (tx, tw);
                 if tx + tw < strip_left || tx > strip_right {
                     continue;
                 }
@@ -1868,7 +1887,7 @@ pub mod win {
                         0.92 + 0.06 * tab_ht,
                     )
                 };
-                let ty_off = if tab_prs && !dragging_this && !active { 1.0 } else { 0.0 };
+                let ty_off = 0.;
                 if active || dragging_this {
                     // Active folder-tab: rounded top, open bottom, fuses seamlessly into toolbar at y = 38.0
                     let top_y = 5.0;
@@ -1891,9 +1910,6 @@ pub mod win {
                         crate::appearance::palette().text_primary.with_alpha(0.16 + 0.08 * tab_ht).to_d2d()
                     };
                     self.stroke_rr(tx + 0.5, top_y + 0.5, tx + tw - 0.5, 46.0, 8.0, active_edge);
-                    // Crisp top accent bar on active tab
-                    let bar_pad = 10.0f32.min(tw * 0.2);
-                    self.fill_rr(tx + bar_pad, top_y + 0.5, tx + tw - bar_pad, top_y + 2.7, 1.2, accent);
                     unsafe {
                         self.target.PopAxisAlignedClip();
                     }
@@ -1934,7 +1950,7 @@ pub mod win {
                 } else if cur_p.eq_ignore_ascii_case("shell:RecycleBinFolder") {
                     self.draw_luma_recycle_icon(tx + 9.0, 14.0 + ty_off, 15.0);
                 } else {
-                    self.draw_luma_folder_icon(tx + 9.0, 14.0 + ty_off, 15.0);
+                    self.draw_shell_folder(cur_p,tx + 9.0, 14.0 + ty_off, 15.0,1.);
                 }
                 let title_r = tx + tw - close_w;
                 let title = tab.active().display_title();
@@ -1959,7 +1975,7 @@ pub mod win {
                     } else {
                         crate::appearance::palette().text_primary.with_alpha(0.06 + 0.12 * cht).to_d2d()
                     };
-                    let cy_off = if cprs { 1.0 } else { 0.0 };
+                    let cy_off = 0.;
                     self.fill_rr(tx + tw - 28.0, 11.0 + cy_off, tx + tw - 6.0, 33.0 + cy_off, 5.0, c_bg);
                     self.draw_text("×", &self.font_center, tx + tw - 28.0, 10.0 + cy_off, tx + tw - 6.0, 33.0 + cy_off, text_main);
                     if ch_r > ch_l {
@@ -1971,9 +1987,11 @@ pub mod win {
                 self.target.PopAxisAlignedClip();
             }
             // Pinned `+` button right after last tab (or pinned at strip_right + 6 when overflowing)
-            let add_x = (strip_left + total_tabs_w - scroll_x + add_gap).min(strip_right + add_gap);
+            let edge = self.tab_rects.iter().fold(strip_left + total_tabs_w - scroll_x,
+                |edge,&(x,w)|edge.max(x+w));
+            let add_x = edge.min(strip_right) + add_gap;
             let (aht, aprs) = self.btn_hover_t(state, add_x, 9.0, add_x + add_btn_w, 34.0);
-            let ay_off = if aprs { 1.0 } else { 0.0 };
+            let ay_off = 0.;
             let add_bg = if aprs {
                 crate::appearance::palette().text_primary.with_alpha(0.06).to_d2d()
             } else {
@@ -2065,19 +2083,14 @@ pub mod win {
                 } else {
                     (0.0, false)
                 };
-                let dy = if prs { 1.0 } else { 0.0 };
-                let bg_c = if !enabled {
-                    crate::appearance::palette().text_primary.with_alpha(0.015).to_d2d()
-                } else if prs {
-                    crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d()
-                } else {
-                    crate::appearance::palette().text_primary.with_alpha(0.045 + 0.085 * ht).to_d2d()
-                };
-                self.fill_rr(nx, 45.0 + dy, nx + 28.0, 73.0 + dy, 6.0, bg_c);
-                if enabled { self.bind_reveal(luma_ui::RectF::new(nx, 45. + dy, 28., 28.), 6., ht, 1.); }
-                if enabled && (ht > 0.02 || prs) {
-                    self.stroke_rr(nx, 45.0 + dy, nx + 28.0, 73.0 + dy, 6.0, crate::appearance::palette().text_primary.with_alpha(0.18 * ht.max(if prs { 1.0 } else { 0.0 })).to_d2d());
+                let bounds=luma_ui::RectF::new(nx,45.,28.,28.);
+                if let Some(c)=&self.menu_canvas {
+                    let press=state.control_press_t(Self::rect_hover_key(nx,45.,nx+28.,73.),prs);
+                    c.draw_command_slot(&luma_ui::toolbar::CommandSlot{
+                        icon:Some(icon),label:"",priority:0,right:false,enabled,selected:false
+                    },bounds,&pal,ht,press,false);
                 }
+                if enabled {self.ink.borrow_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(bounds,6.));}
                 if enabled {
                     let slot = self.focusable_hits.len();
                     if state.kb_focus_idx == Some(slot) {
@@ -2086,8 +2099,6 @@ pub mod win {
                     self.focusable_hits.push(tgt.clone());
                     self.push_hit(nx, 45.0, nx + 28.0, 73.0, tgt);
                 }
-                let txt_c = if enabled { text_main } else { rgba(0.45, 0.50, 0.58, 0.42) };
-                self.draw_ui_icon(icon, nx + 14.0, 59.0 + dy, 14.5, txt_c);
                 nx += 32.0;
             }
 
@@ -2123,7 +2134,7 @@ pub mod win {
             if let Some(canvas)=&self.menu_canvas {
                 let r=luma_ui::RectF::new(addr_inner_r+2.,47.,24.,24.);
                 let (hover,press)=self.btn_hover_t(state,r.x,r.y,r.right(),r.bottom());
-                canvas.draw_button_rounded(r,5.,"⌄",luma_ui::ButtonTone::Ghost,&pal,hover,if press{1.}else{0.},1.);
+                canvas.draw_button_rounded(r,5.,"⌄",luma_ui::ButtonTone::Ghost,&pal,hover,state.control_press_t(Self::rect_hover_key(r.x,r.y,r.right(),r.bottom()),press),1.);
                 self.push_hit(r.x,r.y,r.right(),r.bottom(),HitTarget::AddressHistory);
             }
             // Register blank AddressBar click underneath breadcrumbs so clicking empty right space enters edit mode!
@@ -2168,21 +2179,21 @@ pub mod win {
                             let parent=&crumbs[ci-1].1;
                             if std::path::Path::new(parent).is_absolute() && let Some(canvas)=&self.menu_canvas {
                                 let (h,p)=self.btn_hover_t(state,bx,46.,bx+12.,72.);
-                                canvas.draw_button_rounded(luma_ui::RectF::new(bx,46.,12.,26.),4.,"›",luma_ui::ButtonTone::Ghost,&pal,h,if p{1.}else{0.},1.);
+                                canvas.draw_button_rounded(luma_ui::RectF::new(bx,46.,12.,26.),4.,"›",luma_ui::ButtonTone::Ghost,&pal,h,state.control_press_t(Self::rect_hover_key(bx,46.,bx+12.,72.),p),1.);
                                 self.push_hit(bx.max(bc_clip_l),46.,(bx+12.).min(bc_clip_r),72.,HitTarget::CrumbList(parent.clone()));
                             }else{self.draw_text("/", &self.font_center, bx, 45.0, bx + 12.0, 73.0, text_dim);}
                         }
                         bx += 12.0;
                     }
-                    let is_last = ci + 1 == crumbs.len();
+
                     if bx + est_w >= bc_clip_l && bx <= bc_clip_r {
                         let vis_l = bx.max(bc_clip_l);
                         let vis_r = (bx + est_w).min(bc_clip_r);
                         let (bht, bp) = self.btn_hover_t(state, vis_l, 47.0, vis_r, 71.0);
                         if let Some(canvas)=&self.menu_canvas{
                             let rect=luma_ui::RectF::new(bx,47.,est_w,24.);
-                            let tone=if is_last{luma_ui::ButtonTone::Tinted}else{luma_ui::ButtonTone::Ghost};
-                            canvas.draw_button_rounded(rect,5.,seg_lbl,tone,&pal,bht,if bp{1.}else{0.},1.);
+                            let tone=luma_ui::ButtonTone::Ghost;
+                            canvas.draw_button_rounded(rect,5.,seg_lbl,tone,&pal,bht,state.control_press_t(Self::rect_hover_key(vis_l,47.,vis_r,71.),bp),1.);
                             self.ink.borrow_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(
                                 luma_ui::RectF::new(vis_l,47.,(vis_r-vis_l).max(0.),24.),5.));
                         }
@@ -2209,14 +2220,14 @@ pub mod win {
 
             // Address Bar Copy Path icon button (4-state feedback)
             let (cht, cp) = self.btn_hover_t(state, addr_r - copy_btn_w, 46.0, addr_r - 2.0, 72.0);
-            let cdy = if cp { 1.0 } else { 0.0 };
-            let cbg = if cp { crate::appearance::palette().text_primary.with_alpha(0.03).to_d2d() } else { crate::appearance::palette().text_primary.with_alpha(0.06 + 0.08 * cht).to_d2d() };
-            self.fill_rr(addr_r - copy_btn_w, 48.0 + cdy, addr_r - 3.0, 70.0 + cdy, 5.0, cbg);
-            self.bind_reveal(luma_ui::RectF::new(addr_r - copy_btn_w, 48. + cdy, copy_btn_w - 3., 22.), 5., cht, 1.);
-            if cht > 0.01 || cp {
-                self.stroke_rr(addr_r - copy_btn_w, 48.0 + cdy, addr_r - 3.0, 70.0 + cdy, 5.0, crate::appearance::palette().text_primary.with_alpha(0.22 * if cp { 1.0 } else { cht }).to_d2d());
+            if let Some(c)=&self.menu_canvas {
+                let rect=luma_ui::RectF::new(addr_r-copy_btn_w,46.,copy_btn_w-2.,26.);
+                let press=state.control_press_t(Self::rect_hover_key(rect.x,rect.y,rect.right(),rect.bottom()),cp);
+                c.draw_command_slot(&luma_ui::toolbar::CommandSlot{
+                    icon:Some(luma_ui::LumaIcon::Copy),label:"",priority:0,right:false,enabled:true,selected:false
+                },rect,&pal,cht,press,false);
+                self.ink.borrow_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(rect,6.));
             }
-            self.draw_ui_icon(luma_ui::icons::LumaIcon::Copy, addr_r - copy_btn_w * 0.5 - 1.5, 59.0 + cdy, 14.0, accent);
             self.push_hit(addr_r - copy_btn_w, 46.0, addr_r - 2.0, 72.0, HitTarget::CopyAddressPath);
 
             // Search box with real TextInputState selection, caret & 4-state ClearSearch button
@@ -2268,19 +2279,11 @@ pub mod win {
                 let clr_l = sb_r - 24.0;
                 let clr_r = sb_r - 3.0;
                 let (xht, xp) = self.btn_hover_t(state, clr_l, 48.0, clr_r, 70.0);
-                let xdy = if xp { 1.0 } else { 0.0 };
-                let xbg = if xp { crate::appearance::palette().text_primary.with_alpha(0.04).to_d2d() } else { crate::appearance::palette().text_primary.with_alpha(0.05 + 0.11 * xht).to_d2d() };
-                self.fill_rr(clr_l, 49.0 + xdy, clr_r, 69.0 + xdy, 5.0, xbg);
-                if xht > 0.01 || xp {
-                    self.stroke_rr(clr_l, 49.0 + xdy, clr_r, 69.0 + xdy, 5.0, crate::appearance::palette().text_primary.with_alpha(0.24 * if xp { 1.0 } else { xht }).to_d2d());
+                if let Some(c)=&self.menu_canvas {
+                    let rect=luma_ui::RectF::new(clr_l,48.,clr_r-clr_l,22.);
+                    let press=state.control_press_t(Self::rect_hover_key(clr_l,48.,clr_r,70.),xp);
+                    c.draw_button_rounded(rect,5.,"×",luma_ui::ButtonTone::Ghost,&pal,xht,press,1.);
                 }
-                let xcol = rgba(
-                    text_dim.r + (text_main.r - text_dim.r) * xht,
-                    text_dim.g + (text_main.g - text_dim.g) * xht,
-                    text_dim.b + (text_main.b - text_dim.b) * xht,
-                    1.0,
-                );
-                self.draw_text("×", &self.font_center, clr_l, 48.0 + xdy, clr_r, 70.0 + xdy, xcol);
                 self.push_hit(clr_l, 48.0, clr_r, 70.0, HitTarget::ClearSearch);
             }
 
@@ -2294,7 +2297,8 @@ pub mod win {
                 let (hover, down) = self.btn_hover_t(state, r.x, r.y, r.right(), r.bottom());
                 let focused = slot.enabled && state.kb_focus_idx == Some(self.focusable_hits.len());
                 if let Some(canvas) = &self.menu_canvas {
-                    canvas.draw_command_slot(&slot, r, &pal, hover, down, focused);
+                    let press=state.control_press_t(Self::rect_hover_key(r.x,r.y,r.right(),r.bottom()),slot.enabled&&down);
+                    canvas.draw_command_slot(&slot,r,&pal,hover,press,focused);
                 }
                 if slot.enabled {
                     self.ink.borrow_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(r, 6.));
@@ -2328,32 +2332,15 @@ pub mod win {
             let sb_vis_h = (body_bottom - body_top).max(40.0);
             let mut est_h = 8.0 + 22.0;
             est_h += 3. * luma_ui::SIDE_NAV_ROW_STRIDE + 6.;
-            if !state.quick_access_collapsed {
-                est_h += (state.sidebar_places.len() as f32) * 27.0;
-            }
-            est_h += 6.0 + 24.0;
-            if !state.this_pc_collapsed {
-                let mut stack: Vec<(String, usize)> = state
-                    .sidebar_drives
-                    .iter()
-                    .map(|d| (normalize_path_key(&d.path), 0))
-                    .collect();
-                let mut tree_rows: usize = 0;
-                while let Some((key, depth)) = stack.pop() {
-                    tree_rows += 1;
-                    if depth < MAX_SIDEBAR_TREE_DEPTH
-                        && state.sidebar_expanded_dirs.contains(&key)
-                        && let Some(kids) = state.sidebar_dir_children.get(&key)
-                    {
-                        for (_, cpath) in kids {
-                            stack.push((normalize_path_key(cpath), depth + 1));
-                        }
-                    }
-                }
-                est_h += (tree_rows as f32) * 25.0;
-            }
-            est_h += 6.0 + 78.0 + luma_ui::SIDE_NAV_ROW_STRIDE + 6.0 + luma_ui::file_tags::height(
-                FileTag::ALL.len() + state.tag_catalog.names.len(), !state.tags_collapsed);
+            let qa=state.sidebar_folds.amount(&SidebarGroup::QuickAccess,!state.quick_access_collapsed);
+            let pc=state.sidebar_folds.amount(&SidebarGroup::ThisPc,!state.this_pc_collapsed);
+            let drives:Vec<_>=state.sidebar_drives.iter().map(|d|(d.label.clone(),d.path.clone())).collect();
+            let tree=state.tree_branch(&drives,0,pc);
+            let qa_h=state.sidebar_places.len() as f32*27.*qa;
+            est_h+=qa_h+6.+24.+tree.height;
+            let tags=state.sidebar_folds.amount(&SidebarGroup::Tags,!state.tags_collapsed);
+            let tags_h=30.+(luma_ui::file_tags::height(FileTag::ALL.len()+state.tag_catalog.names.len(),true)-30.)*tags;
+            est_h+=6.+78.+luma_ui::SIDE_NAV_ROW_STRIDE+6.+tags_h;
             self.sidebar_max_scroll = (est_h - sb_vis_h + 12.0).max(0.0);
             let sb_scroll = state.sidebar_scroll_y.clamp(0.0, self.sidebar_max_scroll);
             let mut sy = body_top + 8.0 - sb_scroll + state.overscroll_sidebar.offset_dip;
@@ -2404,25 +2391,23 @@ pub mod win {
             }
             sy += 6.;
             // Group 1: 快速访问
-            let qa_arrow = if state.quick_access_collapsed { "▸" } else { "▾" };
             let qa_ht = sy.max(body_top);
             let qa_hb = (sy + 20.0).min(body_bottom);
             if qa_hb > qa_ht {
-                let (hot, down) = self.btn_hover_t(state, 6., qa_ht, sidebar_w - 6., qa_hb);
-                self.bind_row(luma_ui::RectF::new(6., sy, sidebar_w - 12., 20.), 6., false, hot, down, 1.);
-                self.draw_text(
-                    &format!("{qa_arrow} 快速访问"),
-                    &self.font_small,
-                    10.0,
-                    sy,
-                    sidebar_w - 10.0,
-                    sy + 20.0,
-                    text_dim,
-                );
+                let (hot,down)=self.btn_hover_t(state,6.,qa_ht,sidebar_w-6.,qa_hb);
+                let press=state.control_press_t(Self::rect_hover_key(6.,qa_ht,sidebar_w-6.,qa_hb),down);
+                if let Some(c)=&self.menu_canvas {
+                    let row=luma_ui::side_nav::TreeRow{bounds:luma_ui::RectF::new(6.,sy,sidebar_w-12.,20.),
+                        hit:luma_ui::RectF::new(6.,qa_ht,sidebar_w-12.,qa_hb-qa_ht),split:25.};
+                    c.draw_tree_row(row,"快速访问",None,luma_ui::LumaIcon::Folder,Some(qa),false,false,hot,press,&pal,1.);
+                }
                 self.push_hit(6.0, qa_ht, sidebar_w - 6.0, qa_hb, HitTarget::ToggleSidebarGroup(SidebarGroup::QuickAccess));
             }
             sy += 22.0;
-            if !state.quick_access_collapsed {
+            if qa_h>0. {
+                let qa_end=sy+qa_h;
+                let qa_top=sy.max(body_top);
+                sy-=7.*(1.-qa);
                 let mut order:Vec<usize>=(0..state.sidebar_places.len()).collect();
                 if let (Some((path,_,_,true)),Some(to))=(&state.quick.dragging,state.quick.drop_at)
                     && let Some(from)=state.sidebar_places.iter().position(|p|p.path==*path)
@@ -2432,7 +2417,8 @@ pub mod win {
                 for (slot,i) in order.into_iter().enumerate() {
                     let place=&state.sidebar_places[i];
                     let bounds=luma_ui::RectF::new(8.,sy,sidebar_w-16.,26.);
-                    let view=luma_ui::RectF::new(0.,body_top,sidebar_w,body_bottom-body_top);
+                    let view=luma_ui::RectF::new(0.,qa_top,sidebar_w,(body_bottom.min(qa_end)-qa_top).max(0.));
+                    let native_icon=self.nav_bitmap(&place.path,!state.quick.config.file(&place.path));
                     if let Some(row)=state.quick.rows.get(i) && let Some(canvas)=self.menu_canvas.as_ref() {
                         let mut row=row.borrow_mut();
                         let hot=state.active_popup==ActivePopup::None && luma_ui::SideNavRow::visible_rect(bounds,view)
@@ -2443,222 +2429,64 @@ pub mod win {
                         let spec=luma_ui::SideNavRowSpec{label:&place.label,
                             icon:if state.quick.config.file(&place.path){luma_ui::LumaIcon::File}else{luma_ui::LumaIcon::Folder},
                             selected:dragging || active_norm==normalize_path_key(&place.path)};
-                        if let Some(r)=canvas.draw_side_nav_row(bounds,view,&spec,&row,&pal,1.) {
+                        if let Some(r)=canvas.draw_side_nav_row_with_icon(bounds,view,&spec,&row,&pal,qa,native_icon.as_ref()) {
                             if let Some(surface)=luma_ui::SideNavRow::click_surface(bounds,view){self.ink.borrow_mut().rows.push(surface);}
                             self.push_hit(r.x,r.y,r.right(),r.bottom(),HitTarget::SidebarPlace(state.sidebar_places[slot].path.clone()));
                         }
                     }
                     sy += 27.0;
                 }
+                sy=qa_end;
             }
 
             // Group 2: 此电脑
             sy += 6.0;
-            let pc_arrow = if state.this_pc_collapsed { "▸" } else { "▾" };
-            let pc_sel = active_norm == normalize_path_key("shell:ThisPc");
-            let pc_ht = sy.max(body_top);
-            let pc_hb = (sy + 22.0).min(body_bottom);
-            if pc_hb > pc_ht {
-                let (pcht_lbl, pcp_lbl) = self.btn_hover_t(state, 26.0, pc_ht, sidebar_w - 8.0, pc_hb);
-                let (pcht_chv, pcp_chv) = self.btn_hover_t(state, 6.0, pc_ht, 26.0, pc_hb);
-                let pcht = pcht_lbl.max(pcht_chv);
-                let pcp = pcp_lbl || pcp_chv;
-                self.bind_row(luma_ui::RectF::new(8., sy + if pcp { 1. } else { 0. }, sidebar_w - 16., 22.),
-                    6., pc_sel, pcht, pcp, 1.);
-                self.draw_text(
-                    pc_arrow,
-                    &self.font_center,
-                    8.0,
-                    sy,
-                    24.0,
-                    sy + 22.0,
-                    text_dim,
-                );
-                self.push_hit(6.0, pc_ht, 26.0, pc_hb, HitTarget::ToggleSidebarGroup(SidebarGroup::ThisPc));
-                self.draw_luma_pc_icon(26.0, sy + 3.0, 16.0);
-                self.draw_text(
-                    "此电脑",
-                    &self.font_ui,
-                    46.0,
-                    sy,
-                    sidebar_w - 10.0,
-                    sy + 22.0,
-                    if pc_sel { accent } else { text_main },
-                );
-                self.push_hit(26.0, pc_ht, sidebar_w - 8.0, pc_hb, HitTarget::SidebarPlace("shell:ThisPc".to_string()));
+            let viewport=luma_ui::RectF::new(0.,body_top,sidebar_w,body_bottom-body_top);
+            if let Some(row)=luma_ui::side_nav::TreeRow::new(sy,sidebar_w,0,viewport){
+                let h=row.hit;
+                let (hot,down)=self.btn_hover_t(state,h.x,h.y,h.right(),h.bottom());
+                let press=state.control_press_t(Self::rect_hover_key(h.x,h.y,h.right(),h.bottom()),down);
+                if let Some(c)=&self.menu_canvas {
+                    c.draw_tree_row(row,"此电脑",None,luma_ui::LumaIcon::ThisPc,Some(pc),false,
+                        active_norm==normalize_path_key("shell:ThisPc"),hot,press,&pal,1.);
+                }
+                self.push_hit(h.x,h.y,row.split,h.bottom(),HitTarget::ToggleSidebarGroup(SidebarGroup::ThisPc));
+                self.push_hit(row.split,h.y,h.right(),h.bottom(),HitTarget::SidebarPlace("shell:ThisPc".to_string()));
             }
-            sy += 24.0;
-            if !state.this_pc_collapsed {
-                // r135: True 200ms cubic-bezier(0.2,0,0,1) expand & 160ms ease-in collapse height-clip + slide + fade!
-                // Even when a drive has 48 subdirs (> viewport height), animating the visible clip height
-                // `full_h.min(sb_vis_h) * anim_t` guarantees smooth frame-by-frame motion across the full 200ms/160ms.
-                enum TreeOp {
-                    Node { label: String, path: String, depth: usize, is_drive: bool, alpha: f32, slide_y: f32 },
-                    EndClip { target_sy: f32 },
+            sy+=24.;
+            tree.visit(sy,1,viewport,1.,&mut |row,depth,label,path,alpha|{
+                let key=normalize_path_key(path);
+                let h=row.hit;
+                let (hot,down)=self.btn_hover_t(state,h.x,h.y,h.right(),h.bottom());
+                let press=state.control_press_t(Self::rect_hover_key(h.x,h.y,h.right(),h.bottom()),down);
+                let drive=depth==1;
+                let img=if drive{self.get_drive_native_icon_bitmap(path,false)}else{self.nav_bitmap(path,true)};
+                let can_expand=depth<=MAX_SIDEBAR_TREE_DEPTH;
+                if let Some(c)=&self.menu_canvas {
+                    c.draw_tree_row(row,label,img.as_ref(),if drive {luma_ui::LumaIcon::Drive}else{luma_ui::LumaIcon::Folder},
+                        can_expand.then(||state.tree_progress(&key)),state.pending_dirs.contains_key(&key),active_norm==key,hot,press,&pal,alpha);
+                    self.ink.borrow_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(h,5.));
                 }
-                let mut ops: Vec<TreeOp> = Vec::new();
-                for drv in state.sidebar_drives.iter().rev() {
-                    ops.push(TreeOp::Node {
-                        label: drv.label.clone(),
-                        path: drv.path.clone(),
-                        depth: 0,
-                        is_drive: true,
-                        alpha: 1.0,
-                        slide_y: 0.0,
-                    });
-                }
-                while let Some(op) = ops.pop() {
-                    match op {
-                        TreeOp::EndClip { target_sy } => {
-                            self.pop_clip();
-                            sy = target_sy;
-                        }
-                        TreeOp::Node { label: node_label, path: node_path, depth, is_drive, alpha, slide_y } => {
-                            let max_indent = (sidebar_w - 96.0).max(56.0);
-                            let indent = ((depth as f32) * 14.0).min(max_indent);
-                            let row_l = 8.0 + indent;
-                            let chev_r = (row_l + 16.0).min(sidebar_w - 16.0);
-                            let node_key = normalize_path_key(&node_path);
-                            let node_sel = active_norm == node_key;
-                            let is_expanded = state.sidebar_expanded_dirs.contains(&node_key);
-                            let draw_y = sy + slide_y;
-                            let hit_t = draw_y.max(body_top);
-                            let hit_b = (draw_y + 24.0).min(body_bottom);
-                            if hit_b > hit_t {
-                                let (sht_lbl, sp_lbl) = self.btn_hover_t(state, chev_r, hit_t, sidebar_w - 8.0, hit_b);
-                                let (sht_chv, sp_chv) = if depth < MAX_SIDEBAR_TREE_DEPTH {
-                                    self.btn_hover_t(state, row_l, hit_t, chev_r, hit_b)
-                                } else {
-                                    (0.0, false)
-                                };
-                                let sht = sht_lbl.max(sht_chv);
-                                let sp = sp_lbl || sp_chv;
-                                let sdy = if sp { 1.0 } else { 0.0 };
-                                self.bind_row(luma_ui::RectF::new(row_l, draw_y + sdy, sidebar_w - 8. - row_l, 24.),
-                                    6., node_sel, sht, sp, alpha);
-                                if depth < MAX_SIDEBAR_TREE_DEPTH {
-                                    let ch_c = rgba(
-                                        text_dim.r + (text_main.r - text_dim.r) * sht_chv,
-                                        text_dim.g + (text_main.g - text_dim.g) * sht_chv,
-                                        text_dim.b + (text_main.b - text_dim.b) * sht_chv,
-                                        1.0,
-                                    );
-                                    self.draw_text(
-                                        if is_expanded { "▾" } else { "▸" },
-                                        &self.font_center,
-                                        row_l,
-                                        draw_y + sdy,
-                                        chev_r,
-                                        draw_y + 24.0 + sdy,
-                                        rgba(ch_c.r, ch_c.g, ch_c.b, ch_c.a * alpha),
-                                    );
-                                    self.push_hit(row_l, hit_t, chev_r, hit_b, HitTarget::ToggleSidebarDir(node_path.clone()));
-                                }
-                                let icon_x = chev_r + 2.0;
-                                if is_drive {
-                                    if let Some(dbmp) = self.get_drive_native_icon_bitmap(&node_path, false) {
-                                        let dst = rect_f(icon_x, draw_y + 4.0 + sdy, icon_x + 15.0, draw_y + 19.0 + sdy);
-                                        unsafe {
-                                            self.target.DrawBitmap(&dbmp, Some(&dst), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
-                                        }
-                                    } else {
-                                        self.draw_luma_drive_icon(icon_x, draw_y + 4.0 + sdy, 15.0);
-                                    }
-                                } else {
-                                    self.draw_luma_folder_icon(icon_x, draw_y + 4.0 + sdy, 15.0);
-                                }
-                                let lbl_c = if node_sel { accent } else { text_main };
-                                self.draw_text(
-                                    &node_label,
-                                    &self.font_small,
-                                    icon_x + 19.0,
-                                    draw_y + sdy,
-                                    sidebar_w - 10.0,
-                                    draw_y + 24.0 + sdy,
-                                    rgba(lbl_c.r, lbl_c.g, lbl_c.b, lbl_c.a * alpha),
-                                );
-                                self.push_hit(chev_r, hit_t, sidebar_w - 8.0, hit_b, HitTarget::SidebarPlace(node_path.clone()));
-                            }
-                            sy += 25.0;
+                if can_expand {self.push_hit(h.x,h.y,row.split,h.bottom(),HitTarget::ToggleSidebarDir(path.to_owned()));}
+                self.push_hit(row.split,h.y,h.right(),h.bottom(),HitTarget::SidebarPlace(path.to_owned()));
+            });
+            sy+=tree.height;
 
-                            // Render children while expanded OR while collapsing smoothly (`anim_t > 0.005`)!
-                            let anim_t = state
-                                .sidebar_tree_anim
-                                .get(&node_key)
-                                .map(|a| a.value.clamp(0.0, 1.0))
-                                .unwrap_or(if is_expanded { 1.0 } else { 0.0 });
-                            if depth < MAX_SIDEBAR_TREE_DEPTH
-                                && (is_expanded || anim_t > 0.005)
-                                && let Some(kids) = state.sidebar_dir_children.get(&node_key)
-                                && !kids.is_empty()
-                            {
-                                let full_h = (kids.len() as f32) * 25.0;
-                                let is_animating = anim_t < 0.999 && shell_core::anim::effective_motion_level() > 0;
-                                if is_animating {
-                                    let vis_cap = full_h.min((body_bottom - sy).max(160.0));
-                                    let clip_h = (vis_cap * anim_t).max(1.0);
-                                    let sub_top = sy;
-                                    self.push_clip(0.0, sub_top, sidebar_w, (sub_top + clip_h).min(body_bottom));
-                                    ops.push(TreeOp::EndClip { target_sy: sub_top + clip_h });
-                                    let c_slide = -10.0 * (1.0 - anim_t);
-                                    let c_alpha = (alpha * anim_t).clamp(0.05, 1.0);
-                                    for (cname, cpath) in kids.iter().rev() {
-                                        ops.push(TreeOp::Node {
-                                            label: cname.clone(),
-                                            path: cpath.clone(),
-                                            depth: depth + 1,
-                                            is_drive: false,
-                                            alpha: c_alpha,
-                                            slide_y: c_slide,
-                                        });
-                                    }
-                                } else {
-                                    for (cname, cpath) in kids.iter().rev() {
-                                        ops.push(TreeOp::Node {
-                                            label: cname.clone(),
-                                            path: cpath.clone(),
-                                            depth: depth + 1,
-                                            is_drive: false,
-                                            alpha,
-                                            slide_y: 0.0,
-                                        });
-                                    }
-                                }
-                            }
-                        }
+            sy+=6.;
+            for (path,label,glyph) in [("shell:NetworkPlacesFolder","网络",luma_ui::LumaIcon::Network),
+                ("shell:Wsl","Linux (WSL)",luma_ui::LumaIcon::ThisPc)] {
+                if let Some(mut row)=luma_ui::side_nav::TreeRow::new(sy,sidebar_w,0,viewport) {
+                    row.split=row.bounds.x+4.;
+                    let h=row.hit;
+                    let (hot,down)=self.btn_hover_t(state,h.x,h.y,h.right(),h.bottom());
+                    let press=state.control_press_t(Self::rect_hover_key(h.x,h.y,h.right(),h.bottom()),down);
+                    if let Some(c)=&self.menu_canvas {
+                        c.draw_tree_row(row,label,None,glyph,None,false,active_norm==normalize_path_key(path),hot,press,&pal,1.);
                     }
+                    self.push_hit(h.x,h.y,h.right(),h.bottom(),HitTarget::SidebarPlace(path.to_owned()));
                 }
+                sy+=26.;
             }
-
-            // Group 3: 网络 (Windows native top-level)
-            sy += 6.0;
-            let net_ht = sy.max(body_top);
-            let net_hb = (sy + 24.0).min(body_bottom);
-            if net_hb > net_ht {
-                let net_sel = active_norm == normalize_path_key("shell:NetworkPlacesFolder");
-                let (sh_net_sel, sp_net_sel) = self.btn_hover_t(state, 8.0, net_ht, sidebar_w - 8.0, net_hb);
-                self.bind_row(luma_ui::RectF::new(8., sy + if sp_net_sel { 1. } else { 0. }, sidebar_w - 16., 24.),
-                    6., net_sel, sh_net_sel, sp_net_sel, 1.);
-                self.draw_luma_network_icon(14.0, sy + 4.0, 16.0);
-                self.draw_text("网络", &self.font_ui, 36.0, sy, sidebar_w - 10.0, sy + 24.0, if net_sel { accent } else { text_main });
-                self.push_hit(8.0, net_ht, sidebar_w - 8.0, net_hb, HitTarget::SidebarPlace("shell:NetworkPlacesFolder".to_string()));
-            }
-            sy += 26.0;
-
-            // Group 3b: Linux (WSL)
-            let wsl_ht = sy.max(body_top);
-            let wsl_hb = (sy + 24.0).min(body_bottom);
-            if wsl_hb > wsl_ht {
-                let wsl_sel = active_norm == normalize_path_key("shell:Wsl");
-                let (sh_wsl_sel, sp_wsl_sel) = self.btn_hover_t(state, 8.0, wsl_ht, sidebar_w - 8.0, wsl_hb);
-                self.bind_row(luma_ui::RectF::new(8., sy + if sp_wsl_sel { 1. } else { 0. }, sidebar_w - 16., 24.),
-                    6., wsl_sel, sh_wsl_sel, sp_wsl_sel, 1.);
-                self.draw_luma_pc_icon(14.0, sy + 4.0, 16.0);
-                self.draw_text("Linux (WSL)", &self.font_ui, 36.0, sy, sidebar_w - 10.0, sy + 24.0, if wsl_sel { accent } else { text_main });
-                self.push_hit(8.0, wsl_ht, sidebar_w - 8.0, wsl_hb, HitTarget::SidebarPlace("shell:Wsl".to_string()));
-            }
-            sy += 26.0;
-
             // Group 3c: 打印机 (Windows 打印队列拖放目标；行绘制/命中/裁剪/动效由 luma-ui::side_nav 提供)
             let pr_bounds = luma_ui::RectF::new(8.0, sy, (sidebar_w - 16.0).max(0.0), luma_ui::SIDE_NAV_ROW_HEIGHT);
             let sidebar_viewport = luma_ui::RectF::new(0.0, body_top, sidebar_w, (body_bottom - body_top).max(0.0));
@@ -2699,19 +2527,18 @@ pub mod win {
             }
             sy += luma_ui::SIDE_NAV_ROW_STRIDE;
 
-            // Group 4: 回收站 (Windows native standalone top-level)
-            let rb_ht = sy.max(body_top);
-            let rb_hb = (sy + 24.0).min(body_bottom);
-            if rb_hb > rb_ht {
-                let rb_sel = active_norm == normalize_path_key("shell:RecycleBinFolder");
-                let (sh_rb_sel, sp_rb_sel) = self.btn_hover_t(state, 8.0, rb_ht, sidebar_w - 8.0, rb_hb);
-                self.bind_row(luma_ui::RectF::new(8., sy + if sp_rb_sel { 1. } else { 0. }, sidebar_w - 16., 24.),
-                    6., rb_sel, sh_rb_sel, sp_rb_sel, 1.);
-                self.draw_luma_recycle_icon(14.0, sy + 4.0, 16.0);
-                self.draw_text("回收站", &self.font_ui, 36.0, sy, sidebar_w - 10.0, sy + 24.0, if rb_sel { accent } else { text_main });
-                self.push_hit(8.0, rb_ht, sidebar_w - 8.0, rb_hb, HitTarget::SidebarPlace("shell:RecycleBinFolder".to_string()));
+            if let Some(mut row)=luma_ui::side_nav::TreeRow::new(sy,sidebar_w,0,viewport) {
+                row.split=row.bounds.x+4.;
+                let h=row.hit;
+                let (hot,down)=self.btn_hover_t(state,h.x,h.y,h.right(),h.bottom());
+                let press=state.control_press_t(Self::rect_hover_key(h.x,h.y,h.right(),h.bottom()),down);
+                if let Some(c)=&self.menu_canvas {
+                    c.draw_tree_row(row,"回收站",None,luma_ui::LumaIcon::RecycleBin,None,false,
+                        active_norm==normalize_path_key("shell:RecycleBinFolder"),hot,press,&pal,1.);
+                }
+                self.push_hit(h.x,h.y,h.right(),h.bottom(),HitTarget::SidebarPlace("shell:RecycleBinFolder".to_owned()));
             }
-            sy += 26.0;
+            sy+=26.;
 
             // F6 以首个可见导航项为入口，Tab 可遍历同组。
             for hit in &self.hits {
@@ -2731,9 +2558,12 @@ pub mod win {
                     id, label: state.tag_catalog.label(id), rgb: id.color_rgb(),
                     custom: matches!(id, FileTag::Custom(_)),
                 }).collect();
-                let clip = luma_ui::RectF::new(8., body_top, sidebar_w - 20., body_bottom - body_top);
-                let hits = luma_ui::file_tags::draw(canvas, &pal, clip, sy, &items, !state.tags_collapsed,
-                    state.tag_filter, !active_pane.selected_paths.is_empty(), |r| self.btn_hover_t(state, r.x, r.y, r.right(), r.bottom()));
+                let clip=luma_ui::RectF::new(8.,body_top,sidebar_w-20.,(body_bottom.min(sy+tags_h)-body_top).max(0.));
+                let hits=luma_ui::file_tags::draw(canvas,&pal,clip,sy,&items,tags>0.,
+                    state.tag_filter,!active_pane.selected_paths.is_empty(),|r|{
+                        let (hot,down)=self.btn_hover_t(state,r.x,r.y,r.right(),r.bottom());
+                        (hot,state.control_press_t(Self::rect_hover_key(r.x,r.y,r.right(),r.bottom()),down))
+                    });
                 for (r, action) in hits {
                     let hit = HitTarget::TagAction(action);
                     if state.kb_focus_idx == Some(self.focusable_hits.len()) {
@@ -2874,7 +2704,7 @@ pub mod win {
                 let rect = luma_ui::RectF::new(x, foot_t + 2., category_w - 6., 21.);
                 let (hover, pressed) = self.modal_btn_state(state, x, rect.y, x+rect.w, rect.y+rect.h);
                 let amount = state.hover_t(Self::rect_hover_key(x,rect.y,x+rect.w,rect.y+rect.h), hover);
-                canvas.draw_button(rect, &format!("当前目录 · {}", t.category()), luma_ui::ButtonTone::Tinted,
+                canvas.draw_button(rect, &format!("当前目录 · {}", t.category()), luma_ui::ButtonTone::Ghost,
                     &crate::appearance::palette(), amount, pressed as u8 as f32, 1.);
                 self.push_hit(x, rect.y, x+rect.w, rect.y+rect.h, HitTarget::ShowCategory);
             }
@@ -2936,14 +2766,6 @@ pub mod win {
                 text_dim,
             );
             if hint.is_none() {
-                self.fill_rr(
-                    width - status_copy_w - 10.0,
-                    foot_t + 3.0,
-                    width - 10.0,
-                    foot_t + 22.0,
-                    4.0,
-                    crate::appearance::palette().text_primary.with_alpha(0.06).to_d2d(),
-                );
                 self.draw_text(
                     "⧉ 复制路径",
                     &self.font_center,
@@ -2951,7 +2773,7 @@ pub mod win {
                     foot_t + 2.0,
                     width - 10.0,
                     foot_t + 22.0,
-                    accent,
+                    text_dim,
                 );
                 self.push_hit(
                     width - status_copy_w - 10.0,
@@ -3618,7 +3440,7 @@ pub mod win {
                             (HitTarget::FolderShortcut(pane_id, place.path.clone()), place.label.as_str(), "", None, None, false)
                         }
                         Item::Drive(pos) => {
-                            let idx = visible.original(pos);
+                            let idx = cell.retiring.map_or_else(||visible.original(pos),|i|visible.retiring_drives[i]);
                             let row = &pane.entries[idx];
                             let key = row.full_path.to_string_lossy();
                             if is_active && !is_ghost_pass && pane.primary_selected.as_deref() == Some(key.as_ref()) {
@@ -3631,8 +3453,10 @@ pub mod win {
                         }
                     };
                     if let Some(canvas) = &self.menu_canvas {
-                        self.ink.get_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(cell.rect, 6.));
-                        cell.draw(canvas, &palette, name, size, ratio, bitmap.as_ref(), selected, hover, pressed);
+                        let press=state.control_press_t(Self::rect_hover_key(hit.x,hit.y,hit.right(),hit.bottom()),pressed);
+                        cell.draw(canvas, &palette, name, size, ratio, bitmap.as_ref(), selected, hover, press);
+                        if cell.retiring.is_some(){continue}
+                        self.ink.get_mut().rows.push(luma_ui::click_feedback::ClickSurface::new(hit,6.));
                         let zones = cell.context_zones(canvas.measure_text_width(name, luma_ui::TextStyle::Body));
                         let drive = if let HitTarget::FileRow { idx, .. } = &target { Some(*idx) } else { None };
                         self.push_hit(hit.x, hit.y, hit.right(), hit.bottom(), target);
@@ -3752,12 +3576,14 @@ pub mod win {
                             let (checkbox, name) = luma_ui::details_header::row_zones(
                                 row_rect,l-row_x_off,name_r,text_end,state.show_checkboxes);
                             let row_hovered = row_hit_b > row_hit_t && row_rect.contains(hx,hy);
-                            let row_pressed = row_hovered && state.pressed_pos.is_some();
-                            let row_dy = if row_pressed { 1.0 } else { 0.0 };
+                            let press=state.tile_motion.press_amount((pane_id,orig_idx));
                             let is_primary = pane.primary_selected.as_deref() == Some(path_str.as_ref());
                             let hot = state.hover_t(Self::rect_hover_key(l + 4., row_hit_t, r - sb_gutter, row_hit_b), row_hovered);
-                            self.bind_row(luma_ui::RectF::new(l + 4., y + 1. + row_dy, r - sb_gutter - l - 4., row_h - 2.),
-                                5., sel, hot, row_pressed, 1.);
+                            let bounds=luma_ui::RectF::new(l+4.,y+1.,r-sb_gutter-l-4.,row_h-2.);
+                            self.bind_row(bounds,5.,sel,hot,false,1.);
+                            if let Some(c)=&self.menu_canvas {
+                                c.draw_flat_feedback(bounds,5.,&crate::appearance::palette(),luma_ui::flat_app::Feedback::new(0.,press),1.);
+                            }
                             if is_primary && is_active {
                                 self.draw_focus_ring(l + 4.0, y + 1.0, r - sb_gutter, y + row_h - 1.0, 5.0);
                             }
@@ -4127,12 +3953,13 @@ pub mod win {
             let box_t = t + 40.0;
             let box_b = (meta_top - 12.0).max(box_t + 80.0);
 
-            // Stretched Preview Canvas
+            if selected_row.is_some() {
             self.fill_rr(l + 12.0, box_t, r - 12.0, box_b, 10.0, crate::appearance::palette().window_bg.with_alpha(1.0).to_d2d());
             self.draw_card_ink(state, luma_ui::RectF::new(l + 12., box_t, r - l - 24., box_b - box_t), 10.);
             self.stroke_rr(l + 12.0, box_t, r - 12.0, box_b, 10.0, border);
+            }
             let body = match state.displayed_preview() {
-                PreviewContentUi::Empty => "选择一个文件即可预览\n（短按空格切换预览，长按空格即时窥视）".to_string(),
+                PreviewContentUi::Empty => "选择文件以预览".to_string(),
                 PreviewContentUi::Loading => "正在加载预览…".to_string(),
                 PreviewContentUi::Folder { folder_count, file_count, partial, preview_entries } =>
                     folder_body(*folder_count,*file_count,*partial,preview_entries,18),
@@ -4312,8 +4139,8 @@ pub mod win {
             &self._d2d_factory
         }
 
-        pub fn font_center(&self) -> &IDWriteTextFormat {
-            &self.font_center
+        pub fn drag_font(&self) -> &IDWriteTextFormat {
+            &self.font_drag
         }
 
         // 把命令树统一映射为库内菜单行与命中目标，展示与执行共用同一份命令来源。
@@ -4338,7 +4165,7 @@ pub mod win {
                     "Shift+Del" => "Shift+Del",
                     "Alt+Enter" => "Alt+Enter",
                     "F5" => "F5",
-                    "▸" => "▸",
+                    "▸" | "›" => "›",
                     "↑" => "↑",
                     "↓" => "↓",
                     "✓" => "✓",
@@ -4377,9 +4204,9 @@ pub mod win {
                     HitTarget::CtxAction("set_wallpaper") => (None, "▣"),
                     HitTarget::CtxAction("properties") => (None, "ⓘ"),
                     HitTarget::CtxAction("sendto") => (None, "➤"),
-                    HitTarget::CtxRunShellExt(_) => (None, "◆"),
+                    HitTarget::CtxRunShellExt(_) => (None, ""),
                     HitTarget::BlankAction("new_menu") => (Some(LumaIcon::Plus), ""),
-                    _ => (None, "•"),
+                    _ => (None, ""),
                 };
                 let bitmap = match &target {
                     HitTarget::BlankGroup(i) => state.active_ext_verbs.get(*i).and_then(|e| e.icon_bgra.as_ref()),
@@ -4402,7 +4229,9 @@ pub mod win {
                     || matches!(target, HitTarget::CtxAction("delete_permanent"))
                     || (matches!(target, HitTarget::CtxAction("delete")) && command.label.starts_with("永久删除"));
                 menu.rows.push(FileRow {
-                    label: command.label.clone(),
+                    label: if matches!(command.hint.as_str(), "▸" | "›") {
+                        command.label.trim_end_matches(['▸','›']).trim_end().to_owned()
+                    } else {command.label.clone()},
                     hint: static_hint(&command.hint),
                     separator: command.separator_before,
                     disabled: !command.enabled,

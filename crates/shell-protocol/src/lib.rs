@@ -140,6 +140,7 @@ pub enum TileSize {
     #[default]
     Small1x1,
     Wide2x1,
+    Grid(u8,u8),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +200,7 @@ pub fn default_cc_tiles() -> Vec<String> {
         "mic".to_string(),
         "snip".to_string(),
         "project".to_string(),
+        "dnd".to_string(),
     ]
 }
 fn default_stiffness_entrance() -> f32 { 320.0 }
@@ -1254,8 +1256,8 @@ mod peek_occlusion_mode_tests {
         ];
 
 
-pub fn cc_tile_sizes(ids:&[String], sizes:&std::collections::BTreeMap<String,u8>) -> [u8;12] {
-    let mut out=[0;12];
+pub fn cc_tile_sizes(ids:&[String], sizes:&std::collections::BTreeMap<String,u8>) -> [u8;CC_CATALOG.len()] {
+    let mut out=[0;CC_CATALOG.len()];
     for (slot,id) in out.iter_mut().zip(ids) {
         *slot=sizes.get(id).copied().filter(|s|(1..=3).contains(s))
             .unwrap_or(if matches!(id.as_str(),"wifi"|"bluetooth"){2}else{1});

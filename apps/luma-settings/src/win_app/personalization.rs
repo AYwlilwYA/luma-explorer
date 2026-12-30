@@ -155,12 +155,13 @@ impl PersonalPage {
         use LumaIcon as I;
         use PersonalPage::*;
         match self {
-            Background | ScreenSaver => I::Monitor,
-            Colors | ColorFilters | DynamicLighting => I::ControlCenter,
+            Background | ScreenSaver => I::Wallpaper,
+            Colors | ColorFilters => I::ColorWheel,
+            DynamicLighting => I::SparkleLight,
             Themes | ContrastThemes => I::PreviewPane,
-            MouseCursors | PointerStyle => I::Up,
+            MouseCursors | PointerStyle => I::MouseArrow,
             TextCursor | TextInput | Fonts => I::Rename,
-            LockScreen => I::FocusMoon,
+            LockScreen => I::ScreenLock,
             Taskbar | DesktopIcons => I::ShowDesktop,
             Start => I::ViewGrid,
             SoundScheme => I::Volume,
@@ -331,11 +332,11 @@ impl PersonalPage {
             Taskbar => {
                 group = &[Colors, Start];
                 related = &[
-                    (Page::Bar, I::ShowDesktop, "设置 Luma 顶栏位置和 Dock 样式"),
+                    (Page::Bar, I::ShowDesktop, "设置 Luma 状态栏位置和 Dock 样式"),
                     (
                         Page::Stats,
                         I::ControlCenter,
-                        "顶栏的处理器、内存和网络速率",
+                        "状态栏的处理器、内存和网络速率",
                     ),
                     (Page::Clock, I::FocusMoon, "日期和时区"),
                 ];

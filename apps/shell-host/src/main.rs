@@ -600,7 +600,7 @@ fn run_windows_host() {
     use platform_win32::{
         create_floating_alttab_window, is_test_radial_enabled, register_test_radial_hotkeys,
         capture_monitor_backdrop_bgra, is_system_light_theme, luma_debug_enabled, set_alttab_hook_active, extract_shell_file_icon_bgra, ExtractedIcon, IconExtractorWorker, IconWorkOutcome, process_exe_name_for_pid, process_exe_path_for_pid, LiveThumbSlot, WindowCaptureWorker, WindowFlyOverlay, ALTTAB_EVENT_BACKTICK,
-        ALTTAB_EVENT_CANCEL, ALTTAB_EVENT_CHAR, ALTTAB_EVENT_COMMIT, ALTTAB_EVENT_DELETE, ALTTAB_EVENT_TAB, GLOBAL_EVENT_LBUTTON_DOWN, format_net_rate_compact, is_any_modifier_or_extra_key_down, is_left_mouse_button_down, is_physical_lbutton_down, last_lbutton_down_ms, last_lbutton_up_ms, last_win_down_ms, last_win_up_ms, log_input_event, set_input_log_enabled, connect_wifi_with_options_async, disconnect_wifi_async, forget_wifi_profile_async, WifiConnectOptions, WifiConnectStatus, list_accessibility_entries, list_bluetooth_devices, list_bluetooth_devices_ex, list_ime_layouts, list_project_entries, UpdateCheckResult, detected_task_manager_display_name, apply_default_file_manager_takeover, revert_default_file_manager_takeover, check_github_release_update, download_and_launch_update_async, eject_usb_drive_async, list_ethernet_adapters, list_removable_usb_drives, list_wifi_adapters, list_wifi_networks_for_adapter, toggle_show_desktop, list_windows_notifications, probe_ime_cn_mode, toggle_ime_cn_en_mode, open_cast_flyout_async, open_pen_workspace, open_privacy_settings, open_touch_keyboard, probe_quick_settings_state, active_ime_short_label, execute_power_action, is_hibernate_available, launch_app_as_admin, load_user_avatar_bgra, set_display_projection_async, switch_ime_layout_for_hwnd, toggle_airplane_mode_async, toggle_bluetooth_radio_async, toggle_color_filter_async, toggle_energy_saver_async, toggle_ime_input_method, toggle_live_captions_async, toggle_magnifier_async, toggle_mono_audio_async, toggle_narrator_async, toggle_nearby_sharing_async, create_new_item_in_dir, execute_shell_menu_command, open_native_explorer_context_menu, scan_shell_context_menu_cache, set_native_desktop_hidden, toggle_dnd_async, toggle_wifi_radio_async, user_desktop_dir, BannerAction, NotifDedupTracker, QuickFlyoutEntry, QuickSettingsState, ShellMenuCache, WindowsNotificationItem, SystemTelemetrySampler, SystemTelemetrySnapshot, RADIAL_EVENT_ARM_HOLD,
+        ALTTAB_EVENT_CANCEL, ALTTAB_EVENT_CHAR, ALTTAB_EVENT_COMMIT, ALTTAB_EVENT_DELETE, ALTTAB_EVENT_TAB, GLOBAL_EVENT_LBUTTON_DOWN, format_net_rate_compact, is_any_modifier_or_extra_key_down, is_left_mouse_button_down, is_physical_lbutton_down, last_lbutton_down_ms, last_lbutton_up_ms, last_win_down_ms, last_win_up_ms, log_input_event, set_input_log_enabled, connect_wifi_with_options_async, disconnect_wifi_async, forget_wifi_profile_async, WifiConnectOptions, WifiConnectStatus, list_accessibility_entries, list_bluetooth_devices, list_ime_layouts, list_project_entries, UpdateCheckResult, detected_task_manager_display_name, apply_default_file_manager_takeover, revert_default_file_manager_takeover, check_github_release_update, download_and_launch_update_async, eject_usb_drive_async, list_ethernet_adapters, list_removable_usb_drives, list_wifi_adapters, list_wifi_networks_for_adapter, toggle_show_desktop, list_windows_notifications, probe_ime_cn_mode, toggle_ime_cn_en_mode, open_cast_flyout_async, open_pen_workspace, open_privacy_settings, open_touch_keyboard, probe_quick_settings_state, active_ime_short_label, execute_power_action, is_hibernate_available, launch_app_as_admin, load_user_avatar_bgra, set_display_projection_async, switch_ime_layout_for_hwnd, toggle_airplane_mode_async, toggle_color_filter_async, toggle_energy_saver_async, toggle_ime_input_method, toggle_live_captions_async, toggle_magnifier_async, toggle_mono_audio_async, toggle_narrator_async, toggle_nearby_sharing_async, create_new_item_in_dir, execute_shell_menu_command, open_native_explorer_context_menu, scan_shell_context_menu_cache, set_native_desktop_hidden, toggle_dnd_async, toggle_wifi_radio_async, user_desktop_dir, BannerAction, NotifDedupTracker, QuickFlyoutEntry, QuickSettingsState, ShellMenuCache, WindowsNotificationItem, SystemTelemetrySampler, SystemTelemetrySnapshot, RADIAL_EVENT_ARM_HOLD,
         RADIAL_EVENT_CANCEL, RADIAL_EVENT_CANCEL_HOLD, RADIAL_EVENT_COMMIT, RADIAL_EVENT_STEP,
         RADIAL_EVENT_WHEEL,
     };
@@ -693,6 +693,7 @@ fn run_windows_host() {
     static TEST_GPU_LOST_ENABLED: AtomicBool = AtomicBool::new(false);
     static TEST_THEME_ENABLED: AtomicBool = AtomicBool::new(false);
     const WM_SHELL_TELEMETRY_READY: u32 = WM_APP + 28;
+    const WM_BT_CONFIRMED:u32=WM_APP+157;
     const WM_SHELL_QUICKLIST_READY: u32 = WM_APP + 29;
     const WM_SHELL_FILE_MANAGER_UPDATE: u32 = WM_APP + 31;
     const WM_SHELL_ALTTAB_BACKDROP_READY: u32 = WM_APP + 32;
@@ -775,6 +776,7 @@ fn run_windows_host() {
     const TIMER_HOT_CORNERS_ID: usize = 20;
     const TIMER_SWITCHER_WARM_ID: usize = 21;
     const TIMER_QUICK_POWER_ID: usize = 22;
+    const TIMER_START_POWER_CONFIRM: usize = 0x6D42;
     const TIMER_MENU_AIM: usize = 0x6D41;
     const TIMER_TRIAL_EXIT: usize = 0x5452;
     const TRIAL_MS: u32 = 15 * 60 * 1000;
@@ -1333,9 +1335,9 @@ fn run_windows_host() {
                 | ContextMenuMode::StartMenuLetterIndex { .. }
                 | ContextMenuMode::StartMenuFolder { .. } => 3,
                 ContextMenuMode::StartMenuGeneral => 5,
-                ContextMenuMode::CcTile { editing:true,level_style,.. } => 5+usize::from(*level_style),
-                ContextMenuMode::CcTile { tile_idx,level_style,.. } if *tile_idx>=12 => 8+usize::from(*level_style),
-                ContextMenuMode::CcTile { id, .. } => 5 + match id.as_str() {
+                ContextMenuMode::CcTile { editing:true,level_style,.. } => CC_PREFIX+usize::from(*level_style),
+                ContextMenuMode::CcTile { tile_idx,level_style,.. } if *tile_idx>=CC_BASE => CC_PREFIX+3+usize::from(*level_style),
+                ContextMenuMode::CcTile { id, .. } => CC_PREFIX + match id.as_str() {
                     "wifi" | "bluetooth" | "mic" => 3,
                     "night_light" | "energy_saver" | "airplane" | "hotspot" | "snip" => 2,
                     _ => 3,
@@ -1446,21 +1448,61 @@ fn run_windows_host() {
         mixer_expanded: bool,
         sessions: Vec<AppAudioSession>,
         mixer_scroll: usize,
+        mixer_bar:luma_ui::scrollbar::ScrollBar,
         visible_mixer_rows: usize,
         anchor_bar_idx: usize,
         mixer_spring: SpringValue,
         open_spring: SpringValue,
         dismissed_press: Option<u32>,
         ripples: luma_ui::RipplePool,
-        opened_from_cc: bool,
+        embedded_sound: Option<luma_ui::control_center::volume::EmbeddedPage>,
+        sound_mixer_expanded:bool,
     }
 
     impl VolumePopupInstance {
+        fn input_scale(&self)->f32 {
+            96. / self.embedded_sound.map_or(self.surface.dpi,|s|s.dpi).max(96.)
+        }
+        fn draw_embedded(&self,c:&luma_ui::LumaCanvas,p:&LumaPalette,volume:f32,muted:bool,progress:f32){
+            let Some(page)=self.embedded_sound else{return;};
+            let layout=page.layout(self.devices.len());
+            let count=self.visible_mixer_rows.min(self.sessions.len().saturating_sub(self.mixer_scroll));
+            use popup_ink::VolumePart as Part;
+            let hover=self.cursor_dip.map_or(Part::None,|(x,y)|
+                layout.target(x,y,true,self.devices.len().min(popup_ink::VolumeLayout::MAX_DEVICES),if self.mixer_expanded{count}else{0}).0);
+            let hover=match hover {
+                Part::SessionSlider(i,r)=>Part::SessionSlider(i+self.mixer_scroll,r),
+                Part::SessionMute(i)=>Part::SessionMute(i+self.mixer_scroll),
+                other=>other,
+            };
+            page.draw(c,p,progress*self.open_spring.value,|alpha|{
+                luma_ui::control_center::volume::draw_volume_popup(
+                    c,p,layout,volume,muted,self.devices.len(),
+                    |i|(&self.devices[i].name,self.devices[i].is_default,hover==popup_ink::VolumePart::Device(i)),
+                    self.mixer_expanded || self.mixer_spring.value>0.08,self.mixer_spring.value,
+                    self.sessions.len(),|i|{let s=&self.sessions[i];(&s.name,s.volume,s.muted)},
+                    self.mixer_scroll,count,hover,self.pressed,alpha,false,true,&self.ripples,&self.mixer_bar
+                );
+            });
+        }
+        fn mixer_metrics(&self,bottom:bool)->luma_ui::scrollbar::ScrollMetrics {
+            let visible=if self.mixer_expanded {self.visible_mixer_rows}else{0};
+            self.layout(bottom).mixer_metrics(self.mixer_scroll,visible,self.sessions.len())
+        }
+        fn seek_mixer(&mut self,offset:f32,bottom:bool){
+            let max=self.sessions.len().saturating_sub(self.visible_mixer_rows);
+            let metrics=self.mixer_metrics(bottom);
+            if metrics.max()>0. {
+                self.mixer_scroll=((offset/metrics.max()*max as f32).round() as usize).min(max);
+                self.hovered_action=VolumePopupAction::None;
+            }
+        }
         fn layout(&self, bottom: bool) -> popup_ink::VolumeLayout {
+            if let Some(page)=self.embedded_sound{return page.layout(self.devices.len());}
             let scale = 96. / self.surface.dpi.max(96.);
             popup_ink::VolumeLayout::popup(
                 self.surface.width_px as f32 * scale, self.surface.height_px as f32 * scale,
-                self.devices.len(), self.open_spring.value, self.mixer_spring.value, bottom, self.opened_from_cc,
+                self.devices.len(), self.open_spring.value, self.mixer_spring.value, bottom, false,
             )
         }
 
@@ -1472,7 +1514,7 @@ fn run_windows_host() {
             let rows = if self.mixer_expanded && self.mixer_spring.value > 0.08 {
                 self.visible_mixer_rows.min(self.sessions.len().saturating_sub(self.mixer_scroll))
             } else { 0 };
-            let (part, ink) = layout.target(x, y, self.opened_from_cc, devices, rows);
+            let (part, ink) = layout.target(x, y, self.embedded_sound.is_some(), devices, rows);
             let action = match part {
                 Part::None => Act::None,
                 Part::Back => Act::BackToControlCenter,
@@ -1595,7 +1637,7 @@ fn run_windows_host() {
                 out.push((key.clone(),String::new(),label));
             }
         }
-        if cc.edit_cc_draft.len()<12{out.extend(cc_tiles_catalog::pool_for_draft(&cc.edit_cc_draft));}
+        out.extend(cc_tiles_catalog::pool_for_draft(&cc.edit_cc_draft));
         out
     }
     use crate::quick_pages::{Pages, QuickListMode, WifiFormState};
@@ -1671,7 +1713,25 @@ fn run_windows_host() {
 
     use luma_ui::control_center::popup_ink::{self, PopupInk};
     use luma_ui::control_center::{CenterNav, CenterPage, ControlLayout, EditLayout, KeyAction};
+    use luma_ui::control_center::grid::{BASE as CC_BASE, MAX as CC_MAX, recommendations as cc_spans, MENU_PREFIX as CC_PREFIX};
+    impl ControlCenterInstance {
+        fn animated_nav(&self, editing: bool, ids: &[String]) -> CenterNav {
+            let mut nav=if editing { self.edit_nav.clone() } else { self.nav.clone() };
+            if nav.detail.is_none() {
+                nav.animate_grid(&mut self.edit_board.borrow_mut(),ids,&self.level_keys);
+            }
+            nav
+        }
+        fn displayed_nav(&self) -> CenterNav {
+            let mut nav=self.nav.clone();
+            if nav.detail.is_none() && let Some(b)=nav.board.as_mut() {
+                b.frames=self.display_frames.get();
+            }
+            nav
+        }
+    }
     struct ControlCenterInstance {
+        display_frames: std::cell::Cell<[Option<luma_ui::RectF>;CC_MAX]>,
         nav: CenterNav,
         edit_nav: CenterNav,
         hwnd: HWND,
@@ -1950,6 +2010,7 @@ fn run_windows_host() {
         letter_zoom: luma_ui::menu::start_frame::LetterZoom,
         scroll_y_spring: SpringValue,
         tile_scroll: SpringValue,
+        tile_editor: luma_ui::start_tiles::TileEditor,
         scroll_overscroll: SpringValue,
         ripples: luma_ui::RipplePool,
         letter_grid_open: bool,
@@ -2030,6 +2091,17 @@ fn run_windows_host() {
             self.file_refresh = None;
         }
 
+        fn set_power_open(&mut self, open:bool) {
+            self.power_menu_open=open;
+            self.pending_power_confirm=None;
+            if open {self.power_hibernate_available=is_hibernate_available();}
+            let to=if open{1.}else{0.};
+            if luma_ui::effective_motion_level()==0 {self.power_menu_spring.snap(to);}
+            else {self.power_menu_spring.set_target(to);}
+            self.hovered_hit=StartMenu2Hit::None;
+            self.dirty=true;
+        }
+
         fn focus_pane(&mut self, hit: StartMenu2Hit) {
             self.last_mouse_pos = Some(cursor_screen_pos());
             self.pointer_dip = None;
@@ -2042,6 +2114,7 @@ fn run_windows_host() {
         fn clear_pointer_frame(&mut self) {
             self.pane = Default::default();
             self.pressed_hit = None;
+            self.tile_editor=Default::default();
             self.pointer_frame = StartMenuFrame::default();
             self.frame_search.clear();
             self.frame_clip.clear();
@@ -2643,6 +2716,7 @@ fn run_windows_host() {
             letter_zoom: Default::default(),
             scroll_y_spring: SpringValue::scroll(0.0),
             tile_scroll: SpringValue::scroll(0.),
+            tile_editor: Default::default(),
             scroll_overscroll: SpringValue::hover_wave(0.0),
             ripples: {
                 let mut r = luma_ui::RipplePool::default();
@@ -2671,7 +2745,7 @@ fn run_windows_host() {
             last_mouse_pos: None,
             pending_footer_confirm: None,
             power_menu_open: false,
-            power_menu_spring: SpringValue::entrance(0.0),
+            power_menu_spring: SpringValue::snappy(0.0),
             power_hibernate_available: is_hibernate_available(),
             pending_power_confirm: None,
             dirty: false,
@@ -3364,6 +3438,7 @@ fn run_windows_host() {
             edit_grid:Default::default(),edit_auto:false,level_keys:vec![],
             edit_sizes: Default::default(),
             edit_save_error:false,
+            display_frames: std::cell::Cell::new([None;CC_MAX]),
             edit_board: Default::default(),
             edit_drag_id: None,
             edit_drag_col: 0,
@@ -3559,6 +3634,7 @@ fn run_windows_host() {
             mixer_expanded: false,
             sessions: Vec::new(),
             mixer_scroll: 0,
+            mixer_bar:Default::default(),
             visible_mixer_rows: 0,
             anchor_bar_idx: 0,
             mixer_spring: SpringValue::entrance(0.0),
@@ -3569,7 +3645,8 @@ fn run_windows_host() {
                 r.style = luma_ui::ClickEffectStyle::WaterRim;
                 r
             },
-            opened_from_cc: false,
+            embedded_sound: None,
+            sound_mixer_expanded:true,
         })
     }
 
@@ -4130,9 +4207,12 @@ fn run_windows_host() {
         activation_cards:Vec<WindowsNotificationItem>,
         snips: Vec<crate::snip_inbox::Entry>,
         notif_open: Option<notif_nav::Pending>,
+        bt_link: Option<bool>,
         bt_devices_cache: Arc<std::sync::Mutex<Vec<QuickFlyoutEntry>>>,
         desktops: Vec<DesktopWindowInstance>,
         desktop_grid: DesktopGridState,
+        desktop_grip: luma_ui::grid_resize::GripSlots,
+        desktop_grip_frame: u64,
         desktop_scan: Arc<crate::desktop_icons::Pending>,
         alttab_backdrop_pending: Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>,
         desktop_icons: std::collections::HashMap<String, u64>,
@@ -4166,6 +4246,8 @@ fn run_windows_host() {
         win_capture: WindowCaptureWorker,
         tray_bridge: Option<TrayBridgeSupervisor>,
         tray_items: Vec<TrayItemWire>,
+        tray_usage: std::collections::HashMap<String,u32>,
+        tray_priority: Vec<u64>,
         window_icons: std::collections::HashMap<WindowId, u64>,
         window_tex_keys: std::collections::HashMap<WindowId, u64>,
         window_tex_order: std::collections::VecDeque<(WindowId, usize)>,
@@ -4189,6 +4271,7 @@ fn run_windows_host() {
         taskman_claim: uwp_session::TaskmanClaim,
         msg_taskbar_created: u32,
         watchdog_active: bool,
+        pure_top_strip: bool,
         min_target_pending: bool,
         min_target_synced: Option<(WindowId, (u32, u32), Rect)>,
     }
@@ -4993,7 +5076,7 @@ fn run_windows_host() {
         fn is_volume_popup_open(&self) -> bool {
             self.volume_popup
                 .as_ref()
-                .map(|vp| vp.visible && !vp.closing)
+                .map(|vp| vp.visible && !vp.closing && vp.embedded_sound.is_none())
                 .unwrap_or(false)
         }
 
@@ -5319,7 +5402,7 @@ fn run_windows_host() {
             let is_light = matches!(self.config.theme_mode, shell_protocol::ThemeMode::Light);
             self.control_center.as_ref().filter(|c|c.edit_active).map(|c| &c.edit_cc_draft)
                 .unwrap_or(&self.config.cc_tiles).iter()
-                .take(12)
+                .take(CC_BASE)
                 .map(|id| {
                     let (g, l) = cc_tiles_catalog::meta(id);
                     let active = match id.as_str() {
@@ -5348,7 +5431,11 @@ fn run_windows_host() {
                             }
                         }
                         "bluetooth" => {
-                            if !qs.bt_enabled {
+                            if qs.bt_pending {
+                                if qs.bt_enabled {"正在关闭…".into()}else{"正在开启…".into()}
+                            } else if let Some(error)=qs.bt_error {error.into()}
+                            else if !qs.bt_known {"状态未知".into()}
+                            else if !qs.bt_enabled {
                                 "已关闭".to_string()
                             } else if !qs.bt_device.is_empty() {
                                 qs.bt_device.clone()
@@ -5392,8 +5479,8 @@ fn run_windows_host() {
         }
 
         fn live_edit_layout(&self,cc:&ControlCenterInstance,w:f32,h:f32)->ControlLayout {
-            let mut nav=cc.edit_nav.clone();
-            let h=if nav.gallery_visible(){luma_ui::control_center::Gallery::main_height(h)}else{h};
+            let mut nav=cc.animated_nav(true,&cc.edit_cc_draft);
+            let h=nav.gallery_frame(h,self.config.topbar_bottom).main;
             nav.sizes=shell_protocol::cc_tile_sizes(&cc.edit_cc_draft,&cc.edit_sizes);
             let media=self.qs_state.lock().is_ok_and(|q|!q.media_title.is_empty());
             ControlLayout::new(w,h,cc.edit_cc_draft.len(),self.cc_brightness_sliders().len(),media,self.config.topbar_bottom).with_nav(&nav)
@@ -5412,7 +5499,7 @@ fn run_windows_host() {
             let split:Vec<_>=self.config.cc_tiles.iter().enumerate()
                 .filter_map(|(i,id)|luma_ui::control_center::tile_has_subpage(id).then_some(i)).collect();
             Some(ControlLayout::new(w,h,self.config.cc_tiles.len(),self.cc_brightness_sliders().len(),media,self.config.topbar_bottom)
-                .with_nav(&cc.nav).page(&split))
+                .with_nav(&cc.displayed_nav()).page(&split))
         }
 
         fn reveal_cc_edit_focus(&mut self) {
@@ -5475,7 +5562,13 @@ fn run_windows_host() {
                 visual.sliders=self.cc_brightness_sliders();
                 visual.media.0=self.qs_state.lock().map(|s|s.media_title.clone()).unwrap_or_default();
             }
-            visual.sync_board(&mut cc.edit_board.borrow_mut(),w,h);
+            visual.nav.board=visual.live.and_then(|l|l.board);
+            visual.nav.pool_start=cc.edit_drag_start;
+            if visual.nav.gallery_visible() {
+                let mut gallery=luma_ui::control_center::Gallery::at(w,h,visual.cc_pool_items.len(),visual.nav.gallery_scroll.value,visual.nav.gallery_frame(h,self.config.topbar_bottom).main);
+                gallery.animate(&mut cc.edit_board.borrow_mut(),&visual.cc_pool_items);
+                visual.nav.gallery_frames=gallery.frames;
+            }
             Some(visual)
         }
 
@@ -5561,6 +5654,12 @@ fn run_windows_host() {
             bar.last_island_region.set(Some(desired));
         }
 
+        fn publish_top_strip(&self) {
+            if self.pure_top_strip {
+                platform_win32::top_strip::publish(self.shell_hook_hwnd, !self.config.topbar_bottom);
+            }
+        }
+
         fn apply_topbar_position_live(&mut self) {
             let bottom = self.config.topbar_bottom;
             self.gpu.set_open_from_bottom(bottom);
@@ -5574,10 +5673,19 @@ fn run_windows_host() {
                     let _ = self.gpu.resize_surface(&mut bar.surface, bw as u32, bh as u32, dpi);
                 }
                 reposition_shell_window_topmost(bar.hwnd, bx, by, bw, bh);
+                if !bottom {
+                    clear_window_region(bar.hwnd);
+                    bar.last_island_region.set(None);
+                }
+                luma_ui::edge_shelf::pass_through(bar.hwnd, bottom && bar.edge.folded);
+                let (_, reveal) = luma_ui::edge_shelf::transition(bar.slide_y_spring.value, (bh.max(1)+12) as f32);
+                let compact = if bottom { bar.compact.value.clamp(0.,1.) } else { 0. };
+                let _ = self.gpu.set_shelf_motion(&mut bar.surface, reveal, Some(bottom), compact);
                 if !bottom && self.config.takeover_taskbar && self.watchdog_active {
                     let _ = register_top_appbar(bar.hwnd, appbar_rect);
                 }
             }
+            self.publish_top_strip();
             self.sync_bar_and_dock_blur();
             self.repaint_all_visible();
         }
@@ -5671,23 +5779,32 @@ fn run_windows_host() {
             let keys=self.level_keys();
             let editing=self.control_center.as_ref().is_some_and(|c|c.edit_active);
             let board=self.cc_board(width.min(CONTROL_CENTER_WIDTH_DIP),&keys,editing);
-            let normal_h=114.+board.height()+if show_m{72.}else{0.};
+            let normal_h=68.+board.height()+if show_m{72.}else{0.};
             let w_dip = CONTROL_CENTER_WIDTH_DIP.min(width);
             let h_dip = if self.control_center.as_ref().is_some_and(|cc|cc.edit_active && cc.edit_nav.gallery_visible()) {normal_h*1.5} else {normal_h};
             let w_px = (w_dip * scale).round() as i32;
-            let h_px = self.control_center.as_ref().filter(|cc|cc.subpage_active && cc.visible)
+            let sound=self.volume_popup.as_ref().is_some_and(|vp|vp.embedded_sound.is_some());
+            let h_px = self.control_center.as_ref().filter(|cc|(cc.subpage_active||sound) && cc.visible)
                 .map_or_else(|| (h_dip * scale).round() as i32, |cc| cc.surface.height_px as i32)
+                .max(if sound{(248.*scale).ceil() as i32}else{0})
                 .min(self.popup_max_h_for_bar(bar_idx));
             let px = self.popup_x_clamp_for_bar(bar_idx, mon.bounds.right - w_px - (10.0 * scale).round() as i32, w_px);
             let py = self.popup_y_for_bar(bar_idx, h_px);
             if let Some(cc) = &mut self.control_center {
                 if cc.level_keys!=keys{cc.edit_nav.gesture=None;cc.edit_nav.adjust=None;cc.nav.detail=None;}
                 cc.level_keys=keys;
-                if editing{cc.edit_nav.board=Some(board)}else{cc.nav.board=Some(board)}
+                if editing{
+                    cc.edit_nav.collapsed_height=(normal_h*scale).round()/scale;
+                    cc.edit_nav.board=Some(board);
+                    let main=cc.edit_nav.gallery_frame(h_px as f32/scale,self.config.topbar_bottom).main;
+                    let live=ControlLayout::new(w_dip,main,cc.edit_cc_draft.len(),cc.level_keys.len().saturating_sub(1),show_m,self.config.topbar_bottom).with_nav(&cc.edit_nav);
+                    cc.edit_nav.reveal_added(live);
+                }else{cc.nav.board=Some(board)}
                 if cc.surface.width_px != w_px as u32 || cc.surface.height_px != h_px as u32 {
                     let _ = self.gpu.resize_surface(&mut cc.surface, w_px as u32, h_px as u32, dpi);
                 }
                 reposition_shell_window_topmost(cc.hwnd, px, py, w_px, h_px);
+                if sound {self.relayout_volume_popup(bar_idx);}
             }
         }
 
@@ -5728,7 +5845,7 @@ fn run_windows_host() {
                 ov_open,
                 self.topbar_modules_alpha(),
                 self.config.topbar_bottom,
-                self.bars[bar_idx].compact.value,
+                if self.config.topbar_bottom { self.bars[bar_idx].compact.value } else { 0. },
                 self.tray_feedback(Some(self.bars[bar_idx].hwnd)),
                 &self.bars[bar_idx].ripples,
             );
@@ -5792,7 +5909,7 @@ fn run_windows_host() {
                         ov_open,
                         self.topbar_modules_alpha(),
                         self.config.topbar_bottom,
-                        bar.compact.value,
+                        if self.config.topbar_bottom { bar.compact.value } else { 0. },
                         self.tray_feedback(Some(bar.hwnd)),
                         &bar.ripples,
                     );
@@ -5853,7 +5970,7 @@ fn run_windows_host() {
                         ov_open,
                         self.topbar_modules_alpha(),
                         self.config.topbar_bottom,
-                        bar.compact.value,
+                        if self.config.topbar_bottom { bar.compact.value } else { 0. },
                         self.tray_feedback(Some(bar.hwnd)),
                         &bar.ripples,
                     )
@@ -6510,7 +6627,7 @@ fn run_windows_host() {
             let ph = (ph_dip * scale).round() as i32;
             let (px, py) = compute_dock_preview_rect(
                 anchor_cx,
-                dock_top_y,
+                dock_top_y - (5. * scale * dock.dwell_scale).round() as i32,
                 pw,
                 ph,
                 mon.work_area.left,
@@ -7106,6 +7223,7 @@ fn run_windows_host() {
             if !vp.visible && !vp.closing {
                 return Ok(());
             }
+            if vp.embedded_sound.is_some(){return self.render_control_center_internal();}
             let devs: Vec<VolumeDeviceVisual> = vp
                 .devices
                 .iter()
@@ -7126,7 +7244,7 @@ fn run_windows_host() {
                     muted: s.muted,
                 })
                 .collect();
-            self.gpu.set_show_back_arrow(vp.opened_from_cc);
+            self.gpu.set_show_back_arrow(false);
             let r = self.gpu.render_volume_popup(
                 &vp.surface,
                 self.state.audio.volume,
@@ -7141,12 +7259,22 @@ fn run_windows_host() {
                 vp.pressed,
                 vp.cursor_dip,
                 vp.open_spring.value,
-                &vp.ripples,
+                &vp.ripples,&vp.mixer_bar,
             );
             r
         }
 
         fn relayout_volume_popup(&mut self, bar_idx: usize) {
+            if let Some(vp)=&mut self.volume_popup && let Some(page)=&mut vp.embedded_sound {
+                if let Some(cc)=&self.control_center {
+                    page.dpi=cc.surface.dpi.max(96.);
+                    page.width=cc.surface.width_px as f32*96./page.dpi;
+                    page.height=cc.surface.height_px as f32*96./page.dpi;
+                    vp.visible_mixer_rows=page.visible(vp.devices.len(),vp.sessions.len());
+                    vp.mixer_scroll=vp.mixer_scroll.min(vp.sessions.len().saturating_sub(vp.visible_mixer_rows));
+                }
+                return;
+            }
             let b_idx = bar_idx.min(self.bars.len().saturating_sub(1));
             if self.bars.is_empty() {
                 return;
@@ -7188,7 +7316,50 @@ fn run_windows_host() {
             }
         }
 
+        fn open_cc_sound(&mut self) {
+            let Some(cc)=self.control_center.as_mut().filter(|cc|cc.visible&&!cc.closing&&!cc.edit_active) else{return;};
+            let Some(vp)=self.volume_popup.as_mut() else{
+                self.open_settings_window(shell_protocol::settings_page::SOUND);
+                return;
+            };
+            let dpi=cc.surface.dpi.max(96.);
+            let width=cc.surface.width_px as f32*96./dpi;
+            let height=cc.surface.height_px as f32*96./dpi;
+            let media=self.qs_state.lock().is_ok_and(|q|!q.media_title.is_empty());
+            let layout=ControlLayout::new(width,height,self.config.cc_tiles.len(),cc.level_keys.len().saturating_sub(1),media,self.config.topbar_bottom).with_nav(&cc.displayed_nav());
+            let source=if layout.board.is_some(){layout.tile(CC_BASE+layout.monitors)}else{layout.slider(layout.monitors)};
+            if vp.visible && vp.embedded_sound.is_none(){set_bar_window_visible(vp.hwnd,false);}
+            if vp.embedded_sound.is_none(){
+                std::mem::swap(&mut vp.sound_mixer_expanded,&mut vp.mixer_expanded);
+            }
+            vp.embedded_sound=Some(luma_ui::control_center::volume::EmbeddedPage{source,width,height,dpi});
+            vp.anchor_bar_idx=cc.anchor_bar_idx;
+            vp.visible=true;
+            vp.closing=false;
+            vp.pressed=false;
+            vp.cursor_dip=None;
+            vp.dragging_volume=false;
+            vp.dragging_session_idx=None;
+            vp.hovered_action=VolumePopupAction::None;
+            vp.ripples.ripples.clear();
+            vp.mixer_scroll=0;
+            vp.mixer_spring.snap(if vp.mixer_expanded{1.}else{0.});
+            reveal_panel(&mut vp.open_spring,false,0.01);
+            cc.ripples.ripples.clear();
+            cc.hovered_action=ControlCenterAction::None;
+            cc.cursor_dip=None;
+            if let Some(audio)=&self.audio_monitor{audio.refresh();}
+            self.relayout_control_center_window(false);
+            log_input_event("control_center","sound_embedded_open");
+            let _=self.render_control_center_internal();
+            self.ensure_anim_running();
+        }
         fn toggle_volume_popup(&mut self, bar_idx: usize) {
+            if let Some(vp)=&mut self.volume_popup && vp.embedded_sound.take().is_some(){
+                std::mem::swap(&mut vp.sound_mixer_expanded,&mut vp.mixer_expanded);
+                vp.visible=false;
+                vp.closing=false;
+            }
             if let Some(vp) = &self.volume_popup {
                 if vp.visible && !vp.closing {
                     self.begin_close_volume_popup();
@@ -7199,9 +7370,6 @@ fn run_windows_host() {
                 return;
             }
             self.close_all_popovers_except(Some("vol"));
-            if let Some(vp) = &mut self.volume_popup {
-                vp.opened_from_cc = false;
-            }
 
             if let Some(audio) = &self.audio_monitor { audio.refresh(); }
             if let Some(vp) = &mut self.volume_popup {
@@ -7237,6 +7405,10 @@ fn run_windows_host() {
             {
                 vp.closing = true;
                 vp.dragging_volume = false;
+                vp.dragging_session_idx=None;
+                vp.pressed=false;
+                vp.mixer_bar=Default::default();
+                vp.ripples.release_all();
                 vp.open_spring.set_target(0.0);
                 self.repaint_all_visible();
                 self.ensure_anim_running();
@@ -7268,6 +7440,7 @@ fn run_windows_host() {
             if let Some(vp) = &mut self.volume_popup
                 && vp.visible
                 && !vp.closing
+                && vp.embedded_sound.is_none()
                 && !point_in_hwnd(vp.hwnd)
             {
                 vp.dismissed_press = Some(last_lbutton_down_ms());
@@ -7482,7 +7655,13 @@ fn run_windows_host() {
                 let w = bar.surface.width_px as f32 * 96. / bar.surface.dpi.max(96.);
                 tray_model::bar_budget(w, self.config.topbar_bottom)
             }).fold(f32::INFINITY, f32::min);
-            tray_model::mixed(self.raw_topbar_modules(), &self.tray_items,
+            let mut ranked;
+            let items=if saved.is_empty() && self.tray_items.len()>3 && !self.tray_priority.is_empty(){
+                ranked=self.tray_items.clone();
+                ranked.sort_by_key(|item|!self.tray_priority.contains(&item.id));
+                &ranked
+            }else{&self.tray_items};
+            tray_model::mixed(self.raw_topbar_modules(), items,
                 self.system_poll.items(&self.tray_items), saved, &self.config.topbar_modules, width)
         }
 
@@ -8429,6 +8608,13 @@ fn run_windows_host() {
 
         fn quick_list_status_banner(&self) -> Option<(String, bool)> {
             let ql = self.quick_list.as_ref()?;
+            if ql.mode==QuickListMode::Bluetooth {
+                let st=self.qs_state.lock().ok()?;
+                if let Some(connect)=self.bt_link {return Some((if connect {"正在连接音频设备…"} else {"正在断开音频设备…"}.into(),false));}
+                if st.bt_pending {return Some((if st.bt_enabled {"正在关闭蓝牙…"} else {"正在开启蓝牙…"}.into(),false));}
+                if let Some(error)=st.bt_error{return Some((error.into(),true));}
+                return (!st.bt_known && !ql.loading).then(||("蓝牙开关状态未知".into(),true));
+            }
             if ql.mode != QuickListMode::Wifi {
                 return None;
             }
@@ -8536,11 +8722,7 @@ fn run_windows_host() {
                             saved: info.saved,
                         }),
                         title: e.title.clone(),
-                        subtitle: if ql.mode == QuickListMode::Bluetooth && !e.id.starts_with("sec:") {
-                            format!("{} · 前往蓝牙设置", e.subtitle)
-                        } else {
-                            e.subtitle.clone()
-                        },
+                        subtitle: e.subtitle.clone(),
                         active: e.active,
                         selected: is_exp || is_kb,
                         secondary_label,
@@ -8813,6 +8995,7 @@ fn run_windows_host() {
                         list_wifi_adapters()
                     } else { Vec::new() };
                     let selected_adapter = adapter.and_then(|name| adapters.iter().position(|a| a == &name));
+                    let mut bt_radio=None;
                     let items = match mode {
                         QuickListMode::Wifi => list_wifi_networks_for_adapter(selected_adapter, 0),
                         QuickListMode::Ethernet => list_ethernet_adapters(),
@@ -8831,7 +9014,11 @@ fn run_windows_host() {
                             combined
                         }
                         QuickListMode::Usb => list_removable_usb_drives(),
-                        QuickListMode::Bluetooth => list_bluetooth_devices(),
+                        QuickListMode::Bluetooth => {
+                            let (radio,items)=platform_win32::bluetooth::list_with_radio(false);
+                            bt_radio=radio;
+                            items
+                        },
                         QuickListMode::Ime => list_ime_layouts(),
                         QuickListMode::Accessibility => {
                             let st = probe_quick_settings_state();
@@ -8872,7 +9059,7 @@ fn run_windows_host() {
                         }
                     };
                     if let Ok(mut g) = shared.lock() {
-                        *g = Some(crate::quick_pages::Update { mode, items, adapters: adapters.clone(), selected_adapter });
+                        *g = Some(crate::quick_pages::Update { mode, items, bt_radio, scanning:bt_radio==Some(true), adapters: adapters.clone(), selected_adapter });
                     }
                     unsafe {
                         let _ = PostMessageW(
@@ -8882,15 +9069,19 @@ fn run_windows_host() {
                             LPARAM(0),
                         );
                     }
-                    if matches!(mode, QuickListMode::Wifi | QuickListMode::Bluetooth) {
+                    if mode==QuickListMode::Wifi || bt_radio==Some(true) {
                         let fresh = match mode {
                             QuickListMode::Wifi => list_wifi_networks_for_adapter(selected_adapter, 1600),
-                            QuickListMode::Bluetooth => list_bluetooth_devices_ex(true),
+                            QuickListMode::Bluetooth => {
+                                let (radio,items)=platform_win32::bluetooth::list_with_radio(true);
+                                bt_radio=radio;
+                                items
+                            },
                             _ => Vec::new(),
                         };
                         if !fresh.is_empty() {
                             if let Ok(mut g) = shared.lock() {
-                                *g = Some(crate::quick_pages::Update { mode, items: fresh, adapters, selected_adapter });
+                                *g = Some(crate::quick_pages::Update { mode, items: fresh, bt_radio,scanning:false,adapters, selected_adapter });
                             }
                             unsafe {
                                 let _ = PostMessageW(
@@ -8907,6 +9098,77 @@ fn run_windows_host() {
                 tracing::error!("快捷面板读取线程启动失败: {e}");
                 if let Some(ql) = &mut self.quick_list { ql.loading = false; }
             }
+        }
+
+        fn request_audio_link(&mut self, item: &QuickFlyoutEntry) {
+            if self.bt_link.is_some() || item.id.starts_with("sec:") {return;}
+            if item.id.starts_with("bt:") && item.secondary_action.is_none() {
+                if let Some(ql) = &mut self.quick_list {
+                    ql.status_toast = Some(("此设备由系统自动连接，未提供音频连接控制".into(), false, 3.0));
+                }
+                self.ensure_anim_running();
+                let _ = self.render_quick_list_internal();
+                return;
+            }
+            if !item.id.starts_with("bt:") {
+                self.begin_close_quick_list();
+                self.open_settings_window(shell_protocol::settings_page::BLUETOOTH);
+                return;
+            }
+            let connect=!item.active;
+            let id=item.id.clone();
+            let shared=Arc::clone(&self.qs_state);
+            if let Ok(mut qs)=shared.lock() {
+                if qs.bt_pending || !qs.bt_enabled {return;}
+                qs.bt_error=None;
+            }
+            self.bt_link=Some(connect);
+            let raw=self.msg_hwnd.0 as isize;
+            if std::thread::Builder::new().name("luma-bt-audio".into()).spawn(move || {
+                let result=platform_win32::bluetooth::set_audio_link(&id,connect);
+                tracing::debug!(target:"luma_shell::bluetooth",connect,?result,"音频连接回读");
+                if let Ok(mut qs)=shared.lock(){ qs.bt_revision=qs.bt_revision.wrapping_add(1); qs.bt_error=result.err(); }
+                unsafe { let _=PostMessageW(Some(HWND(raw as *mut c_void)),WM_BT_CONFIRMED,WPARAM(1),LPARAM(0)); }
+            }).is_err(){
+                self.bt_link=None;
+                if let Ok(mut qs)=self.qs_state.lock(){qs.bt_error=Some("无法启动音频连接操作");}
+            }
+            self.relayout_quick_list();
+            let _=self.render_quick_list_internal();
+        }
+
+        fn request_bluetooth(&mut self) {
+            if self.bt_link.is_some(){return;}
+            let shared=Arc::clone(&self.qs_state);
+            let target={
+                let Ok(mut qs)=shared.lock() else{return};
+                if qs.bt_pending{return;}
+                qs.bt_revision=qs.bt_revision.wrapping_add(1);
+                qs.bt_pending=true;
+                qs.bt_error=None;
+                !qs.bt_enabled
+            };
+            let msg_raw=self.msg_hwnd.0 as isize;
+            let work=std::thread::Builder::new().name("luma-bt-switch".into()).spawn(move||{
+                let result=platform_win32::bluetooth::radio(Some(target));
+                let actual=result.ok().or_else(||platform_win32::bluetooth::radio(None).ok());
+                if let Ok(mut qs)=shared.lock(){
+                    qs.bt_revision=qs.bt_revision.wrapping_add(1);
+                    qs.bt_known=actual.is_some();
+                    if let Some(on)=actual{qs.bt_enabled=on;}
+                    qs.bt_error=result.err();
+                    qs.bt_pending=false;
+                    qs.bt_device.clear();
+                }
+                tracing::debug!(target:"luma_shell::bluetooth",target,?actual,"开关回读");
+                unsafe {let _=PostMessageW(Some(HWND(msg_raw as *mut c_void)),WM_BT_CONFIRMED,WPARAM(0),LPARAM(0));}
+            });
+            if work.is_err() && let Ok(mut qs)=self.qs_state.lock(){
+                qs.bt_pending=false;
+                qs.bt_error=Some("无法启动蓝牙操作");
+            }
+            self.ensure_anim_running();
+            let _=self.render_quick_list_internal();
         }
 
         fn request_hotspot(&self) {
@@ -8945,7 +9207,7 @@ fn run_windows_host() {
         fn refresh_qs_state_async(&self) {
             let shared = Arc::clone(&self.qs_state);
             let msg_raw = self.msg_hwnd.0 as isize;
-            let revision = shared.lock().map(|qs| qs.hotspot_revision).unwrap_or_default();
+            let (revision,bt_revision)=shared.lock().map(|qs|(qs.hotspot_revision,qs.bt_revision)).unwrap_or_default();
             let _ = std::thread::Builder::new()
                 .name("luma-qs-probe".to_string())
                 .spawn(move || {
@@ -8957,6 +9219,14 @@ fn run_windows_host() {
                             st.hotspot_pending = g.hotspot_pending;
                         }
                         st.hotspot_revision = g.hotspot_revision;
+                        if g.bt_pending || g.bt_revision!=bt_revision {
+                            st.bt_enabled=g.bt_enabled;
+                            st.bt_known=g.bt_known;
+                            st.bt_device=std::mem::take(&mut g.bt_device);
+                            st.bt_pending=g.bt_pending;
+                            st.bt_error=g.bt_error;
+                        }
+                        st.bt_revision=g.bt_revision;
                         st.media_title = std::mem::take(&mut g.media_title);
                         *g = st;
                     }
@@ -9060,6 +9330,37 @@ fn run_windows_host() {
                 self.desktop_prev_visuals.borrow_mut().clear();
             }
             dirty
+        }
+
+        fn finish_desktop_grip(&mut self) -> bool {
+            if !self.desktop_grid.end_folder_resize_drag() { return false; }
+            self.desktop_grip.release();
+            self.desktop_grip_frame = self.desktop_grip_frame.wrapping_add(1);
+            self.desktop_dirty = true;
+            self.ensure_anim_running();
+            true
+        }
+
+        fn update_desktop_grip(&mut self, x: f32, y: f32) -> bool {
+            let Some(rd) = self.desktop_grid.resize_drag.as_ref() else { return false };
+            let idx = rd.folder_idx;
+            let Some(n) = self.desktop_grid.nodes.get(idx) else { return false };
+            let metrics = self.desktop_grid.metrics;
+            let dx = luma_ui::grid_resize::steps(x - rd.origin.0, metrics.cell_w + metrics.gap_x);
+            let dy = luma_ui::grid_resize::steps(y - rd.origin.1, metrics.cell_h + metrics.gap_y);
+            let previous = (n.span_cols, n.span_rows);
+            let (left, top, width, height) = DesktopGridState::folder_glass_target_rect(n);
+            let valid = self.desktop_grid.update_folder_resize_drag(dx, dy);
+            let n = &self.desktop_grid.nodes[idx];
+            let (tx, ty, tw, th) = DesktopGridState::folder_glass_target_rect(n);
+            let target = luma_ui::RectF::new(tx, ty, tw, th);
+            if previous != (n.span_cols, n.span_rows) {
+                let old = self.desktop_grip.rect(luma_ui::RectF::new(left,top,width,height));
+                self.desktop_grip.transition(old, target);
+                log_input_event("desktop_folder", &format!("resize {}x{}", n.span_cols, n.span_rows));
+            }
+            self.desktop_grip.drag(x - target.right(), y - target.bottom(), valid);
+            true
         }
 
         fn save_desktop_layout(&mut self) {
@@ -9220,7 +9521,7 @@ fn run_windows_host() {
                     if self.desktop_grid.open_folder_idx == Some(i) {
                         return None;
                     }
-                    let mut children = if n.is_folder {
+                    let children = if n.is_folder {
                         n.folder_item_ids
                             .iter()
                             .filter_map(|id| {
@@ -9235,10 +9536,6 @@ fn run_windows_host() {
                     } else {
                         Vec::new()
                     };
-                    if let Some(p) = &self.pending_folder_child_drag
-                        && p.folder == i {
-                        p.preview(&mut children, self.desktop_hovered_child, false);
-                    }
                     let item = DesktopIconRenderItem {
                         x_dip: n.pos_x.value + n.wave_x.value,
                         y_dip: n.pos_y.value + n.wave_y.value - n.hover.value * 4.0,
@@ -9252,6 +9549,12 @@ fn run_windows_host() {
                         span_cols: n.span_cols,
                         span_rows: n.span_rows,
                         is_resizing: self.desktop_grid.resizing_folder_idx == Some(i),
+                        resize_grip: self.desktop_grip.paint(i).unwrap_or_default(),
+                        resize_rect: if self.desktop_grid.resizing_folder_idx == Some(i) {
+                            let (x,y,w,h) = DesktopGridState::folder_glass_target_rect(n);
+                            Some(self.desktop_grip.rect(luma_ui::RectF::new(x,y,w,h)))
+                        } else { None },
+                        resize_frame: if self.desktop_grip.paint(i).is_some() { self.desktop_grip_frame } else { 0 },
                         resize_handle_hover: if self.desktop_grid.resizing_folder_idx == Some(i) { self.desktop_grid.resize_handle_hover.value } else { 0.0 },
                         is_renaming: self.desktop_grid.renaming_folder_idx == Some(i),
                         rename_text: if self.desktop_grid.renaming_folder_idx == Some(i) {
@@ -9490,6 +9793,12 @@ fn run_windows_host() {
             if !cc.visible && !cc.closing {
                 return Ok(());
             }
+            if let Some(vp)=self.volume_popup.as_ref().filter(|vp|vp.embedded_sound.is_some())
+                && vp.open_spring.value>=1. && cc.open_spring.value>=1. && !cc.edit_active {
+                return self.gpu.render_with_luma_canvas(&cc.surface,vp.cursor_dip,|c,p,_,_|{
+                    vp.draw_embedded(c,p,self.state.audio.volume,self.state.audio.muted,1.);
+                });
+            }
             if let Some(edit_vis) = self.build_cc_edit_visual() {
                 let r = self.gpu.render_control_center_edit(
                     &cc.surface,
@@ -9512,11 +9821,13 @@ fn run_windows_host() {
                 .lock_confirm_at
                 .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3));
             let tele = self.control_center_telemetry();
+            let nav=cc.animated_nav(false,&self.config.cc_tiles);
+            cc.display_frames.set(nav.board.map(|b|b.frames).unwrap_or([None;CC_MAX]));
             let extras = self
                 .qs_state
                 .lock()
                 .map(|st| ControlCenterExtras {
-                    nav: cc.nav.clone(),
+                    nav,
                     wifi_ssid: st.wifi_ssid.clone(),
                     bt_device: st.bt_device.clone(),
                     airplane_mode: st.airplane_mode,
@@ -9586,7 +9897,8 @@ fn run_windows_host() {
                     top_toast: ql.status_toast.as_ref().map(|(msg, err, rem)| (msg.as_str(), *err, (*rem / 0.35).clamp(0.0, 1.0))),
                 }
             });
-            let reveal_cursor = if cc.subpage_active || sub_t > 0.01 {
+            let sound=self.volume_popup.as_ref().filter(|vp|vp.embedded_sound.is_some());
+            let reveal_cursor = if let Some(vp)=sound {vp.cursor_dip} else if cc.subpage_active || sub_t > 0.01 {
                 self.quick_list.as_ref().and_then(|q| q.cursor_dip)
             } else {
                 cc.cursor_dip
@@ -9609,6 +9921,7 @@ fn run_windows_host() {
                 cc.tab_spring.value,
                 &cc.ripples,
                 sub_vis.as_ref(),
+                |c,p|if let Some(vp)=sound{vp.draw_embedded(c,p,self.state.audio.volume,self.state.audio.muted,cc.open_spring.value)},
             );
             r
         }
@@ -9669,7 +9982,7 @@ fn run_windows_host() {
             let keys=self.level_keys();
             let board=self.cc_board(width,&keys,false);
             let media=self.qs_state.lock().is_ok_and(|s|!s.media_title.is_empty());
-            let pop_h=(((114.+board.height()+if media{72.}else{0.})*scale).round() as i32).min(self.popup_max_h_for_bar(bar_idx));
+            let pop_h=(((68.+board.height()+if media{72.}else{0.})*scale).round() as i32).min(self.popup_max_h_for_bar(bar_idx));
             let (raw_px, _) = compute_control_center_rect(
                 anchor_right_x,
                 bar.appbar_rect.bottom,
@@ -9728,7 +10041,7 @@ fn run_windows_host() {
             let tc = self.config.cc_tiles.len();
             let ddc_n = self.cc_brightness_sliders().len();
             let show_m = self.qs_state.lock().map(|s| !s.media_title.is_empty()).unwrap_or(false);
-            let layout=ControlLayout::new(w_dip,h_dip,tc,ddc_n,show_m,self.config.topbar_bottom).with_nav(&cc.nav);
+            let layout=ControlLayout::new(w_dip,h_dip,tc,ddc_n,show_m,self.config.topbar_bottom).with_nav(&cc.displayed_nav());
             let tile=layout.tile(tile_idx);
             let src_pos=if ControlLayout::size(layout.sizes,tile_idx)==1 {(tile.x+6.0,tile.y+53.0)} else {(tile.x+42.0,tile.y+8.0)};
             if let Some(ql) = &mut self.quick_list {
@@ -9837,7 +10150,7 @@ fn run_windows_host() {
                 if sub <= 0.14 || cc.subpage_closing || cc.closing { return None; }
                 let main = if sub >= 1. { h } else {
                     let media = self.qs_state.lock().map(|s| !s.media_title.is_empty()).unwrap_or(false);
-                    ControlLayout::new(w, h, self.config.cc_tiles.len(), self.cc_brightness_sliders().len(), media, bottom).with_nav(&cc.nav).main_h
+                    ControlLayout::new(w, h, self.config.cc_tiles.len(), self.cc_brightness_sliders().len(), media, bottom).with_nav(&cc.displayed_nav()).main_h
                 };
                 let height = main + (h - main) * sub;
                 let mut panel = popup_ink::flyout_shell(w, height, cc.open_spring.value, bottom);
@@ -9863,6 +10176,7 @@ fn run_windows_host() {
         }
 
         fn begin_close_control_center(&mut self) {
+            if self.volume_popup.as_ref().is_some_and(|vp|vp.embedded_sound.is_some()){self.begin_close_volume_popup();}
             if let Some(cc) = &mut self.control_center
                 && cc.visible
                 && !cc.closing
@@ -10892,7 +11206,7 @@ fn run_windows_host() {
                 cc.edit_nav=cc.nav.clone();
                 cc.edit_nav.gallery=false;
                 cc.edit_nav.gallery_scroll.snap(0.);
-                cc.edit_nav.unlocked=false;
+                cc.edit_nav.unlocked=true;
                 cc.edit_nav.focus=None;
                 cc.edit_drag_id = None;
                 cc.edit_drag_col = 0;
@@ -10903,7 +11217,7 @@ fn run_windows_host() {
                 cc.edit_cc_insert_slot = None;
                 cc.edit_closing = false;
                 cc.edit_preview_scroll_x = 0.0;
-                cc.edit_board.get_mut().active_items.clear();
+
                 cc.edit_board.get_mut().pool_items.clear();
                 cc.edit_preview_scroll_spring.snap(0.0);
                 cc.edit_preview_overscroll.snap(0.0);
@@ -11178,11 +11492,11 @@ fn run_windows_host() {
                         if let Some(ti) = tile_idx
                             && let Some(tile) = self.config.pinned_tiles.get_mut(ti)
                         {
-                            tile.size = match tile.size {
-                                TileSize::Small1x1 => TileSize::Wide2x1,
-                                TileSize::Wide2x1 => TileSize::Small1x1,
-                            };
-                            let _ = self.config_store.save(&self.config);
+                            let _ = tile;
+                            if let Some(l)=self.launcher.as_mut(){
+                                l.tile_editor.select(Some(ti));
+                                l.dirty=true; self.ensure_anim_running();
+                            }
                             if let Some(l) = &mut self.launcher {
                                 l.visuals_dirty = true;
                             }
@@ -11344,16 +11658,16 @@ fn run_windows_host() {
                 }
                 ContextMenuMode::CcTile { id, tile_idx, editing,level_style } => {
                     if editing!=self.control_center.as_ref().is_some_and(|c|c.edit_active){return None;}
-                    let count=5+usize::from(level_style);
+                    let count=CC_PREFIX+usize::from(level_style);
                     let cc=self.control_center.as_ref()?;
                     let ids=if editing{&cc.edit_cc_draft}else{&self.config.cc_tiles};
-                    if (if tile_idx<12{ids.get(tile_idx)}else{cc.level_keys.get(tile_idx-12)})!=Some(&id){return None;}
+                    if (if tile_idx<CC_BASE{ids.get(tile_idx)}else{cc.level_keys.get(tile_idx-CC_BASE)})!=Some(&id){return None;}
                     if i<count{
                         if i==0 {
                             if !editing{self.enter_cc_edit_mode();}
                             let cc=self.control_center.as_mut()?;
                             cc.edit_nav.adjust=Some(tile_idx);
-                            if tile_idx>=12{cc.edit_nav.unlocked=true;}
+                            if tile_idx>=CC_BASE{cc.edit_nav.unlocked=true;}
                         }else{
                             let mut b=if editing{cc.edit_nav.board?}else{cc.nav.board?};
                             let mut c=*b.cells.get(tile_idx)?;
@@ -11364,13 +11678,15 @@ fn run_windows_host() {
                                 else{(&mut next.cc_grid,&mut next.cc_tiles,&mut next.cc_sizes)};
                             b.store(tiles,&cc.level_keys,grid);
                             if i==1{
-                                if tile_idx<12{tiles.remove(tile_idx);grid.remove(&id);}
+                                if tile_idx<CC_BASE{tiles.remove(tile_idx);}
                                 else{c.style|=2;grid.insert(id.clone(),c.bytes());}
                                 cc.edit_nav.adjust=None;
                             }else{
-                                if i==5{c.style^=1;}else{
-                                    c.w=[1,2,4][i-2].min(b.cols);c.h=1;c.x=c.x.min(b.cols-c.w);
-                                    if tile_idx<12{sizes.insert(id.clone(),(i-1)as u8);}
+                                if i==CC_PREFIX{c.style^=1;}else{
+                                    let &(rows,cols)=cc_spans(&id).get(i-2)?;
+                                    c.w=cols.min(b.cols);c.h=rows;c.x=c.x.min(b.cols-c.w);
+                                    log_input_event("control_center",&format!("resize index={tile_idx} rows={rows} cols={}",c.w));
+                                    if tile_idx<CC_BASE{sizes.insert(id.clone(),match c.w{1=>1,2=>2,_=>3});}
                                 }
                                 b=b.place(tile_idx,c);
                                 b.store(tiles,&cc.level_keys,grid);
@@ -11388,9 +11704,9 @@ fn run_windows_host() {
                     }
                     if editing{return None;}
                     let i=i-count;
-                    if tile_idx>=12{
+                    if tile_idx>=CC_BASE{
                         let is_volume=id=="volume";
-                        let monitor_idx=if is_volume{None}else{Some(self.cc_display_signature().into_iter().filter(|m|m.2).nth(tile_idx-12)?.0)};
+                        let monitor_idx=if is_volume{None}else{Some(self.cc_display_signature().into_iter().filter(|m|m.2).nth(tile_idx-CC_BASE)?.0)};
                         return self.execute_context_menu_item(ContextMenuMode::CcSlider{is_volume,monitor_idx},Some(i),repeat)
                     }
                     match id.as_str() {
@@ -11411,9 +11727,7 @@ fn run_windows_host() {
                         "bluetooth" => match i {
                             0 => self.open_cc_subpage(QuickListMode::Bluetooth, tile_idx),
                             1 => {
-                                let next = self.qs_state.lock().map(|mut s| { s.bt_enabled = !s.bt_enabled; s.bt_enabled }).unwrap_or(true);
-                                toggle_bluetooth_radio_async(next);
-                                self.refresh_qs_state_async();
+                                self.request_bluetooth();
                                 let _ = self.render_control_center_internal();
                             }
                             2 => {
@@ -11687,16 +12001,14 @@ fn run_windows_host() {
                             launch_luma_files_path("");
                         }
                         Radio => {
-                            if let Ok(mut state) = self.qs_state.lock() {
-                                if id == "bluetooth" {
-                                    state.bt_enabled = !state.bt_enabled;
-                                    toggle_bluetooth_radio_async(state.bt_enabled);
-                                } else {
+                            if id == "bluetooth" { self.request_bluetooth(); }
+                            else {
+                                if let Ok(mut state) = self.qs_state.lock() {
                                     state.wifi_enabled = !state.wifi_enabled;
                                     toggle_wifi_radio_async(state.wifi_enabled);
                                 }
+                                self.refresh_qs_state_async();
                             }
-                            self.refresh_qs_state_async();
                         }
                         Mute => if let Some(audio) = &self.audio_monitor { audio.toggle_mute(); },
                         Input => {
@@ -11985,13 +12297,18 @@ fn run_windows_host() {
                         0 => {
                             self.desktop_grid.open_folder_idx = None;
                             self.desktop_grid.resizing_folder_idx = Some(folder_idx);
+                            self.desktop_grip.select(Some(folder_idx));
                             self.render_desktop_internal();
+                            self.ensure_anim_running();
                         }
                         1 => {
                             let (sc, sr) = if is_large { (1, 1) } else { (2, 2) };
                             self.desktop_grid.resizing_folder_idx = None;
-                            self.desktop_grid.set_folder_span(folder_idx, sc, sr);
-                            self.save_desktop_layout();
+                            if self.desktop_grid.set_folder_span(folder_idx, sc, sr) {
+                                self.save_desktop_layout();
+                            } else {
+                                log_input_event("desktop_folder", "resize blocked");
+                            }
                             self.render_desktop_internal();
                             self.ensure_anim_running();
                         }
@@ -12144,6 +12461,9 @@ fn run_windows_host() {
             if let Some((cm_hwnd, mx, my, cm_w, cm_h)) = show_info {
                 let _ = self.render_context_menu_internal();
                 self.ensure_anim_running();
+                if luma_debug_enabled("anim") {
+                    tracing::debug!("[LUMA_DEBUG:anim] context menu first frame size={cm_w}x{cm_h}");
+                }
                 reposition_shell_window_topmost(cm_hwnd, mx, my, cm_w, cm_h);
                 show_and_focus_launcher(cm_hwnd);
             }
@@ -13811,7 +14131,8 @@ fn run_windows_host() {
                 .map(|(i, t)| StartMenu2TileVisual {
                     title: t.title.clone(),
                     subtitle: t.subtitle.clone(),
-                    is_wide: t.size == TileSize::Wide2x1,
+                    span: match t.size {TileSize::Small1x1=>(1,1),TileSize::Wide2x1=>(2,1),TileSize::Grid(w,h)=>(w.clamp(1,4),h.clamp(1,4))},
+                    editing:false, grip:Default::default(), previous:None,
                     icon_key: self.app_icons.get(&t.target_path).copied(),
                     is_hovered: hov == StartMenu2Hit::PinnedTile(i),
                 })
@@ -13839,6 +14160,34 @@ fn run_windows_host() {
                     l.visuals_dirty = false;
                 }
             }
+        }
+
+        fn activate_launcher_power(&mut self,index:usize)->Option<StartMenuAction> {
+            let l=self.launcher.as_mut()?;
+            if !l.power_menu_open || l.closing || !l.state.visible
+                || l.pointer_frame.surface(StartMenu2Hit::PowerAction(index)).is_none() {return None;}
+            let action=*sm2_power_menu_actions(l.power_hibernate_available).get(index)?;
+            let now=std::time::Instant::now();
+            let confirmed=l.pending_power_confirm.take().is_some_and(|(i,t)|i==index && now.duration_since(t).as_secs_f32()<=3.);
+            if action.needs_confirm() && !confirmed {
+                l.pending_power_confirm=Some((index,now));
+                unsafe{let _=SetTimer(Some(l.hwnd),TIMER_START_POWER_CONFIRM,3000,None);}
+                tracing::info!("StartMenu power action {action:?} armed; confirm within 3s");
+                self.ensure_anim_running();
+                let _=self.render_launcher_internal();
+                return None;
+            }
+            self.begin_close_start_menu();
+            match action {
+                Sm2PowerAction::Sleep => execute_power_action("sleep"),
+                Sm2PowerAction::Hibernate => execute_power_action("hibernate"),
+                Sm2PowerAction::Lock => execute_power_action("lock"),
+                Sm2PowerAction::Restart => execute_power_action("restart"),
+                Sm2PowerAction::Shutdown => execute_power_action("shutdown"),
+                Sm2PowerAction::RestartExplorer => return Some(StartMenuAction::System(SystemActionKind::RestartExplorer)),
+                Sm2PowerAction::SafeExit => return Some(StartMenuAction::System(SystemActionKind::SafeExitShell)),
+            }
+            None
         }
 
         fn launcher_target(&self, x_px: f32, y_px: f32) -> Option<LauncherPress> {
@@ -13905,6 +14254,11 @@ fn run_windows_host() {
                     for (visual,tile) in l.cached_tile_vis.iter_mut().zip(&self.config.pinned_tiles) {
                         visual.icon_key = self.app_icons.get(&tile.target_path).copied();
                     }
+                }
+                for (i,visual) in l.cached_tile_vis.iter_mut().enumerate() {
+                    visual.editing=l.tile_editor.selected==Some(i); visual.grip=l.tile_editor.grip.paint(i).unwrap_or_default();
+                    if visual.editing && let Some(span)=l.tile_editor.preview { visual.span=span; }
+                    visual.previous=l.tile_editor.previous.get(i).map(|r|(*r,l.tile_editor.progress));
                 }
                 l.pane.update(l.hovered_hit, l.pressed_hit.as_ref().map(|target| target.hit));
             }
@@ -14016,13 +14370,12 @@ fn run_windows_host() {
                 }
                 let enabled = floating && active && !reveal && !bar.hidden_by_fullscreen
                     && !self.docks.iter().any(|d| d.host_monitor.id==host && d.is_dwell());
-                let top_strip = (!self.config.topbar_bottom).then_some((bar.appbar_rect.top,bar.appbar_rect.bottom));
                 let switched = bar.edge.poll(enabled,held,pointer,(top,bounds.bottom),
-                    &[(bounds.left,bounds.right)],bar.surface.dpi,top_strip);
+                    &[(bounds.left,bounds.right)],bar.surface.dpi,None);
                 if !switched { continue; }
                 let compact = bar.edge.folded;
                 if compact {
-                    luma_ui::edge_shelf::pass_through(bar.hwnd, true);
+                    luma_ui::edge_shelf::pass_through(bar.hwnd, self.config.topbar_bottom);
                     if self.config.topbar_bottom { clear_window_region(bar.hwnd); }
                     for d in self.docks.iter_mut().filter(|d| d.host_monitor.id == host && !d.is_dwell()) {
                         luma_ui::edge_shelf::pass_through(d.hwnd, true);
@@ -14094,7 +14447,7 @@ fn run_windows_host() {
                     if let Some(bar) =
                         self.bars.iter_mut().find(|b| b.monitor.id == decision.monitor)
                     {
-                        let bar_h = bar.appbar_rect.height().max(32);
+                        let bar_h = bar.appbar_rect.height().max(1);
                         let is_bottom = bar.appbar_rect.top
                             > bar.monitor.bounds.top + bar.monitor.bounds.height() / 2;
                         let hide_off = if is_bottom {
@@ -15159,6 +15512,11 @@ fn run_windows_host() {
                 }
                 return;
             }
+            if self.config.exposed_tray_apps.is_empty() && !matches!(kind,TrayClickKind::RightClick) {
+                if self.tray_usage.len()>=128 { self.tray_usage.retain(|_,n|{*n/=2;*n>0}); }
+                let score=self.tray_usage.entry(canonical_tray_item_key(item)).or_default();
+                *score=score.saturating_add(1);
+            }
             log_input_event("tray", &format!("dispatch kind={kind:?} id={} live={}", item.id, item.owner_hwnd != 0));
             if item.owner_hwnd == 0 && matches!(kind, TrayClickKind::RightClick) {
                 self.open_context_menu_at(ContextMenuMode::Tray {
@@ -15648,7 +16006,7 @@ fn run_windows_host() {
                     "\x1f设置…".to_string(),
                 ],
                 ContextMenuMode::StartMenuApp { tile_idx: Some(_), path, .. } if system_tile_path(path) =>
-                    vec!["打开".into(),"调整大小 (1×1↔2×1)".into(),"取消固定".into()],
+                    vec!["打开".into(),"编辑磁贴".into(),"取消固定".into()],
                 ContextMenuMode::StartMenuApp { is_pinned, tile_idx, .. } => {
                     let mut v = vec![
                         "打开".to_string(),
@@ -15660,7 +16018,7 @@ fn run_windows_host() {
                         },
                     ];
                     if tile_idx.is_some() {
-                        v.push("调整大小 (1×1↔2×1)".to_string());
+                        v.push("编辑磁贴".to_string());
                     }
                     v.push("打开文件位置".to_string());
                     v.push("\x1f设置…".to_string());
@@ -15752,15 +16110,16 @@ fn run_windows_host() {
                     };
                     let cell=self.control_center.as_ref().and_then(|cc|if *editing{cc.edit_nav.board}else{cc.nav.board})
                         .and_then(|b|b.cells.get(*tile_idx).copied()).unwrap_or_default();
-                    if *tile_idx>=12{
+                    if *tile_idx>=CC_BASE{
                         rows=if id=="volume"{vec![if self.state.audio.muted{"取消静音".into()}else{"静音".into()},"打开音量混合器".into(),"声音设置…".into()]}
                             else{vec!["重置亮度 (80%)".into(),if self.config.merge_brightness{"取消多屏亮度同步".into()}else{"合并多屏亮度".into()},"显示设置…".into()]};
                     }
                     if *editing {rows.clear();}
                     if let Some(first)=rows.first_mut(){first.insert(0,'\x1f');}
                     if *level_style{rows.insert(0,format!("调整显示样式 · 切换为{}",if cell.fill(){"线形进度"}else{"整卡填充"}));}
-                    for span in [4,2,1]{
-                        rows.insert(0,format!("{}1 × {}",if cell.w==span && cell.h==1 {"✓  "}else{"    "},span));
+                    for &(rows_n,cols) in cc_spans(id).iter().rev(){
+                        rows.insert(0,format!("{}{rows_n} × {cols}",if (cell.h,cell.w)==(rows_n,cols) {"✓  "}else{"    "}));
+
                     }
                     rows.insert(0,"移除".into());
                     rows.insert(0,format!("调整   {} × {}",cell.h,cell.w));
@@ -16098,11 +16457,9 @@ fn run_windows_host() {
                 }
                 let sm_w = sm.surface.width_px as i32;
                 let sm_h = sm.surface.height_px as i32;
-                let (sx, fold_left) = if cm_rc.left + cm_w_px + sm_w + 6 <= mon_bounds.right {
-                    (cm_rc.left + cm_w_px - 2, true)
-                } else {
-                    ((cm_rc.left - sm_w + 2).max(mon_bounds.left + 8), false)
-                };
+                let (sx, fold_left) = luma_ui::menu::cascade_x(
+                    (cm_rc.left,cm_rc.left+cm_w_px),sm_w,(mon_bounds.left,mon_bounds.right),scale,
+                );
                 let (sy, fold_top) = if row_y + sm_h + 8 <= mon_bounds.bottom {
                     (row_y, true)
                 } else {
@@ -16341,7 +16698,7 @@ fn run_windows_host() {
                 && (vp.visible || vp.closing)
             {
                 let mut vp_anim = vp.open_spring.step(dt);
-                if vp.mixer_spring.step(dt) {
+                if vp.mixer_bar.tick(dt) | vp.mixer_spring.step(dt) {
                     vp_anim = true;
                 }
                 if vp.ripples.tick_ink(dt) {
@@ -16354,6 +16711,14 @@ fn run_windows_host() {
                     vp.visible = false;
                     vp.closing = false;
                     vp.open_spring.snap(0.0);
+                    if vp.embedded_sound.take().is_some(){
+                        std::mem::swap(&mut vp.sound_mixer_expanded,&mut vp.mixer_expanded);
+                        if self.is_control_center_open(){
+                            self.relayout_control_center_window(false);
+                            let _=self.render_control_center_internal();
+                        }
+                        log_input_event("control_center","sound_embedded_return");
+                    }else{
                     let empty_r = luma_ui::RipplePool::default();
                     let _ = self.gpu.render_volume_popup(
                         &vp.surface,
@@ -16369,9 +16734,10 @@ fn run_windows_host() {
                         false,
                         None,
                         0.0,
-                        &empty_r,
+                        &empty_r,&vp.mixer_bar,
                     );
                     set_bar_window_visible(vp.hwnd, false);
+                    }
                 } else {
                     let _ = self.render_volume_popup_internal();
                 }
@@ -16381,6 +16747,7 @@ fn run_windows_host() {
             {
                 let mut cc_dirty = false;
                 let was_gallery=cc.edit_nav.gallery_visible();
+                if cc.edit_closing {cc.edit_nav.adjust=None;}
                 if cc.nav.step(dt) | cc.edit_nav.step(dt) {
                     any_active=true;
                     cc_dirty=true;
@@ -16398,7 +16765,8 @@ fn run_windows_host() {
                     any_active = true;
                     cc_dirty = true;
                 }
-                if cc.edit_closing && (cc.edit_expand_spring.value <= 0.04 || cc.edit_expand_spring.is_settled()) {
+                if cc.edit_closing && cc.edit_nav.gallery {cc.edit_nav.toggle_gallery();}
+                if cc.edit_closing && !cc.edit_nav.grip.active() && !cc.edit_nav.gallery_visible() && (cc.edit_expand_spring.value <= 0.04 || cc.edit_expand_spring.is_settled()) {
                     cc.edit_active = false;
                     cc.edit_closing = false;
                     cc.edit_expand_spring.snap(0.0);
@@ -16425,7 +16793,7 @@ fn run_windows_host() {
                     cc_dirty = true;
                     returned_to_main = true;
                 }
-                if cc.edit_active {
+                {
                     let board = cc.edit_board.get_mut();
                     if board.is_animating() {
                         board.tick(dt);
@@ -16709,14 +17077,14 @@ fn run_windows_host() {
                 let running = bar.slide_y_spring.step(dt);
                 if moving || running || compact_moving || compact_running {
                     any_active = true;
-                    let (off_y,p) = luma_ui::edge_shelf::transition(bar.slide_y_spring.value,(bar.appbar_rect.height().max(32)+12) as f32);
-                    if let Err(e) = self.gpu.set_shelf_motion(&mut bar.surface,p,Some(self.config.topbar_bottom),bar.compact.value.clamp(0.,1.)) {
+                    let (off_y,p) = luma_ui::edge_shelf::transition(bar.slide_y_spring.value,(bar.appbar_rect.height().max(1)+12) as f32);
+                    if let Err(e) = self.gpu.set_shelf_motion(&mut bar.surface,p,Some(self.config.topbar_bottom),if self.config.topbar_bottom { bar.compact.value.clamp(0.,1.) } else { 0. }) {
                         tracing::warn!("shelf bar composition: {e}");
                     }
                     if luma_debug_enabled("dock") { tracing::info!("[LUMA_DEBUG:dock] shelf=bar p={p:.3} offset={off_y} compact={:.3} spans={:?}", bar.compact.value, bar.last_island_region.get()); }
                     let ny = bar.appbar_rect.top + off_y;
                     let w = bar.appbar_rect.width().max(100);
-                    let h = bar.appbar_rect.height().max(32);
+                    let h = bar.appbar_rect.height().max(1);
                     reposition_shell_window_topmost(bar.hwnd, bar.appbar_rect.left, ny, w, h);
                 } else if bar.anim_hiding {
                     bar.anim_hiding = false;
@@ -16903,12 +17271,7 @@ fn run_windows_host() {
                 if self.privacy_popup.as_ref().is_some_and(|p| p.visible) {
                     let _ = self.render_privacy_popup_internal();
                 }
-                if self.context_menu.as_ref().is_some_and(|cm| cm.visible) {
-                    let _ = self.render_context_menu_internal();
-                }
-                if self.submenu.as_ref().is_some_and(|sm| sm.visible) {
-                    let _ = self.render_submenu_internal();
-                }
+                // 右键主菜单与子菜单单独按自身动画提交，避免同帧重复绘制。
                 if self.tray_overflow.as_ref().is_some_and(|t| t.visible) {
                     let _ = self.render_tray_overflow_internal();
                 }
@@ -17014,16 +17377,17 @@ fn run_windows_host() {
             }
 
             // 4. Custom context menu open/close fold + highlight glide springs
+            let menu_dt=luma_ui::menu::frame_delta(dt);
             let mut cm_dirty = false;
             let mut cm_finish_hide = None;
             if let Some(cm) = &mut self.context_menu
                 && (cm.visible || cm.closing)
             {
-                if cm.open_spring.step(dt) {
+                if cm.open_spring.step(menu_dt) {
                     any_active = true;
                     cm_dirty = true;
                 }
-                if cm.has_highlight && cm.highlight_y.step(dt) {
+                if cm.has_highlight && luma_ui::menu::step_highlight(&mut cm.highlight_y,menu_dt) {
                     any_active = true;
                     cm_dirty = true;
                 }
@@ -17038,11 +17402,11 @@ fn run_windows_host() {
             if let Some(sm) = &mut self.submenu
                 && (sm.visible || sm.closing)
             {
-                if sm.open_spring.step(dt) {
+                if sm.open_spring.step(menu_dt) {
                     any_active = true;
                     sub_dirty = true;
                 }
-                if sm.has_highlight && sm.highlight_y.step(dt) {
+                if sm.has_highlight && luma_ui::menu::step_highlight(&mut sm.highlight_y,menu_dt) {
                     any_active = true;
                     sub_dirty = true;
                 }
@@ -17077,12 +17441,12 @@ fn run_windows_host() {
                     any_active |= launcher.open_spring.is_animating();
                     sm_dirty = true;
                 }
-                if launcher.tab_spring.step(dt) | launcher.tile_scroll.step(dt) {
+                if launcher.tab_spring.step(dt) | launcher.tile_scroll.step(dt) | launcher.tile_editor.tick(dt) {
                     any_active = true;
                     sm_dirty = true;
                 }
-                if launcher.power_menu_spring.step(dt) {
-                    any_active = true;
+                if !launcher.power_menu_spring.is_settled() {
+                    any_active |= launcher.power_menu_spring.step(menu_dt);
                     sm_dirty = true;
                 }
                 if launcher.sel_y_spring.step(dt) {
@@ -17667,7 +18031,7 @@ fn run_windows_host() {
             {
                 release_mouse_capture();
                 self.hide_desktop_drag_ghost();
-                if self.desktop_grid.end_folder_resize_drag() || self.desktop_grid.end_drag() {
+                if self.finish_desktop_grip() || self.desktop_grid.end_drag() {
                     self.save_desktop_layout();
                 }
                 self.desktop_dirty = true;
@@ -17680,7 +18044,7 @@ fn run_windows_host() {
                 let x_dip = (cx - d.bounds.left) as f32 * scale;
                 let y_dip = (cy - d.bounds.top) as f32 * scale;
                 if self.desktop_grid.resize_drag.is_some() {
-                    if self.desktop_grid.update_folder_resize_drag(x_dip, y_dip) {
+                    if self.update_desktop_grip(x_dip, y_dip) {
                         self.desktop_dirty = true;
                     }
                 } else {
@@ -17698,6 +18062,12 @@ fn run_windows_host() {
             let paging = self.desktop_grid.nodes.iter().any(|n| n.is_folder &&
                 n.page_slide_x.value != n.page_slide_x.target);
             let had_overlay = self.desktop_grid.open_folder_idx.is_some();
+            self.desktop_grip.select(self.desktop_grid.resizing_folder_idx);
+            if self.desktop_grip.tick(dt) || self.desktop_grid.resize_drag.is_some() {
+                self.desktop_grip_frame = self.desktop_grip_frame.wrapping_add(1);
+                self.desktop_dirty = true;
+                any_active = true;
+            }
             let (grid_active, overlay_frame) = self.desktop_grid.step_desktop_frame(dt);
             if had_overlay && self.desktop_grid.open_folder_idx.is_none() {
                 self.desktop_prev_visuals.borrow_mut().clear();
@@ -19294,8 +19664,11 @@ fn run_windows_host() {
                     activation_cards:Vec::new(),
                     snips: Vec::new(),
                     notif_open: None,
+                    bt_link: None,
                     bt_devices_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
                     desktops,
+                    desktop_grip: Default::default(),
+                    desktop_grip_frame: 0,
                     desktop_grid: DesktopGridState::new(primary_desktop_dip.0, primary_desktop_dip.1),
                     desktop_scan: Arc::default(),
                     alttab_backdrop_pending: Arc::new(Mutex::new(None)),
@@ -19330,6 +19703,8 @@ fn run_windows_host() {
             win_capture,
             tray_bridge,
             tray_items: Vec::new(),
+            tray_usage: Default::default(),
+            tray_priority: Vec::new(),
             window_icons: std::collections::HashMap::new(),
             window_tex_keys: std::collections::HashMap::new(),
             window_tex_order: std::collections::VecDeque::new(),
@@ -19353,6 +19728,7 @@ fn run_windows_host() {
             taskman_claim,
             msg_taskbar_created: hidden.msg_taskbar_created,
             watchdog_active: watchdog_ok && !pure,
+            pure_top_strip: pure && watchdog_ok,
             min_target_pending: true,
             min_target_synced: None,
         };
@@ -19384,6 +19760,7 @@ fn run_windows_host() {
         if app.config.topbar_bottom {
             app.apply_topbar_position_live();
         } else {
+            app.publish_top_strip();
             app.sync_bar_and_dock_blur();
             app.repaint_all_visible();
         }
@@ -19554,6 +19931,9 @@ fn run_windows_host() {
                 && let Some(app) = guard.as_mut()
             {
                 let is_bottom = app.config.topbar_bottom;
+                if app.pure_top_strip {
+                    unsafe { let _ = SetTimer(Some(app.msg_hwnd), TIMER_DOCK_WORK_AREA, 120, None); }
+                }
                 if let Some(bar) = app.bars.iter_mut().find(|b| b.hwnd == hwnd) {
                     let (bx, by, bw, bh, appbar_rect) =
                         compute_monitor_bar_geometry_ex(bar.monitor.bounds, new_dpi_u32, is_bottom);
@@ -20184,6 +20564,25 @@ fn run_windows_host() {
                     });
                     LRESULT(0)
                 }
+                WM_BT_CONFIRMED => {
+                    UI_APP.with(|cell|{
+                        let Ok(mut guard)=cell.try_borrow_mut() else {
+                            let _=PostMessageW(Some(hwnd),msg,wparam,lparam);return;
+                        };
+                        let Some(app)=guard.as_mut() else{return};
+                        if wparam.0==1 {app.bt_link=None;}
+                        if let Ok(mut cache)=app.bt_devices_cache.lock(){cache.clear();}
+                        if let Some(ql)=&mut app.quick_list && ql.mode==QuickListMode::Bluetooth {
+                            ql.items.clear();
+                            if let Ok(st)=app.qs_state.lock(){ql.toggle_spring.set_target(if st.bt_enabled{1.}else{0.});}
+                        }
+                        app.refresh_quick_list_async(QuickListMode::Bluetooth);
+                        app.ensure_anim_running();
+                        let _=app.render_quick_list_internal();
+                        if app.is_control_center_open(){let _=app.render_control_center_internal();}
+                    });
+                    LRESULT(0)
+                }
                 WM_SHELL_QUICKLIST_READY => {
                     UI_APP.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut()
@@ -20199,8 +20598,17 @@ fn run_windows_host() {
                                     ql.hovered_action = QuickListAction::None;
                                     ql.ripples.release_all();
                                 }
+                                if ql.mode==QuickListMode::Bluetooth {
+                                    if let Ok(mut cache)=app.bt_devices_cache.lock(){*cache=update.items.clone();}
+                                    if let Ok(mut st)=app.qs_state.lock() && !st.bt_pending {
+                                        st.bt_known=update.bt_radio.is_some();
+                                        if let Some(on)=update.bt_radio{st.bt_enabled=on;}
+                                        st.bt_device=update.items.iter().find(|e|e.active).map(|e|e.title.clone()).unwrap_or_default();
+                                        ql.toggle_spring.set_target(if st.bt_enabled{1.}else{0.});
+                                    }
+                                }
+                                ql.loading=update.scanning;
                                 ql.apply_update(update);
-                                ql.loading = false;
                                 if (ql.visible && !ql.closing) || (ql.pages.embedded && app.control_center.as_ref()
                                     .is_some_and(|cc| cc.visible && cc.subpage_active && !cc.closing))
                                 {
@@ -20392,6 +20800,11 @@ fn run_windows_host() {
                                                 icon: it.icon_hash.map(IconKey),
                                             })
                                             .collect();
+                                        // 仅在成员变化时重算默认折叠，双击期间不移动图标。
+                                        if layout_changed && app.config.exposed_tray_apps.is_empty() && app.tray_drag.is_none()
+                                            && !app.tray_overflow.as_ref().is_some_and(|o|o.visible){
+                                            app.tray_priority=tray_model::rank_default(&items,&app.tray_usage);
+                                        }
                                         app.tray_items = items;
                                         app.retain_live_icons();
                                         app.state.apply_event(SystemEvent::TraySnapshotUpdated(
@@ -20460,7 +20873,18 @@ fn run_windows_host() {
                                 };
                                 if app.state.windows.get(&id).is_none_or(|entry| entry.pid != owner) { continue; }
                                 match outcome {
-                                    IconWorkOutcome::Ready { wid, pid, exe_name, icon } => {
+                                    IconWorkOutcome::Ready { wid, pid, exe_name, mut icon } => {
+                                        if exe_name.as_deref().is_some_and(|exe| exe.rsplit(['/', '\\']).next().is_some_and(|s| s.eq_ignore_ascii_case("luma-terminal.exe"))) {
+                                            let mut pixels=luma_ui::terminal_emblem::rasterize(96);
+                                            for px in pixels.chunks_exact_mut(4) {
+                                                px.swap(0,2);
+                                                let a=px[3] as u16;
+                                                for channel in &mut px[..3] {*channel=((*channel as u16*a+127)/255) as u8;}
+                                            }
+                                            icon.width=96; icon.height=96;
+                                            icon.key=0x4c554d41544d0096;
+                                            icon.bgra_premul=pixels.into();
+                                        }
                                         let uploaded = match app.gpu.upload_pinned_icon_bgra_detailed(
                                             icon.key,
                                             icon.width,
@@ -21521,7 +21945,7 @@ fn run_windows_host() {
                                     app.drag = None;
                                     app.cancel_active_flight("display_rebuild");
                                     let _ = app.desktop_grid.end_drag();
-                                    let _ = app.desktop_grid.end_folder_resize_drag();
+                                    let _ = app.finish_desktop_grip();
                                     app.desktop_grid.end_marquee();
                                     Some((
                                         std::mem::take(&mut app.bars),
@@ -21561,6 +21985,8 @@ fn run_windows_host() {
                                             app.bars = build_monitor_bars(&app.gpu, &new_monitors, watchdog_active && !app.config.topbar_bottom);
                                             if app.config.topbar_bottom {
                                                 app.apply_topbar_position_live();
+                                            } else {
+                                                app.publish_top_strip();
                                             }
                                             app.docks = build_spatial_docks(&app.gpu, &new_monitors, &app.state);
                                             if let Some(d0) = app.docks.first_mut() {
@@ -21713,6 +22139,9 @@ fn run_windows_host() {
                         });
                     } else if wparam.0 == TIMER_DOCK_WORK_AREA {
                         let _ = KillTimer(Some(hwnd), TIMER_DOCK_WORK_AREA);
+                        UI_APP.with(|cell| {
+                            if let Ok(g) = cell.try_borrow() && let Some(app) = g.as_ref() { app.publish_top_strip(); }
+                        });
                         let floating = UI_APP.with(|cell| cell.try_borrow().ok().is_some_and(|g|
                             g.as_ref().is_some_and(|a| a.watchdog_active && a.config.takeover_taskbar
                                 && a.config.dock_maximize_mode == DockMaximizeMode::FloatCompact)));
@@ -24711,6 +25140,20 @@ fn run_windows_host() {
                 return result;
             }
             match msg {
+                WM_CAPTURECHANGED | windows::Win32::UI::WindowsAndMessaging::WM_CANCELMODE => {
+                    UI_APP.with(|cell| {
+                        if let Ok(mut guard)=cell.try_borrow_mut()
+                            && let Some(app)=guard.as_mut()
+                            && let Some(vp)=&mut app.volume_popup
+                            && vp.mixer_bar.dragging() {
+                            vp.mixer_bar.release();
+                            vp.mixer_bar.leave();
+                            vp.pressed=false;
+                            app.ensure_anim_running();
+                        }
+                    });
+                    DefWindowProcW(hwnd,msg,wparam,lparam)
+                }
                 WM_PAINT => {
                     UI_APP.with(|cell| {
                         if let Ok(guard) = cell.try_borrow()
@@ -24745,7 +25188,7 @@ fn run_windows_host() {
                             && let Some(app) = guard.as_mut()
                         {
                             let mode = app.volume_popup.as_ref().map(|vp| {
-                                let scale = 96.0 / vp.surface.dpi.max(96.0);
+                                let scale = vp.input_scale();
                                 let act = vp.target(x_px * scale, y_px * scale, app.config.topbar_bottom).0;
                                 match act {
                                     VolumePopupAction::SelectDevice(idx) => {
@@ -24791,8 +25234,12 @@ fn run_windows_host() {
                         if let Ok(mut guard) = cell.try_borrow_mut()
                             && let Some(app) = guard.as_mut()
                         {
+                            if delta==0. {return;}
                             let hit_info = app.volume_popup.as_ref().map(|vp| {
-                                let scale = 96.0 / vp.surface.dpi.max(96.0);
+                                if vp.mixer_metrics(app.config.topbar_bottom).is_scrollable(){
+                                    return (false,VolumePopupAction::None);
+                                }
+                                let scale = vp.input_scale();
                                 let x_dip = pt.x as f32 * scale;
                                 let y_dip = pt.y as f32 * scale;
                                 let layout = vp.layout(app.config.topbar_bottom);
@@ -24863,10 +25310,23 @@ fn run_windows_host() {
                         if let Ok(mut guard) = cell.try_borrow_mut()
                             && let Some(app) = guard.as_mut()
                         {
+                            let bottom=app.config.topbar_bottom;
+                            if let Some(vp)=app.volume_popup.as_mut(){
+                                let scale=vp.input_scale();
+                                let metrics=vp.mixer_metrics(bottom);
+                                if let Some(pos)=vp.mixer_bar.press(metrics,x_px*scale,y_px*scale){
+                                    vp.seek_mixer(pos,bottom);
+                                    vp.pressed=false;
+                                    app.ensure_anim_running();
+                                    let _=app.render_volume_popup_internal();
+                                    return true;
+                                }
+                            }
                             let hit = app.volume_popup.as_mut().map(|vp| {
-                                let scale = 96.0 / vp.surface.dpi.max(96.0);
+                                let scale = vp.input_scale();
                                 let (cx, cy) = (x_px * scale, y_px * scale);
                                 let (action, ink) = vp.target(cx, cy, app.config.topbar_bottom);
+                                vp.cursor_dip=Some((cx,cy));
                                 if let Some(ink) = ink {
                                     ink.press(&mut vp.ripples, cx, cy);
                                     log_ink(&vp.ripples, action != VolumePopupAction::None);
@@ -24939,7 +25399,7 @@ fn run_windows_host() {
                                 .unwrap_or((false, None));
                             if drag_vol {
                                 let ratio = app.volume_popup.as_ref().map(|vp| {
-                                    let scale = 96.0 / vp.surface.dpi.max(96.0);
+                                    let scale = vp.input_scale();
                                     let track = vp.layout(app.config.topbar_bottom).slider;
                                     popup_ink::VolumeLayout::slider_ratio(track, x_px * scale)
                                 }).unwrap_or(0.0);
@@ -24954,7 +25414,7 @@ fn run_windows_host() {
                                 app.repaint_all_visible();
                             } else if let Some(sidx) = drag_sess {
                                 let (pid_opt, ratio) = app.volume_popup.as_mut().map(|vp| {
-                                    let scale = 96.0 / vp.surface.dpi.max(96.0);
+                                    let scale = vp.input_scale();
                                     let track = vp.layout(app.config.topbar_bottom).session(0).2;
                                     let r = popup_ink::VolumeLayout::slider_ratio(track, x_px * scale);
                                     let pid = vp.sessions.get_mut(sidx).map(|s| {
@@ -24975,18 +25435,26 @@ fn run_windows_host() {
                                 if let Some(vp) = &mut app.volume_popup
                                     && vp.visible
                                 {
-                                    let scale = 96.0 / vp.surface.dpi.max(96.0);
+                                    let scale = vp.input_scale();
                                     request_mouse_leave_tracking(hwnd);
                                     let cx = x_px * scale;
                                     let cy = y_px * scale;
-                                    let next = vp.target(cx, cy, app.config.topbar_bottom).0;
+                                    let bottom=app.config.topbar_bottom;
+                                    let metrics=vp.mixer_metrics(bottom);
+                                    if let Some(pos)=vp.mixer_bar.move_to(metrics,cx,cy) {
+                                        vp.seek_mixer(pos,bottom);
+                                        app.ensure_anim_running();
+                                        let _=app.render_volume_popup_internal();
+                                        return;
+                                    }
+                                    let next = if metrics.hit_rect().contains(cx,cy){VolumePopupAction::None}else{vp.target(cx, cy, bottom).0};
                                     let moved = vp.cursor_dip.map(|(px, py)| (px - cx).abs() + (py - cy).abs() >= 3.0).unwrap_or(true);
                                     if vp.hovered_action != next || moved {
                                         let hover_changed = vp.hovered_action != next;
                                         vp.hovered_action = next;
                                         vp.cursor_dip = Some((cx, cy));
                                         changed = true;
-                                        if hover_changed {
+                                        if hover_changed || vp.mixer_bar.is_animating() {
                                             app.ensure_anim_running();
                                         }
                                     }
@@ -25007,6 +25475,7 @@ fn run_windows_host() {
                         {
                             vp.hovered_action = VolumePopupAction::None;
                             vp.cursor_dip = None;
+                            vp.mixer_bar.leave();
                             app.ensure_anim_running();
                             let _ = app.render_volume_popup_internal();
                         }
@@ -25023,6 +25492,7 @@ fn run_windows_host() {
                             && let Some(app) = guard.as_mut()
                         {
                             let activate = app.volume_popup.as_mut().map(|vp| {
+                                vp.mixer_bar.release();
                                 let click = vp.pressed && !vp.dragging_volume && vp.dragging_session_idx.is_none();
                                 vp.dragging_volume = false;
                                 vp.dragging_session_idx = None;
@@ -25034,16 +25504,12 @@ fn run_windows_host() {
                                 return false;
                             }
                             let act = app.volume_popup.as_ref().map(|vp| {
-                                let scale = 96.0 / vp.surface.dpi.max(96.0);
+                                let scale = vp.input_scale();
                                 vp.target(x_px * scale, y_px * scale, app.config.topbar_bottom).0
                             }).unwrap_or(VolumePopupAction::None);
                             match act {
                                 VolumePopupAction::BackToControlCenter => {
-                                    let (from_cc, b_idx) = app.volume_popup.as_ref().map(|vp| (vp.opened_from_cc, vp.anchor_bar_idx)).unwrap_or((false, 0));
-                                    if from_cc {
-                                        app.begin_close_volume_popup();
-                                        app.toggle_control_center(b_idx);
-                                    }
+                                    app.begin_close_volume_popup();
                                 }
                                 VolumePopupAction::ToggleMute => {
                                     if let Some(audio) = &app.audio_monitor { audio.toggle_mute(); }
@@ -25077,6 +25543,9 @@ fn run_windows_host() {
                                     }
                                 }
                                 VolumePopupAction::OpenSoundSettings => {
+                                    if app.volume_popup.as_ref().is_some_and(|vp|vp.embedded_sound.is_some()){
+                                        app.begin_close_control_center();
+                                    }
                                     app.begin_close_volume_popup();
                                     return true;
                                 }
@@ -25102,6 +25571,33 @@ fn run_windows_host() {
         lparam: LPARAM,
     ) -> LRESULT {
         ffi_guard(LRESULT(0), || unsafe {
+            // 嵌入声音页仅共享音量输入处理，激活、绘制、窗口生命周期仍归控制中心。
+            use windows::Win32::UI::WindowsAndMessaging::{WM_CANCELMODE,WM_POINTERDOWN,WM_POINTERUP,WM_POINTERUPDATE,WM_POINTERCAPTURECHANGED};
+            if matches!(msg,WM_CAPTURECHANGED|WM_CANCELMODE){
+                UI_APP.with(|cell|{
+                    if let Ok(mut g)=cell.try_borrow_mut()
+                        && let Some(app)=g.as_mut()
+                        && let Some(vp)=app.volume_popup.as_mut().filter(|v|v.embedded_sound.is_some())
+                        && (vp.mixer_bar.dragging()||vp.dragging_volume||vp.dragging_session_idx.is_some()||msg==WM_CANCELMODE){
+                        vp.mixer_bar.release();
+                        vp.dragging_volume=false;
+                        vp.dragging_session_idx=None;
+                        vp.pressed=false;
+                        vp.ripples.release_all();
+                        gpu_raw::set_shell_pointer_pressed(false);
+                        app.ensure_anim_running();
+                    }
+                });
+            }
+            if matches!(msg, WM_KEYDOWN|WM_MOUSEMOVE|WM_MOUSELEAVE|WM_LBUTTONDOWN|WM_LBUTTONUP|WM_RBUTTONUP|WM_MOUSEWHEEL|WM_POINTERDOWN|WM_POINTERUP|WM_POINTERUPDATE|WM_POINTERCAPTURECHANGED)
+                && let Some(closing)=UI_APP.with(|cell|{
+                    let g=cell.try_borrow().ok()?;
+                    let vp=g.as_ref()?.volume_popup.as_ref()?;
+                    vp.embedded_sound.map(|_|vp.closing)
+                }){
+                if closing{return LRESULT(0);}
+                return volume_popup_wnd_proc(hwnd,msg,wparam,lparam);
+            }
             let touch_mode = luma_ui::touch::down_dip(hwnd,msg,wparam).and_then(|(x,y)|UI_APP.with(|cell| {
                 let g=cell.try_borrow().ok()?;
                 let app=g.as_ref()?;
@@ -25111,7 +25607,7 @@ fn run_windows_host() {
                 let sc=96.0/cc.surface.dpi.max(96.0);
                 let media=app.qs_state.lock().is_ok_and(|q|!q.media_title.is_empty());
                 let layout=ControlLayout::new(cc.surface.width_px as f32*sc,cc.surface.height_px as f32*sc,
-                    app.config.cc_tiles.len(), app.cc_brightness_sliders().len(),media,app.config.topbar_bottom).with_nav(&cc.nav);
+                    app.config.cc_tiles.len(), app.cc_brightness_sliders().len(),media,app.config.topbar_bottom).with_nav(&cc.displayed_nav());
                 let (hit,_,_)=layout.hit(x,y)?;
                 matches!(hit,ControlCenterAction::VolumeSlider(_) | ControlCenterAction::BrightnessSlider(_) | ControlCenterAction::MonitorBrightnessSlider(_, _))
                     .then_some(luma_ui::touch::Mode::Drag)
@@ -25119,6 +25615,19 @@ fn run_windows_host() {
             if let Some(result) = luma_ui::touch::handle(hwnd, msg, wparam, lparam, touch_mode) {
                 return result;
             }
+            // 输入换算到同一帧的面板局部坐标。右键菜单仍使用原始屏幕坐标。
+            let raw_client_y=(lparam.0>>16) as i16;
+            let lparam=if matches!(msg,WM_LBUTTONDOWN|WM_LBUTTONUP|WM_RBUTTONDOWN|WM_RBUTTONUP|WM_MOUSEMOVE){
+                UI_APP.with(|cell|{
+                    let g=cell.try_borrow().ok()?;
+                    let app=g.as_ref()?;
+                    let cc=app.control_center.as_ref().filter(|cc|cc.edit_active && cc.edit_nav.gallery_visible())?;
+                    let scale=cc.surface.dpi.max(96.)/96.;
+                    let f=cc.edit_nav.gallery_frame(cc.surface.height_px as f32/scale,app.config.topbar_bottom);
+                    let y=(raw_client_y as f32-f.origin*scale).round() as i16;
+                    Some(LPARAM((lparam.0&0xffff)|((y as u16 as isize)<<16)))
+                }).unwrap_or(lparam)
+            }else{lparam};
             let subpage_forward = matches!(
                 msg,
                 WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_CHAR | WM_KEYDOWN
@@ -25159,10 +25668,8 @@ fn run_windows_host() {
                                     let mut c=b.cells[src];let dest=b.cells[dst];
                                     c.x=dest.x.min(b.cols-c.w);c.y=dest.y;
                                     let moved=b.place(src,c);
-                                    if nav.unlocked||moved.cells[12..]==b.cells[12..]{
-                                        moved.store(&cc.edit_cc_draft,&cc.level_keys,&mut cc.edit_grid);
-                                        nav.board=Some(moved);
-                                    }
+                                    moved.store(&cc.edit_cc_draft,&cc.level_keys,&mut cc.edit_grid);
+                                    nav.board=Some(moved);
                                 }else{cc.edit_cc_draft.swap(src,dst);}
                             }
                         }
@@ -25179,25 +25686,71 @@ fn run_windows_host() {
                 let handled=UI_APP.with(|cell|{
                     let Ok(mut guard)=cell.try_borrow_mut() else{return false};
                     let Some(app)=guard.as_mut() else{return false};
+                    if msg==WM_KEYDOWN && let Some(cc)=app.control_center.as_mut()
+                        && cc.edit_active && cc.edit_drag_id.take().is_some() {
+                        cc.edit_drag_start=None;
+                        cc.edit_drag_pos=None;
+                        cc.edit_cc_insert_slot=None;
+                        cc.edit_drag_from_preview=None;
+                        cc.pressed=false;
+                        cc.ripples.release_all();
+                        app.ensure_anim_running();
+                        let _=app.render_control_center_internal();
+                        return true
+                    }
                     let Some(cc)=app.control_center.as_ref().filter(|c|c.edit_active&&!c.edit_closing&&c.edit_drag_id.is_none())else{return false};
                     let sc=96./cc.surface.dpi.max(96.);
                     let (x,y)=((lparam.0&0xffff)as i16 as f32*sc,(lparam.0>>16)as i16 as f32*sc);
+                    if msg==WM_KEYDOWN && cc.edit_nav.adjust.is_some() {
+                        let nav=&mut app.control_center.as_mut().unwrap().edit_nav;
+                        nav.grid_cancel();
+                        nav.adjust=None;
+                        nav.grip.select(None);
+                        app.ensure_anim_running();
+                        let _=app.render_control_center_internal();
+                        return true
+                    }
                     if msg!=WM_LBUTTONDOWN&&cc.edit_nav.gesture.is_none(){return false}
                     let layout=app.live_edit_layout(cc,cc.surface.width_px as f32*sc,cc.surface.height_px as f32*sc);
                     let cc=app.control_center.as_mut().unwrap();
                     let nav=&mut cc.edit_nav;
                     if msg==WM_LBUTTONDOWN{
-                        if x>layout.width-10.||!nav.grid_down(layout,x,y){return false}
+                        if x>layout.width-10.||!nav.grid_down(layout,x,y){
+                            if nav.adjust.take().is_some(){
+                                nav.grip.select(None);
+                                app.ensure_anim_running();
+                            }
+                            return false
+                        }
                     }else if msg==WM_MOUSEMOVE{
                         nav.grid_move(x,y);
+                        if nav.drop_to_pool(layout.width,cc.surface.height_px as f32*sc,x,y) {
+                            nav.board=nav.gesture.map(|g|g.4);
+                        }
+                    }else if msg==WM_LBUTTONUP && nav.gallery && y>=layout.height {
+                        nav.grid_move(x,y);
+                        let remove=nav.drop_to_pool(layout.width,cc.surface.height_px as f32*sc,x,y);
+                        let idx=nav.gesture.map(|g|g.0);
+                        nav.grid_cancel();
+                        if remove && let (Some(i),Some(b))=(idx,nav.board) {
+                            b.store(&cc.edit_cc_draft,&cc.level_keys,&mut cc.edit_grid);
+                            if i<cc.edit_cc_draft.len(){cc.edit_cc_draft.remove(i);}
+                            else if i>=CC_BASE && let Some(key)=cc.level_keys.get(i-CC_BASE)
+                                && let Some(slot)=cc.edit_grid.get_mut(key){slot[4]|=2;}
+                            nav.adjust=None;
+                            nav.focus=None;
+                            nav.gallery_scroll.snap(0.);
+                            log_input_event("control_center",&format!("grid_to_gallery index={i}"));
+                            app.relayout_control_center_window(true);
+                        }
                     }else if msg==WM_LBUTTONUP && layout.viewport().contains(x,y){
                         nav.grid_move(x,y);
                         if let Some((i,sx,sy,resize,_))=nav.gesture.take() && let Some(b)=nav.board{
                             b.store(&cc.edit_cc_draft,&cc.level_keys,&mut cc.edit_grid);
                             let r=layout.tile(i);
                             if !resize&&(sx-x).abs()+(sy-y).abs()<6.&&sx<r.x+21.&&sy<r.y+21.{
-                                if i<12{let id=cc.edit_cc_draft.remove(i);cc.edit_grid.remove(&id);}
-                                else if let Some(id)=cc.level_keys.get(i-12) && let Some(slot)=cc.edit_grid.get_mut(id){slot[4]|=2;}
+                                if i<CC_BASE{cc.edit_cc_draft.remove(i);}
+                                else if let Some(id)=cc.level_keys.get(i-CC_BASE) && let Some(slot)=cc.edit_grid.get_mut(id){slot[4]|=2;}
                                 nav.adjust=None;
                             }
                         }
@@ -25313,9 +25866,10 @@ fn run_windows_host() {
                                 let h=cc.surface.height_px as f32*scale;
                                 let mut pt=windows::Win32::Foundation::POINT{x:(lparam.0&0xffff) as i16 as i32,y:(lparam.0>>16) as i16 as i32};
                                 let _=windows::Win32::Graphics::Gdi::ScreenToClient(hwnd,&mut pt);
-                                if pt.y as f32*scale>=luma_ui::control_center::Gallery::main_height(h){
+                                let frame=cc.edit_nav.gallery_frame(h,app.config.topbar_bottom);
+                                if pt.y as f32*scale>=frame.origin+frame.main{
                                     let count=cc_pool(cc).len();
-                                    let g=luma_ui::control_center::Gallery::new(cc.surface.width_px as f32*scale,h,count,0.);
+                                    let g=luma_ui::control_center::Gallery::at(cc.surface.width_px as f32*scale,h,count,0.,frame.main);
                                     let scroll=&mut cc.edit_nav.gallery_scroll;
                                     let to=(scroll.target.clamp(0.,g.max)-delta*76./120.).clamp(0.,g.max);
                                     if luma_ui::motion::effective_motion_level()==0{scroll.snap(to)}else{scroll.set_target(to)}
@@ -25397,9 +25951,10 @@ fn run_windows_host() {
                             if let Ok(mut guard) = cell.try_borrow_mut()
                                 && let Some(app) = guard.as_mut()
                             {
-                                if let Some(cc)=&mut app.control_center && cc.nav.detail.take().is_some(){
-                                    cc.nav.focus=None;
+                                if let Some(cc)=&mut app.control_center && cc.nav.detail.is_some(){
+                                    cc.nav.show_level(None);
                                     cc.hovered_action=ControlCenterAction::None;
+                                    app.ensure_anim_running();
                                     let _=app.render_control_center_internal();
                                 }else if app.control_center.as_ref().is_some_and(|cc| cc.edit_active) {
                                     if let Some(cc) = &mut app.control_center {
@@ -25425,7 +25980,7 @@ fn run_windows_host() {
                 WM_RBUTTONUP => {
                     let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
                     let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                    let mut pt = windows::Win32::Foundation::POINT { x: x_px as i32, y: y_px as i32 };
+                    let mut pt = windows::Win32::Foundation::POINT { x: x_px as i32, y: raw_client_y as i32 };
                     let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
                     UI_APP.with(|cell| {
                         if let Ok(mut guard) = cell.try_borrow_mut()
@@ -25436,11 +25991,11 @@ fn run_windows_host() {
                                 let sc=96./cc.surface.dpi.max(96.);
                                 let (w,h)=(cc.surface.width_px as f32*sc,cc.surface.height_px as f32*sc);
                                 let l=if cc.edit_active{app.live_edit_layout(cc,w,h)}else{
-                                    ControlLayout::new(w,h,app.config.cc_tiles.len(),cc.level_keys.len().saturating_sub(1),app.qs_state.lock().is_ok_and(|s|!s.media_title.is_empty()),app.config.topbar_bottom).with_nav(&cc.nav)
+                                    ControlLayout::new(w,h,app.config.cc_tiles.len(),cc.level_keys.len().saturating_sub(1),app.qs_state.lock().is_ok_and(|s|!s.media_title.is_empty()),app.config.topbar_bottom).with_nav(&cc.displayed_nav())
                                 };
                                 if let Some(b)=l.board && l.viewport().contains(x_px*sc,y_px*sc)
-                                    && let Some(i)=(12..b.cells.len()).find(|i|b.cells[*i].w>0&&l.tile(*i).contains(x_px*sc,y_px*sc))
-                                    && let Some(id)=cc.level_keys.get(i-12).cloned(){
+                                    && let Some(i)=(CC_BASE..b.cells.len()).find(|i|b.cells[*i].w>0&&l.tile(*i).contains(x_px*sc,y_px*sc))
+                                    && let Some(id)=cc.level_keys.get(i-CC_BASE).cloned(){
                                     app.open_context_menu_at(ContextMenuMode::CcTile{level_style:!b.cells[i].small(),id,tile_idx:i,editing:cc.edit_active},pt.x,pt.y);
                                     return;
                                 }
@@ -25462,7 +26017,7 @@ fn run_windows_host() {
                             let act = app.control_center.as_ref().map(|cc| {
                                 let scale = 96.0 / cc.surface.dpi.max(96.0);
                                 ControlLayout::new(cc.surface.width_px as f32 * scale, cc.surface.height_px as f32 * scale, tc, ddc_n, show_m, app.config.topbar_bottom)
-                                    .with_nav(&cc.nav).hit(x_px * scale, y_px * scale).map_or(ControlCenterAction::None,|v|v.0)
+                                    .with_nav(&cc.displayed_nav()).hit(x_px * scale, y_px * scale).map_or(ControlCenterAction::None,|v|v.0)
                             }).unwrap_or(ControlCenterAction::None);
                             let mode = match act {
                                 ControlCenterAction::CcGridTile(idx)
@@ -25528,6 +26083,7 @@ fn run_windows_host() {
                         if let Ok(mut guard) = cell.try_borrow_mut()
                             && let Some(app) = guard.as_mut()
                         {
+                            app.ensure_anim_running();
                             if let Some(edit_vis) = app.build_cc_edit_visual() {
                                 let (cx, cy, w_dip, h_dip) = app.control_center.as_ref().map(|cc| {
                                     let scale = 96.0 / cc.surface.dpi.max(96.0);
@@ -25612,7 +26168,7 @@ fn run_windows_host() {
                             let hit = app.control_center.as_ref().map(|cc| {
                                 let scale = 96.0 / cc.surface.dpi.max(96.0);
                                 ControlLayout::new(cc.surface.width_px as f32 * scale, cc.surface.height_px as f32 * scale, tc, ddc_n, show_m, app.config.topbar_bottom)
-                                    .with_nav(&cc.nav).hit(x_px * scale, y_px * scale).map_or(ControlCenterAction::None,|v|v.0)
+                                    .with_nav(&cc.displayed_nav()).hit(x_px * scale, y_px * scale).map_or(ControlCenterAction::None,|v|v.0)
                             }).unwrap_or(ControlCenterAction::None);
                             let is_slider_hit = matches!(
                                 hit,
@@ -25631,7 +26187,7 @@ fn run_windows_host() {
                                 let layout = ControlLayout::new(
                                     cc.surface.width_px as f32 * scale, cc.surface.height_px as f32 * scale,
                                     tc, ddc_n, show_m, app.config.topbar_bottom,
-                                ).with_nav(&cc.nav);
+                                ).with_nav(&cc.displayed_nav());
                                 if let Some(ink) = layout.popup_ink(cx, cy, cc.open_spring.value, &split) {
                                     ink.press(&mut cc.ripples, cx, cy);
                                     log_ink(&cc.ripples, cc.pressed);
@@ -25741,7 +26297,7 @@ fn run_windows_host() {
                                     let w_dip = cc.surface.width_px as f32 * scale;
                                     let i=cc.level_keys.len().saturating_sub(1);
                                     ControlLayout::new(w_dip,cc.surface.height_px as f32*scale,app.config.cc_tiles.len(),i,
-                                        app.qs_state.lock().is_ok_and(|s|!s.media_title.is_empty()),app.config.topbar_bottom).with_nav(&cc.nav)
+                                        app.qs_state.lock().is_ok_and(|s|!s.media_title.is_empty()),app.config.topbar_bottom).with_nav(&cc.displayed_nav())
                                         .level_ratio(i,x_px*scale,y_px*scale)
                                 }).unwrap_or(0.5);
                                 if let Some(audio) = &app.audio_monitor {
@@ -25765,7 +26321,7 @@ fn run_windows_host() {
                                     let w_dip = cc.surface.width_px as f32 * scale;
                                     let slot=if let ControlCenterAction::MonitorBrightnessSlider(i,_)=cc.press_origin{i}else{return};
                                     let ratio=ControlLayout::new(w_dip,cc.surface.height_px as f32*scale,app.config.cc_tiles.len(),cc.level_keys.len().saturating_sub(1),
-                                        app.qs_state.lock().is_ok_and(|s|!s.media_title.is_empty()),app.config.topbar_bottom).with_nav(&cc.nav)
+                                        app.qs_state.lock().is_ok_and(|s|!s.media_title.is_empty()),app.config.topbar_bottom).with_nav(&cc.displayed_nav())
                                         .level_ratio(slot,x_px*scale,y_px*scale);
                                     let mi = cc.dragging_monitor_idx.unwrap_or(0);
                                     cc.brightness = ratio;
@@ -25801,7 +26357,7 @@ fn run_windows_host() {
                                     let ddc_n = app.ddc_monitors.lock().map(|g| {let n=g.iter().filter(|m|m.supported).count(); if app.config.merge_brightness {n.min(1)} else {n}}).unwrap_or(0);
                                     let show_m = cc.media_playing || app.qs_state.lock().map(|s| !s.media_title.is_empty()).unwrap_or(false);
                                     let next = ControlLayout::new(cc.surface.width_px as f32 * scale, cc.surface.height_px as f32 * scale, app.config.cc_tiles.len(), ddc_n, show_m, app.config.topbar_bottom)
-                                    .with_nav(&cc.nav).hit(cx, cy).map_or(ControlCenterAction::None,|v|v.0);
+                                    .with_nav(&cc.displayed_nav()).hit(cx, cy).map_or(ControlCenterAction::None,|v|v.0);
                                     let moved = cc.cursor_dip.map(|(px, py)| (px - cx).abs() + (py - cy).abs() >= 3.0).unwrap_or(true);
                                     if cc.hovered_action != next || moved {
                                         let hover_changed = cc.hovered_action != next;
@@ -25859,6 +26415,7 @@ fn run_windows_host() {
                             if was_drag {
                                 return CcPostAction::None;
                             }
+                            app.ensure_anim_running();
                             if let Some(edit_vis) = app.build_cc_edit_visual() {
                                 let (cx, cy, w_dip, h_dip) = app.control_center.as_ref().map(|cc| {
                                     let scale = 96.0 / cc.surface.dpi.max(96.0);
@@ -25896,21 +26453,23 @@ fn run_windows_host() {
                                                 use luma_ui::control_center::grid::Cell;
                                                 let click=dist<8. && layout.hit(cx,cy).is_some_and(|t|matches!(t.0,ControlCenterAction::EditCcPoolItem(j) if edit_vis.cc_pool_items.get(j).is_some_and(|v|v.0==drag_id)));
                                                 let device=cc.level_keys.iter().position(|k|*k==drag_id);
-                                                let i=device.map_or(cc.edit_cc_draft.len(),|i|i+12);
+                                                let i=device.map_or(cc.edit_cc_draft.len(),|i|i+CC_BASE);
                                                 let default=if device.is_some(){4}else{match cc.edit_sizes.get(&drag_id).copied(){
                                                     Some(3)=>4,Some(2)=>2,None if matches!(drag_id.as_str(),"wifi"|"bluetooth")=>2,_=>1}};
                                                 let [_,_,w,h,style]=cc.edit_grid.get(&drag_id).copied().unwrap_or([0,0,default,1,0]);
                                                 let drop=layout.drop_cell(cx,cy,Cell{x:0,y:0,w,h,style:style&1});
-                                                if (click||drop.is_some())&&(device.is_some()||i<12)&&!cc.edit_cc_draft.contains(&drag_id){
+                                                if (click||drop.is_some())&&(device.is_some()||i<CC_BASE)&&!cc.edit_cc_draft.contains(&drag_id){
+                                                    if let Some(pool)=edit_vis.cc_pool_items.iter().position(|v|v.0==drag_id){
+                                                        let delta=start.filter(|_|!click).map_or((0.,0.),|(x,y)|(cx-x,cy-y));
+                                                        cc.edit_nav.add_from_gallery(layout,pool,i,h_dip,delta);
+                                                    }
                                                     if device.is_some(){
                                                         if let Some(saved)=cc.edit_grid.get_mut(&drag_id){saved[4]&=!2;}
                                                     }else{cc.edit_cc_draft.push(drag_id);}
                                                     if let Some(c)=drop{
-                                                        let placed=board.place(i,c);
-                                                        if device.is_some()||cc.edit_nav.unlocked||board.cells[12..]==placed.cells[12..]{
-                                                            board=placed;
-                                                            board.store(&cc.edit_cc_draft,&cc.level_keys,&mut cc.edit_grid);
-                                                        }
+                                                        log_input_event("control_center",&format!("gallery_to_grid index={i}"));
+                                                        board=board.place(i,c);
+                                                        board.store(&cc.edit_cc_draft,&cc.level_keys,&mut cc.edit_grid);
                                                     }
                                                 }
                                             }
@@ -25979,11 +26538,15 @@ fn run_windows_host() {
                                     }
                                     ControlCenterAction::EditCcPoolItem(i) if activated.is_some() => {
                                         if let Some(cc)=&mut app.control_center && let Some(item)=edit_vis.cc_pool_items.get(i) && cc.level_keys.contains(&item.0){
+                                            if let Some(idx)=cc.level_keys.iter().position(|v|v==&item.0){
+                                                cc.edit_nav.add_from_gallery(edit_vis.layout(w_dip,h_dip),i,CC_BASE+idx,h_dip,(0.,0.));
+                                            }
                                             if let Some(saved)=cc.edit_grid.get_mut(&item.0){saved[4]&=!2;}
-                                        }else if let Some(cc)=&mut app.control_center && cc.edit_cc_draft.len()<12
+                                        }else if let Some(cc)=&mut app.control_center && cc.edit_cc_draft.len()<CC_BASE
                                             && let Some(item)=edit_vis.cc_pool_items.get(i)
                                             && !cc.edit_cc_draft.contains(&item.0)
                                         {
+                                            cc.edit_nav.add_from_gallery(edit_vis.layout(w_dip,h_dip),i,cc.edit_cc_draft.len(),h_dip,(0.,0.));
                                             cc.edit_cc_draft.push(item.0.clone());
                                             cc.edit_nav.focus=Some(ControlCenterAction::EditCcGridItem(cc.edit_cc_draft.len()-1));
                                         }
@@ -26065,7 +26628,7 @@ fn run_windows_host() {
                             let act = app.control_center.as_ref().map(|cc| {
                                 let scale = 96.0 / cc.surface.dpi.max(96.0);
                                 ControlLayout::new(cc.surface.width_px as f32 * scale, cc.surface.height_px as f32 * scale, tc, ddc_n, show_m, app.config.topbar_bottom)
-                                    .with_nav(&cc.nav).hit(x_px * scale, y_px * scale).map_or(ControlCenterAction::None,|v|v.0)
+                                    .with_nav(&cc.displayed_nav()).hit(x_px * scale, y_px * scale).map_or(ControlCenterAction::None,|v|v.0)
                             }).unwrap_or(ControlCenterAction::None);
                             if activated.is_none() && act != origin {return CcPostAction::None;}
                             let act=activated.unwrap_or(act);
@@ -26079,10 +26642,13 @@ fn run_windows_host() {
                             };
                             match act {
                                 ControlCenterAction::LevelPage(target)=>{
+                                    if target.is_some_and(|i|app.control_center.as_ref().is_some_and(|cc|i+1==cc.level_keys.len()&&!cc.nav.audio_unavailable)){
+                                        app.open_cc_sound();
+                                        return CcPostAction::None;
+                                    }
                                     if let Some(cc)=&mut app.control_center{
                                         cc.ripples.ripples.clear();
-                                        cc.nav.detail=target;
-                                        cc.nav.focus=None;
+                                        cc.nav.show_level(target);
                                         cc.hovered_action=ControlCenterAction::None;
                                         log_input_event("control_center",if target.is_some(){"level_open"}else{"level_return"});
                                     }
@@ -26133,9 +26699,7 @@ fn run_windows_host() {
                                                 app.refresh_qs_state_async();
                                             }
                                             "bluetooth" => {
-                                                let next = app.qs_state.lock().map(|mut s| { s.bt_enabled = !s.bt_enabled; s.bt_enabled }).unwrap_or(true);
-                                                toggle_bluetooth_radio_async(next);
-                                                app.refresh_qs_state_async();
+                                                app.request_bluetooth();
                                             }
                                             "airplane" => { toggle_airplane_mode_async(); app.refresh_qs_state_async(); }
                                             "night_light" => { app.begin_close_control_center(); return CcPostAction::OpenUri("ms-settings:nightlight"); }
@@ -26343,10 +26907,7 @@ fn run_windows_host() {
                                         app.open_settings_window(shell_protocol::settings_page::SOUND);
                                         return CcPostAction::None;
                                     }
-                                    let bar=app.control_center.as_ref().map_or(0,|cc|cc.anchor_bar_idx);
-                                    app.toggle_volume_popup(bar);
-                                    if let Some(vp) = &mut app.volume_popup { vp.opened_from_cc = true; }
-                                    let _ = app.render_volume_popup_internal();
+                                    app.open_cc_sound();
                                 }
                                 ControlCenterAction::OpenBrightnessSettings => {
                                     app.begin_close_control_center();
@@ -27950,8 +28511,7 @@ fn run_windows_host() {
                                             }
                                         }
                                         QuickListMode::Bluetooth => {
-                                            app.begin_close_quick_list();
-                                            app.open_settings_window(shell_protocol::settings_page::BLUETOOTH);
+                                            app.request_audio_link(&it);
                                         }
                                         QuickListMode::Usb => {
                                             if let Some(letter) = it.id.strip_prefix("usb:") {
@@ -28117,17 +28677,7 @@ fn run_windows_host() {
                                                 app.refresh_quick_list_async(QuickListMode::Wifi);
                                             }
                                             QuickListMode::Bluetooth => {
-                                                let next = app.qs_state.lock().map(|mut st| {
-                                                    st.bt_enabled = !st.bt_enabled;
-                                                    st.bt_enabled
-                                                }).unwrap_or(true);
-                                                if let Some(ql) = &mut app.quick_list {
-                                                    ql.toggle_spring.set_target(if next { 1.0 } else { 0.0 });
-                                                    ql.status_toast = Some((if next { "已开启蓝牙".to_string() } else { "已关闭蓝牙".to_string() }, false, 0.0));
-                                                }
-                                                app.ensure_anim_running();
-                                                toggle_bluetooth_radio_async(next);
-                                                app.refresh_quick_list_async(QuickListMode::Bluetooth);
+                                                app.request_bluetooth();
                                             }
                                             _ => {}
                                         }
@@ -28401,8 +28951,7 @@ fn run_windows_host() {
                                                     }
                                                 }
                                                 QuickListMode::Bluetooth => {
-                                                    app.begin_close_quick_list();
-                                                    app.open_settings_window(shell_protocol::settings_page::BLUETOOTH);
+                                                    app.request_audio_link(it);
                                                     return None;
                                                 }
                                                 QuickListMode::Ime => {
@@ -28704,7 +29253,7 @@ fn run_windows_host() {
                                 app.render_desktop_internal();
                             }
                             let mut changed = false;
-                            if app.desktop_grid.end_folder_resize_drag() {
+                            if app.finish_desktop_grip() {
                                 changed = true;
                             }
                             app.hide_desktop_drag_ghost();
@@ -28761,21 +29310,25 @@ fn run_windows_host() {
                             let scale = 96.0 / d.surface.dpi.max(96.0);
                             let x_dip = x_px * scale;
                             let y_dip = y_px * scale;
-                            if let Some(p) = &mut app.pending_folder_child_drag
+                            if let Some(p) = app.pending_folder_child_drag.as_ref()
                                 && (p.dragging || p.moved(x_dip, y_dip))
                             {
-                                p.dragging = true;
-                                if p.outside(&app.desktop_grid, x_dip, y_dip)
-                                    && p.valid(&app.desktop_grid)
-                                    && app.desktop_grid.extract_child_for_drag(p.folder, p.slot, x_dip, y_dip)
-                                {
-                                    app.pending_folder_child_drag = None;
-                                    app.desktop_dirty = true;
-                                    app.ensure_anim_running();
+                                let outside = p.overlay && app.build_desktop_folder_overlay().is_some_and(|ov| {
+                                    x_dip < ov.x_dip - 8. || x_dip > ov.x_dip + ov.w_dip + 8.
+                                        || y_dip < ov.y_dip - 8. || y_dip > ov.y_dip + ov.h_dip + 8.
+                                });
+                                if let Some(p) = app.pending_folder_child_drag.as_mut() {
+                                    p.dragging = true;
+                                    if p.transfer_drag(&mut app.desktop_grid, outside, x_dip, y_dip) {
+                                        log_input_event("desktop_folder", if p.overlay { "extract overlay" } else { "move group" });
+                                        app.pending_folder_child_drag = None;
+                                        app.desktop_dirty = true;
+                                        app.ensure_anim_running();
+                                    }
                                 }
                             }
                             if app.desktop_grid.resize_drag.is_some() {
-                                if app.desktop_grid.update_folder_resize_drag(x_dip, y_dip) {
+                                if app.update_desktop_grip(x_dip, y_dip) {
                                     app.desktop_dirty = true;
                                     app.step_animations_if_due();
                                 }
@@ -28878,6 +29431,9 @@ fn run_windows_host() {
                                     app.desktop_grid.rename_buffer.pop();
                                     app.render_desktop_internal();
                                 }
+                            } else if vk == 0x74 {
+                                app.refresh_desktop_async();
+                                app.refresh_shell_menu_cache_async();
                             } else if vk == 0x71 {
                                 if let Some(sel_idx) = app.desktop_grid.nodes.iter().position(|n| n.selected) {
                                     app.desktop_grid.begin_node_rename(sel_idx);
@@ -28890,6 +29446,8 @@ fn run_windows_host() {
                                     gpu_raw::set_shell_pointer_pressed(false);
                                 }
                                 app.desktop_grid.resizing_folder_idx = None;
+                                if app.finish_desktop_grip(){release_mouse_capture();}
+                                app.ensure_anim_running();
                                 if app.desktop_grid.is_folder_overlay_open() {
                                     app.desktop_grid.close_folder_animated();
                                     app.ensure_anim_running();
@@ -29018,7 +29576,9 @@ fn run_windows_host() {
                             if app.config.show_desktop_icons {
                                 match app.desktop_grid.hit_test_detailed(x_dip, y_dip) {
                                     DesktopHit::FolderResizeHandle(fidx) => {
-                                        app.desktop_grid.begin_folder_resize_drag(fidx);
+                                        app.desktop_grid.begin_folder_resize_drag(fidx, x_dip, y_dip);
+                                        app.desktop_grip.press();
+                                        app.ensure_anim_running();
                                         capture_mouse(hwnd);
                                     }
                                     DesktopHit::FolderInnerItem(fidx, slot) => {
@@ -29055,6 +29615,10 @@ fn run_windows_host() {
                                 app.desktop_grid.begin_marquee(x_dip, y_dip);
                                 capture_mouse(hwnd);
                             }
+                            if app.desktop_grid.resizing_folder_idx.is_none(){
+                                app.desktop_grip.select(None);
+                                if app.desktop_grip.active(){app.ensure_anim_running();}
+                            }
                             app.render_desktop_internal();
                         }
                     });
@@ -29084,7 +29648,7 @@ fn run_windows_host() {
                                 } else {None};
                                 press.dragging |= press.moved(x,y);
                                 if press.reorder(&mut app.desktop_grid, hit) {
-                                    log_input_event("desktop_folder", if expanded { "reorder overlay" } else { "reorder tile" });
+                                    log_input_event("desktop_folder", "reorder overlay");
                                     app.save_desktop_layout();
                                     app.ensure_anim_running();
                                 }
@@ -29100,7 +29664,7 @@ fn run_windows_host() {
                                     log_input_event("desktop_folder",if expanded {"launch overlay"} else {"launch tile"});
                                 }
                                 app.render_desktop_internal();
-                            } else if app.desktop_grid.end_folder_resize_drag() {
+                            } else if app.finish_desktop_grip() {
                                 app.save_desktop_layout();
                                 app.render_desktop_internal();
                                 app.ensure_anim_running();
@@ -30657,32 +31221,14 @@ fn run_windows_host() {
                                         _ => {}
                                     },
                                     ContextMenuMode::SubmenuSort => {
-                                        app.config.desktop_positions.clear();
-                                        let _ = app.config_store.save(&app.config);
-                                        if i == 0 {
-                                            app.desktop_grid.nodes.sort_by(|a, b| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()));
+                                        if app.desktop_grid.sort_desktop(i != 0) {
+                                            app.save_desktop_layout();
+                                            app.render_desktop_internal();
+                                            app.ensure_anim_running();
+                                            log_input_event("desktop_sort", if i == 0 { "name" } else { "type" });
                                         } else {
-                                            app.desktop_grid.nodes.sort_by(|a, b| b.is_folder.cmp(&a.is_folder).then_with(|| b.is_dir.cmp(&a.is_dir)).then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase())));
+                                            log_input_event("desktop_sort", "layout retained");
                                         }
-                                        let cols = app.desktop_grid.metrics.cols.max(1);
-                                        let rows = app.desktop_grid.metrics.rows.max(1);
-                                        let mut c = 0u16;
-                                        let mut r = 0u16;
-                                        for n in &mut app.desktop_grid.nodes {
-                                            n.col = c.min(cols.saturating_sub(n.span_cols));
-                                            n.row = r.min(rows.saturating_sub(n.span_rows));
-                                            let (tx, ty) = app.desktop_grid.metrics.cell_origin(n.col, n.row);
-                                            n.pos_x.set_target(tx);
-                                            n.pos_y.set_target(ty);
-                                            r += n.span_rows;
-                                            if r >= rows {
-                                                r = 0;
-                                                c = (c + n.span_cols).min(cols.saturating_sub(1));
-                                            }
-                                        }
-                                        app.save_desktop_layout();
-                                        app.render_desktop_internal();
-                                        app.ensure_anim_running();
                                     }
                                     ContextMenuMode::SubmenuNew { target_dir, items } => {
                                         if let Some((_, kind)) = items.get(i) {
@@ -30839,6 +31385,22 @@ fn run_windows_host() {
                         {
                             match wparam.0 {
                                 VK_ESCAPE => app.begin_close_context_menu(),
+                                0x74 if app.context_menu.as_ref().is_some_and(|cm| cm.visible &&
+                                    matches!(cm.mode, ContextMenuMode::DesktopBackground { .. })) => {
+                                    app.begin_close_context_menu();
+                                    app.refresh_desktop_async();
+                                    app.refresh_shell_menu_cache_async();
+                                }
+                                0x71 => {
+                                    if let Some(cm)=&app.context_menu && cm.visible
+                                        && let ContextMenuMode::DesktopFile { path, .. }=&cm.mode
+                                        && let Some(idx)=app.desktop_grid.nodes.iter()
+                                            .position(|n| n.path.eq_ignore_ascii_case(path)) {
+                                        app.begin_close_context_menu();
+                                        app.desktop_grid.begin_node_rename(idx);
+                                        app.render_desktop_internal();
+                                    }
+                                }
                                 VK_UP | VK_DOWN | 0x24 | 0x23 => {
                                     if let Some(cm) = &mut app.context_menu
                                         && cm.visible && !cm.closing
@@ -30952,7 +31514,8 @@ fn run_windows_host() {
                                         } else {
                                             cm.highlight_y.set_target(target_y);
                                         }
-                                    } else if matches!(&cm.mode, ContextMenuMode::DesktopBackground { .. } | ContextMenuMode::DesktopFile { .. }) {
+                                    } else if hit_test_context_menu(x_px * scale, y_px * scale,
+                                        cm.surface.width_px as f32 * scale, cm.mode.item_count()).is_none() {
                                         cm.has_highlight = false;
                                     }
                                     changed = true;
@@ -31126,6 +31689,23 @@ fn run_windows_host() {
                     }
                     LRESULT(0)
                 }
+                WM_TIMER if wparam.0==TIMER_START_POWER_CONFIRM=>{
+                    let _=KillTimer(Some(hwnd),TIMER_START_POWER_CONFIRM);
+                    UI_APP.with(|cell|{
+                        if let Ok(mut guard)=cell.try_borrow_mut()
+                            && let Some(app)=guard.as_mut()
+                            && let Some(l)=&mut app.launcher
+                            && let Some((_,since))=l.pending_power_confirm {
+                            if let Some(remaining)=std::time::Duration::from_secs(3).checked_sub(since.elapsed()){
+                                let _=SetTimer(Some(hwnd),TIMER_START_POWER_CONFIRM,remaining.as_millis() as u32+1,None);
+                            }else{
+                                l.pending_power_confirm=None;
+                                let _=app.render_launcher_internal();
+                            }
+                        }
+                    });
+                    LRESULT(0)
+                }
                 WM_KEYDOWN => {
                     let mut close_and_exec: Option<Option<StartMenuAction>> = None;
                     UI_APP.with(|cell| {
@@ -31134,6 +31714,36 @@ fn run_windows_host() {
                             && let Some(launcher) = &mut app.launcher
                             && launcher.state.visible
                         {
+                            if launcher.power_menu_open {
+                                let count=sm2_power_menu_actions(launcher.power_hibernate_available).len();
+                                let hit=launcher.hovered_hit;
+                                match wparam.0 {
+                                    VK_ESCAPE => launcher.set_power_open(false),
+                                    VK_UP|VK_DOWN|VK_TAB|0x24|0x23=>{
+                                        let current=if let StartMenu2Hit::PowerAction(i)=hit{Some(i)}else{None};
+                                        let i=match wparam.0 {
+                                            0x24=>0,
+                                            0x23=>count-1,
+                                            VK_UP=>(current.unwrap_or(0)+count-1)%count,
+                                            _=>current.map_or(0,|i|(i+1)%count)
+                                        };
+                                        if current!=Some(i){launcher.pending_power_confirm=None;}
+                                        launcher.focus_pane(StartMenu2Hit::PowerAction(i));
+                                    }
+                                    VK_RETURN if lparam.0 & (1<<30)==0 && launcher.pointer_dip.is_none()=>{
+                                        if let StartMenu2Hit::PowerAction(i)=hit {
+                                            launcher.pane.press(&launcher.pointer_frame,hit,None);
+                                            close_and_exec=app.activate_launcher_power(i).map(Some);
+                                        }
+                                        return;
+                                    }
+                                    _=>return,
+                                }
+                                app.ensure_anim_running();
+                                let _=app.render_launcher_internal();
+                                return;
+                            }
+                            if launcher.pointer_frame.is_modal(){return;}
                             if !launcher.state.is_typing_mode() && !launcher.power_menu_open && !launcher.letter_grid_open {
                                 let hit = launcher.hovered_hit;
                                 if launcher.right_tab == 1
@@ -31165,7 +31775,13 @@ fn run_windows_host() {
                             }
                             match wparam.0 {
                                 VK_ESCAPE => {
-                                    if launcher.letter_grid_open {
+                                    if launcher.tile_editor.selected.is_some() {
+                                        launcher.tile_editor.select(None);
+                                        launcher.visuals_dirty=true;
+                                        launcher.dirty=true;
+                                        app.ensure_anim_running();
+                                        let _=app.render_launcher_internal();
+                                    } else if launcher.letter_grid_open {
                                         launcher.letter_grid_open = false;
                                         launcher.letter_zoom.set_target(0.0);
                                         app.ensure_anim_running();
@@ -31307,6 +31923,7 @@ fn run_windows_host() {
                                 && let Some(launcher) = &mut app.launcher
                                 && launcher.state.visible
                             {
+                                if launcher.power_menu_open || launcher.pointer_frame.is_modal(){return;}
                                 launcher.state.push_char(ch);
                                 let (ix, iy, lh) = compute_ime_caret_client_px(
                                     30.0,
@@ -31348,6 +31965,7 @@ fn run_windows_host() {
                         if let Ok(mut guard) = cell.try_borrow_mut()
                             && let Some(app) = guard.as_mut()
                         {
+                            if app.launcher.as_ref().is_some_and(|l|l.power_menu_open || l.pointer_frame.is_modal()){return;}
                             app.ensure_launcher_visuals_cached();
                             let has_clip = app.build_sm2_clip_visual().is_some_and(|(v, _)| !v.actions.is_empty());
                             let vp_h = start_menu_v2_list_viewport_h_dip(has_clip);
@@ -31449,6 +32067,18 @@ fn run_windows_host() {
                             if !visible_sm {
                                 return;
                             }
+                            if let Some(l)=app.launcher.as_mut() && l.tile_editor.dragging() {
+                                let k=96./l.surface.dpi.max(96.);
+                                if l.tile_editor.update(x_px*k,y_px*k) {
+                                    let width=gpu_raw::SM2_WIDTH_DIP-gpu_raw::SM2_PAD_DIP-gpu_raw::SM2_LEFT_X_DIP-gpu_raw::SM2_LEFT_W_DIP-gpu_raw::SM2_COL_GAP_DIP;
+                                    l.tile_editor.previous=gpu_raw::compute_sm2_tile_rects_dip(&l.cached_tile_vis,0.,0.,width).into_iter()
+                                        .map(|(x,y,r,b)|luma_ui::RectF::new(x,y,r-x,b-y)).collect();
+                                    l.dirty=true;
+                                    app.ensure_anim_running();
+                                    let _=app.render_launcher_internal();
+                                } else {app.ensure_anim_running();}
+                                return;
+                            }
                             let synth_zero_move = app.launcher.as_ref().is_some_and(|l| {
                                 l.pointer_dip.is_none()
                                     && l.last_mouse_pos == Some(cursor_screen_pos())
@@ -31507,6 +32137,18 @@ fn run_windows_host() {
                         if let Ok(mut guard) = cell.try_borrow_mut()
                             && let Some(app) = guard.as_mut()
                         {
+                            if let Some(l)=app.launcher.as_mut() && let Some(i)=l.tile_editor.selected {
+                                let k=96./l.surface.dpi.max(96.);
+                                l.pressed_hit=None;
+                                if let Some(r)=l.pointer_frame.tile_rect(i)
+                                    && let Some(tile)=l.cached_tile_vis.get(i)
+                                    && l.tile_editor.begin(r,x_px*k,y_px*k,tile.span) {app.ensure_anim_running();return true}
+                                l.tile_editor.select(None);
+                                l.visuals_dirty=true;
+                                app.ensure_anim_running();
+                                let _=app.render_launcher_internal();
+                                return false
+                            }
                             let Some(target) = app.launcher_target(x_px, y_px) else { return false; };
                             let hit = target.hit;
                             if let Some(launcher) = &mut app.launcher {
@@ -31539,8 +32181,9 @@ fn run_windows_host() {
                         if let Ok(mut guard) = cell.try_borrow_mut()
                             && let Some(app) = guard.as_mut()
                             && let Some(l) = app.launcher.as_mut()
-                            && l.pressed_hit.take().is_some()
+                            && (l.pressed_hit.take().is_some() || l.tile_editor.dragging())
                         {
+                            if l.tile_editor.dragging(){l.tile_editor.select(None);l.visuals_dirty=true;}
                             l.ripples.release_all();
                             l.pane.release();
                             l.dirty = true;
@@ -31554,7 +32197,16 @@ fn run_windows_host() {
                     // 先取出按下目标，避免释放捕获时同步通知清除它。
                     let armed = UI_APP.with(|cell| {
                         let mut guard = cell.try_borrow_mut().ok()?;
-                        let l = guard.as_mut()?.launcher.as_mut()?;
+                        let app=guard.as_mut()?;
+                        let l = app.launcher.as_mut()?;
+                        if let Some((i,(w,h)))=l.tile_editor.finish() {
+                            if let Some(tile)=app.config.pinned_tiles.get_mut(i) {
+                                tile.size=match (w,h) {(1,1)=>TileSize::Small1x1,(2,1)=>TileSize::Wide2x1,_=>TileSize::Grid(w,h)};
+                                if let Err(err)=app.config_store.save(&app.config){tracing::warn!("磁贴尺寸保存失败 {err:?}");}
+                                tracing::debug!("磁贴调整 index={i} width={w} height={h}");
+                            }
+                            l.visuals_dirty=true;
+                        }
                         l.ripples.release_all();
                         l.pane.release();
                         l.dirty = true;
@@ -31582,11 +32234,10 @@ fn run_windows_host() {
                                 && let Some(launcher) = &mut app.launcher
                                 && launcher.power_menu_open
                             {
-                                launcher.power_menu_open = false;
-                                launcher.power_menu_spring.set_target(0.0);
-                                launcher.pending_power_confirm = None;
-                                launcher.dirty = true;
+                                launcher.set_power_open(false);
                                 app.ensure_anim_running();
+                                let _=app.render_launcher_internal();
+                                return;
                             }
                             match hit {
                                 StartMenu2Hit::RailAction(ri) => {
@@ -31606,13 +32257,7 @@ fn run_windows_host() {
                                         }
                                         4 => {
                                             if let Some(l) = &mut app.launcher {
-                                                l.power_menu_open = !l.power_menu_open;
-                                                if l.power_menu_open {
-                                                    l.power_hibernate_available = is_hibernate_available();
-                                                }
-                                                l.power_menu_spring.set_target(if l.power_menu_open { 1.0 } else { 0.0 });
-                                                l.pending_power_confirm = None;
-                                                l.dirty = true;
+                                                l.set_power_open(!l.power_menu_open);
                                             }
                                             app.ensure_anim_running();
                                             let _ = app.render_launcher_internal();
@@ -31621,53 +32266,7 @@ fn run_windows_host() {
                                     }
                                 }
                                 StartMenu2Hit::PowerAction(pi) => {
-                                    let show_hib = app
-                                        .launcher
-                                        .as_ref()
-                                        .map(|l| l.power_hibernate_available)
-                                        .unwrap_or(false);
-                                    let Some(action) = sm2_power_menu_actions(show_hib).get(pi).copied() else {
-                                        return;
-                                    };
-                                    let needs_confirm = matches!(
-                                        action,
-                                        Sm2PowerAction::Restart
-                                            | Sm2PowerAction::Shutdown
-                                            | Sm2PowerAction::SafeExit
-                                    );
-                                    let confirmed = if needs_confirm {
-                                        let now = std::time::Instant::now();
-                                        let is_second = app
-                                            .launcher
-                                            .as_ref()
-                                            .and_then(|l| l.pending_power_confirm)
-                                            .map(|(prev, t)| prev == pi && now.duration_since(t).as_secs_f32() <= 3.0)
-                                            .unwrap_or(false);
-                                        if let Some(l) = &mut app.launcher {
-                                            if is_second {
-                                                l.pending_power_confirm = None;
-                                            } else {
-                                                l.pending_power_confirm = Some((pi, now));
-                                                tracing::info!("StartMenu power action {action:?} armed; click again within 3s to confirm");
-                                            }
-                                        }
-                                        let _ = app.render_launcher_internal();
-                                        is_second
-                                    } else {
-                                        true
-                                    };
-                                    if confirmed {
-                                        app.begin_close_start_menu();
-                                        match action {
-                                            Sm2PowerAction::Sleep => execute_power_action("sleep"),
-                                            Sm2PowerAction::Hibernate => execute_power_action("hibernate"),
-                                            Sm2PowerAction::Lock => execute_power_action("lock"),
-                                            Sm2PowerAction::Restart => execute_power_action("restart"),
-                                            Sm2PowerAction::Shutdown => execute_power_action("shutdown"),
-                                            Sm2PowerAction::RestartExplorer => close_and_exec = Some(Some(StartMenuAction::System(SystemActionKind::RestartExplorer))),
-                                            Sm2PowerAction::SafeExit => close_and_exec = Some(Some(StartMenuAction::System(SystemActionKind::SafeExitShell))),
-                                        }
-                                    }
+                                    close_and_exec=app.activate_launcher_power(pi).map(Some);
                                 }
                                 StartMenu2Hit::FileShortcut(fi) => app.launch_start_file(Some(fi)),
                                 StartMenu2Hit::ClipboardAction(i) => {
@@ -32226,8 +32825,7 @@ fn compute_monitor_bar_geometry_ex(
         (bar_x, bar_y, bar_w, bar_h, appbar_rect)
     } else {
         // Edge-to-Edge Flush Top bar (zero floating gap, pinned strictly to top edge)
-        const BAR_HEIGHT_DIP: f32 = 30.0;
-        let bar_h = (BAR_HEIGHT_DIP * scale).round().max(24.0) as i32;
+        let bar_h = platform_win32::top_strip::height(dpi);
         let bar_w = bounds.width().max(320);
         let bar_x = bounds.left;
         let bar_y = bounds.top;

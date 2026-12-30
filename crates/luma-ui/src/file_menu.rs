@@ -238,9 +238,59 @@ pub struct FileMenuBars {
     tracks: [RectF; 2],
     hot: Option<bool>,
     layers: [RectF; 3],
+    glide: [Option<crate::SlideIndicator>;2],
+    growth:Option<crate::SlideIndicator>,
+    session:Option<u64>,
 }
 
 impl FileMenuBars {
+    // 迟到的扩展只延展下沿，绘制和点击共用裁切区域。
+    pub fn highlight_sample(&self, child: bool) -> Option<(f32, f32, f32)> {
+        let g = self.glide[child as usize].as_ref()?;
+        Some((g.pos.value, g.pos.target, g.extent.value))
+    }
+
+    pub fn animate_layout(&mut self,l:&mut FileMenuLayout,session:u64,motion:u8) {
+        if self.session!=Some(session) {
+            self.session=Some(session);
+            self.growth=None;
+            self.glide=[None,None];
+        }
+        let h=l.main_bounds.h;
+        let spring=self.growth.get_or_insert_with(||crate::SlideIndicator::new(h,0.));
+        if motion==0 || h<spring.pos.value {spring.snap(h,0.);} else {spring.set_target(h,0.);}
+        let limit=l.main_bounds.y+spring.pos.value.min(h);
+        if limit>=l.main.bottom(){return;}
+        l.main.h=(limit-l.main.y).max(0.);
+        for s in &mut l.slots {
+            if !matches!(s.id,FileSlot::Child(_)){
+                s.clip=intersect(s.clip,l.main);
+                if s.clip.h<=0.{s.enabled=false;}
+            }
+        }
+    }
+    pub fn track_rows(&mut self,l:&FileMenuLayout,point:(f32,f32),motion:u8){
+        for side in 0..2 {
+            let child=side==1;
+            let bounds=if child{l.child_bounds}else{l.main_bounds};
+            if bounds.h<=0. || motion==0 {self.glide[side]=None;continue;}
+            let hit=l.slots.iter().find(|s|s.enabled && match s.id {
+                FileSlot::Row(_)=>!child,FileSlot::Child(_)=>child,_=>false,
+            } && s.clip.contains(point.0,point.1));
+            if let Some(s)=hit.filter(|_|!self.dragging()){
+                let y=s.rect.y-bounds.y;
+                self.glide[side].get_or_insert_with(||crate::SlideIndicator::new(y,0.)).set_target(y,1.);
+            } else if let Some(g) = &mut self.glide[side] {
+                // 行间隙不产生新命中，也不会在每次跨行时熄灭滑块。
+                let between = l.slots.iter().any(|s| s.enabled && match s.id {
+                    FileSlot::Row(_) => !child, FileSlot::Child(_) => child, _ => false,
+                } && point.0 >= s.clip.x && point.0 <= s.clip.right()
+                    && (s.clip.bottom()..=s.clip.bottom()+ROW_GAP).contains(&point.1));
+                if !between { g.set_target(g.pos.target, 0.); }
+            }
+        }
+    }
+
     // 两级菜单使用独立的滚动距离、可见裁切和抓取状态。
     pub fn sync(&mut self, layout: &FileMenuLayout) {
         let root = layout.main_bounds;
@@ -311,10 +361,20 @@ impl FileMenuBars {
     }
 
     pub fn tick(&mut self, dt: f32) -> bool {
-        self.bars[0].tick(dt) | self.bars[1].tick(dt)
+        let mut active=self.bars[0].tick(dt) | self.bars[1].tick(dt);
+        let dt = crate::menu::frame_delta(dt);
+        for g in self.glide.iter_mut().flatten() {
+            active |= crate::menu::step_highlight(&mut g.pos, dt) | g.extent.step(dt);
+        }
+        if let Some(g) = &mut self.growth {
+            g.pos.stiffness = 900.;
+            g.pos.damping = 60.;
+            active |= g.tick(dt);
+        }
+        active
     }
 
-    pub fn is_animating(&self) -> bool { self.bars.iter().any(ScrollBar::is_animating) }
+    pub fn is_animating(&self) -> bool { self.bars.iter().any(ScrollBar::is_animating) || self.glide.iter().chain(std::iter::once(&self.growth)).flatten().any(crate::SlideIndicator::is_animating) }
 }
 
 fn intersect(a: RectF, b: RectF) -> RectF {
@@ -655,9 +715,6 @@ mod draw {
         D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1RadialGradientBrush,
         ID2D1RenderTarget,
     };
-    use windows::Win32::Graphics::DirectWrite::{
-        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    };
 
     // 为按下晕染创建柔和径向画刷，供菜单叠加画布复用。
     fn menu_ripple_brush(target: &ID2D1RenderTarget, dark: bool) -> Option<ID2D1RadialGradientBrush> {
@@ -833,8 +890,7 @@ mod draw {
                 }
                 self.push_clip(panel);
                 let frame = panel.inset(0.5, 0.5);
-                self.fill_rounded(frame, t.corner_radius, t.panel_bg.mul_alpha(alpha));
-                self.stroke_rounded(frame, t.corner_radius, 1., t.border.mul_alpha(alpha));
+                self.draw_command_surface(frame,&t,alpha);
                 let muted = t.text_muted.mul_alpha(alpha);
                 let accent = t.accent.mul_alpha(alpha);
                 let lines = if child { &layout.child_lines } else { &layout.lines };
@@ -853,6 +909,18 @@ mod draw {
                         );
                     }
                 }
+                let glide=bars.glide[child as usize].as_ref();
+                if let Some(g)=glide && let Some(s)=layout.slots.iter().find(|s|match s.id {
+                    FileSlot::Row(_)=>!child, FileSlot::Child(_)=>child,_=>false,
+                }) {
+                    let mut r=s.rect;
+                    let origin=if child{layout.child_bounds.y}else{layout.main_bounds.y};
+                    r.y=origin+g.pos.value;
+                    let danger=!child && layout.slots.iter().any(|slot|matches!(slot.id,FileSlot::Row(i) if menu.rows[i].danger && (slot.rect.y-r.y).abs()<1.));
+                    self.push_clip(list);
+                    self.draw_command_highlight(r,&t,alpha*g.extent.value.clamp(0.,1.),press.progress*press.fade,danger);
+                    self.pop_clip();
+                }
                 for slot in layout
                     .slots
                     .iter()
@@ -868,24 +936,19 @@ mod draw {
                         0.
                     };
                     let active = matches!(slot.id,FileSlot::Row(i) if menu.rows[i].active);
-                    let mut r = slot.rect;
+                    let r=slot.rect;
                     self.push_clip(slot.clip);
-                    if down {
-                        r.y += 1.;
-                    }
-                    let quick = matches!(slot.id, FileSlot::Quick(_));
-                    let fill = if down || active {
-                        t.active_bg
+                    let strength=if down {press.progress*press.fade} else {0.};
+                    if matches!(slot.id,FileSlot::Row(_)|FileSlot::Child(_)) {
+                        let danger=matches!(slot.id,FileSlot::Row(i) if menu.rows[i].danger);
+                        let amount=if active && !inside {1.} else if glide.is_some(){0.} else {hot.max(strength)};
+                        self.draw_command_highlight(r,&t,alpha*amount,strength,danger);
                     } else {
-                        t.hover_bg
-                            .mul_alpha(if quick { 0.45 + 0.55 * hot } else { hot })
-                    };
-                    self.fill_rounded(r, 6., fill.mul_alpha(alpha));
+                        let amount=if matches!(slot.id,FileSlot::Quick(_)){0.45+0.55*hot}else{hot};
+                        self.fill_rounded(r,6.,t.hover_bg.lerp(t.active_bg,strength).mul_alpha(alpha*amount));
+                    }
                     if let Some(ripple) = press_ripple.filter(|ripple| ripple.slot == slot.id) {
                         self.draw_file_menu_ripple(r, ripple, palette, alpha, motion);
-                    }
-                    if slot.enabled {
-                        self.draw_file_reveal(r, 6., palette, hot, alpha);
                     }
                     let fg = if slot.enabled || !interactive {
                         t.text_primary.mul_alpha(alpha)
@@ -941,7 +1004,7 @@ mod draw {
                                 fg,
                             );
                             if !row.hint.is_empty() {
-                                self.draw_caption_right(
+                                self.draw_command_hint(
                                     row.hint,
                                     columns.hint,
                                     if row.danger { t.danger.mul_alpha(alpha * 0.85) } else { muted },
@@ -991,15 +1054,6 @@ mod draw {
         }
 
         // 把纯色画刷换成右对齐标题格式，绘制后恢复默认左对齐。
-        fn draw_caption_right(&self, text: &str, rect: RectF, color: Rgba) {
-            if color.a <= 0.002 || text.is_empty() {
-                return;
-            }
-            unsafe { let _ = self.fmt_caption.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING); }
-            self.draw_text_vcenter(text, rect, TextStyle::Caption, color);
-            unsafe { let _ = self.fmt_caption.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING); }
-        }
-
         // 在行槽圆角内从按下点扩散径向晕染，缺少径向画刷时退回 ClickRipple。
         fn draw_file_menu_ripple(
             &self, rect: RectF, ripple: FileMenuRipple, palette: &LumaPalette,
@@ -1062,6 +1116,34 @@ mod draw {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extension_growth_and_gap_crossing_are_continuous() {
+        let layout = |height| {
+            let r = RectF::new(0., 0., 210., height);
+            let mut l = FileMenuLayout { main: r, main_bounds: r, body: r, ..Default::default() };
+            for i in 0..3 {
+                l.push(FileSlot::Row(i), RectF::new(5., 5. + 31. * i as f32, 200., 28.), r, true);
+            }
+            l
+        };
+        let mut bars = FileMenuBars::default();
+        bars.animate_layout(&mut layout(65.), 1, 2);
+        let mut expanded = layout(160.);
+        bars.animate_layout(&mut expanded, 1, 2);
+        assert_eq!(expanded.main.h, 65.);
+        assert!(!expanded.slots[2].enabled);
+        bars.track_rows(&expanded, (20., 15.), 2);
+        bars.tick(0.016);
+        bars.track_rows(&expanded, (20., 34.), 2);
+        assert_eq!(bars.glide[0].as_ref().unwrap().extent.target, 1.);
+        bars.track_rows(&expanded, (20., 45.), 2);
+        bars.tick(0.016);
+        assert!((5.01..36.).contains(&bars.glide[0].as_ref().unwrap().pos.value));
+        bars.animate_layout(&mut expanded, 2, 2);
+        assert_eq!(bars.growth.as_ref().unwrap().pos.value, 160.);
+        assert!(bars.glide[0].is_none());
+    }
+
     fn opened() -> PopupOriginAnim {
         let mut a = PopupOriginAnim::closed();
         a.opening = true;

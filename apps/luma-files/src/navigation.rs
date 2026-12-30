@@ -60,48 +60,40 @@ pub fn target(action: Action, current: usize, count: usize) -> Option<usize> {
 pub const MAX_DEPTH: usize = 128;
 pub type Tree = Vec<(String, Vec<(String, String)>)>;
 
-/// 只读取从卷根到当前位置的祖先层级，不递归遍历卷。当前路径超过首批时仍保留。
+/// 在后台枚举一层。只列目录，不跟随子项递归。
+pub fn directory(path:&Path, hidden:bool)->std::io::Result<Vec<(String,String)>> {
+    let mut rows=Vec::new();
+    for item in std::fs::read_dir(path)?.flatten(){
+        if !item.file_type().is_ok_and(|t| t.is_dir()){continue}
+        let name=item.file_name().to_string_lossy().into_owned();
+        if !hidden && (name.starts_with(['.','$']) || name.eq_ignore_ascii_case("System Volume Information")) {continue}
+        #[cfg(windows)]
+        if !hidden {
+            use std::os::windows::fs::MetadataExt;
+            if item.metadata().is_ok_and(|m|m.file_attributes() & 2 != 0){continue}
+        }
+        rows.push((name,item.path().to_string_lossy().into_owned()));
+    }
+    rows.sort_by_cached_key(|(name,_)|name.to_lowercase());
+    Ok(rows)
+}
+
+/// 只展开当前路径经过的祖先。即使隐藏，也保留定位目标。
 pub fn branch(path: &Path, hidden: bool) -> Tree {
     let mut ancestors: Vec<_> = path.ancestors().collect();
     ancestors.reverse();
-    ancestors
-        .windows(2)
-        .map(|pair| {
-            let parent = pair[0];
-            let child = pair[1];
-            let child_key = normalize_path_key(&child.to_string_lossy());
-            let mut children = Vec::new();
-            if let Ok(read) = std::fs::read_dir(parent) {
-                for item in read.flatten().take(4096) {
-                    if !item.file_type().is_ok_and(|ft| ft.is_dir()) {
-                        continue;
-                    }
-                    let name = item.file_name().to_string_lossy().into_owned();
-                    if !hidden
-                        && (name.starts_with(['.', '$'])
-                            || name.eq_ignore_ascii_case("System Volume Information"))
-                    {
-                        continue;
-                    }
-                    let full = item.path().to_string_lossy().into_owned();
-                    if normalize_path_key(&full) != child_key {
-                        children.push((name, full));
-                        if children.len() == 47 {
-                            break;
-                        }
-                    }
-                }
+    ancestors.windows(2).map(|pair| {
+        let (parent,child)=(pair[0],pair[1]);
+        let mut children=directory(parent,hidden).unwrap_or_default();
+        if let Some(name)=child.file_name(){
+            let name=name.to_string_lossy();
+            if !children.iter().any(|(n,_)|n.eq_ignore_ascii_case(&name)) {
+                children.push((name.into_owned(),child.to_string_lossy().into_owned()));
+                children.sort_by_cached_key(|(n,_)|n.to_lowercase());
             }
-            if let Some(name) = child.file_name() {
-                children.push((
-                    name.to_string_lossy().into_owned(),
-                    child.to_string_lossy().into_owned(),
-                ));
-            }
-            children.sort_by_cached_key(|(name, _)| name.to_ascii_lowercase());
-            (normalize_path_key(&parent.to_string_lossy()), children)
-        })
-        .collect()
+        }
+        (normalize_path_key(&parent.to_string_lossy()),children)
+    }).collect()
 }
 
 #[derive(Default)]

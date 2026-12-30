@@ -91,29 +91,29 @@ impl LumaPalette {
     const fn base_dark() -> Self {
         Self {
             is_dark: true,
-            window_bg: Rgba::from_u8(20, 22, 27, 255),
-            sidebar_bg: Rgba::from_u8(25, 28, 34, 255),
-            card_bg: Rgba::from_u8(33, 37, 45, 255),
-            card_hover: Rgba::from_u8(42, 47, 57, 255),
-            card_border: Rgba::new(1.0, 1.0, 1.0, 0.08),
-            card_border_hover: Rgba::new(0.45, 0.72, 1.0, 0.36),
-            specular_top: Rgba::new(1.0, 1.0, 1.0, 0.07),
-            accent: Rgba::from_u8(96, 165, 250, 255),
+            window_bg: Rgba::from_u8(20, 20, 22, 255),
+            sidebar_bg: Rgba::from_u8(26, 26, 29, 255),
+            card_bg: Rgba::from_u8(34, 34, 38, 255),
+            card_hover: Rgba::from_u8(44, 44, 49, 255),
+            card_border: Rgba::new(1.0, 1.0, 1.0, 0.04),
+            card_border_hover: Rgba::new(1.0, 1.0, 1.0, 0.16),
+            specular_top: Rgba::new(1.0, 1.0, 1.0, 0.08),
+            accent: Rgba::from_u8(76, 156, 255, 255),
             accent_hover: Rgba::from_u8(125, 185, 255, 255),
-            accent_soft: Rgba::new(0.376, 0.647, 0.980, 0.17),
-            text_primary: Rgba::from_u8(243, 246, 251, 255),
-            text_secondary: Rgba::from_u8(176, 185, 200, 255),
-            text_muted: Rgba::from_u8(122, 132, 149, 255),
-            text_on_accent: Rgba::from_u8(14, 18, 26, 255),
+            accent_soft: Rgba::new(0.298, 0.612, 1.0, 0.14),
+            text_primary: Rgba::from_u8(245, 245, 247, 255),
+            text_secondary: Rgba::from_u8(184, 184, 191, 255),
+            text_muted: Rgba::from_u8(137, 137, 147, 255),
+            text_on_accent: Rgba::from_u8(16, 16, 18, 255),
             success: Rgba::from_u8(74, 222, 128, 255),
             success_soft: Rgba::new(0.29, 0.87, 0.50, 0.16),
             warning: Rgba::from_u8(251, 191, 36, 255),
             warning_soft: Rgba::new(0.98, 0.75, 0.14, 0.16),
             danger: Rgba::from_u8(248, 113, 113, 255),
             danger_soft: Rgba::new(0.97, 0.44, 0.44, 0.18),
-            toggle_off_track: Rgba::from_u8(62, 68, 82, 255),
+            toggle_off_track: Rgba::from_u8(68, 68, 76, 255),
             toggle_thumb: Rgba::from_u8(248, 250, 252, 255),
-            pill_bg: Rgba::from_u8(26, 30, 38, 255),
+            pill_bg: Rgba::from_u8(29, 29, 33, 255),
             divider: Rgba::new(1.0, 1.0, 1.0, 0.07),
         }
     }
@@ -121,18 +121,18 @@ impl LumaPalette {
     const fn base_light() -> Self {
         Self {
             is_dark: false,
-            window_bg: Rgba::from_u8(245, 247, 251, 255),
-            sidebar_bg: Rgba::from_u8(236, 240, 247, 255),
-            card_bg: Rgba::from_u8(255, 255, 255, 255),
-            card_hover: Rgba::from_u8(248, 250, 255, 255),
+            window_bg: Rgba::from_u8(243, 243, 246, 255),
+            sidebar_bg: Rgba::from_u8(239, 239, 242, 255),
+            card_bg: Rgba::from_u8(250, 250, 252, 255),
+            card_hover: Rgba::from_u8(244, 244, 247, 255),
             card_border: Rgba::new(0.06, 0.10, 0.18, 0.09),
             card_border_hover: Rgba::new(0.15, 0.45, 0.92, 0.38),
             specular_top: Rgba::new(1.0, 1.0, 1.0, 0.65),
             accent: Rgba::from_u8(37, 99, 235, 255),
             accent_hover: Rgba::from_u8(29, 78, 216, 255),
             accent_soft: Rgba::new(0.145, 0.388, 0.922, 0.13),
-            text_primary: Rgba::from_u8(19, 25, 39, 255),
-            text_secondary: Rgba::from_u8(78, 89, 108, 255),
+            text_primary: Rgba::from_u8(28, 28, 30, 255),
+            text_secondary: Rgba::from_u8(83, 83, 91, 255),
             text_muted: Rgba::from_u8(122, 133, 152, 255),
             text_on_accent: Rgba::from_u8(255, 255, 255, 255),
             success: Rgba::from_u8(22, 163, 74, 255),
@@ -143,7 +143,7 @@ impl LumaPalette {
             danger_soft: Rgba::new(0.862, 0.149, 0.149, 0.13),
             toggle_off_track: Rgba::from_u8(198, 206, 220, 255),
             toggle_thumb: Rgba::from_u8(255, 255, 255, 255),
-            pill_bg: Rgba::from_u8(232, 237, 246, 255),
+            pill_bg: Rgba::from_u8(225, 225, 230, 255),
             divider: Rgba::new(0.06, 0.10, 0.18, 0.08),
         }
     }
@@ -168,13 +168,10 @@ impl LumaPalette {
             for surface in [
                 &mut self.window_bg,
                 &mut self.sidebar_bg,
-                &mut self.card_bg,
-                &mut self.card_hover,
-                &mut self.pill_bg,
             ] {
                 *surface = surface.lerp(
                     tint.with_alpha(surface.a),
-                    if self.is_dark { 0.16 } else { 0.10 },
+                    if self.is_dark { 0.045 } else { 0.035 },
                 );
             }
         }
@@ -197,6 +194,10 @@ impl LumaPalette {
         if dark { Self::dark() } else { Self::light() }
     }
 
+    pub fn selection_ink(&self)->Rgba{
+        if self.is_dark && surface_index()>=2 { self.text_primary } else { self.accent }
+    }
+
     pub fn with_accent(mut self, accent: Rgba) -> Self {
         let hover = accent.lerp(
             Rgba::new(1.0, 1.0, 1.0, 1.0),
@@ -212,7 +213,7 @@ impl LumaPalette {
 
 pub const SURFACES: [&str; 5] = ["原色", "海蓝", "暮紫", "松绿", "暖陶"];
 pub const ACCENT_PRESETS: [(&str, Rgba); 15] = [
-    ("冰蓝", Rgba::from_u8(96, 165, 250, 255)),
+    ("冰蓝", Rgba::from_u8(76, 156, 255, 255)),
     ("极光紫", Rgba::from_u8(167, 139, 250, 255)),
     ("翠绿", Rgba::from_u8(52, 211, 153, 255)),
     ("琥珀", Rgba::from_u8(251, 191, 36, 255)),
@@ -309,6 +310,17 @@ pub fn colors_changed(msg: u32) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn neutral_cards_keep_their_color_across_surfaces(){
+        let base=LumaPalette::base_dark();
+        for i in 1..=4 {
+            let p=base.personalized(i<<8);
+            assert_eq!(p.card_bg,base.card_bg);
+            assert_eq!(p.pill_bg,base.pill_bg);
+            assert_ne!(p.window_bg,base.window_bg);
+            assert!((p.window_bg.r-base.window_bg.r).abs()<0.06);
+        }
+    }
     #[test]
     fn independent_surface_and_accent_preserve_semantics() {
         use super::*;

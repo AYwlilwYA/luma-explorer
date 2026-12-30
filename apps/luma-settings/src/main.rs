@@ -66,7 +66,7 @@ pub const SETTINGS_TABS: [TabMeta; TAB_COUNT] = [
     },
     TabMeta {
         title: "个性化",
-        subtitle: "主题、顶栏、Dock、文件管理器和右键菜单",
+        subtitle: "主题、状态栏、Dock、文件管理器和右键菜单",
     },
     TabMeta {
         title: "文件管理器",
@@ -148,6 +148,7 @@ mod win_app {
     use windows::core::GUID;
     mod app_icons;
     mod app_popup;
+    mod bluetooth;
     mod accent;
     mod app_sort;
     mod targets;
@@ -219,6 +220,7 @@ mod win_app {
     const ID_STATUS_TIMER: usize = 4;
     #[derive(Debug, Clone, PartialEq)]
     enum Action {
+        Choose(u32, usize, Vec<(&'static str, Action)>),
         SelectTab(usize),
         Visit(Page),
         SystemUi(SystemUi),
@@ -239,6 +241,7 @@ mod win_app {
         ReloadFiles,
         Workspace(crate::workspace::Command),
         Wireless(wireless::Event),
+        Bluetooth(bluetooth::Event),
         Printer(String, u8),
         Queue(printers::JobAction),
         External(usize),
@@ -364,7 +367,9 @@ mod win_app {
         power: Vec<Control>,
         media: Vec<Control>,
         displays: Vec<Control>,
+        level_names: Vec<(String, String)>,
         devices: Vec<Control>,
+        bt: Option<bluetooth::Inventory>,
         details: Vec<Control>,
         personal: Vec<Control>,
         windows: Vec<Control>,
@@ -495,6 +500,7 @@ mod win_app {
 
         app_icons: app_icons::AppIcons,
         popup: app_popup::AppPopup,
+        bluetooth: bluetooth::State,
         system_launch: Option<system_launch::Launch>,
         refresh_on_return: bool,
         data: Data,
@@ -513,6 +519,8 @@ mod win_app {
         search_menu: LumaMenu,
         rows: Vec<Row>,
         visible: Vec<usize>,
+        keyboard_focus: bool,
+        choice_actions: Vec<Action>,
         selected: Option<usize>,
         audio_stream: Option<(std::sync::mpsc::Sender<i32>, i32)>,
         dragging: Option<(String, RectF, i32)>,
@@ -658,6 +666,7 @@ mod win_app {
 
                 app_icons: Default::default(),
                 popup: Default::default(),
+                bluetooth: Default::default(),
                 system_launch: None,
                 refresh_on_return: false,
                 data: Data::default(),
@@ -676,6 +685,8 @@ mod win_app {
                 search_menu: LumaMenu::default(),
                 rows: Vec::new(),
                 visible: Vec::new(),
+                keyboard_focus: false,
+                choice_actions: Vec::new(),
                 selected: None,
                 audio_stream: None,
                 dragging: None,
@@ -735,6 +746,7 @@ mod win_app {
         fn any_animating(&self) -> bool {
             self.reveal_dirty
                 || self.picker.as_ref().is_some_and(|p|p.active())
+                || self.bluetooth.dialog.is_animating()
                 || self.popup.panel.is_animating()
                 || self.search_menu.is_animating()
                 || self.tab_indicator.is_animating()
@@ -782,6 +794,7 @@ mod win_app {
                 active |= p.tick(dt);
                 if p.done() { self.picker = None; }
             }
+            active |= self.bluetooth.dialog.step(dt);
             active |= self.popup.panel.step(dt);
             active |= self.tab_indicator.tick(dt);
             active |= self.page_transition.tick(dt);
@@ -894,7 +907,7 @@ mod win_app {
         if msg == windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE {
             luma_ui::set_os_reduce_motion(!(cfg!(test) && std::env::var("LUMA_SETTINGS_DEMO").as_deref()==Ok("guest-fixture")) && luma_ui::motion::query_os_reduce_motion());
         }
-        if accent::intercept(hwnd,msg,wparam,lparam) || app_popup::intercept(hwnd, msg, wparam, lparam) {
+        if bluetooth::intercept(hwnd,msg,wparam,lparam) || accent::intercept(hwnd,msg,wparam,lparam) || app_popup::intercept(hwnd, msg, wparam, lparam) {
             return LRESULT(0);
         }
         match msg {
@@ -1044,7 +1057,10 @@ mod win_app {
                     if let Ok(mut guard) = cell.try_borrow_mut()
                         && let Some(app) = guard.as_mut()
                     {
-                        return app.key(
+                        if msg == WM_KEYDOWN && matches!(wparam.0, 9 | 37..=40) {
+                                app.keyboard_focus = true;
+                            }
+                            return app.key(
                             msg,
                             wparam.0 as u16,
                             ctrl,
@@ -1308,6 +1324,10 @@ mod win_app {
                     if let Ok(mut guard) = cell.try_borrow_mut()
                         && let Some(app) = guard.as_mut()
                     {
+                        if app.keyboard_focus {
+                            app.keyboard_focus = false;
+                            app.render();
+                        }
                         if !app.tracking_mouse {
                             let mut tme = TRACKMOUSEEVENT {
                                 cbSize: core::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1372,7 +1392,12 @@ mod win_app {
                     {
                         let x = px_to_dip(x_px, app.dpi);
                         let y = px_to_dip(y_px, app.dpi);
-                        if app.search_menu.open || app.search_menu.is_visible() {
+                        app.keyboard_focus = false;
+                        let reopening=!app.search_menu.open && app.hit_test(x,y).is_some_and(|i|{
+                            let hit=&app.hits[i];
+                            matches!(hit.action,Action::Choose(..)) && app.search_menu.dropdown_progress(hit.id)>0.
+                        });
+                        if !reopening && (app.search_menu.open || app.search_menu.is_visible()) {
                             match app.search_menu.handle_click(x, y) {
                                 MenuClickResult::Action(id) => {
                                     app.handle_search_menu_action(&id);
@@ -1573,6 +1598,13 @@ mod win_app {
                     if let Ok(mut guard) = cell.try_borrow_mut()
                         && let Some(app) = guard.as_mut()
                     {
+                        if app.search_menu.open {
+                            if let Some((x,y))=app.cursor_pos && app.search_menu.handle_wheel(x,y,-delta*0.65){
+                                app.ensure_anim_timer();
+                                app.render();
+                            }
+                            return;
+                        }
                         if app.dragging.is_none() && app.scrollbar.is_none() {
                             if let Some(dy) = touch::scroll_dip(hwnd) {
                                 let next = app.scroll.offset() - dy;

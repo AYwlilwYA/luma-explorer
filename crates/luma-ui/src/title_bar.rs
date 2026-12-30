@@ -68,7 +68,7 @@ impl LumaTitleBar {
         let maximize_rect = RectF::new(close_rect.x - btn_w, bar_rect.y, btn_w, btn_h);
         let minimize_rect = RectF::new(maximize_rect.x - btn_w, bar_rect.y, btn_w, btn_h);
 
-        let left_reserve = 176.0_f32.min(bar_rect.w * 0.36);
+        let left_reserve = if self.title.is_empty(){44.}else{176.0_f32.min(bar_rect.w * 0.36)};
         let center_w = (minimize_rect.x - (bar_rect.x + left_reserve) - 16.0).max(0.0);
         let center_slot = RectF::new(
             bar_rect.x + left_reserve,

@@ -347,7 +347,7 @@ pub mod d2d {
             let time_str = format!("{:02}:{:02}:{:02}", time.hour % 24, time.minute % 60, time.second % 60);
             self.draw_text(&time_str, RectF::new(tx, cy - 26.0, tw, 28.0), TextStyle::Title, palette.text_primary.mul_alpha(alpha));
             self.draw_text(date_label, RectF::new(tx, cy + 6.0, tw, 18.0), TextStyle::Caption, palette.text_secondary.mul_alpha(alpha));
-            self.draw_text("LumaClock · 实时本地时钟", RectF::new(tx, cy + 26.0, tw, 16.0), TextStyle::Badge, Rgba::new(palette.accent.r, palette.accent.g, palette.accent.b, 0.85 * alpha));
+
         }
     }
 }

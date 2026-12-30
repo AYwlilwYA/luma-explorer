@@ -3,9 +3,7 @@ use super::*;
 const GUTTER: f32 = 10.;
 const MIN_WIDTH: f32 = 120.;
 const MIN_HEIGHT: f32 = 70.;
-const MENU_PAD: f32 = 6.;
-const MENU_STEP: f32 = 36.;
-pub(super) const MENU_COUNT: usize = 8;
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Axis {
@@ -87,25 +85,20 @@ impl Split {
 }
 
 impl App {
-    pub(super) fn menu_rect(&self) -> RectF {
-        RectF::new(
-            self.profile().right() - 262.,
-            HEAD + 2.,
-            262.,
-            MENU_PAD * 2. + MENU_COUNT as f32 * MENU_STEP,
-        )
+    pub(super) fn open_profile_menu(&mut self){
+        let split=self.split_info().is_some();
+        let items=[
+            ("PowerShell","Ctrl + Shift + T"),("命令提示符","Ctrl + Shift + D"),
+            (if split{"左右排列"}else{"左右分屏"},"Alt + Shift + +"),
+            (if split{"上下排列"}else{"上下分屏"},"Alt + Shift + −"),
+            (if split{"关闭当前窗格"}else{"关闭当前标签"},"Ctrl + Shift + W"),
+            ("重建界面","Ctrl + Shift + F5"),("设置","Ctrl + ,"),("新建窗口","Ctrl + Shift + N")
+        ].into_iter().enumerate().map(|(i,(name,key))|luma_ui::LumaMenuItem::action_owned(i.to_string(),name,key)).collect();
+        let b=self.profile();
+        self.profile_menu.show_dropdown(1,RectF::new(b.right()-262.,b.y,262.,b.h),RectF::new(0.,0.,self.w,self.h),items);
     }
-    pub(super) fn menu_row(&self, i: usize) -> RectF {
-        let m = self.menu_rect();
-        RectF::new(
-            m.x + MENU_PAD,
-            m.y + MENU_PAD + i as f32 * MENU_STEP,
-            m.w - MENU_PAD * 2.,
-            MENU_STEP,
-        )
-    }
-    pub(super) fn menu_action(&mut self, x: f32, y: f32) {
-        match (0..MENU_COUNT).find(|&i| self.menu_row(i).contains(x, y)) {
+    pub(super) fn menu_action(&mut self, index:usize) {
+        match Some(index) {
             Some(0) => self.add(Shell::PowerShell),
             Some(1) => self.add(Shell::Cmd),
             Some(2) => self.split(Axis::Columns),

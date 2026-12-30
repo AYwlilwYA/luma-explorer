@@ -3,6 +3,13 @@ use crate::tray_system;
 use gpu_raw::TOPBAR_TRAY_MAX_VISIBLE;
 use shell_protocol::TrayItemWire as Item;
 
+pub fn rank_default(items:&[Item],usage:&std::collections::HashMap<String,u32>)->Vec<u64>{
+    let mut ranked:Vec<_>=items.iter().collect();
+    ranked.sort_by_cached_key(|item|std::cmp::Reverse((usage.get(&key(item)).copied().unwrap_or(0),item.promoted)));
+    ranked.truncate(3);
+    items.iter().filter(|i|ranked.iter().any(|v|v.id==i.id)).map(|i|i.id).collect()
+}
+
 pub fn split(items: &[Item], system: Vec<Item>, saved: &[String]) -> (Vec<Item>, Vec<Item>) {
     let mut exposed = Vec::new();
     let mut folded = Vec::new();
@@ -20,7 +27,7 @@ pub fn split(items: &[Item], system: Vec<Item>, saved: &[String]) -> (Vec<Item>,
     let mut selected = Vec::new();
     for (i, item) in items.iter().chain(configured.iter()).enumerate() {
         let slot = if saved.is_empty() {
-            (i < 4).then_some(i)
+            (i < 3).then_some(i)
         } else {
             saved.iter().position(|s| matches(item, s))
         };
@@ -348,11 +355,12 @@ mod tests {
         let apps = (1..=6).map(app).collect::<Vec<_>>();
         let build = |saved: &[String]| mixed(modules(), &apps, vec![], saved, &config, 900.);
         let m = build(&[]);
-        let (saved, _) = m.moved(&[], &config, &apps[0], false, Target::Pin(5), None).unwrap();
+        let pos=m.bar.iter().position(|it|module_id(it)==Some("wifi")).unwrap();
+        let (saved, _) = m.moved(&[], &config, &apps[0], false, Target::Pin(pos+1), None).unwrap();
         let m = build(&saved);
-        assert_eq!(m.bar[4].id, 1);
-        assert_eq!(module_id(&m.bar[3]), Some("wifi"));
-        let (saved, _) = m.moved(&saved, &config, &m.bar[3], false, Target::Fold, Some(1)).unwrap();
+        assert_eq!(m.bar[pos].id, 1);
+        assert_eq!(module_id(&m.bar[pos-1]), Some("wifi"));
+        let (saved, _) = m.moved(&saved, &config, &m.bar[pos-1], false, Target::Fold, Some(1)).unwrap();
         let m = build(&saved);
         assert_eq!(module_id(&m.drawer[1]), Some("wifi"));
         let (saved, _) = m.moved(&saved, &config, &m.drawer[1], true, Target::Fold, Some(0)).unwrap();
@@ -388,7 +396,7 @@ mod tests {
         let config = ["tray", "network", "volume"].map(str::to_owned);
         let apps = (1..=5).map(app).collect::<Vec<_>>();
         let m = mixed(modules(), &apps, vec![], &[], &config, 900.);
-        let (saved, _) = m.moved(&[], &config, &apps[0], false, Target::Pin(6), None).unwrap();
+        let (saved, _) = m.moved(&[], &config, &apps[0], false, Target::Pin(m.bar.len()), None).unwrap();
         let m = mixed(modules(), &apps[1..], vec![], &saved, &config, 900.);
         let (saved, _) = m.moved(&saved, &config, &apps[2], false, Target::Pin(0), None).unwrap();
         let m = mixed(modules(), &apps, vec![], &saved, &config, 900.);
@@ -410,12 +418,18 @@ mod tests {
         }
     }
     #[test]
+    fn default_rank_keeps_visible_order_and_promotes_used_apps(){
+        let apps=(1..=6).map(app).collect::<Vec<_>>();
+        let usage=std::collections::HashMap::from([(key(&apps[5]),8),(key(&apps[3]),4)]);
+        assert_eq!(rank_default(&apps,&usage),[1,4,6]);
+    }
+    #[test]
     fn tray_drag_persists_both_directions_and_last_fold() {
         let items: Vec<_> = (1..=5).map(app).collect();
         let (bar, ov) = split(&items, vec![], &[]);
         let folded = placement(&[], &bar, &ov, &bar[0], None);
         let (bar, ov) = split(&items, vec![], &folded);
-        assert_eq!(bar.len(), 3);
+        assert_eq!(bar.len(), 2);
         assert_eq!(ov[0].id, 1);
         let inserted = placement(&folded, &bar, &ov, &ov[0], Some(1));
         assert_eq!(split(&items, vec![], &inserted).0[1].id, 1);

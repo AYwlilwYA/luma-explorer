@@ -217,7 +217,7 @@ mod win_app {
         }
     }
 
-    use luma_ui::control_panel::{PanelPainter, PanelRow, PanelWidget};
+    use luma_ui::control_panel::{confirm_pill::Origin, PanelPainter, PanelRow, PanelWidget};
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
     enum PanelDemo {
         #[default]
@@ -258,14 +258,15 @@ mod win_app {
                     PanelWidget::Button("体验一次", Action::DesktopDemo(Self::Confirm)),
                 ),
                 Self::Confirm => (
-                    "完全接管 · 仅体验一次", "确认后返回示例首页，不会更改桌面。",
+                    "完全接管 · 仅体验一次", "确认体验一次？仅演示，不更改桌面。",
                     PanelWidget::Confirm {
+                        origin: Origin::Button("体验一次"),
                         cancel: Action::DesktopDemo(Self::Detail),
-                        accept: Action::DesktopDemo(Self::Overview),
+                        accept: Action::CommitDesktop,
                     },
                 ),
             };
-            PanelRow { id: 38400 + self as u32 * 8, title: title.into(), detail: detail.into(),
+            PanelRow { id: 38400 + u32::from(self != Self::Overview) * 8, title: title.into(), detail: detail.into(),
                 widget, selected: false, locate: None }
         }
 
@@ -285,13 +286,14 @@ mod win_app {
                     "桌面图标",
                     "切换示例的显示状态？",
                     PanelWidget::Confirm {
+                        origin: Origin::Switch(enabled),
                         cancel: Action::ShowPanel(Self::Detail),
                         accept: Action::CommitPanel,
                     },
                 ),
             };
             PanelRow {
-                id: 8100 + (self as u32) * 10,
+                id: 8100 + u32::from(self != Self::Overview) * 10,
                 title: title.into(),
                 detail: detail.into(),
                 widget,
@@ -323,8 +325,9 @@ mod win_app {
     fn desktop_demo_never_dispatches_real_takeover() {
         let PanelWidget::Link(_, Action::DesktopDemo(detail)) = PanelDemo::Overview.desktop().widget else { panic!() };
         let PanelWidget::Button(_, Action::DesktopDemo(confirm)) = detail.desktop().widget else { panic!() };
+        assert_eq!(detail.desktop().id,confirm.desktop().id);
         assert!(matches!(confirm.desktop().widget, PanelWidget::Confirm {
-            accept: Action::DesktopDemo(PanelDemo::Overview), cancel: Action::DesktopDemo(PanelDemo::Detail)
+            accept: Action::CommitDesktop, cancel: Action::DesktopDemo(PanelDemo::Detail), origin: Origin::Button("体验一次")
         }));
     }
 
@@ -332,8 +335,10 @@ mod win_app {
     fn panel_demo_uses_guarded_shared_row() {
         let PanelWidget::Link(_, Action::ShowPanel(next)) = PanelDemo::default().sample(false).widget else { panic!() };
         let PanelWidget::Toggle(false, Action::ShowPanel(confirm)) = next.sample(false).widget else { panic!() };
+        assert_eq!(next.sample(false).id,confirm.sample(false).id);
+        assert!(matches!(confirm.sample(true).widget, PanelWidget::Confirm {origin:Origin::Switch(true),..}));
         assert!(matches!(confirm.sample(false).widget, PanelWidget::Confirm {
-            accept: Action::CommitPanel, cancel: Action::ShowPanel(PanelDemo::Detail)
+            accept: Action::CommitPanel, cancel: Action::ShowPanel(PanelDemo::Detail), origin: Origin::Switch(false)
         }));
     }
 
@@ -347,6 +352,7 @@ mod win_app {
         MutePanel(bool),
         SelectPanelCategory(usize),
         CommitPanel,
+        CommitDesktop,
         SelectCategory(usize),
         SetDark(bool),
         SetMotion(u8),
@@ -752,6 +758,7 @@ mod win_app {
         page_transition: PageTransition,
         scroll: SpringScroll,
         hover_deck: HoverDeck<u32>,
+        tile_grip: luma_ui::grid_resize::Grip,
         tag_demo_open: bool,
         tag_demo_name: Option<&'static str>,
         tag_demo_filter: Option<u8>,
@@ -777,8 +784,6 @@ mod win_app {
         ball_spring: SpringValue,
         ball_at_right: bool,
 
-        popup_open: bool,
-        popup_spring: SpringValue,
         popup_selected: usize,
         popup_btn_rect: RectF,
 
@@ -845,6 +850,8 @@ mod win_app {
         demo_tab_bar: LumaTabBar,
         demo_list_view: LumaListView,
         demo_list_mode: usize,
+        device_fold:luma_ui::side_nav::Folds<u8>,
+        cc_motion: LumaReorderBoard,
         demo_reorder_board: LumaReorderBoard,
         demo_calendar: LumaCalendar,
         demo_tree_view: LumaTreeView,
@@ -1009,13 +1016,13 @@ mod win_app {
                 terminal_demo: TerminalDemo::default(),
                 open_with: Default::default(),
                 region_demo: RegionDemo::default(),
-                panel_demo: PanelDemo::Overview,
+                panel_demo: PanelDemo::Detail,
                 monitor_demo: luma_ui::control_center::ControlCenterTelemetry {
                     cpu_available: true, cpu_pct: 42, ram_pct: 52, ram_used_gb: 8.3, ram_total_gb: 16.,
                     net_down_label: "1.5M/s".into(), net_up_label: "72K/s".into(), ..Default::default()
                 },
                 tray_switch_demo: [true, true],
-                desktop_demo: PanelDemo::Overview,
+                desktop_demo: PanelDemo::Detail,
                 panel_category: 0,
                 panel_enabled: true,
                 panel_muted: [false, true],
@@ -1025,6 +1032,7 @@ mod win_app {
                 page_transition,
                 scroll: SpringScroll::new(),
                 hover_deck: HoverDeck::new(),
+                tile_grip: Default::default(),
                 tag_demo_open: true,
                 tag_demo_name: Some("项目资料"),
                 tag_demo_filter: None,
@@ -1060,8 +1068,6 @@ mod win_app {
                 pill_indicator: SlideIndicator::new(0.0, 1.0),
                 ball_spring: SpringValue::bouncy(0.0),
                 ball_at_right: false,
-                popup_open: false,
-                popup_spring: SpringValue::entrance(0.0),
                 popup_selected: 0,
                 popup_btn_rect: RectF::default(),
                 demo_segment: 1,
@@ -1118,6 +1124,8 @@ mod win_app {
                 demo_tab_bar: LumaTabBar::default(),
                 demo_list_view: LumaListView::sample_file_manager(),
                 demo_list_mode: 0,
+                device_fold:Default::default(),
+                cc_motion: Default::default(),
                 demo_reorder_board: LumaReorderBoard::sample_control_center_customizer(),
                 demo_calendar: LumaCalendar::default(),
                 demo_tree_view: LumaTreeView::sample_file_explorer(),
@@ -1189,8 +1197,6 @@ mod win_app {
             self.crumb_indicator.pos.damping = d;
             self.ball_spring.stiffness = s;
             self.ball_spring.damping = d;
-            self.popup_spring.stiffness = s;
-            self.popup_spring.damping = (d * 1.2).max(16.0);
             self.popover.set_spring_params(s, (d * 1.15).max(16.0));
             self.sheet_spring.stiffness = s;
             self.sheet_spring.damping = (d * 1.2).max(16.0);
@@ -1227,14 +1233,14 @@ mod win_app {
             }
             self.open_with.animating() || self.page_transition.is_animating()
                 || self.scroll.is_animating()
-                || self.hover_deck.is_animating()
+                || self.hover_deck.is_animating() || self.tile_grip.active()
+                || self.panel_indicators.values().any(|i|i.is_animating())
                 || self.cat_indicator.is_animating()
                 || self.pill_indicator.is_animating()
                 || self.seg_indicator.is_animating()
                 || self.list_indicator.is_animating()
                 || self.crumb_indicator.is_animating()
                 || !self.ball_spring.is_settled()
-                || !self.popup_spring.is_settled()
                 || !self.disclosure_spring.is_settled()
                 || !self.stepper_pulse.is_settled()
                 || !self.demo_progress_spring.is_settled()
@@ -1255,7 +1261,7 @@ mod win_app {
                 || self.dock_hover.is_animating()
                 || self.demo_tab_bar.is_animating()
                 || self.demo_list_view.is_animating()
-                || self.demo_reorder_board.is_animating()
+                || self.cc_motion.is_animating() || self.demo_reorder_board.is_animating()
                 || self.demo_dialog.is_animating()
                 || !self.demo_toast_stack.items.is_empty()
                 || self.demo_notif_center.is_animating()
@@ -1320,6 +1326,10 @@ mod win_app {
                 self.ripples.shift_y(prev_sy - new_sy);
             }
             self.hover_deck.tick(dt);
+            for indicator in self.panel_indicators.values_mut() {indicator.tick(dt);}
+            self.tile_grip.set_visible(self.hover_deck.hover_amount(28500)>0.02 || self.pressed_id==Some(28500));
+            if self.hover_deck.press_amount(28500)>0.1 {self.tile_grip.press();}else{self.tile_grip.release();}
+            self.tile_grip.tick(dt);
             self.cat_indicator.tick(dt);
             self.pill_indicator.tick(dt);
             self.seg_indicator.tick(dt);
@@ -1327,7 +1337,6 @@ mod win_app {
             self.crumb_indicator.tick(dt);
             self.dirty |= luma_ui::control_center::view::step_popup_hover_springs(dt);
             self.ball_spring.step(dt);
-            self.popup_spring.step(dt);
             self.disclosure_spring.step(dt);
             self.stepper_pulse.step(dt);
             self.demo_progress_spring.step(dt);
@@ -1365,7 +1374,9 @@ mod win_app {
             self.dirty |= self.dock_hover.step(dt, luma_ui::current_motion_budget().allows_physics_transform);
             self.demo_tab_bar.tick(dt);
             self.demo_list_view.tick(dt);
+            self.device_fold.tick(dt);
             self.demo_reorder_board.tick(dt);
+            self.cc_motion.tick(dt);
             self.demo_tree_view.step(dt);
             let split_hov = self.cursor_pos.map(|(cx, cy)| self.demo_split_pane.layout(self.demo_split_bounds).divider.inset(-3.0, -3.0).contains(cx, cy)).unwrap_or(false);
             self.demo_split_pane.step(dt, split_hov);
@@ -1530,13 +1541,23 @@ mod win_app {
             }
 
             match action {
-                Action::ShowPanel(state) => self.panel_demo = state,
+                Action::ShowPanel(state) => {
+                    if self.desktop_demo == PanelDemo::Confirm {self.desktop_demo=PanelDemo::Detail;}
+                    self.panel_demo = state;
+                }
                 Action::MonitorDemo(action) => {
                     if !luma_ui::monitor::toggle(&mut self.monitor_demo, action) {
                         self.toast = "演示模式下不会启动任务管理器".into();
                     }
                 }
-                Action::DesktopDemo(step) => self.desktop_demo = step,
+                Action::DesktopDemo(step) => {
+                    if self.panel_demo == PanelDemo::Confirm {self.panel_demo=PanelDemo::Detail;}
+                    self.desktop_demo = step;
+                }
+                Action::CommitDesktop => {
+                    self.desktop_demo = PanelDemo::Detail;
+                    self.toast = "已完成体验演示".into();
+                }
                 Action::TraySwitchDemo(i) => self.tray_switch_demo[i] ^= true,
                 Action::PanelSlider(_) => {}
                 Action::MutePanel(input) => self.panel_muted[input as usize] ^= true,
@@ -1551,7 +1572,9 @@ mod win_app {
                     self.terminal_demo.open(RectF::new(0., 0., self.width_dip, self.height_dip));
                 }
                 Action::SelectCategory(idx) => {
-                    self.panel_demo = PanelDemo::Overview;
+                    self.panel_demo = PanelDemo::Detail;
+                    self.desktop_demo=PanelDemo::Detail;
+                    self.panel_indicators.clear();
                     let idx = idx.min(CATEGORY_TABS.len() - 1);
                     if idx != self.active_cat {
                         let dir = if idx > self.active_cat { 1.0 } else { -1.0 };
@@ -1560,8 +1583,6 @@ mod win_app {
                         self.sync_spring_params();
                         self.cat_indicator.set_target(idx as f32, 1.0);
                         self.page_transition.trigger(dir);
-                        self.popup_open = false;
-                        self.popup_spring.set_target(0.0);
                         self.popover.close();
                     }
                 }
@@ -1642,18 +1663,18 @@ mod win_app {
                     self.demo_tooltip.clear();
                     self.hover_deck.set_hovered(None);
                     self.dock_hover.leave();
-                    self.popup_open = false;
-                    self.popup_spring.set_target(0.);
                     self.open_with.open(empty);
                 }
                 Action::TogglePopupMenu => {
-                    self.popup_open = !self.popup_open;
-                    self.popup_spring.set_target(if self.popup_open { 1.0 } else { 0.0 });
+                    let items = POPUP_OPTIONS.iter().enumerate().map(|(i, label)| {
+                        LumaMenuItem::action_owned(format!("studio_popup:{i}"), *label, "")
+                            .with_checked(i == self.popup_selected)
+                    }).collect();
+                    self.scroll.jump_to(self.scroll.offset());
+                    self.ctx_menu.show_dropdown(220, self.popup_btn_rect, self.popover_viewport(), items);
                 }
                 Action::SelectPopupOption(idx) => {
                     self.popup_selected = idx.min(POPUP_OPTIONS.len() - 1);
-                    self.popup_open = false;
-                    self.popup_spring.set_target(0.0);
                     self.toast = format!("已选：{}", POPUP_OPTIONS[self.popup_selected]);
                 }
                 Action::SelectSegment(i) => {
@@ -1942,6 +1963,7 @@ mod win_app {
                     }
                 }
                 Action::SwitchListSchema(mode) => {
+                    if self.demo_list_mode>=2 && mode>=2 && mode!=self.demo_list_mode { self.device_fold.set(0,mode==2,true); }
                     self.demo_list_mode = mode;
                     self.demo_list_view = if mode == 1 {
                         LumaListView::sample_task_manager()
@@ -2228,6 +2250,10 @@ mod win_app {
                 }
                 Action::ContextMenuCmd(cmd) => {
                     self.ctx_menu.close();
+                    if let Some(i) = cmd.strip_prefix("studio_popup:").and_then(|i| i.parse::<usize>().ok()) {
+                        self.execute_action(Action::SelectPopupOption(i));
+                        return;
+                    }
                     if cmd == "studio_open_with" {
                         self.execute_action(Action::OpenWith(false));
                         return;
@@ -2333,7 +2359,6 @@ mod win_app {
 
         fn has_any_overlay(&self) -> bool {
             self.sheet_open
-                || self.popup_open
                 || self.popover.visible()
                 || self.ctx_menu.open
                 || self.shell_flyouts.iter().any(|f| f.open)
@@ -2638,7 +2663,10 @@ mod win_app {
 
                 let popup_r = RectF::new(card.x + 16.0, card.y + 68.0, 260.0, 36.0);
                 self.popup_btn_rect = popup_r;
-                canvas.draw_popup_button(popup_r, btn_radius, POPUP_OPTIONS[self.popup_selected], self.popup_open, &palette, self.hover_deck.hover_amount(220), a);
+                canvas.draw_popup_button_progress(
+                    popup_r, btn_radius, POPUP_OPTIONS[self.popup_selected], self.ctx_menu.dropdown_progress(220),
+                    &palette, self.hover_deck.hover_amount(220), self.hover_deck.press_amount(220), a,
+                );
                 self.hits.push(HitRegion { id: 220, rect: popup_r, action: Action::TogglePopupMenu, overlay: false });
 
                 let tool_x = popup_r.right() + 12.0;
@@ -2986,13 +3014,13 @@ mod win_app {
                     use luma_ui::device_grid::{DeviceGrid, Section};
                     let collapsed = self.demo_list_mode == 3;
                     let section = Section { label: "设备和驱动器", count: 2, folders: false, collapsed };
-                    for (i, cell) in DeviceGrid::new(lv_r.w, [section]).cells.into_iter().enumerate() {
+                    for (i, cell) in DeviceGrid::animated(lv_r.w,[section],|s|self.device_fold.amount(&0,!s.collapsed)).cells.into_iter().enumerate() {
                         let cell = cell.place(lv_r.x, lv_r.y, 1.);
                         let id = 4950 + i as u32;
                         cell.draw(&canvas, &palette, if i == 1 { "本地磁盘 (C:)" } else { "数据盘 (D:)" },
                             if i == 1 { "64 GB 可用 / 256 GB" } else { "8 GB 可用 / 128 GB" },
                             Some(if i == 1 { 0.75 } else { 0.9375 }), None, false,
-                            self.hover_deck.hover_amount(id), self.hover_deck.press_amount(id) > 0.5);
+                            self.hover_deck.hover_amount(id), self.hover_deck.press_amount(id));
                         if i == 0 {
                             self.hits.push(HitRegion { id, rect: cell.rect, action: Action::SwitchListSchema(if collapsed { 2 } else { 3 }), overlay: false });
                         }
@@ -3095,7 +3123,7 @@ mod win_app {
             // ---- GROUP 5: SHELL EXCLUSIVE COMPONENTS (Unified Adaptive Flyout + 1:1 Embedded Dock + Grouped Start App Scroller + Unified Context Menu) ----
             if show_shell {
                 let (a, dy) = wave.item_transform(sec_idx);
-                canvas.draw_text("Shell 专属组件 · 统一自适应状态栏浮层、1:1 内嵌 Dock、分组滑动开始菜单与统一右键菜单", RectF::new(gx, y + dy, gw, 22.0), TextStyle::Heading, palette.text_primary.mul_alpha(a));
+                canvas.draw_text("Shell 专属组件", RectF::new(gx, y + dy, gw, 22.0), TextStyle::Heading, palette.text_primary.mul_alpha(a));
                 y += 28.0;
 
                 {
@@ -3104,37 +3132,44 @@ mod win_app {
                         seg_indicators: &mut self.panel_indicators,
                         hits: Vec::new(),
                     };
-                    let r = RectF::new(gx, y + dy, gw, if gw < 545. { 108. } else { 72. });
-                    if let Some(surface) = painter.row_demo(&canvas, &palette, self.panel_demo.sample(self.panel_enabled), r, false, a, &self.ripples, ripple_scale) {
-                        self.card_rects.push(surface.rect);
+                    let volume_h = if gw < 545. { 108. } else { 56. };
+                    PanelPainter::<Action>::demo_group(&canvas, &palette,
+                        RectF::new(gx, y+dy, gw,112.+2.*volume_h), &[56.,112.,112.+volume_h], a);
+                    for sample in [self.panel_demo.sample(self.panel_enabled), self.desktop_demo.desktop()] {
+                        let row=RectF::new(gx,y+dy,gw,56.);
+                        if let Some(surface)=painter.row_demo(&canvas,&palette,sample,row,false,a,&self.ripples,ripple_scale) {
+                            self.card_rects.push(surface.rect);
+                        }
+                        y+=row.h;
                     }
-                    y += r.h + 12.;
                     for input in [false, true] {
                         let kind = SliderKind::PanelVolume(input);
                         let progress = self.slider_springs[kind.index()].value;
                         let dragging = self.dragging_slider.is_some_and(|(k, ..)| k == kind);
                         let sample = PanelDemo::volume(input, self.panel_muted[input as usize], progress, dragging);
-                        let row = RectF::new(gx, y + dy, gw, r.h);
+                        let row = RectF::new(gx, y + dy, gw, volume_h);
                         if let Some(surface) = painter.row_demo(&canvas, &palette, sample, row, false, a, &self.ripples, ripple_scale) {
                             self.card_rects.push(surface.rect);
                         }
-                        y += row.h + 12.;
+                        y += row.h;
                     }
+                    y+=12.;
                     let phase=if luma_ui::effective_motion_level()==0 {0.8}else{(self.clock_elapsed/1.35).fract()};
                     let demo_w=if gw>=660. {gw-282.}else{gw};
+                    PanelPainter::<Action>::demo_group(&canvas,&palette,RectF::new(gx,y+dy,demo_w,112.),&[56.],a);
                     for (i,widget) in [
                         PanelWidget::PendingToggle(true,phase),
                         PanelWidget::WirelessHeader{label:"附近网络",refresh:Action::ShowPanel(PanelDemo::Overview),busy:true},
                     ].into_iter().enumerate(){
                         let sample=PanelRow{id:8200+i as u32*8,title:"移动热点".into(),detail:"正在等待设备确认".into(),widget,selected:false,locate:None};
-                        if let Some(surface) = painter.row_demo(&canvas, &palette, sample,RectF::new(gx,y+dy+i as f32*79.,demo_w,66.),false,a, &self.ripples, ripple_scale) {
+                        if let Some(surface) = painter.row_demo(&canvas, &palette, sample,RectF::new(gx,y+dy+i as f32*56.,demo_w,56.),false,a, &self.ripples, ripple_scale) {
                             self.card_rects.push(surface.rect);
                         }
                     }
                     let tray = if gw >= 660. {
                         RectF::new(gx + demo_w + 14., y + dy, 268., 144.)
                     } else {
-                        y += 150.;
+                        y += 124.;
                         RectF::new(gx, y + dy, gw, 144.)
                     };
                     let drawer = luma_ui::tray_drag::draw_tray_demo(&canvas, &palette, tray, phase, self.cursor_pos,
@@ -3152,11 +3187,23 @@ mod win_app {
                     let h=luma_ui::control_panel::device_panel::section_height(gw);
                     sample.draw(&canvas,&palette,RectF::new(gx,y+dy,gw,h-14.),a,"设计工作站");
                     y+=h;
-                    let anchor = RectF::new(gx, y + dy, gw, 72.);
+                    let cols=if gw>=604. {2}else{1};
+                    let step=(gw+10.)/cols as f32;
+                    for (i,(name,detail)) in [("Studio Headphones","已连接 · 82% · 音频"),("蓝牙键盘","已连接 · 54% · BLE")].into_iter().enumerate(){
+                        let r=RectF::new(gx+(i%cols) as f32*step,y+dy+(i/cols) as f32*76.,step-10.,68.);
+                        let sample=PanelRow{id:8456+i as u32*8,title:name.into(),detail:detail.into(),selected:false,locate:None,
+                            widget:PanelWidget::BluetoothDevice{connected:Some(true),action:Action::DemoButtonClick("设备选项"),link:None}};
+                        if let Some(surface)=painter.row_demo(&canvas,&palette,sample,r,false,a,&self.ripples,ripple_scale){
+                            self.card_rects.push(surface.rect);
+                        }
+                    }
+                    y+=76.*(3-cols) as f32;
+                    let anchor = RectF::new(gx, y + dy, gw, 56.);
+                    PanelPainter::<Action>::demo_group(&canvas,&palette,anchor,&[],a);
                     if let Some(surface) = painter.row_demo(&canvas, &palette, PanelRow {
                         id: 8150,
                         title: "Luma UI Studio".into(),
-                        detail: "已安装应用 · 点击原地展开 Popover".into(),
+                        detail: "已安装应用".into(),
                         widget: PanelWidget::App(None, Action::AppPopover(anchor)),
                         selected: false,
                         locate: None,
@@ -3183,22 +3230,18 @@ mod win_app {
                         self.hits.push(HitRegion { id: 38300 + i as u32, rect, action: Action::MonitorDemo(act), overlay: false });
                     }
                     y += 46. + luma_ui::monitor::MONITOR_POPUP_HEIGHT_DIP;
+                    PanelPainter::<Action>::demo_group(&canvas,&palette,RectF::new(gx,y+dy,gw,112.),&[56.],a);
                     for (i, title) in ["触摸键盘", "笔菜单"].into_iter().enumerate() {
                         if let Some(surface) = painter.row_demo(&canvas, &palette, PanelRow {
                             id: 38310 + 8 * i as u32, title: title.into(), detail: "托盘图标 · 仅影响演示".into(),
                             widget: PanelWidget::Toggle(self.tray_switch_demo[i], Action::TraySwitchDemo(i)),
                             selected: false, locate: None,
-                        }, RectF::new(gx, y + dy, gw, 64.), false, a, &self.ripples, ripple_scale) {
+                        }, RectF::new(gx, y + dy, gw, 56.), false, a, &self.ripples, ripple_scale) {
                             self.card_rects.push(surface.rect);
                         }
-                        y += 72.;
+                        y += 56.;
                     }
-                    let card = RectF::new(gx, y + dy, gw, 156.);
-                    if let Some(surface) = painter.takeover_demo((&canvas, &palette, a),
-                        self.desktop_demo.desktop(), card, &self.ripples, ripple_scale) {
-                        self.card_rects.push(surface.rect);
-                    }
-                    y += card.h + 12.;
+                    y+=12.;
                     for hit in painter.hits {
                         let surface = hit.control_surface().unwrap_or_else(|| {
                             hit.feedback_surface(hit.rect.x + hit.rect.w * 0.5, hit.rect.y + hit.rect.h * 0.5, radius)
@@ -3502,6 +3545,7 @@ mod win_app {
                             canvas.draw_flat_symbol(dst, symbol, luma_ui::Rgba::new(1., 1., 1., a));
                             true
                         });
+                    if i==0 {self.tile_grip.draw_with_radius(&canvas,rect,&palette,a,7.);}
                     self.hits.push(HitRegion { id, rect, action: Action::DemoButtonClick("开始菜单磁贴"), overlay: false });
                 }
                 y += tiles[0].h + 16.;
@@ -3512,7 +3556,7 @@ mod win_app {
                     let mut menu = FileMenu {
                         rows: vec![
                             FileRow { label: "打开".into(), hint: "Enter", fallback: "↗", ..Default::default() },
-                            FileRow { label: "Shell 扩展".into(), active: true, hint: "▸", fallback: "◆", ..Default::default() },
+                            FileRow { label: "Shell 扩展".into(), active: true, hint: "›", ..Default::default() },
                             FileRow { label: "永久删除".into(), separator: true, danger: true, hint: "Shift+Del", icon: Some(luma_ui::icons::LumaIcon::Delete), ..Default::default() },
                         ],
                         multi_selection: true,
@@ -3561,8 +3605,8 @@ mod win_app {
                     let clip = RectF::new(gx + 14., bounds.y + 40., (gw - 28.).min(250.), bounds.h - 46.);
                     let hits = file_tags::draw(&canvas, &palette, clip, clip.y, &items, self.tag_demo_open,
                         self.tag_demo_filter, true, |r| (if self.cursor_pos.is_some_and(|(x, y)| r.contains(x, y)) { 1. } else { 0. },
-                            self.pressed_id.is_some_and(|id| (38200..38232).contains(&id))
-                                && self.cursor_pos.is_some_and(|(x, y)| r.contains(x, y))));
+                            if self.pressed_id.is_some_and(|id| (38200..38232).contains(&id))
+                                && self.cursor_pos.is_some_and(|(x, y)| r.contains(x, y)){1.}else{0.}));
                     for (i, (rect, action)) in hits.into_iter().enumerate() {
                         self.hits.push(HitRegion { id: 38200 + i as u32, rect, action: Action::FileTag(action), overlay: false });
                     }
@@ -3594,7 +3638,10 @@ mod win_app {
                     LumaToolbarItem::pill_btn("排序", "名称↑", ToolbarIcon::Sort, ButtonTone::Secondary),
                 ];
                 self.demo_tooltip_targets.clear();
-                let tb_hits = canvas.draw_toolbar(RectF::new(tb_card.x + 14.0, tb_card.y + 32.0, tb_card.w - 28.0, 32.0), &tb_items, 7.0, &palette, self.cursor_pos, a);
+                let tb_hits = canvas.draw_toolbar_motion(RectF::new(tb_card.x+14.,tb_card.y+32.,tb_card.w-28.,32.),&tb_items,7.,&palette,a,|i,_,_|{
+                    let id=720+i as u32;
+                    (self.hover_deck.hover_amount(id),self.hover_deck.press_amount(id))
+                });
                 for (ti, th) in tb_hits.into_iter().enumerate() {
                     let sc = match th.id {
                         "后退" => Some("Alt+←"),
@@ -3924,7 +3971,7 @@ mod win_app {
                 {
                     let data=vec![vec!["地区".into(),"数量".into(),"季度".into()],vec!["上海".into(),(22+self.demo_sheet_page).to_string(),"春季".into()]];
                     let sheet=luma_ui::sheet_grid::Sheet{name:if self.demo_sheet_page==0{"计划"}else{"完成"},rows:data.len(),columns:data[0].len(),value:&|r,c|data[r][c].as_str(),page:self.demo_sheet_page,count:2,truncated:false,has_original:false};
-                    let mut id=28500;
+                    let mut id=48500;
                     self.demo_grid.draw(&canvas,&palette,RectF::new(gx,y+dy,gw.min(420.),158.),sheet,self.demo_sheet_cursor,0.,
                         self.cursor_pos.unwrap_or((-1.,-1.)),self.pressed_id.and(self.cursor_pos),|rect,a|{
                             self.hits.push(HitRegion{id,rect,action:Action::DemoSheet(a),overlay:false});id+=1;
@@ -3960,32 +4007,6 @@ mod win_app {
 
             // Top-layer click ripple (strictly clipped inside the clicked button/control!)
             canvas.draw_ripples_for_layer(&self.ripples, RippleLayer::Top, &palette, ripple_scale);
-
-            // ---- ANIMATED POP-UP MENU (图1) ----
-            if self.popup_spring.value > 0.02 {
-                let pt = self.popup_spring.value.clamp(0.0, 1.0);
-                let full_h = POPUP_OPTIONS.len() as f32 * 34.0 + 12.0;
-                let menu_r = RectF::new(
-                    self.popup_btn_rect.x,
-                    self.popup_btn_rect.bottom() + 6.0 - (1.0 - pt) * 8.0,
-                    self.popup_btn_rect.w,
-                    (full_h * pt).max(20.0),
-                );
-                if self.popup_open {
-                    self.overlay_panel_rects.push((menu_r, radius));
-                }
-                canvas.push_clip(menu_r);
-                canvas.draw_card_rounded(menu_r, radius, &palette, 0.25, 0.0, pt);
-                for (i, opt) in POPUP_OPTIONS.iter().enumerate() {
-                    let id = 900 + i as u32;
-                    let rr = RectF::new(menu_r.x + 6.0, menu_r.y + 6.0 + i as f32 * 34.0, menu_r.w - 12.0, 30.0);
-                    canvas.draw_list_row(rr, btn_radius, opt, if i == self.popup_selected { Some("✓") } else { None }, false, i == self.popup_selected, &palette, self.hover_deck.hover_amount(id), pt);
-                    if self.popup_open {
-                        self.hits.push(HitRegion { id, rect: rr, action: Action::SelectPopupOption(i), overlay: true });
-                    }
-                }
-                canvas.pop_clip();
-            }
 
             self.popover.draw(&canvas, &palette, viewport, None);
 
@@ -4038,9 +4059,14 @@ mod win_app {
                 if fi == 0 {
                     use luma_ui::control_center::{ControlCenterAction as A, ControlLayout, ControlCenterExtras, CcTileVisual, view::render_luma_control_center_modular};
                     let mut nav=luma_ui::control_center::CenterNav::default();
-                    nav.board=Some(luma_ui::control_center::grid::Board::resolve(fr.w,
-                        &["wifi".into(),"bluetooth".into(),"night_light".into(),"theme".into()],
-                        &["brightness".into(),"volume".into()],&Default::default(),nav.sizes,0,false));
+                    let ids=["wifi".into(),"bluetooth".into(),"night_light".into(),"theme".into()];
+                    let devices=["brightness".into(),"volume".into()];
+                    let mut spans=luma_ui::control_center::grid::Saved::new();
+                    if !self.cc_tiles[0]{spans.insert("wifi".into(),[0,0,1,2,0]);}
+                    if !self.cc_tiles[1]{spans.insert("bluetooth".into(),[1,0,2,2,0]);}
+                    let mut grid=luma_ui::control_center::grid::Board::resolve(fr.w,&ids,&devices,&spans,nav.sizes,0,false);
+                    grid.animate(&mut self.cc_motion,&ids,&devices);
+                    nav.board=Some(grid);
                     let layout = ControlLayout::new(fr.w,fr.h,4,1,true,false).with_nav(&nav);
                     let tiles: Vec<_> = [("wifi","Wi-Fi"),("bluetooth","蓝牙"),("night_light","夜间模式"),("theme","主题")].into_iter().enumerate().map(|(i,(id,label))| CcTileVisual {
                         id:id.into(), label:label.into(), glyph:String::new(), active:self.cc_tiles[i],
@@ -4628,6 +4654,11 @@ mod win_app {
                         let y = px_to_dip(y_px, st.dpi);
                         st.cursor_pos = Some((x, y));
 
+                        if st.ctx_menu.dropdown_open() {
+                            st.ctx_menu.update_hover(x, y);
+                            st.dirty = true;
+                            return;
+                        }
                         if st.open_with.active() {
                             need_capture = st.open_with.press(x, y);
                             st.dirty = true;
@@ -5042,10 +5073,6 @@ mod win_app {
                             // Only dismiss open floating overlays when clicking OUTSIDE them;
                             // clicking inside Popover / Popup / Flyout body NEVER penetrates or closes it!
                             if !st.is_point_in_overlay(x, y) {
-                                if st.popup_open {
-                                    st.popup_open = false;
-                                    st.popup_spring.set_target(0.0);
-                                }
                                 if st.shell_flyouts.iter().any(|f| f.open) {
                                     for fl in &mut st.shell_flyouts { fl.close(); }
                                 }
@@ -5147,6 +5174,7 @@ mod win_app {
                             st.dirty = true;
                             return;
                         }
+                        if st.ctx_menu.dropdown_open() { return; }
                         // 图3: Hovering over Stepper -> mouse wheel increments/decrements Stepper!
                         if let Some((cx, cy)) = pos
                             && pan.is_none() && st.stepper_rect.contains(cx, cy)
@@ -5239,6 +5267,13 @@ mod win_app {
                 let mut need_release = false;
                 STUDIO.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
+                        if st.ctx_menu.dropdown_open() {
+                            if let Some(cmd) = st.ctx_menu.dropdown_key(vk as u16, lparam.0 & (1 << 30) != 0) {
+                                st.execute_action(Action::ContextMenuCmd(cmd));
+                            }
+                            st.dirty = true;
+                            return;
+                        }
                         if st.open_with.active() {
                             if vk == 0x1B { need_release = unsafe { GetCapture() == hwnd }; }
                             st.open_with.key(vk as u16, shift, &mut st.toast);
@@ -5273,6 +5308,18 @@ mod win_app {
                             }
                             return;
                         }
+                        if matches!(vk,0x1B|0x0D) && !st.has_any_overlay() && !st.notif_drawer_open {
+                            let accept=vk==0x0D;
+                            let action = if st.panel_demo == PanelDemo::Confirm {
+                                Some(if accept { Action::CommitPanel } else { Action::ShowPanel(PanelDemo::Detail) })
+                            } else if st.desktop_demo == PanelDemo::Confirm {
+                                Some(if accept { Action::CommitDesktop } else { Action::DesktopDemo(PanelDemo::Detail) })
+                            } else {None};
+                            if let Some(action)=action {
+                                if lparam.0 & (1 << 30) == 0 {st.execute_action(action);}
+                                return;
+                            }
+                        }
                         if ctrl && vk == 0xBC && !st.has_any_overlay() && !st.notif_drawer_open
                             && unsafe { GetCapture() != hwnd }
                         {
@@ -5284,9 +5331,6 @@ mod win_app {
                                 st.commit_tag_rename(true);
                             } else if st.sheet_open {
                                 st.execute_action(Action::CloseSheet);
-                            } else if st.popup_open {
-                                st.popup_open = false;
-                                st.popup_spring.set_target(0.0);
                             } else if st.ctx_menu.open {
                                 st.ctx_menu.close();
                             } else if st.notif_drawer_open {

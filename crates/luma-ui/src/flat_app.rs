@@ -57,8 +57,7 @@ pub struct Feedback {
 
 impl Feedback {
     pub fn new(hover: f32, press: f32) -> Self {
-        let dy = press.clamp(0., 1.);
-        Self { glow: hover.clamp(0., 1.) * 0.075 + dy * 0.055, dy }
+        Self { glow: hover.clamp(0., 1.) * 0.075 + press.clamp(0.,1.) * 0.065, dy:0. }
     }
 
     pub fn pointer(hover: f32, pressed: bool) -> Self {
@@ -199,7 +198,7 @@ impl LumaCanvas {
         if r.w <= 0. || r.h <= 0. || alpha <= 0. { return; }
         self.push_clip(r);
         self.draw_flat_feedback(r, kind.radius(), p, state, alpha);
-        self.draw_proximity_reveal(r.inset(0.6, 0.6), kind.radius(), p, alpha, false);
+        self.draw_row_reveal(r.inset(0.6, 0.6), kind.radius(), p, alpha, false);
         let body = r.translate(0., state.dy);
         let cy = body.y + body.h * 0.5;
         let accent = p.accent.mul_alpha(alpha);
@@ -293,12 +292,12 @@ mod tests {
     }
 
     #[test]
-    fn flat_feedback_idle_has_no_chrome_and_press_sinks_once() {
+    fn flat_feedback_idle_has_no_chrome_and_press_preserves_bounds() {
         assert_eq!(Feedback::pointer(0., false), Feedback { glow: 0., dy: 0. });
         let mid = Feedback::new(0.5, 0.);
         assert!(mid.glow > 0. && mid.glow < Feedback::new(1., 0.).glow);
         let down = Feedback::pointer(1., true);
-        assert_eq!(down.dy, 1.);
+        assert_eq!(down.dy, 0.);
         assert!(down.glow > mid.glow && down.glow < 0.15);
     }
 

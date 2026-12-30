@@ -27,3 +27,6 @@ pub use start_menu::{
 pub use state::ShellState;
 pub use waker::{UiWaker, WakeChannel, WakerBackend};
 pub use win_key::{WinKeyDecision, WinKeyStateMachine, VK_LWIN, VK_RWIN};
+
+/// 由控件目录决定快捷磁贴数量。
+pub const CC_TILE_COUNT: usize = shell_protocol::CC_CATALOG.len();

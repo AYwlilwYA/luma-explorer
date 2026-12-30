@@ -37,3 +37,27 @@
 2. Separate quick toggles (Wi-Fi, Bluetooth, DND, Power Mode, Night Light, Airplane, etc.), live media player card, and brightness/volume sliders into clean, customizable tiles.
 3. Ensure independent lifecycle from the standalone Notification Center (placed next to Control Center) and Clock/Calendar popover.
 4. Keep all hardware/telemetry queries (DDC/CI monitors, Bluetooth BLE battery, Wi-Fi list, audio endpoints) strictly off the UI thread.
+
+### CC08 动态磁贴与桌面密度
+原网格把列宽直接当行距，372 DIP 下单行高 80 DIP，宽卡与大卡仅按高度阈值区分。编辑板只插值普通磁贴的坐标，设备和尺寸直接跳变。改为 Studio 同一 LumaReorderBoard 按稳定标识维护位置和尺寸，独立行距，横竖与大卡分别排版。沿用可关闭输入日志 control_center，仅记录尺寸与序号。
+
+CC08 实现与复核。372 DIP 面板保留四列，行距上限 62 DIP，单行卡高 54 DIP。右键 10 种常用行列组合，手柄支持 16 种。共享 tile_grid.rs 的矩形弹簧，手动拖动时跟随指针，释放后吸附，向下扩展按行推开邻居。Studio 控制中心点击 WLAN、蓝牙可检查变形。运行 cargo test --locked --offline -j 3 -p luma-ui -p luma-ui-studio -p shell-host -- control_center tile_grid，25 项 UI、1 项宿主通过。设置进程变量 LUMA_WIC_DIR 指向已有输出目录及 LUMA_GRID_FILM=1，导出 372×426 BGRA 60 fps 共 144 帧。主机手感待验。
+
+### CC09 编辑区与控件库
+两区已在同一宿主窗口内，但分别绘制外框，网格拖动被视口裁剪，候选区用固定尺寸文字替身。取消网格的设备锁定，沿用同一编辑草稿和完成／取消，保留原尺寸、标识、样式。只在松手后提交跨区移动，损失捕获或 Esc 取消。沿用 control_center 输入日志，仅记方向和格位。
+
+CC09 当前网格取消锁定入口。编辑模式点 ＋ 展开同窗候选区，抓住亮度或音量卡任意非把手位置拖至下方移出，拖回指定上方格位恢复。保留减号和点击添加。Esc 取消当前手势。与 CC08 相同的离屏测试命令，共 26 项通过，LUMA_WIC_DIR 另导出 drag-down 和 drag-up 两帧。未通过主机鼠标模拟交互，实际手感待本人体验。
+
+### CC10 控件库高度动效
+原实现直接把宿主窗口扩到终态再从窗口顶部揭开。底置时瞬间上移。改为保持状态栏侧边缘固定，按同一帧的进度计算显示区、主区、指针坐标和裁切。沿用 control_center 的 gallery_open / gallery_close 日志。
+
+CC10 实现后沿用 CC08 测试命令。设置 LUMA_WIC_DIR 时对 96、120、144 DPI、顶部与底部、5 个进度点逐帧检查中轴可见上下边。几何测试补充可用高度不足与反向。26 项库测试和 1 项宿主测试通过，离屏帧在 .local/wic149。设备上窗口切换和真实手感仍待体验。
+CC11 控制中心按压。原先直接传 0 或 1 给玻璃按钮，导致按下时尺寸跳变。复用逐帧弹簧，原热区不变，沿用已有弹层动画开关，无逐帧日志。
+CC11 与 CC10 合并验证，控制中心玻璃按钮、普通磁贴及媒体键使用 press_progress，宿主按下时启动帧循环。验证快速松手反向与复位，保留原点击热区。
+CC12 原先 12 个命令槽与设备槽共用固定偏移，候选区未将起始矩形传到上方，尺寸菜单枚举了示例。按目录分配命令槽、按用途推荐尺寸，候选区与主区交接原矩形，二级页按来源展开。沿用 control_center 日志。
+
+### CC12 · 2026-12-30
+
+- 命令槽位跟随 CC_CATALOG，显示器与音量另计。音量和亮度默认一行四格，右键提供横向长条、短条、竖条，其他尺寸由把手连续调整。已保存尺寸与手动空位不变。
+- CenterNav 从 Gallery.cell 取得起始位置，点按、键盘和跨区拖入使用统一浮层，允许连续添加。网络页和紧凑滑条页从实际格位覆盖主面。设置、锁屏、搜索和编辑共用一行。默认布局增加勿扰，保留原配置。
+- 验证覆盖 96、120、144 DPI 离屏、窄面板、下缘锚定、滑条、转场及滚动。图像位于 .local/wic156。未切日用壳，主机手感待本人确认。

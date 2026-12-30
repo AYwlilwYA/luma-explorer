@@ -670,3 +670,24 @@ mod tests {
         println!("session_count={}", count("mixer/level/"));
     }
 }
+/// 只关联非空设备容器。端点名称相同不能证明属于同一台外设。
+pub(crate) fn bluetooth_outputs() -> Vec<(windows::core::GUID,String)> {
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_ContainerId;
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear,PropVariantToGUID};
+    with_devices(|devices| unsafe {
+        let list=devices.EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE).map_err(|_|"读取音频端点失败")?;
+        let mut endpoints=Vec::new();
+        for i in 0..list.GetCount().unwrap_or(0) {
+            let Ok(device)=list.Item(i) else {continue};
+            let Some(id)=endpoint_id(&device) else {continue};
+            let Ok(store)=device.OpenPropertyStore(STGM_READ) else {continue};
+            let Ok(mut value)=store.GetValue(&PKEY_Device_ContainerId) else {continue};
+            let guid=PropVariantToGUID(&value);
+            let _=PropVariantClear(&mut value);
+            if let Ok(container)=guid && container!=windows::core::GUID::zeroed(){
+                endpoints.push((container,format!("audio/out/device/{id}")));
+            }
+        }
+        Ok(endpoints)
+    }).unwrap_or_default()
+}

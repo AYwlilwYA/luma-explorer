@@ -1,5 +1,9 @@
+#[path = "confirm_pill.rs"]
+pub mod confirm_pill;
 #[path = "device_panel.rs"]
 pub mod device_panel;
+#[path="hardware.rs"]
+mod hardware;
 #[path = "takeover_cards.rs"]
 pub mod takeover_cards;
 #[path = "file_extension_field.rs"]
@@ -71,7 +75,7 @@ pub fn draw_accent_swatches_group(
 
 pub const TOP: f32 = 100.;
 pub const FOOT: f32 = 34.;
-const SIDEBAR_TOP: f32 = 68.;
+const SIDEBAR_TOP: f32 = 12.;
 const SIDEBAR_ITEM_H: f32 = 38.;
 pub const CATEGORY_NAMES: [&str; 12] = [
     "主页",
@@ -91,10 +95,14 @@ pub const CATEGORY_NAMES: [&str; 12] = [
 pub enum PanelKind {
     Home,
     Links,
+    Bar,
+    TrayIcons,
+    QuickTiles(usize),
     Details,
     Wireless,
     WirelessWithToggle(usize),
     Devices,
+    DevicesHome(usize,usize),
     Integration,
     About,
 }
@@ -149,28 +157,38 @@ impl PanelLayout {
     fn item_shape(self) -> (usize, f32, f32) {
         let w = self.content().2;
         match self.kind {
-            PanelKind::Home if w >= 970. => (3, 116., 148.),
-            PanelKind::Home if w >= 706. && self.height <= 720. => (3, 80., 128.),
-            PanelKind::Home if w >= 706. => (3, 102., 128.),
-            PanelKind::Home if w >= 540. => (2, 102., 128.),
-            PanelKind::Home => (1, 84., 126.),
+            PanelKind::Home if w >= 570. => (2, 70., 128.),
+            PanelKind::Home => (1, 70., 126.),
             PanelKind::Wireless => (1, 54., 0.),
             PanelKind::WirelessWithToggle(count) => (1, 54., 30. * count.min(self.count) as f32),
-            PanelKind::Links => (1, 84., 0.),
+            PanelKind::QuickTiles(_) => (if w>=560.{2}else{1},56.,92.),
+            PanelKind::TrayIcons => (if w>=476.{2}else{1},56.,32.),
+            PanelKind::Bar => (1,56.,32.),
+            PanelKind::Links => (1, 56., 0.),
             PanelKind::Details if w < 545. => (1, 124., 0.),
-            PanelKind::Details => (1, 84., 0.),
+            PanelKind::Details => (1, 56., 0.),
             PanelKind::About => (1, device_panel::section_height(w), 0.),
+            PanelKind::DevicesHome(..) => (1,50.,0.),
             PanelKind::Devices => device_panel::grid_shape(w),
             PanelKind::Integration => {
                 let cols = takeover_cards::columns(w);
                 let rows = self.count.div_ceil(cols).max(1) as f32;
-                let pitch = ((self.viewport() - 12.) / rows).floor().clamp(150., 166.);
+                let pitch = ((self.viewport() - 16.) / rows).floor().clamp(148., 166.);
                 (cols, pitch, 0.)
             }
         }
     }
     fn row_bounds(self, index: usize) -> (f32, f32) {
+        if let PanelKind::DevicesHome(on,off)=self.kind {let r=self.hardware_rect(index,on,off);return (r.y,r.h);}
         let (cols, pitch, pad) = self.item_shape();
+        if self.kind==PanelKind::Bar {
+            return (pad+pitch*index as f32+36.*index.min(2) as f32,pitch);
+        }
+        if let PanelKind::QuickTiles(active)=self.kind {
+            if index==0 {return (0.,pitch);}
+            let row=if cols==1 || index<=active { index-1 }else{ index-1-active };
+            return (pad + row as f32*pitch+if cols==1 && index>active{36.}else{0.},pitch);
+        }
         if matches!(self.kind, PanelKind::WirelessWithToggle(count) if index < count) {
             (84. * index as f32, 84.)
         } else {
@@ -179,26 +197,44 @@ impl PanelLayout {
     }
     fn row_rect(self, index: usize, offset: f32, shift: f32) -> RectF {
         let (_, x, w) = self.content();
+        if let PanelKind::DevicesHome(on,off)=self.kind {
+            let mut r=self.hardware_rect(index,on,off);r.x+=x;r.y+=TOP+shift-offset;return r;
+        }
         let cols = self.item_shape().0;
-        let gap = if cols > 1 { 16. } else { 0. };
+        let gap = if cols > 1 { 10. } else { 0. };
         let cell = (w + gap) / cols as f32;
         let (top, pitch) = self.row_bounds(index);
         let inset = match self.kind {
+            PanelKind::QuickTiles(_)|PanelKind::TrayIcons|PanelKind::Bar|PanelKind::Links|PanelKind::Details => 0.,
             PanelKind::Wireless => 1.,
             PanelKind::WirelessWithToggle(count) if index >= count => 1.,
             PanelKind::Home => 6.,
             _ => 7.,
         };
+        let col=match self.kind {
+            PanelKind::QuickTiles(_) if index==0 =>return RectF::new(x,TOP+shift-offset,w,pitch),
+            PanelKind::QuickTiles(active) =>usize::from(index>active && cols>1),
+            _=>index%cols,
+        };
         RectF::new(
-            x + (index % cols) as f32 * cell,
+            x + col as f32 * cell,
             TOP + top + shift - offset + inset,
             cell - gap,
             pitch - 2. * inset,
         )
     }
     pub fn max_scroll(self) -> f32 {
+        if let PanelKind::DevicesHome(on,off)=self.kind {
+            return (self.hardware_rect(self.count.saturating_sub(1),on,off).bottom()+16.-self.viewport()).max(0.);
+        }
         let (cols, rh, pad) = self.item_shape();
-        (pad + rh * self.count.div_ceil(cols) as f32 + 12. - self.viewport()).max(0.)
+        if let PanelKind::QuickTiles(active)=self.kind {
+            let pool=self.count.saturating_sub(1+active);
+            let height=if cols>1 {active.max(pool).max(1) as f32*rh}else{(active+pool) as f32*rh+36.};
+            return (pad+height+16.-self.viewport()).max(0.);
+        }
+        let extra=if self.kind==PanelKind::Bar{72.}else{0.};
+        (pad + rh * self.count.div_ceil(cols) as f32 + extra + 16. - self.viewport()).max(0.)
     }
     pub fn scroll_target(self, n: usize, old: f32) -> f32 {
         let (y, rh) = self.row_bounds(n);
@@ -208,6 +244,11 @@ impl PanelLayout {
     }
     pub fn visible(self, offset: f32) -> std::ops::Range<usize> {
         let (cols, rh, pad) = self.item_shape();
+        if let PanelKind::DevicesHome(on,off)=self.kind {
+            let top=(0..self.count).find(|&i|self.hardware_rect(i,on,off).bottom()>=offset).unwrap_or(self.count);
+            return top..(top..self.count).find(|&i|self.hardware_rect(i,on,off).y>offset+self.viewport()).unwrap_or(self.count);
+        }
+        if matches!(self.kind,PanelKind::QuickTiles(_)|PanelKind::Bar){return 0..self.count;}
         if let PanelKind::WirelessWithToggle(count) = self.kind {
             let toggles=count.min(self.count);
             let index=|y:f32| if y<84.*toggles as f32{(y/84.).floor() as usize}else{((y-pad)/rh).floor() as usize};
@@ -450,6 +491,11 @@ impl<A> PanelHit<A> {
     }
 }
 pub enum PanelWidget<A> {
+    BluetoothMaster{enabled:Option<bool>,toggle:A,add:A,pending:Option<(bool,f32)>},
+    BluetoothDevice{connected:Option<bool>,action:A,link:Option<(String,A)>},
+    Tray(&'static str,bool,Option<A>,f32),
+    Module{glyph:&'static str,added:bool,change:A,resize:Option<A>,progress:f32},
+    Dropdown(&'static str,A,f32),
     FileExtension {
         field: TextFieldState,
         focus: A,
@@ -519,6 +565,7 @@ pub enum PanelWidget<A> {
         steps: [Option<A>; 2],
     },
     Confirm {
+        origin: confirm_pill::Origin,
         cancel: A,
         accept: A,
     },
@@ -625,11 +672,11 @@ impl WirelessRow<'_> {
         let background = if self.selected {
             p.accent_soft.lerp(p.card_hover, 0.25 * hover)
         } else if self.connected {
-            p.success.mul_alpha(0.065 + 0.055 * hover)
+            connected_surface(p,hover)
         } else {
             p.card_hover.mul_alpha(0.42 * hover)
         };
-        c.fill_rounded(r.inset(down, 0.), 7., background.mul_alpha(a));
+        c.fill_rounded(r, 7., background.mul_alpha(a*(1.-down*0.15)));
         c.draw_borderless_proximity_glow(r, 7., p, hover, a);
         if self.selected {
             c.fill_rounded(
@@ -648,7 +695,7 @@ impl WirelessRow<'_> {
         );
         let bars = NetworkLayout::bars(self.info.signal);
         let x = g.symbol.x + 4.;
-        let y = g.symbol.bottom() - 8. + down;
+        let y = g.symbol.bottom() - 8.;
         for i in 0..4 {
             let h = 5. + 4. * i as f32;
             let color = if i < bars {
@@ -660,7 +707,7 @@ impl WirelessRow<'_> {
         }
         if self.info.secured {
             let x = g.symbol.right() - 5.;
-            let y = g.symbol.bottom() - 9. + down;
+            let y = g.symbol.bottom() - 9.;
             crate::icons::d2d::draw_arc(
                 c,
                 x,
@@ -688,13 +735,13 @@ impl WirelessRow<'_> {
         };
         c.draw_text_vcenter(
             self.title,
-            RectF::new(g.text.x, position + down, g.text.w, 21.),
+            RectF::new(g.text.x, position, g.text.w, 21.),
             TextStyle::BodyBold,
             title,
         );
         c.draw_text_vcenter(
             &detail,
-            RectF::new(g.text.x, g.text.y + 22. + down, g.text.w, 20.),
+            RectF::new(g.text.x, g.text.y + 22., g.text.w, 20.),
             TextStyle::Caption,
             p.text_secondary.mul_alpha(a),
         );
@@ -779,10 +826,10 @@ fn trail_widths(w: f32, title: f32, parents: impl Iterator<Item = f32>) -> Vec<f
         .collect()
 }
 
-fn label_lines(r: RectF, width: f32, stack: bool, single: bool, down: f32) -> (RectF, RectF) {
+fn label_lines(r: RectF, width: f32, stack: bool, single: bool, _down: f32) -> (RectF, RectF) {
     let gap = if r.h < 60. { 4. } else { 8. };
     let block = if single { 20. } else { 39. + gap };
-    let y = r.y + if stack { 10. } else { (r.h - block) * 0.5 } + down;
+    let y = r.y + if stack { 10. } else { (r.h - block) * 0.5 };
     let title = RectF::new(r.x + 16., y, width, 20.);
     let detail = RectF::new(title.x, title.bottom() + gap, width, 19.);
     (title, detail)
@@ -803,7 +850,7 @@ impl HeaderLayout {
         let slot = |x, w| RectF::new(x, 11., w, 36.);
         let back = back.then(|| slot(x, 36.));
         let start = back.map_or(x, |r| r.right() + gap);
-        let refresh_w = if compact { 36. } else { 76. };
+        let refresh_w = 36.;
         let refresh = slot(x + w - refresh_w, refresh_w);
         let system_w = if compact { 84. } else { 108. };
         let system = system.then(|| slot(refresh.x - gap - system_w, system_w));
@@ -873,6 +920,14 @@ impl<A: Clone> PanelPainter<'_, A> {
             hit.control = Some(ClickSurface::new(rect, radius));
         }
     }
+    fn dropdown_button(&mut self, paint:(&LumaCanvas,&LumaPalette,f32), r:RectF, id:u32,
+        label:&str, action:A, progress:f32) {
+        let (c,p,alpha)=paint;
+        c.draw_popup_button_progress(r,8.,label,progress,p,
+            self.hover_deck.hover_amount(id),self.hover_deck.press_amount(id),alpha);
+        self.hit(id,r,action,true);
+        self.control(r,8.);
+    }
     fn button(
         &mut self,
         paint: (&LumaCanvas, &LumaPalette, f32),
@@ -918,7 +973,7 @@ impl<A: Clone> PanelPainter<'_, A> {
                     .mul_alpha(alpha * (0.48 * hover + down * 0.25).min(1.)),
             );
         }
-        c.draw_borderless_proximity_glow(r, 7., p, hover, alpha);
+        c.draw_row_reveal(r, 7., p, alpha, true);
         let tone = if selected {
             p.accent
         } else {
@@ -932,7 +987,7 @@ impl<A: Clone> PanelPainter<'_, A> {
         if !compact {
             c.draw_text(
                 label,
-                RectF::new(r.x + 41., cy - 10. + down, r.w - 44., 21.),
+                RectF::new(r.x + 41., cy - 10., r.w - 44., 21.),
                 if selected {
                     TextStyle::BodyBold
                 } else {
@@ -961,11 +1016,11 @@ impl<A: Clone> PanelPainter<'_, A> {
                 36.,
             );
             if selected == n {
-                c.fill_rounded(r, 7., p.accent_soft.mul_alpha(a));
+                c.fill_rounded(r, 7., p.selection_ink().with_alpha(0.12*a));
                 c.fill_rounded(
                     RectF::new(r.x, r.y + 10., 3., 16.),
                     1.5,
-                    p.accent.mul_alpha(a),
+                    p.selection_ink().mul_alpha(a),
                 );
             }
             self.category(
@@ -991,26 +1046,7 @@ impl<A: Clone> PanelPainter<'_, A> {
         c.draw_ink_layer(background.0, p, background.1, RippleLayer::Base);
         c.fill_rect(RectF::new(side - 1., 0., 1., page.layout.height), p.divider);
         let compact = side < 120.;
-        let bx = if compact { side / 2. } else { 32. };
-        let top = page.layout.nav_top(page.nav.len());
-        if top >= 37. {
-            let center = top * 0.5;
-            c.draw_line(14., top - 4., side - 14., top - 4., 1., p.divider);
-            c.fill_rounded(
-                RectF::new(bx - 16., center - 16., 32., 32.),
-                10.,
-                p.accent_soft,
-            );
-            draw_icon(c, LumaIcon::Settings, bx, center, 19., p.accent);
-            if !compact {
-                c.draw_text(
-                    "Luma 设置",
-                    RectF::new(56., center - 13., side - 58., 26.),
-                    TextStyle::Heading,
-                    p.text_primary,
-                );
-            }
-        }
+        let top=page.layout.nav_top(page.nav.len());
         tab_indicator.set_target(
             page.layout.nav_y(page.nav.len(), page.active),
             page.layout.nav_h(page.nav.len()),
@@ -1020,8 +1056,8 @@ impl<A: Clone> PanelPainter<'_, A> {
             let h = tab_indicator.extent.value + stretch;
             let y = (tab_indicator.pos.value - stretch * 0.5)
                 .clamp((top - 4.).max(0.), (page.layout.height - h).max(top));
-            c.fill_rounded(RectF::new(10., y, side - 20., h), 7., p.accent_soft);
-            c.fill_rounded(RectF::new(10., y + h * 0.5 - 9., 3., 18.), 1.5, p.accent);
+            c.fill_rounded(RectF::new(10., y, side - 20., h), 7., p.selection_ink().with_alpha(0.12));
+            c.fill_rounded(RectF::new(10., y + h * 0.5 - 9., 3., 18.), 1.5, p.selection_ink());
             c.fill_rect(RectF::new(19., y + 0.5, side - 38., 1.), p.specular_top);
         }
         for (tab, (label, icon, action)) in page.nav.iter().enumerate() {
@@ -1068,7 +1104,7 @@ impl<A: Clone> PanelPainter<'_, A> {
                 c,
                 LumaIcon::Back,
                 r.x + 18.,
-                r.y + 18. + down,
+                r.y + 18.,
                 19.,
                 p.text_primary.lerp(p.accent, hover),
             );
@@ -1114,30 +1150,14 @@ impl<A: Clone> PanelPainter<'_, A> {
                 down,
                 1.,
             );
-            c.draw_close_icon(clear.x + 16., clear.y + 18. + down, 4., p.text_secondary);
+            c.draw_close_icon(clear.x + 16., clear.y + 18., 4., p.text_secondary);
             self.hit(2, clear, page.clear.clone(), false);
         }
         let refresh = l.refresh;
         let hover = self.hover_deck.hover_amount(3);
         let press = self.hover_deck.press_amount(3);
-        c.draw_button_rounded(refresh, 9., "", ButtonTone::Tinted, p, hover, press, 1.);
-        let label = refresh.w > 60.;
-        draw_icon(
-            c,
-            LumaIcon::Refresh,
-            refresh.x + if label { 19. } else { 18. },
-            refresh.y + 18. + press,
-            15. + hover,
-            p.accent,
-        );
-        if label {
-            c.draw_text_vcenter(
-                "刷新",
-                RectF::new(refresh.x + 33., refresh.y + press, 40., refresh.h),
-                TextStyle::BodyBold,
-                p.accent,
-            );
-        }
+        c.draw_button_rounded(refresh, 9., "", ButtonTone::Ghost, p, hover, press, 1.);
+        draw_icon(c,LumaIcon::Refresh,refresh.x+18.,refresh.y+18.+press,15.+hover,p.text_secondary);
         self.hit(3, refresh, page.refresh.clone(), false);
         self.control(refresh, 9.);
         if searching {
@@ -1187,7 +1207,7 @@ impl<A: Clone> PanelPainter<'_, A> {
                 &node.0,
                 RectF::new(
                     start + 4.,
-                    64. + self.hover_deck.press_amount(id),
+                    64.,
                     width - 6.,
                     21.,
                 ),
@@ -1239,12 +1259,7 @@ impl<A: Clone> PanelPainter<'_, A> {
         );
         c.draw_proximity_reveal(frame, 14., p, a, false);
         let cx = r.x + 43.;
-        let cy = r.y + r.h * 0.5 + down;
-        c.fill_rounded(
-            RectF::new(cx - 24., cy - 24., 48., 48.),
-            13.,
-            p.accent_soft.mul_alpha(a),
-        );
+        let cy = r.y + r.h * 0.5;
         draw_icon(
             c,
             LumaIcon::ThisPc,
@@ -1346,7 +1361,14 @@ impl<A: Clone> PanelPainter<'_, A> {
         home: bool,
         a: f32,
     ) {
-        self.row_with_layout(c, p, row, r, home, a, false, None);
+        self.row_with_layout(c, p, row, r, home, a, false, false, None);
+    }
+
+    pub fn demo_group(c:&LumaCanvas,p:&LumaPalette,rect:RectF,dividers:&[f32],alpha:f32) {
+        c.fill_rounded(rect,10.,p.card_bg.mul_alpha(alpha));
+        for &offset in dividers {
+            c.fill_rect(RectF::new(rect.x+14.,rect.y+offset,rect.w-28.,1.),p.text_primary.with_alpha(0.06*alpha));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1363,7 +1385,7 @@ impl<A: Clone> PanelPainter<'_, A> {
     ) -> Option<ClickSurface> {
         let card = std::cell::Cell::new(None);
         let feedback = CardInk::Demo { pool: ripples, scale, card: &card };
-        self.row_with_layout(c, p, row, r, home, a, false, Some(feedback));
+        self.row_with_layout(c, p, row, r, home, a, false, true, Some(feedback));
         card.get()
     }
 
@@ -1377,6 +1399,7 @@ impl<A: Clone> PanelPainter<'_, A> {
         home: bool,
         a: f32,
         grid: bool,
+        grouped: bool,
         feedback: Option<CardInk<'_>>,
     ) {
         use PanelWidget as Widget;
@@ -1384,12 +1407,13 @@ impl<A: Clone> PanelPainter<'_, A> {
             self.extension_field(c, p, r, row.id, field, focus, submit, presets, row.selected, a, feedback);
             return;
         }
+        if self.hardware_row(c,p,r,&row,a,feedback){return;}
         if self.draw_device_row(c, p, r, &row, a, grid, feedback) {
             return;
         }
         let id = row.id;
         let hover = self.hover_deck.hover_amount(id);
-        let compact = r.w < 545.;
+        let compact = r.w < 545. && r.h >= 96.;
         if let Widget::WirelessHeader {
             label,
             refresh,
@@ -1425,13 +1449,13 @@ impl<A: Clone> PanelPainter<'_, A> {
                 c,
                 LumaIcon::Refresh,
                 left,
-                button.y + 16. + press,
+                button.y + 16.,
                 15.,
                 color,
             );
             c.draw_text_vcenter(
                 if *busy { "刷新中" } else { "刷新" },
-                RectF::new(left + 13., button.y + press, 45., 32.),
+                RectF::new(left + 13., button.y, 45., 32.),
                 TextStyle::BodyBold,
                 color,
             );
@@ -1554,15 +1578,20 @@ impl<A: Clone> PanelPainter<'_, A> {
         let press = if matches!(row.widget, Widget::Link(..) | Widget::App(..)) {
             self.hover_deck.press_amount(id)
         } else { 0. };
-        let radius = if home { 12. } else { 9. };
-        c.draw_card_rounded(r, radius, p, hover, press, a);
-        if row.selected || confirm {
-            let color = if confirm { p.warning } else { p.accent };
+        let radius = 8.;
+        if grouped || home || matches!(row.widget,Widget::Link(..)|Widget::App(..)){
+            c.fill_rounded(r,radius,p.card_hover.mul_alpha((0.72*hover+0.23*press)*a));
+            c.draw_row_reveal(r,radius,p,a,false);
+        }else{
+            c.draw_card_rounded(r, radius, p, hover, press, a);
+        }
+        if row.selected && !confirm {
+            let color = p.accent;
             c.fill_rounded(r.inset(1., 1.), radius - 1., color.mul_alpha(0.045 * a));
             c.stroke_rounded(r.inset(0.5, 0.5), radius, 1.5, color.mul_alpha(a));
         }
         if let Some(ink) = feedback {
-            ink.draw(c, p, r.inset(press * 1.2, press * 0.8), radius, a);
+            ink.draw(c, p, r, radius, a);
         }
         let app = matches!(&row.widget, Widget::App(..));
         let link = match &row.widget {
@@ -1571,25 +1600,9 @@ impl<A: Clone> PanelPainter<'_, A> {
             _ => None,
         };
         if let Some((i, action, bitmap)) = link {
-            let large = home && r.h >= 84.;
-            let color = match i {
-                LumaIcon::Volume
-                | LumaIcon::Mic
-                | LumaIcon::Network
-                | LumaIcon::Wifi
-                | LumaIcon::Drive => p.success,
-                LumaIcon::FocusMoon | LumaIcon::Settings | LumaIcon::ShowDesktop => p.warning,
-                _ => p.accent,
-            };
-            let cx = r.x + if home { 29. } else { 33. };
-            let cy =
-                r.y + if large {
-                    29.
-                } else if home {
-                    22.
-                } else {
-                    r.h * 0.5
-                } + press;
+            let color = p.text_secondary;
+            let cx = r.x + if home { 24. } else { 30. };
+            let cy = r.y+r.h*0.5;
             if let Some(icon) = bitmap {
                 c.draw_bitmap(icon, RectF::new(cx - 16., cy - 16., 32., 32.), a);
             } else if app {
@@ -1607,7 +1620,7 @@ impl<A: Clone> PanelPainter<'_, A> {
                 c.fill_rounded(
                     RectF::new(cx - 17., cy - 17., 34., 34.),
                     9.,
-                    color.mul_alpha(a * 0.16),
+                    p.card_hover.mul_alpha(a),
                 );
                 c.draw_text_centered(
                     &initial.to_uppercase().to_string(),
@@ -1616,49 +1629,33 @@ impl<A: Clone> PanelPainter<'_, A> {
                     color.mul_alpha(a),
                 );
             } else {
-                let half = if home && !large { 14. } else { 17. };
-                c.fill_rounded(
-                    RectF::new(cx - half, cy - half, half * 2., half * 2.),
-                    9.,
-                    color.mul_alpha(a * 0.12),
-                );
-                let size = half + 2. + hover * 1.3 - press;
-                if !crate::icons::d2d::draw_category_icon(c, &row.title, cx, cy, size, p.is_dark, a)
+                let half = if home { 14. } else { 17. };
+                let size = half + 2. + hover * 1.3;
+                if r.h==50. && matches!(row.title.as_str(),"鼠标"|"键盘"|"摄像头"|"显示器") {
+                    hardware::device_symbol(c,&row.title,cx,cy,color.mul_alpha(a));
+                } else if !crate::icons::d2d::draw_category_icon(c, &row.title, cx, cy, size, p.is_dark, a)
                 {
                     draw_icon(c, *i, cx, cy, size, color.mul_alpha(a));
                 }
             }
             let tx = cx + if home { 26. } else { 30. };
             let tw = (r.right() - tx - 36.).max(1.);
-            let center = home || row.detail.trim().is_empty();
-            let separation = if r.h >= 62. { 5. } else { 2. };
+            let center = row.detail.trim().is_empty();
+            let separation = 2.;
             c.draw_text_vcenter(
-                &row.title,
+                &c.fit_label(&row.title,tw,TextStyle::BodyBold),
                 RectF::new(
                     tx,
                     cy - if center { 12. } else { 20. + separation },
                     tw,
                     24.,
                 ),
-                if large && r.w >= 285. {
-                    TextStyle::Heading
-                } else {
-                    TextStyle::BodyBold
-                },
+                TextStyle::BodyBold,
                 p.text_primary.mul_alpha(a),
             );
-            let detail = if home {
-                RectF::new(
-                    r.x + 15.,
-                    cy + if large { 26. } else { 20. },
-                    r.w - 30.,
-                    21.,
-                )
-            } else {
-                RectF::new(tx, cy + separation, tw, 20.)
-            };
+            let detail = RectF::new(tx,cy+1.,tw,20.);
             c.draw_text_vcenter(
-                &row.detail,
+                &c.fit_label(&row.detail,tw,TextStyle::Caption),
                 detail,
                 TextStyle::Caption,
                 p.text_secondary.mul_alpha(a),
@@ -1686,7 +1683,51 @@ impl<A: Clone> PanelPainter<'_, A> {
             self.control(r, radius);
             return;
         }
+        if let Widget::Tray(glyph,..)|Widget::Module{glyph,..}=&row.widget {
+            let cy=r.y+r.h*0.5;
+            let cx=r.x+25.;
+            let ink=p.text_secondary.mul_alpha(a);
+            match *glyph {
+                "ime"=>c.draw_text_centered("中",RectF::new(cx-10.,cy-10.,20.,20.),TextStyle::BodyBold,ink),
+                "pen"=>draw_icon(c,LumaIcon::Rename,cx,cy,18.,ink),
+                "brightness"=>crate::icons::d2d::draw_sun_icon(c,cx,cy,18.,0.8,ink,ink),
+                "touch_kb"=>{
+                    c.stroke_rounded(RectF::new(cx-8.,cy-5.5,16.,11.),2.,1.3,ink);
+                    for i in -2..=2{c.fill_rounded(RectF::new(cx+2.5*i as f32-0.7,cy-2.7,1.4,1.4),0.35,ink);}
+                    c.draw_line(cx-4.,cy+2.,cx+4.,cy+2.,1.5,ink);
+                }
+                id=>crate::icons::d2d::draw_shell_tile_icon(c,id,cx,cy,19.,ink),
+            }
+            let edge=match &row.widget {
+                Widget::Tray(_,on,act,phase)=>{
+                    let (progress,stretch)=self.hover_deck.toggle_state(id,*on);
+                    let pill=RectF::new(r.right()-58.,cy-12.,44.,24.);
+                    if let Some(act)=act{
+                        c.draw_toggle(pill,p,progress,stretch,hover,a);
+                        self.hit(id,r,act.clone(),true);
+                        self.control(pill,12.);
+                    }else{c.draw_pending_toggle(pill,p,progress,stretch,*phase,a);}
+                    pill.x
+                }
+                Widget::Module{added,change,resize,progress,..}=>{
+                    let button=RectF::new(r.right()-57.,cy-16.,48.,32.);
+                    self.button((c,p,a),button,id+6,if *added{"移除"}else{"添加"},ButtonTone::Ghost,change.clone());
+                    if *added && let Some(action)=resize {
+                        let slot=RectF::new(button.x-70.,cy-16.,66.,32.);
+                        self.dropdown_button((c,p,a),slot,id,&row.detail,action.clone(),*progress);
+                        slot.x
+                    }else{button.x}
+                }
+                _=>unreachable!(),
+            };
+            let label=RectF::new(cx+19.,cy-12.,(edge-cx-27.).max(1.),24.);
+            c.draw_text_vcenter(&c.fit_label(&row.title,label.w,TextStyle::BodyBold),label,TextStyle::BodyBold,p.text_primary.mul_alpha(a));
+            return;
+        }
         let action_w = match &row.widget {
+            Widget::BluetoothMaster{..}|Widget::BluetoothDevice{..}|Widget::Tray(..)|Widget::Module{..}=>unreachable!(),
+            Widget::Dropdown(label,..) => (c.measure_text_width(label,TextStyle::BodyBold)+54.).clamp(108.,(r.w*0.49).max(108.)),
+            Widget::Choices(_,values)=>values.iter().map(|(label,_)| c.measure_text_width(label,TextStyle::Body).ceil()+24.).fold(54.,f32::max)*values.len() as f32+6.,
             Widget::Confirm { .. } => 152.,
             Widget::Info
             | Widget::Warning
@@ -1705,25 +1746,25 @@ impl<A: Clone> PanelPainter<'_, A> {
             Widget::ColorButton(..) => 120.,
             Widget::Range { .. } => ((r.w - 40.) * 0.49).clamp(262., 374.),
             Widget::Volume { .. } => r.right() - VolumeLayout::new(r).button.x - 14.,
-            Widget::Choices(..) | Widget::Swatches(..) | Widget::SwatchGroup(..) => 254.,
+            Widget::Swatches(..) | Widget::SwatchGroup(..) => 254.,
         };
         let stack = if matches!(row.widget, Widget::Volume { .. }) {
             VolumeLayout::new(r).stacked
         } else {
-            compact && action_w > 120.
+            compact && action_w > 120. && !confirm
         };
-        let text_w = r.w - 36. - if stack { 0. } else { action_w };
+        let text_w = (r.w - 44. - if stack { 0. } else if self.seg_indicators.contains_key(&confirm_pill::key(id)) {152.} else { action_w }).max(1.);
         let (title_rect, detail_rect) = label_lines(r, text_w, stack, row.detail.is_empty(), press);
         c.draw_text_vcenter(
-            &row.title,
+            &c.fit_label(&row.title,title_rect.w,TextStyle::BodyBold),
             title_rect,
             TextStyle::BodyBold,
             p.text_primary.lerp(p.accent, hot_label).mul_alpha(a),
         );
         let detail = row.detail;
-        let warning = confirm || matches!(row.widget, Widget::Warning);
+        let warning = matches!(row.widget, Widget::Warning);
         c.draw_text_vcenter(
-            &detail,
+            &c.fit_label(&detail,detail_rect.w,TextStyle::Caption),
             detail_rect,
             TextStyle::Caption,
             if warning { p.warning } else { p.text_secondary }.mul_alpha(a),
@@ -1738,23 +1779,9 @@ impl<A: Clone> PanelPainter<'_, A> {
                 34.,
             )
         };
-        if let Widget::Confirm { cancel, accept } = row.widget {
-            self.button(
-                (c, p, a),
-                RectF::new(slot.right() - 148., slot.y, 70., 34.),
-                id + 5,
-                "取消",
-                ButtonTone::Secondary,
-                cancel,
-            );
-            self.button(
-                (c, p, a),
-                RectF::new(slot.right() - 70., slot.y, 70., 34.),
-                id + 6,
-                "确认",
-                ButtonTone::Danger,
-                accept,
-            );
+        if self.split_confirm((c,p,a),id,&row.widget,
+            RectF::new(slot.right()-47., slot.y+5.,44.,24.),
+            RectF::new(slot.right()-90., slot.y,90.,34.)) {
             return;
         }
         let searching = row.locate.is_some();
@@ -1772,6 +1799,10 @@ impl<A: Clone> PanelPainter<'_, A> {
             );
         }
         match row.widget {
+            Widget::Module{..}|Widget::Tray(..)=>unreachable!(),
+            Widget::Dropdown(label,action,progress)=>{
+                self.dropdown_button((c,p,a),slot,id,label,action,progress);
+            }
             Widget::Confirm { .. }
             | Widget::Overview(_)
             | Widget::Endpoint { .. }
@@ -1785,6 +1816,7 @@ impl<A: Clone> PanelPainter<'_, A> {
             | Widget::Warning
             | Widget::Link(..)
             | Widget::App(..) => {}
+            Widget::BluetoothMaster{..}|Widget::BluetoothDevice{..}=>unreachable!(),
             Widget::PendingToggle(on, phase) => {
                 let (progress, stretch) = self.hover_deck.toggle_state(id, on);
                 let pill = RectF::new(slot.x + 3., slot.y + 5., 44., 24.);
@@ -1957,9 +1989,52 @@ impl<A: Clone> PanelPainter<'_, A> {
                 summary,
             );
         }
+        let grouped=matches!(layout.kind,PanelKind::DevicesHome(..)|PanelKind::Links|PanelKind::Details|PanelKind::Bar|PanelKind::TrayIcons|PanelKind::QuickTiles(_));
+        let (columns,pitch,padding)=layout.item_shape();
+        let origin=TOP-offset+page.transition.1+wave.item_transform(0).1;
+        let group=|left:f32,top:f32,width:f32,count:usize,label:&str|{
+            let alpha=page.transition.0.clamp(0.,1.);
+            if !label.is_empty(){
+                c.draw_text_vcenter(label,RectF::new(left+6.,top-32.,width-12.,28.),TextStyle::BodyBold,p.text_secondary.mul_alpha(alpha));
+            }
+            if count==0{return}
+            let rect=RectF::new(left,top,width,count as f32*pitch);
+            c.fill_rounded(rect,10.,p.card_bg.mul_alpha(alpha));
+            let start=(((TOP-top)/pitch).floor().max(1.)) as usize;
+            let end=(((bottom-top)/pitch).ceil().max(0.) as usize).min(count);
+            for i in start..end{
+                c.fill_rect(RectF::new(left+14.,top+i as f32*pitch,width-28.,1.),p.text_primary.with_alpha(0.06*alpha));
+            }
+        };
+        if let PanelKind::DevicesHome(on,off)=layout.kind{
+            for (i,count,label) in [(1,0,"已连接设备"),(1+on,off,"已配对设备"),(1+on+off,layout.count.saturating_sub(1+on+off),"其他硬件")] {
+                if (label=="已连接设备" && on>0)||count>0 {group(x,origin+layout.row_bounds(i).0,w,count,label);}
+            }
+        }else if let PanelKind::QuickTiles(active)=layout.kind{
+            let width=if columns>1{(w-10.)*0.5}else{w};
+            group(x,origin,w,1,"");
+            group(x,origin+padding,width,active,"已显示");
+            let (px,py)=if columns>1{(x+width+10.,origin+padding)}else{(x,origin+padding+pitch*active as f32+36.)};
+            group(px,py,width,layout.count.saturating_sub(active+1),"未添加");
+        }else if layout.kind==PanelKind::Bar {
+            for (i,label) in ["控制中心布局","托盘图标","状态栏与 Dock"].iter().enumerate() {
+                let count=if i==2{layout.count.saturating_sub(2)}else{1};
+                group(x,origin+layout.row_bounds(i).0,w,count,label);
+            }
+        }else if grouped {
+            let label=if layout.kind==PanelKind::TrayIcons{"托盘图标"}else{""};
+            if columns==2{
+                group(x,origin+padding,(w-10.)*0.5,layout.count.div_ceil(2),label);
+                group(x+(w+10.)*0.5,origin+padding,(w-10.)*0.5,layout.count/2,"");
+            }else{group(x,origin+padding,w,layout.count,label);}
+        }
+        // 离开可视区的临时确认动画不带到下一页或下一次展开。
+        self.seg_indicators.retain(|&id,_|id & 0x8000_0000 == 0 || rows.iter().any(|row|
+            confirm_pill::key(row.id)==id && matches!(&row.widget,PanelWidget::Confirm{..}
+                |PanelWidget::Toggle(..)|PanelWidget::Button(..)|PanelWidget::PendingToggle(..))));
         let mut hovered = None;
         for (idx, (n, row)) in layout.visible(offset).zip(rows).enumerate() {
-            let (a, dy) = wave.item_transform(idx);
+            let (a, dy) = wave.item_transform(if grouped {0}else{idx});
             let rect = layout.row_rect(n, offset, page.transition.1 + dy);
             if let Some((mx, my)) = page.cursor
                 && my >= TOP
@@ -1988,6 +2063,7 @@ impl<A: Clone> PanelPainter<'_, A> {
                 layout.kind == PanelKind::Home,
                 a,
                 layout.kind == PanelKind::Devices,
+                grouped,
                 Some(feedback),
             );
         }
@@ -2007,7 +2083,8 @@ impl<A: Clone> PanelPainter<'_, A> {
         c.draw_ink_layer(&ink.scrolling, p, scale, RippleLayer::Top);
         c.pop_clip();
         c.draw_ink_layer(&ink.stationary, p, scale, RippleLayer::Top);
-        c.fill_rect(RectF::new(x, bottom, w, 1.), p.divider);
+        c.fill_rect(RectF::new(side,bottom,layout.width-side,FOOT),p.card_bg.with_alpha(1.));
+        c.fill_rect(RectF::new(side, bottom, layout.width-side, 1.), p.divider);
         let hover_nav = page
             .cursor
             .and_then(|(mx, my)| {
@@ -2018,9 +2095,9 @@ impl<A: Clone> PanelPainter<'_, A> {
             .map(|h| page.nav[h.id as usize - 100].0);
         let (hint, tone) = if let Some(status) = page.status {
             status
-        } else if let Some(tab) = hover_nav {
+        } else if let Some(tab) = hover_nav.filter(|_|!matches!(layout.kind,PanelKind::DevicesHome(..))) {
             (tab, p.accent)
-        } else if let Some(ref label) = hovered {
+        } else if let Some(label) = hovered.as_ref().filter(|_|!matches!(layout.kind,PanelKind::DevicesHome(..))) {
             (label.as_str(), p.text_secondary)
         } else if w < 530. {
             ("Ctrl + F 搜索    ·    Tab 切换分类", p.text_secondary)
@@ -2223,8 +2300,8 @@ mod tests {
                 }
             }
             if width == 996. {
-                assert_eq!(home.item_shape().0, 3);
-                assert!(home.row_rect(14, 0., 0.).bottom() <= home.height - FOOT);
+                assert_eq!(home.item_shape().0, 2);
+                assert!(home.row_rect(14, home.scroll_target(14,0.), 0.).bottom() <= home.height - FOOT);
                 assert!(home.row_rect(0, 0., 0.).right() < home.row_rect(1, 0., 0.).x);
             }
             let mut offset = 0.;
@@ -2280,15 +2357,46 @@ mod tests {
     }
 
     #[test]
+    fn quick_tiles_split_without_cross_column_drift() {
+        for count in [0,1,8,22] {
+            let l=layout(1180.,PanelKind::QuickTiles(count),23);
+            let auto=l.row_rect(0,0.,0.);
+            assert_eq!(auto.w,l.content().2);
+            if count>0 && count<22{
+                let left=l.row_rect(1,0.,0.);
+                let right=l.row_rect(1+count,0.,0.);
+                assert_eq!(left.y,right.y);
+                assert!(left.right()<right.x && left.y>=auto.bottom()+32.);
+            }
+            for i in 0..l.count {
+                let shown=l.row_rect(i,l.scroll_target(i,0.),0.);
+                assert!(shown.y>=TOP && shown.bottom()<=l.height-FOOT);
+            }
+        }
+        let narrow=layout(440.,PanelKind::QuickTiles(3),23);
+        assert!(narrow.row_rect(4,0.,0.).y>=narrow.row_rect(3,0.,0.).bottom()+32.);
+        let tray=layout(1000.,PanelKind::TrayIcons,8);
+        assert_eq!(tray.row_rect(0,0.,0.).bottom(),tray.row_rect(2,0.,0.).y);
+    }
+    #[test]
+    fn status_sections_keep_actions_and_scroll_end_above_footer() {
+        let layout=layout(1050.,PanelKind::Bar,14);
+        for i in 1..=2 {
+            assert!(layout.row_rect(i,0.,0.).y-layout.row_rect(i-1,0.,0.).bottom()>=32.);
+        }
+        let last=layout.row_rect(13,layout.max_scroll(),0.);
+        assert_eq!(last.bottom(),layout.height-FOOT-16.);
+    }
+    #[test]
     fn detail_card_spacing_clears_stacked_controls() {
         for width in [440., 660., 996., 1600.] {
             let l = layout(width, PanelKind::Details, 4);
             let r = l.row_rect(0, 0., 0.);
-            assert_eq!(l.row_rect(1, 0., 0.).y - r.bottom(), 14.);
+            assert_eq!(l.row_rect(1, 0., 0.).y - r.bottom(), 0.);
             let stack = r.w < 545.;
             let (title, detail) = label_lines(r, r.w - 32., stack, false, 1.);
             assert!(title.y >= r.y && detail.bottom() <= r.bottom());
-            assert!(detail.y - title.bottom() >= 8.);
+            assert!(detail.y - title.bottom() >= 4.);
             if stack {
                 assert!(detail.bottom() < VolumeLayout::new(r).button.y);
             }
@@ -2465,14 +2573,14 @@ mod tests {
             let (_, x, width) = l.content();
             assert!(x + width <= w && width >= 310.);
             let range = l.visible(250000.);
-            assert!(range.len() <= 11 && range.start > 2000);
+            assert!(range.len() <= 16 && range.start > 2000);
             assert_eq!(l.visible(l.max_scroll()).end, 50000);
         }
         assert!(layout(600., PanelKind::Links, 0).visible(0.).is_empty());
     }
     #[test]
     fn home_grid_tracks_keyboard_selection() {
-        for (w, cols) in [(440., 1), (870., 2), (1600., 3)] {
+        for (w, cols) in [(440., 1), (870., 2), (1600., 2)] {
             let l = layout(w, PanelKind::Home, 45);
             assert_eq!(l.item_shape().0, cols);
             let mut offset = 0.;
@@ -2536,3 +2644,5 @@ mod tests {
         assert_eq!(bar.move_to(l.metrics(0.), 40., TOP), None);
     }
 }
+
+pub(crate) fn connected_surface(p:&crate::LumaPalette,hover:f32)->crate::Rgba{p.success.mul_alpha(0.065+0.055*hover)}

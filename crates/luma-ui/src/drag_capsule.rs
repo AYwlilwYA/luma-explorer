@@ -1,8 +1,65 @@
 //! 文件和标签拖动提示。
 use crate::RectF;
 
-const HEIGHT: f32 = 32.;
-const MAX_ANGLE: f32 = 0.2443461;
+const HEIGHT: f32 = 27.;
+const MAX_ANGLE: f32 = 17. * std::f32::consts::PI / 180.;
+
+/// 吊牌的速度驱动按时间积分，鼠标事件频率不改变摆幅。
+#[derive(Default)]
+pub struct Pendant {
+    pub angle_rad: f32,
+    velocity: f32,
+    drive: f32,
+}
+
+impl Pendant {
+    pub fn apply_velocity(&mut self, speed: f32) {
+        self.drive = (-speed * 0.00026).clamp(-MAX_ANGLE, MAX_ANGLE);
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        if crate::effective_motion_level() == 0 {
+            *self = Self::default();
+            return false;
+        }
+        self.integrate(dt)
+    }
+
+    fn integrate(&mut self, dt: f32) -> bool {
+        let mut remaining = dt.clamp(0.,0.05);
+        while remaining > 0. {
+            let h = remaining.min(0.004);
+            self.velocity += (540. * (self.drive - self.angle_rad) - 19. * self.velocity) * h;
+            self.angle_rad = (self.angle_rad + self.velocity*h).clamp(-MAX_ANGLE, MAX_ANGLE);
+            if self.angle_rad.abs() >= MAX_ANGLE { self.velocity = 0.; }
+            remaining -= h;
+        }
+        self.drive = 0.;
+        if self.angle_rad.abs() < 0.001 && self.velocity.abs() < 0.01 {
+            *self = Self::default();
+            return false;
+        }
+        true
+    }
+}
+
+#[test]
+fn tab157_jerk_lags_then_rings_and_settles() {
+    let mut p=Pendant::default();
+    for _ in 0..15 {
+        p.apply_velocity(3000.);
+        p.integrate(0.01);
+        assert!(p.angle_rad.abs() <= MAX_ANGLE);
+    }
+    assert!(swing(p.angle_rad)>0.);
+    let mut reversed=false;
+    for _ in 0..100 {
+        p.integrate(0.01);
+        reversed |= swing(p.angle_rad)<0.;
+    }
+    assert!(reversed);
+    assert_eq!(p.angle_rad,0.);
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Capsule {
@@ -17,8 +74,8 @@ pub fn swing(angle: f32) -> f32 {
 
 impl Capsule {
     pub fn layout(pin: (f32, f32), area: RectF, label: &str, angle: f32) -> Self {
-        let width = (label.chars().count() as f32 * 10.5 + 34.).clamp(116., 290.);
-        let margin = HEIGHT * MAX_ANGLE.sin() + 2.;
+        let width = (label.chars().map(|c| if c.is_ascii() { 7. } else { 12. }).sum::<f32>() + 20.).clamp(80., 276.);
+        let margin = HEIGHT * MAX_ANGLE.sin() + 7.;
         let left = (pin.0 - width * 0.5).clamp(area.x + margin, (area.right() - margin - width).max(area.x + margin));
         let max_swing = width * 0.5 * MAX_ANGLE.sin();
         let down = area.bottom() - pin.1;
@@ -41,44 +98,55 @@ impl Capsule {
         );
         let mut layout = Self::layout((0., 0.), area, label, angle);
         let r = layout.card;
-        let pad_x = HEIGHT * angle.sin().abs() + 2.;
-        let pad_y = r.w * 0.5 * angle.sin().abs() + 2.;
+        let pad_x = HEIGHT * angle.sin().abs() + 7.;
+        let pad_y = r.w * 0.5 * angle.sin().abs() + 7.;
         let dx = ((r.x - pad_x).min(-5.) * scale).floor() as i32;
         let dy = ((r.y - pad_y).min(-5.) * scale).floor() as i32;
         layout.pin = (-dx as f32 / scale, -dy as f32 / scale);
         layout.card.x += layout.pin.0;
         layout.card.y += layout.pin.1;
-        let size = ((r.right() + pad_x).max(5.) + layout.pin.0, (r.bottom() + pad_y).max(5.) + layout.pin.1);
+        let size = (r.w + 2. * (HEIGHT * MAX_ANGLE.sin() + 8.), HEIGHT + 34. + r.w * MAX_ANGLE.sin());
         ((cursor.0 + dx, cursor.1 + dy), size, layout)
     }
 
     #[cfg(windows)]
     pub fn draw(&self, rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
         font: &windows::Win32::Graphics::DirectWrite::IDWriteTextFormat, label: &str, copy: bool) {
+        self.draw_phase(rt, font, label, copy, 0., false);
+    }
+
+    #[cfg(windows)]
+    pub fn draw_phase(&self, rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+        font: &windows::Win32::Graphics::DirectWrite::IDWriteTextFormat, label: &str, copy: bool,
+        exit: f32, retract: bool) {
         use windows::Win32::Graphics::{
-            Direct2D::{Common::{D2D1_COLOR_F, D2D_RECT_F}, D2D1_ROUNDED_RECT, D2D1_DRAW_TEXT_OPTIONS_CLIP},
+            Direct2D::{Common::{D2D1_COLOR_F, D2D_RECT_F}, D2D1_ELLIPSE, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ROUNDED_RECT, D2D1_DRAW_TEXT_OPTIONS_CLIP},
             DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
         };
-        let (bg, accent) = if copy {
-            (D2D1_COLOR_F { r: 0.11, g: 0.24, b: 0.19, a: 0.94 }, D2D1_COLOR_F { r: 0.30, g: 0.82, b: 0.54, a: 0.96 })
-        } else {
-            (D2D1_COLOR_F { r: 0.13, g: 0.18, b: 0.26, a: 0.94 }, D2D1_COLOR_F { r: 0.38, g: 0.72, b: 0.99, a: 0.96 })
-        };
+        let fade = 1. - exit.clamp(0., 1.);
+        let scale = 0.86 + 0.14 * fade;
+        let color = |v: f32, a: f32| D2D1_COLOR_F { r:v, g:v, b:v, a:a*fade };
         let (x, y) = self.pin;
-        let r = self.card;
+        let mut r = self.card;
+        if retract {
+            r.x += (x - r.x - r.w * 0.5) * exit;
+            r.y += (y - r.y - if r.y < y {r.h} else {0.}) * exit;
+        }
         unsafe {
-            let Ok(brush) = rt.CreateSolidColorBrush(&accent, None) else { return; };
-            // 先画热点，旋转仅作用于提示卡片。
-            let dot = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: x - 2.5, top: y - 2.5, right: x + 2.5, bottom: y + 2.5 },
-                radiusX: 2.5, radiusY: 2.5,
-            };
-            rt.FillRoundedRectangle(&dot, &brush);
+            let Ok(brush) = rt.CreateSolidColorBrush(&color(1.,0.25), None) else { return; };
+            let aa = rt.GetAntialiasMode();
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let (px, py) = (r.x + r.w * 0.5, r.y);
+            let mut pin = D2D1_ELLIPSE::default().point;
+            pin.X=x; pin.Y=y;
+            let mut hole = pin;
+            hole.X=px; hole.Y=py;
+            rt.DrawLine(pin, hole, &brush, 1., None);
             let mut saved = Default::default();
             rt.GetTransform(&mut saved);
-            if self.angle.abs() > 0.001 {
-                let (px, py) = (r.x + r.w * 0.5, r.y);
-                let (s, c) = self.angle.sin_cos();
+            if self.angle.abs() > 0.001 || scale < 1. {
+                let (s,c)=self.angle.sin_cos();
+                let (s,c)=(s*scale,c*scale);
                 let (tx, ty) = (px - c * px + s * py, py - s * px - c * py);
                 let mut rot = saved;
                 rot.M11 = c * saved.M11 + s * saved.M21;
@@ -91,16 +159,37 @@ impl Capsule {
             }
             let rect = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F { left: r.x + 1., top: r.y + 1., right: r.right() - 1., bottom: r.bottom() - 1. },
-                radiusX: 9., radiusY: 9.,
+                radiusX: 6., radiusY: 6.,
             };
-            brush.SetColor(&bg);
+            for d in [5.,3.,1.] {
+                let mut shadow=rect;
+                shadow.rect.left -= d;
+                shadow.rect.right += d;
+                shadow.rect.top -= d-1.;
+                shadow.rect.bottom += d+1.;
+                shadow.radiusX += d;
+                shadow.radiusY += d;
+                brush.SetColor(&color(0.,0.08));
+                rt.FillRoundedRectangle(&shadow,&brush);
+            }
+            brush.SetColor(&color(0.125,0.94));
             rt.FillRoundedRectangle(&rect, &brush);
-            brush.SetColor(&accent);
-            rt.DrawRoundedRectangle(&rect, &brush, 1.25, None);
-            brush.SetColor(&D2D1_COLOR_F { r: 0.96, g: 0.97, b: 0.99, a: 1. });
-            rt.DrawText(&label.encode_utf16().collect::<Vec<_>>(), font,
-                &D2D_RECT_F { left: r.x + 10., top: r.y, right: r.right() - 10., bottom: r.bottom() },
+            brush.SetColor(&color(1.,0.10));
+            rt.DrawRoundedRectangle(&rect, &brush, 1., None);
+            brush.SetColor(&if copy { D2D1_COLOR_F {r:0.4,g:0.84,b:0.6,a:fade} } else { color(1.,0.62) });
+            rt.FillEllipse(&D2D1_ELLIPSE{point:hole,radiusX:1.55,radiusY:1.55},&brush);
+            brush.SetColor(&color(0.96,1.));
+            let mut text=String::new();
+            let mut width=0.;
+            for ch in label.chars() {
+                width += if ch.is_ascii() {7.} else {12.};
+                if width > r.w-17. { text.pop(); text.push('…'); break; }
+                text.push(ch);
+            }
+            rt.DrawText(&text.encode_utf16().collect::<Vec<_>>(), font,
+                &D2D_RECT_F { left: r.x + 6., top: r.y, right: r.right() - 6., bottom: r.bottom() },
                 &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            rt.SetAntialiasMode(aa);
             rt.SetTransform(&saved);
         }
     }

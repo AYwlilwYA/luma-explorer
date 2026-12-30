@@ -933,7 +933,7 @@ impl TerminalSettings {
                 let key = Action::PickFamily(i);
                 let press = self.hot.press_amount(key);
                 c.draw_list_row(
-                    r.inset(press, press),
+                    r,
                     7.,
                     if i == 0 { &automatic } else { family },
                     (i == selected).then_some("当前"),
@@ -941,7 +941,7 @@ impl TerminalSettings {
                     i == selected,
                     p,
                     self.hot.hover_amount(key),
-                    1.,
+                    1.-0.18*press,
                 );
                 if self.focus == i && self.keyboard {
                     c.stroke_rounded(r, 7., 1.5, p.accent);
@@ -1095,13 +1095,13 @@ impl TerminalSettings {
                         let press = self.hot.press_amount(key);
                         if key == Action::Families {
                             c.draw_popup_button(
-                                rect.inset(press, press),
+                                rect,
                                 7.,
                                 &name,
                                 false,
                                 p,
                                 hover,
-                                1.,
+                                1.-0.18*press,
                             );
                         } else {
                             let label = if key == Action::Family(true) {

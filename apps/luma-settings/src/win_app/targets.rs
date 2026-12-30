@@ -156,7 +156,7 @@ impl Page {
             Sleep => N::Sleep,
             Plans => N::Power,
             Theme => N::Themes,
-            Bar | Stats => N::Taskbar,
+            Bar | QuickTiles | TrayIcons | Stats => N::Taskbar,
             Visibility | Layout | Menu | ExtensionOrder(..) => N::Folders,
             Integration | DesktopMode | Defaults => N::DefaultApps,
             ShellTools => N::Panel,

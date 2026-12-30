@@ -195,6 +195,7 @@ fn poll_delivery(hwnd: HWND) {
             ctx.engine.send(WorkerCmd::CloseTab{tab_id:job.tab});
             let active = i == ctx.state.active_tab_idx;
             if active { cancel_size_requests(ctx); }
+            let positions=tab_positions(ctx);
             ctx.state.close_tab(i);
             if active {
                 sync_tab_controls(ctx);
@@ -202,6 +203,7 @@ fn poll_delivery(hwnd: HWND) {
                 // 等待回执时用户可能已在另一标签输入，不重设输入框或预览。
                 ensure_active_tab_visible(ctx);
             }
+            reflow_tabs(ctx,positions,None);
         }
     });
     repaint(hwnd);

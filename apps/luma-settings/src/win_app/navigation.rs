@@ -48,6 +48,8 @@ pub(super) enum Page {
     Theme,
     Personalize(PersonalPage),
     Bar,
+    QuickTiles,
+    TrayIcons,
     Stats,
     Visibility,
     Layout,
@@ -135,7 +137,8 @@ impl Page {
             Self::PrintQueue(_) => Some((6, 3000)),
             Self::Sound | Self::Output | Self::Input | Self::Mixer => Some((1, 1400)),
             Self::Integration | Self::DesktopMode => Some((5, 5_000)),
-            Self::Bluetooth | Self::Wifi | Self::SavedWifi => Some((7, 4000)),
+            Self::Category(6) | Self::Bluetooth => Some((bluetooth::LANE, 5000)),
+            Self::Wifi | Self::SavedWifi => Some((7, 4000)),
             _ => None,
         }
     }
@@ -154,7 +157,7 @@ impl Page {
             Sound | Output | Input | Mixer | Displays | Display(..) | About => 1,
             Sleep | Plans => 0,
             Startup | Installed | App(..) | Defaults => 2,
-            Theme | Bar | Stats | Terminal | Personalize(_) => 3,
+            Theme | Bar | QuickTiles | TrayIcons | Stats | Terminal | Personalize(_) => 3,
             Visibility | Layout => 4,
             Integration | DesktopMode | Menu | ExtensionOrder(..) | ShellTools => 5,
             Pointer | Keyboard | Effects | Printers | PrintQueue(_) => 6,
@@ -202,7 +205,9 @@ impl Page {
             Installed => "已安装的应用",
             Theme => "Luma 主题与动效",
             Personalize(section) => section.title(),
-            Bar => "顶栏与 Dock",
+            Bar => "状态栏与 Dock",
+            QuickTiles => "编辑控制中心",
+            TrayIcons => "状态栏图标",
             Stats => "实时监控",
             Visibility => "文件可见性",
             Layout => "布局与窗格",
@@ -238,6 +243,7 @@ impl Page {
         Some(match self {
             Home => return None,
             SavedWifi => Wifi,
+            QuickTiles | TrayIcons => Bar,
             DesktopMode => Integration,
             ExtensionOrder(..) => Menu,
             SystemCatalog(0) => Home,
@@ -329,7 +335,7 @@ impl Page {
             | "clock_show_weekday"
             | "show_notification_center" => Bar,
             k if k.starts_with("monitor_") => Stats,
-            k if k.starts_with("tray_show_") => Bar,
+            k if k.starts_with("tray_show_") => TrayIcons,
             "show_hidden" | "show_system" | "show_extensions" => Visibility,
             "restore_tabs_on_startup"
             | "show_checkboxes"
@@ -432,13 +438,17 @@ fn links(page: &Page, data: &Data) -> Vec<Row> {
             },
         );
     match page {
+        Bar => {
+            link(QuickTiles, I::ControlCenter, "");
+            link(TrayIcons, I::ViewGrid, "");
+        }
         Home => {
             link(Wifi, I::Wifi, "连接附近网络、管理已保存的网络");
             link(Sound, I::Volume, &output(data));
             link(Displays, I::ThisPc, monitor());
             link(Integration, I::ThisPc, "终端、任务管理器、桌面和文件管理器");
             link(DesktopMode, I::ShowDesktop, "原生、混合与完全接管，管理登录自启");
-            link(Bar, I::ShowDesktop, "停靠位置、图标与顶栏");
+            link(Bar, I::ShowDesktop, "停靠位置、图标与状态栏");
             link(Visibility, I::Folder, "文件可见性、列表与窗格");
             link(Menu, I::DualPane, "Shell 扩展与菜单项目");
             link(Terminal, I::Rename, "等宽字体与终端文字");
@@ -525,8 +535,8 @@ fn links(page: &Page, data: &Data) -> Vec<Row> {
             }
             link(Theme, I::Settings, "深浅色、界面动画和桌面图标");
             link(Terminal, I::Rename, "终端等宽字体");
-            link(Bar, I::ShowDesktop, "托盘图标、触摸键盘、笔菜单和顶栏布局");
-            link(Stats, I::ControlCenter, "顶栏的处理器、内存和网络速率");
+            link(Bar, I::ShowDesktop, "托盘图标、触摸键盘、笔菜单和状态栏布局");
+            link(Stats, I::ControlCenter, "状态栏的处理器、内存和网络速率");
             link(
                 Category(4),
                 I::Folder,
@@ -558,7 +568,7 @@ fn links(page: &Page, data: &Data) -> Vec<Row> {
             "插入光标、颜色和指示器",
         ),
         Category(6) => {
-            link(Bluetooth, I::Bluetooth, "开关、已配对设备和添加设备");
+
             link(Printers, I::Printer, "查看队列、打印首选项和默认打印机");
             link(Output,I::Volume,"扬声器、耳机与通话输出");
             link(Input,I::Mic,"麦克风、输入音量和通话输入");
@@ -599,7 +609,7 @@ fn links(page: &Page, data: &Data) -> Vec<Row> {
     }
     if matches!(page,Category(6)) {
         for (i,t) in targets::SYSTEM_TARGETS.iter().enumerate().filter(|(_,t)| t.category=="蓝牙和其他设备"
-            && !matches!(t.title,"蓝牙"|"打印机和扫描仪"|"鼠标"|"键盘")) {
+            && !matches!(t.title,"蓝牙"|"已连接设备"|"打印机和扫描仪"|"鼠标"|"键盘")) {
             let glyph=match t.title {
                 "USB 设备"=>I::Usb,"摄像头"=>I::PreviewPane,"触控板"|"触摸"=>I::ControlCenter,
                 "笔和 Windows Ink"|"笔快捷键"=>I::Rename,"手机连接"=>I::Network,
@@ -649,7 +659,9 @@ fn search_links(query: &str) -> Vec<Row> {
         (Installed, "卸载程序 安装软件 应用列表 排序 安装日期 占用大小 发布者"),
         (Startup, "开机启动 自启 登录启动项"),
         (Theme, "深色模式 浅色模式 动画效果 个性化"),
-        (Bar, "任务栏 顶栏 Dock"),
+        (Bar, "任务栏 状态栏 Dock"),
+        (QuickTiles, "控制中心布局 磁贴"),
+        (TrayIcons, "托盘图标 触摸键盘 笔菜单"),
         (Stats, "实时网速"),
         (Visibility, "隐藏文件 扩展名 后缀名"),
         (Layout, "预览窗格 启动恢复 导航栏"),
@@ -756,7 +768,7 @@ impl ReturnPoint {
     }
 }
 fn device_path(page:&Page,previous:Option<&Page>)->bool{
-    matches!(page,Page::Output|Page::Input|Page::Displays) && previous==Some(&Page::Category(6))
+    matches!(page,Page::Output|Page::Input|Page::Displays) && matches!(previous,Some(Page::Category(6)|Page::Bluetooth))
 }
 
 impl AppState {
@@ -782,6 +794,10 @@ impl AppState {
                     &self.page, id, &self.files_prefs.menu_options,
                 ),
                 Page::Defaults => self.defaults.rows(),
+                Page::Category(6) | Page::Bluetooth => {
+                    let mut links = links(&Page::Category(6), &self.data);
+                    self.bluetooth.rows(&self.data, &mut links)
+                }
                 Page::Printers => self.printers.rows(),
                 Page::PrintQueue(ref name) => self.printers.queue_rows(name),
                 Page::Wifi | Page::SavedWifi => self.wireless.rows(&self.page),
@@ -837,7 +853,7 @@ impl AppState {
                     0..0,
                     (0..self.catalog_len).filter(|&n| self.rows[n].page == self.page),
                 );
-            } else if self.page != Page::Wifi {
+            } else if !matches!(self.page,Page::Wifi|Page::Bluetooth|Page::Category(6)) {
                 visible.extend((0..self.catalog_len).filter(|&n| self.rows[n].page == self.page));
             }
             visible
@@ -945,7 +961,11 @@ impl AppState {
         self.wireless.collapse();
         self.defaults.field.set_focused(false);
         self.printers.leave_queue();
+        self.search_menu.close();
+        self.choice_actions.clear();
+        self.bluetooth.dismiss();
         self.page = page;
+        if self.page==Page::QuickTiles { self.start_job(3,None); }
         if self.page == Page::Defaults { self.refresh_defaults(); }
         if self.page == Page::Terminal { self.request_fonts(None); }
         if self.page.is_takeover() { self.refresh_takeover(); }
@@ -990,6 +1010,10 @@ impl AppState {
         }
     }
     pub(super) fn locate(&mut self, idx: usize) {
+        if let Some(action @ Action::SystemUi(SystemUi::AddDevice|SystemUi::Devices))=self.rows.get(idx).and_then(Row::action) {
+            self.execute_action(action);
+            return;
+        }
         if idx >= self.catalog_len
             || self
                 .rows

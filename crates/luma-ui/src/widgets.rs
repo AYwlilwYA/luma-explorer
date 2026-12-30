@@ -845,6 +845,23 @@ pub mod d2d {
         }
 
         #[inline]
+        pub fn with_press(&self,r:RectF,press:f32,paint:impl FnOnce()){
+            let t=press.clamp(0.,1.);
+            if t<=0.001 || crate::motion::effective_motion_level()==0 {paint();return}
+            let mut saved=D2D1_LAYER_PARAMETERS::default().maskTransform;
+            unsafe{self.target.GetTransform(&mut saved);}
+            let mut m=saved;
+            let k=1.-0.024*t;
+            let x=(r.x+r.w*0.5)*(1.-k);
+            let y=(r.y+r.h*0.5)*(1.-k);
+            m.M31+=x*saved.M11+y*saved.M21;
+            m.M32+=x*saved.M12+y*saved.M22;
+            m.M11*=k;m.M12*=k;m.M21*=k;m.M22*=k;
+            unsafe{self.target.SetTransform(&m);}
+            paint();
+            unsafe{self.target.SetTransform(&saved);}
+        }
+
         pub fn reset_transform(&self) {
             self.set_translation(0.0, 0.0);
         }
@@ -1009,14 +1026,22 @@ pub mod d2d {
             alpha: f32,
             include_fill: bool,
         ) {
-            if !current_motion_budget().allows_reveal_highlight || self.reveal_intensity <= 0.01 {
+            self.paint_reveal(rect,corner_radius,palette,alpha,include_fill,self.reveal_radius,self.reveal_intensity);
+        }
+
+        pub fn draw_row_reveal(&self,rect:RectF,corner_radius:f32,palette:&LumaPalette,alpha:f32,include_fill:bool){
+            self.paint_reveal(rect,corner_radius,palette,alpha,include_fill,self.reveal_radius.min(82.),self.reveal_intensity.min(0.50));
+        }
+
+        fn paint_reveal(&self,rect:RectF,corner_radius:f32,palette:&LumaPalette,alpha:f32,include_fill:bool,radius:f32,intensity:f32){
+            if !current_motion_budget().allows_reveal_highlight || intensity <= 0.01 {
                 return;
             }
             let Some((cx, cy)) = self.cursor_pos else {
                 return;
             };
             let dist = rect.distance_to_point(cx, cy);
-            if dist >= self.reveal_radius {
+            if dist >= radius {
                 return;
             }
             let rr = D2D1_ROUNDED_RECT {
@@ -1027,7 +1052,7 @@ pub mod d2d {
             let mut center = D2D1_ELLIPSE::default().point;
             center.X = cx;
             center.Y = cy;
-            let op = (self.reveal_intensity * alpha * REVEAL_BORDER_GAIN)
+            let op = (intensity * alpha * REVEAL_BORDER_GAIN)
                 .clamp(0.0, REVEAL_BORDER_OPACITY_MAX);
 
             unsafe {
@@ -1039,8 +1064,8 @@ pub mod d2d {
                     };
                     if let Some(fb) = fill_b {
                         fb.SetCenter(center);
-                        fb.SetRadiusX(self.reveal_radius * REVEAL_FILL_RADIUS_SCALE);
-                        fb.SetRadiusY(self.reveal_radius * REVEAL_FILL_RADIUS_SCALE);
+                        fb.SetRadiusX(radius * REVEAL_FILL_RADIUS_SCALE);
+                        fb.SetRadiusY(radius * REVEAL_FILL_RADIUS_SCALE);
                         fb.SetOpacity(op * REVEAL_FILL_OPACITY);
                         self.target.FillRoundedRectangle(&rr, fb);
                     }
@@ -1052,12 +1077,27 @@ pub mod d2d {
                 };
                 if let Some(bb) = border_b {
                     bb.SetCenter(center);
-                    bb.SetRadiusX(self.reveal_radius);
-                    bb.SetRadiusY(self.reveal_radius);
+                    bb.SetRadiusX(radius);
+                    bb.SetRadiusY(radius);
                     bb.SetOpacity(op);
                     self.target.DrawRoundedRectangle(&rr, bb, REVEAL_STROKE_WIDTH, None);
                 }
             }
+        }
+
+        pub fn fit_label<'a>(&self, text: &'a str, width: f32, style: TextStyle) -> std::borrow::Cow<'a,str> {
+            if self.measure_text_width(text, style) <= width { return text.into(); }
+            if self.measure_text_width("…", style) > width {return "".into();}
+            let mut range = (0, text.chars().count());
+            while range.0 < range.1 {
+                let mid = (range.0 + range.1 + 1) / 2;
+                let mut candidate: String = text.chars().take(mid).collect();
+                candidate.push('…');
+                if self.measure_text_width(&candidate, style) <= width {range.0=mid;} else {range.1=mid-1;}
+            }
+            let mut out:String=text.chars().take(range.0).collect();
+            out.push('…');
+            out.into()
         }
 
         pub fn draw_text(&self, text: &str, rect: RectF, style: TextStyle, color: Rgba) {
@@ -1170,8 +1210,8 @@ pub mod d2d {
             press: f32,
             alpha: f32,
         ) {
-            let r = rect.inset(press * 1.2, press * 0.8);
-            let bg = palette.card_bg.lerp(palette.card_hover, hover).mul_alpha(alpha);
+            let r = rect;
+            let bg = palette.card_bg.lerp(palette.card_hover, hover).lerp(Rgba::new(0.,0.,0.,1.),0.075*press).mul_alpha(alpha);
             let border = palette.card_border.lerp(palette.card_border_hover, hover).mul_alpha(alpha);
             self.fill_rounded(r, radius, bg);
             self.stroke_rounded(r, radius, 1.0, border);
@@ -1220,7 +1260,8 @@ pub mod d2d {
             press: f32,
             alpha: f32,
         ) {
-            let r = rect.inset(press * 1.0, press * 0.8);
+            let r=rect;
+            self.with_press(r,if matches!(tone,ButtonTone::Ghost){0.}else{press},||{
             let (bg, border, fg) = match tone {
                 ButtonTone::Primary => (
                     palette.accent.lerp(palette.accent_hover, hover),
@@ -1249,11 +1290,13 @@ pub mod d2d {
                 ),
             };
             self.fill_rounded(r, radius, bg.mul_alpha(alpha));
+            if press>0.001{self.fill_rounded(r,radius,Rgba::new(0.,0.,0.,0.09*alpha*press));}
             if border.a > 0.002 {
                 self.stroke_rounded(r, radius, 1.0, border.mul_alpha(alpha));
             }
             self.draw_proximity_reveal(r, radius, palette, alpha, true);
-            self.draw_text_centered(label, r, TextStyle::BodyBold, fg.mul_alpha(alpha));
+            self.draw_text_centered(label, r, TextStyle::BodyBold, fg.mul_alpha(alpha*(1.-0.18*press)));
+            });
         }
 
         /// Draws an **Animated Segmented Control** with a spring-gliding active pill (`SlideIndicator`)
@@ -1312,14 +1355,23 @@ pub mod d2d {
                 .clamp(rect.x + pad, rect.right() - pad - seg_w);
             let pill_w = (seg_w + stretch).min(rect.w - pad * 2.0);
             let pill_r = RectF::new(pill_x, rect.y + pad, pill_w, seg_h);
-            self.fill_rounded(pill_r, inner_rad, palette.accent.mul_alpha(alpha));
+            let selected_bg = if palette.is_dark {
+                palette.card_hover.lerp(palette.text_primary, 0.14)
+            } else {
+                let mut shadow = pill_r;
+                shadow.y += 1.;
+                self.fill_rounded(shadow, inner_rad, palette.text_primary.with_alpha(0.11 * alpha));
+                Rgba::from_u8(255,255,255,255)
+            };
+            self.fill_rounded(pill_r, inner_rad, selected_bg.mul_alpha(alpha));
+            self.stroke_rounded(pill_r,inner_rad,1.,palette.text_primary.with_alpha(0.15 * alpha));
             self.draw_line(
                 pill_r.x + inner_rad,
                 pill_r.y + 0.75,
                 pill_r.right() - inner_rad,
                 pill_r.y + 0.75,
                 1.0,
-                Rgba::new(1.0, 1.0, 1.0, 0.28 * alpha),
+                palette.specular_top.mul_alpha(alpha),
             );
 
             for (i, label) in labels.iter().enumerate() {
@@ -1330,7 +1382,7 @@ pub mod d2d {
                         .map(|(cx, cy)| sr.contains(cx, cy))
                         .unwrap_or(false);
                 let fg = if i == active_idx {
-                    palette.text_on_accent
+                    palette.text_primary
                 } else if hovered {
                     palette.text_secondary.lerp(palette.text_primary, 0.72)
                 } else {
@@ -1644,26 +1696,31 @@ pub mod d2d {
             hover: f32,
             alpha: f32,
         ) {
-            let bg = palette.card_bg.lerp(palette.card_hover, if open { 0.9 } else { hover * 0.7 });
-            let border = if open { palette.accent } else { palette.card_border.lerp(palette.card_border_hover, hover) };
-            self.fill_rounded(rect, radius, bg.mul_alpha(alpha));
-            self.stroke_rounded(rect, radius, 1.0, border.mul_alpha(alpha));
-            self.draw_proximity_reveal(rect, radius, palette, alpha, true);
-            self.draw_text(
-                label,
-                RectF::new(rect.x + 12.0, rect.y + (rect.h - 18.0) * 0.5, (rect.w - 34.0).max(0.0), 20.0),
-                TextStyle::BodyBold,
-                palette.text_primary.mul_alpha(alpha),
-            );
-            let angle = if open { -core::f32::consts::FRAC_PI_2 } else { core::f32::consts::FRAC_PI_2 };
-            self.draw_chevron(
-                rect.right() - 16.0,
-                rect.y + rect.h * 0.5,
-                8.0,
-                angle,
-                1.6,
-                palette.text_secondary.mul_alpha(alpha),
-            );
+            self.draw_popup_button_progress(rect,radius,label,if open {1.}else{0.},palette,hover,0.,alpha);
+        }
+
+        /// 按钮和选项浮层使用同一开合进度；按压只改变明度。
+        #[allow(clippy::too_many_arguments)]
+        pub fn draw_popup_button_progress(&self, rect:RectF, radius:f32, label:&str, progress:f32,
+            p:&LumaPalette, hover:f32, press:f32, alpha:f32) {
+            let t=progress.clamp(0.,1.);
+            let h=hover.clamp(0.,1.);
+            let radius=radius.min(rect.h*0.5);
+            let bg=p.card_bg.lerp(p.card_hover,(h*0.68).max(t*0.9))
+                .lerp(p.text_primary,press.clamp(0.,1.)*0.055);
+            self.fill_rounded(rect,radius,bg.mul_alpha(alpha));
+            self.stroke_rounded(rect.inset(0.5,0.5),radius,1.,
+                p.card_border.lerp(p.card_border_hover,h).lerp(p.accent,0.50*t).mul_alpha(alpha));
+            let rim=RectF::new(rect.x+radius,rect.y+1.,(rect.w-2.*radius).max(0.),1.);
+            self.fill_rounded(rim,0.5,p.specular_top.mul_alpha(0.7*alpha));
+            self.draw_proximity_reveal(rect,radius,p,alpha,true);
+            let (cx,cy)=crate::menu::dropdown_arrow(rect);
+            let inset=if rect.w<110.{7.}else{11.};
+            let text=RectF::new(rect.x+inset,rect.y,(rect.w-inset-28.).max(0.),rect.h);
+            let style=if self.measure_text_width(label,TextStyle::BodyBold)>text.w {TextStyle::Caption}else{TextStyle::BodyBold};
+            self.draw_text_vcenter(&self.fit_label(label,text.w,style),text,style,p.text_primary.mul_alpha(alpha));
+            self.draw_chevron(cx,cy,8.,crate::menu::dropdown_angle(t),1.55,
+                p.text_secondary.lerp(p.text_primary,h.max(t)).mul_alpha(alpha));
         }
 
         /// Draws a macOS Token / Tag Pill with dot and `×` close affordance + proximity reveal.
@@ -2103,6 +2160,7 @@ pub mod d2d {
             let bd = palette.card_border.mul_alpha(alpha);
             self.fill_rounded(rect, radius, bg);
             self.stroke_rounded(rect, radius, 1.0, bd);
+            self.draw_line(rect.x+radius,rect.y+0.5,rect.right()-radius,rect.y+0.5,1.,palette.specular_top.mul_alpha(alpha));
         }
 
         /// Refined translucent glass tile with luminous accent glass active state, top inner sheen,
@@ -2118,7 +2176,8 @@ pub mod d2d {
             palette: &LumaPalette,
             alpha: f32,
         ) -> RectF {
-            let r = rect.inset(press * 1.2, press * 1.0);
+            let r = rect;
+            let alpha=alpha*(1.-0.13*press);
             let (bg, border) = if active {
                 let fill = palette.accent_soft.lerp(palette.accent, 0.14 + hover * 0.08).mul_alpha(alpha);
                 let bd = palette.accent.with_alpha((0.55 + hover * 0.25) * alpha);
@@ -2148,7 +2207,8 @@ pub mod d2d {
             palette: &LumaPalette,
             alpha: f32,
         ) {
-            let r = rect.inset(press * 1.0, press * 0.8);
+            let r = rect;
+            let alpha=alpha*(1.-0.13*press);
             let (bg, bd, fg) = if danger_tint {
                 (
                     palette.danger_soft.lerp(palette.danger, hover * 0.14).mul_alpha(alpha),
@@ -2309,7 +2369,7 @@ pub mod d2d {
         pub fn draw_file_reveal(&self, rect: RectF, radius: f32, p: &LumaPalette, hover: f32, alpha: f32) {
             if rect.w < 5. || rect.h < 5. || self.cursor_pos.is_none() { return; }
             self.draw_file_shadow(rect, radius, p, hover, alpha);
-            self.draw_borderless_proximity_glow(rect.inset(1.4, 1.4), (radius - 1.).max(1.), p, hover, alpha);
+            self.draw_row_reveal(rect.inset(1.4, 1.4), (radius - 1.).max(1.), p, alpha, true);
         }
 
         // 统一文件列表、侧栏与菜单行的选中、悬浮和按下反馈。
@@ -2319,14 +2379,14 @@ pub mod d2d {
             let hot = if pressed { 1. } else { hover.clamp(0., 1.) };
             if selected || hot > 0.005 {
                 let bg = if selected {
-                    p.accent.with_alpha(0.22 + 0.08 * hot)
+                    p.selection_ink().with_alpha(if p.selection_ink()==p.text_primary{0.10+0.04*hot}else{0.18+0.06*hot})
                 } else if pressed {
                     p.text_primary.with_alpha(0.04)
                 } else {
                     p.text_primary.with_alpha(0.095 * hot)
                 };
                 let rim = if selected {
-                    p.accent.with_alpha(0.42)
+                    p.selection_ink().with_alpha(if p.selection_ink()==p.text_primary{0.12}else{0.32})
                 } else {
                     p.text_primary.with_alpha(0.16 * hot)
                 };

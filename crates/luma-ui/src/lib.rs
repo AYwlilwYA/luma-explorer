@@ -33,6 +33,7 @@ pub mod menu_aim;
 pub mod file_grid;
 pub mod device_grid;
 pub mod drag_capsule;
+pub mod grid_resize;
 pub mod open_with;
 #[cfg(windows)]
 mod type_layout;

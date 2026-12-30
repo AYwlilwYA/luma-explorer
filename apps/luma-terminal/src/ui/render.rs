@@ -7,7 +7,8 @@ use windows::Win32::Graphics::{
     DirectWrite::*,
 };
 
-use crate::palette::{self, BACK, INK, MINT};
+use crate::palette::{self, INK, MINT};
+#[cfg(test)] use crate::palette::BACK;
 
 fn cell_colors(cell: &vt100::Cell, selected: bool) -> (Rgba, Rgba) {
     let style = palette::active();
@@ -409,21 +410,22 @@ impl App {
         let surface = self.surface.as_ref().unwrap();
         let c = &surface.canvas;
         let mut p = LumaPalette::dark();
-        if luma_ui::theme::surface_index() == 0 { p.card_bg = Rgba::from_u8(29, 36, 48, 255); }
+        let back=palette::active().scheme.back;
+        if back.r+back.g+back.b>1.5 {p=LumaPalette::light();}
         let header = self.header();
         let strip = self.strip();
         c.begin_draw(palette::active().scheme.back);
         c.draw_ripples_for_layer(&self.ripples, RippleLayer::Base, &p, 1.0);
-        c.fill_rect(header, if luma_ui::theme::surface_index() == 0 { BACK } else { p.sidebar_bg });
+        c.fill_rect(header, p.sidebar_bg.lerp(back,0.52));
         c.draw_title_bar(header, &self.title, self.hovered, &p, 1.);
-        self.hits = c.draw_tab_bar(&mut self.tabs, strip, &p, self.hovered, 1.);
+        self.hits = c.draw_tab_strip(&mut self.tabs, strip, &p, self.hovered, 1.,Some(back));
         // 后台页首次收到输出时点亮标记，切回后清除。
         for hit in &self.hits {
             if let TabBarHitKind::Select(i) = hit.kind
                 && i != self.tabs.active_idx
             {
                 let id = self.tabs.tabs[i].id;
-                let x = hit.rect.x + 23.;
+                let x = hit.rect.x + 3.;
                 if x > strip.x
                     && x + 7. < strip.right() - 34.
                     && (self.terms[&id].activity
@@ -432,7 +434,7 @@ impl App {
                             .get(&id)
                             .is_some_and(|s| s.owns_activity(&self.terms)))
                 {
-                    c.fill_rounded(RectF::new(x, hit.rect.y + 4., 6., 6.), 3., p.accent);
+                    c.fill_rounded(RectF::new(x, hit.rect.y + hit.rect.h*0.5-2., 4., 4.), 2., p.accent);
                 }
             }
         }
@@ -440,9 +442,8 @@ impl App {
         if self.menu || self.hovered.is_some_and(|(x, y)| toggle.contains(x, y)) {
             c.fill_rounded(toggle, 7., p.card_hover);
         }
-        let x = toggle.x + 15.;
-        c.draw_line(x - 4., 21., x, 25., 1.5, INK);
-        c.draw_line(x, 25., x + 4., 21., 1.5, INK);
+        let angle=std::f32::consts::FRAC_PI_2-std::f32::consts::PI*self.profile_menu.dropdown_progress(1);
+        c.draw_chevron(toggle.right()-16.,toggle.y+toggle.h*0.5,8.,angle,1.5,INK);
         if self.settings.as_ref().is_some_and(|p| !p.leaving()) {
             self.paint_overlays(c, &p);
             c.draw_ripples_for_layer(&self.ripples, RippleLayer::Top, &p, 1.0);
@@ -521,10 +522,10 @@ impl App {
             format!("{mode}向上回看 {scroll} 行   ·   输入时返回底部")
         } else {
             format!(
-                "{mode}{}   ·   {}   ·   起始目录  {}",
+                "{mode}{}   ·   {}   ·   {}",
                 t.shell.title(),
                 t.status,
-                self.cwd.display()
+                t.parser.callbacks().cwd.clone().unwrap_or_else(||format!("起始目录  {}",self.cwd.display()))
             )
         };
         let tail = if self.w > 960. { 346. } else { 176. };
@@ -552,82 +553,7 @@ impl App {
             TextStyle::Badge,
             p.text_secondary,
         );
-        if self.menu_anim > 0.005 {
-            let t = self.menu_anim.clamp(0.0, 1.0);
-            let ease = 1.0 - (1.0 - t).powi(3);
-            let alpha = ease;
-            let slide_y = (1.0 - ease) * -8.0;
-            let base = self.menu_rect();
-            let anim_h = (base.h * (0.86 + 0.14 * ease)).max(24.0);
-            let r = RectF::new(base.x, base.y + slide_y, base.w, anim_h);
-            c.fill_rounded(
-                RectF::new(r.x + 2.0, r.y + 5.0, r.w, r.h),
-                10.,
-                Rgba::new(0.0, 0.0, 0.0, 0.32 * alpha),
-            );
-            c.fill_rounded(r, 10., p.card_bg.with_alpha(p.card_bg.a * alpha));
-            c.stroke_rounded(r, 10., 1., p.card_border.with_alpha(p.card_border.a * alpha));
-            c.push_clip(r);
-            for (i, (name, key)) in [
-                ("PowerShell", "Ctrl + Shift + T"),
-                ("命令提示符", "Ctrl + Shift + D"),
-                (
-                    if split.is_some() {
-                        "左右排列"
-                    } else {
-                        "左右分屏"
-                    },
-                    "Alt + Shift + +",
-                ),
-                (
-                    if split.is_some() {
-                        "上下排列"
-                    } else {
-                        "上下分屏"
-                    },
-                    "Alt + Shift + −",
-                ),
-                (
-                    if split.is_some() {
-                        "关闭当前窗格"
-                    } else {
-                        "关闭当前标签"
-                    },
-                    "Ctrl + Shift + W",
-                ),
-                ("重建界面", "Ctrl + Shift + F5"),
-                ("设置", "Ctrl + ,"),
-                ("新建窗口", "Ctrl + Shift + N"),
-            ]
-            .iter()
-            .enumerate()
-            {
-                let mut row = self.menu_row(i);
-                row.y += slide_y;
-                if matches!(i, 2 | 4 | 6) {
-                    c.fill_rect(
-                        RectF::new(row.x + 8., row.y - 0.5, row.w - 16., 1.),
-                        p.card_border.with_alpha(p.card_border.a * alpha),
-                    );
-                }
-                if self.menu && self.hovered.is_some_and(|(x, y)| row.contains(x, y)) {
-                    c.fill_rounded(row, 6., p.accent_soft.with_alpha(p.accent_soft.a * alpha));
-                }
-                c.draw_text_vcenter(
-                    name,
-                    RectF::new(row.x + 10., row.y, 110., row.h),
-                    TextStyle::Body,
-                    INK.with_alpha(INK.a * alpha),
-                );
-                c.draw_text_vcenter(
-                    key,
-                    RectF::new(row.x + 128., row.y, 120., row.h),
-                    TextStyle::Caption,
-                    p.text_secondary.with_alpha(p.text_secondary.a * alpha),
-                );
-            }
-            c.pop_clip();
-        }
+        if self.profile_menu.is_visible(){c.draw_luma_menu(&self.profile_menu,10.,&p);}
         self.draw_paste(c, &p);
         self.paint_overlays(c, &p);
         c.draw_ripples_for_layer(&self.ripples, RippleLayer::Top, &p, 1.0);

@@ -317,6 +317,10 @@ pub fn render_luma_toast_banner(
         canvas.draw_bitmap(&bmp, dst, alpha);
         drew_icon = true;
     }
+    if !drew_icon && app_name.trim()=="Luma 截图" {
+        crate::icons::d2d::draw_icon(&canvas.target,&canvas.brush,crate::icons::LumaIcon::Cut,icon_box.x+icon_box.w*0.5,icon_box.y+icon_box.h*0.5,21.,palette.text_primary.mul_alpha(alpha));
+        drew_icon=true;
+    }
     if !drew_icon {
         let badge_col = match tone {
             NotifTone::Info => palette.accent,
@@ -334,39 +338,37 @@ pub fn render_luma_toast_banner(
     }
 
     let tx = icon_box.right() + 10.0;
-    let top_w = (close_r.x - tx - 4.0).max(60.0);
+    let top_w = (close_r.x - tx - 4.0).max(0.0);
 
     let app_label = if app_name.trim().is_empty() { "系统通知" } else { app_name.trim() };
     let time_str = if time_label.trim().is_empty() { "刚刚" } else { time_label.trim() };
 
-    let time_w = 42.0;
-    canvas.draw_text(
+    let time_w = canvas.measure_text_width(time_str, TextStyle::Caption).ceil().min(top_w * 0.45);
+    canvas.notification_label(
         app_label,
-        RectF::new(tx, card.y + 8.0, (top_w - time_w - 4.0).max(40.0), 15.0),
+        RectF::new(tx, card.y + 8.0, (top_w - time_w - 4.0).max(0.0), 16.0),
         TextStyle::Caption,
         palette.text_muted.mul_alpha(alpha * 0.92),
     );
-    canvas.draw_text(
+    canvas.notification_label(
         time_str,
-        RectF::new(close_r.x - time_w - 4.0, card.y + 8.0, time_w, 15.0),
+        RectF::new(close_r.x - time_w - 4.0, card.y + 8.0, time_w, 16.0),
         TextStyle::Caption,
         palette.text_muted.mul_alpha(alpha * 0.70),
     );
 
-    let title_w = (close_r.x - tx - 4.0).max(60.0);
-    canvas.draw_text(
-        title,
-        RectF::new(tx, card.y + 24.0, title_w, 19.0),
-        TextStyle::BodyBold,
-        palette.text_primary.mul_alpha(alpha),
-    );
+    let title = super::distinct_title(app_label, title);
+    if let Some(text) = title {
+        canvas.notification_label(text, RectF::new(tx, card.y + 24., top_w, 19.),
+            TextStyle::BodyBold, palette.text_primary.mul_alpha(alpha));
+    }
 
     if !body.is_empty() {
-        let body_w = (card.right() - tx - 12.0).max(60.0);
-        let body_h = (content_h - 51.).max(16.);
+        let body_w = (card.right() - tx - 12.0).max(0.0);
+        let body_top = if title.is_some() { 44. } else { 25. };
         canvas.draw_notification_body(
             body,
-            RectF::new(tx, card.y + 44.0, body_w, body_h),
+            RectF::new(tx, card.y + body_top, body_w, content_h - body_top - 7.),
             palette.text_secondary.mul_alpha(alpha * 0.92),
         );
     }

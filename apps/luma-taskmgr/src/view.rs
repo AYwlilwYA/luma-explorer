@@ -276,6 +276,7 @@ pub struct View {
     pub paused: bool,
     pub interval: u32,
     pub cursor: Option<(f32, f32)>,
+    toolbar_motion:luma_ui::toolbar::ToolbarMotion,
     pub pressed: Option<Action>,
     pressed_key: Option<Key>,
 
@@ -348,7 +349,7 @@ impl Default for View {
             ("cpu_time", "CPU 时间", 82., 68., true, true),
             ("cpu_avg", "平均 CPU", 76., 62., false, true),
             ("cycles", "周期", 86., 68., false, true),
-            ("power", "电源使用情况", 92., 76., true, false),
+            ("power", "电源使用情况", 136., 124., true, false),
             // 内存与页面 (10..=17)
             ("ram", "工作集", 88., 68., true, true),
             ("peak_ram", "峰值工作集", 92., 72., false, true),
@@ -513,6 +514,7 @@ impl Default for View {
             paused: false,
             interval: 1000,
             cursor: None,
+            toolbar_motion:Default::default(),
             pressed: None,
             pressed_key: None,
             luma_menu: LumaMenu::default(),
@@ -1921,6 +1923,7 @@ impl View {
 
     pub fn animating(&self) -> bool {
         (self.page == TaskmgrPage::Settings && self.setting_list.animating())
+            || self.toolbar_motion.active()
             || self.table.list.is_animating()
             || self.perf_sidebar_scroll.is_animating()
             || self.perf_detail_scroll.is_animating()
@@ -1945,6 +1948,7 @@ impl View {
 
     pub fn step(&mut self, dt: f32) -> bool {
         let mut active = false;
+        active |= self.toolbar_motion.tick(dt);
         active |= self.table.list.tick(dt);
         if self.page == TaskmgrPage::Settings { active |= self.setting_list.tick(dt); }
         active |= self.perf_sidebar_scroll.spring.step(dt);
@@ -2050,6 +2054,7 @@ impl View {
     pub fn cancel(&mut self) {
         self.setting_list.release();
         self.dialog.cancel_pointer();
+        self.toolbar_motion.press(None);
         self.pressed = None;
         self.pressed_key = None;
         self.track = None;
@@ -2064,6 +2069,7 @@ impl View {
 
     pub fn hover(&mut self, p: Option<(f32, f32)>) {
         self.cursor = p;
+        self.toolbar_motion.hover(if self.dialog.is_visible() || self.sheet.is_some(){None}else{p});
         if self.page == TaskmgrPage::Settings && self.setting_list.pointer(p, false) { return; }
         if let Some((mx, my)) = p {
             if let Some(lv) = self.active_list_mut() {
@@ -2109,6 +2115,7 @@ impl View {
             .rev()
             .find(|(r, _)| r.contains(p.0, p.1))
             .cloned();
+        if self.sheet.is_none(){self.toolbar_motion.press(Some(p));}
         self.pressed = hit.as_ref().map(|(_, a)| a.clone());
         self.pressed_key = match &self.pressed {
             Some(Action::Row(k)) => Some(*k),
@@ -2202,6 +2209,7 @@ impl View {
             .is_some_and(|lv| lv.end_column_resize() || lv.end_hscroll_drag() || lv.end_vscroll_drag());
         let drag = self.track.take().is_some();
         self.drag_offset = None;
+        self.toolbar_motion.press(None);
         let was = self.pressed.take();
         let was_key = self.pressed_key.take();
         if drag || resized {
@@ -2498,15 +2506,15 @@ impl View {
                 LumaToolbarItem::pill_btn("end", "结束任务", ToolbarIcon::Delete, ButtonTone::Danger)
                     .with_disabled(self.table.current().is_none()),
                 LumaToolbarItem::separator(),
-                LumaToolbarItem::pill_btn("group", "按类型分组", ToolbarIcon::Sort, ButtonTone::Secondary)
+                LumaToolbarItem::pill_btn("group", "按类型分组", ToolbarIcon::Sort, ButtonTone::Ghost)
                     .with_active(self.settings.group_by_type),
-                LumaToolbarItem::pill_btn("tree", "进程树", ToolbarIcon::Sort, ButtonTone::Secondary)
+                LumaToolbarItem::pill_btn("tree", "进程树", ToolbarIcon::Sort, ButtonTone::Ghost)
                     .with_active(self.table.tree.active),
                 LumaToolbarItem::pill_btn(
                     "pick_win",
                     if self.picking_window { "点击目标窗口…" } else { "取窗定位" },
                     ToolbarIcon::SelectAll,
-                    ButtonTone::Secondary,
+                    ButtonTone::Ghost,
                 )
                 .with_active(self.picking_window),
                 LumaToolbarItem::icon_btn("refresh", ToolbarIcon::Refresh, false),
@@ -2514,20 +2522,20 @@ impl View {
                     "pause",
                     if self.paused { "继续" } else { "暂停" },
                     ToolbarIcon::Sort,
-                    ButtonTone::Secondary,
+                    ButtonTone::Ghost,
                 )
                 .with_active(self.paused),
             ],
             TaskmgrPage::Performance => vec![
                 LumaToolbarItem::pill_btn("run", "运行新任务", ToolbarIcon::Plus, ButtonTone::Primary),
-                LumaToolbarItem::pill_btn("logical", "逻辑处理器网格", ToolbarIcon::SelectAll, ButtonTone::Secondary)
+                LumaToolbarItem::pill_btn("logical", "逻辑处理器网格", ToolbarIcon::SelectAll, ButtonTone::Ghost)
                     .with_active(self.cpu_logical_view),
                 LumaToolbarItem::icon_btn("refresh", ToolbarIcon::Refresh, false),
                 LumaToolbarItem::pill_btn(
                     "pause",
                     if self.paused { "继续" } else { "暂停" },
                     ToolbarIcon::Sort,
-                    ButtonTone::Secondary,
+                    ButtonTone::Ghost,
                 )
                 .with_active(self.paused),
             ],
@@ -2548,7 +2556,7 @@ impl View {
                 LumaToolbarItem::icon_btn("refresh", ToolbarIcon::Refresh, false),
             ],
             TaskmgrPage::Users => vec![
-                LumaToolbarItem::pill_btn("user_disc", "断开连接", ToolbarIcon::Up, ButtonTone::Secondary)
+                LumaToolbarItem::pill_btn("user_disc", "断开连接", ToolbarIcon::Up, ButtonTone::Ghost)
                     .with_disabled(self.user_selected.is_none()),
                 LumaToolbarItem::pill_btn("user_logoff", "注销", ToolbarIcon::Delete, ButtonTone::Danger)
                     .with_disabled(self.user_selected.is_none()),
@@ -2558,13 +2566,13 @@ impl View {
                 LumaToolbarItem::pill_btn("run", "运行新任务", ToolbarIcon::Plus, ButtonTone::Primary),
                 LumaToolbarItem::pill_btn("end", "结束任务", ToolbarIcon::Delete, ButtonTone::Danger)
                     .with_disabled(self.details_selected.is_none()),
-                LumaToolbarItem::pill_btn("affinity", "设置相关性", ToolbarIcon::SelectAll, ButtonTone::Secondary)
+                LumaToolbarItem::pill_btn("affinity", "设置相关性", ToolbarIcon::SelectAll, ButtonTone::Ghost)
                     .with_disabled(self.details_selected.is_none()),
                 LumaToolbarItem::pill_btn(
                     "pick_win",
                     if self.picking_window { "点击目标窗口…" } else { "取窗定位" },
                     ToolbarIcon::SelectAll,
-                    ButtonTone::Secondary,
+                    ButtonTone::Ghost,
                 )
                 .with_active(self.picking_window),
                 LumaToolbarItem::icon_btn("refresh", ToolbarIcon::Refresh, false),
@@ -2574,15 +2582,16 @@ impl View {
                     .with_disabled(self.service_selected.is_none()),
                 LumaToolbarItem::pill_btn("svc_stop", "停止", ToolbarIcon::Delete, ButtonTone::Danger)
                     .with_disabled(self.service_selected.is_none()),
-                LumaToolbarItem::pill_btn("svc_msc", "打开服务 (services.msc)", ToolbarIcon::Sort, ButtonTone::Secondary),
+                LumaToolbarItem::pill_btn("svc_msc", "打开服务 (services.msc)", ToolbarIcon::Sort, ButtonTone::Ghost),
                 LumaToolbarItem::icon_btn("refresh", ToolbarIcon::Refresh, false),
             ],
             TaskmgrPage::Settings => vec![
-                LumaToolbarItem::pill_btn("theme", if self.dark { "切换浅色" } else { "切换深色" }, ToolbarIcon::SelectAll, ButtonTone::Secondary),
+                LumaToolbarItem::pill_btn("theme", if self.dark { "切换浅色" } else { "切换深色" }, ToolbarIcon::SelectAll, ButtonTone::Ghost),
             ],
         };
 
-        let tb_hits = c.draw_toolbar(tb_r, &items, 7.0, p, self.cursor, 1.0);
+        let tb_hits=c.draw_toolbar_motion(tb_r,&items,7.,p,1.,|_,id,_|self.toolbar_motion.feedback(id));
+        self.toolbar_motion.sync(&tb_hits);
         for th in tb_hits {
             let act = match th.id {
                 "run" => Some(Action::RunNewTask),

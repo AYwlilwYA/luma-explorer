@@ -1,5 +1,6 @@
 use luma_ui::Rgba;
 
+#[cfg(test)]
 pub(crate) const BACK: Rgba = Rgba::from_u8(15, 19, 27, 255);
 pub(crate) const INK: Rgba = Rgba::from_u8(223, 230, 243, 255);
 pub(crate) const MINT: Rgba = Rgba::from_u8(105, 224, 194, 255);

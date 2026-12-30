@@ -1,3 +1,4 @@
+use super::grid::BASE;
 use super::{ControlCenterAction as A, ControlLayout, RectF};
 use crate::{LumaScrollBar, ScrollMetrics, SpringValue};
 
@@ -7,15 +8,23 @@ type Target = (A, RectF, f32);
 pub struct CenterNav {
     pub board: Option<super::grid::Board>,
     pub adjust: Option<usize>,
+    pub grip:crate::grid_resize::GripSlots,
     pub detail: Option<usize>,
+    pub(super) detail_phase:SpringValue,
+    drag_delta: (f32,f32),
+    held_origin: RectF,
+    incoming: Vec<(usize,RectF,f32,SpringValue)>,
+    pub pool_start: Option<(f32,f32)>,
     pub gesture: Option<(usize,f32,f32,bool,super::grid::Board)>,
-    pub sizes: [u8; 12],
+    pub sizes: [u8; BASE],
     pub modules: u8,
     pub editing: bool,
     pub unlocked: bool,
     pub gallery: bool,
+    pub gallery_frames: [Option<RectF>; 40],
     pub gallery_scroll: SpringValue,
     pub gallery_reveal:SpringValue,
+    pub collapsed_height:f32,
     pub positions: Vec<(String, f32, f32)>,
     pub focus: Option<A>,
     pub bar: LumaScrollBar,
@@ -28,14 +37,16 @@ pub struct CenterNav {
 impl Default for CenterNav {
     fn default() -> Self {
         Self {
-            board:None,adjust:None,detail:None,gesture:None,
-            sizes: [0; 12],
+            incoming:Vec::new(),held_origin:Default::default(),pool_start:None,drag_delta:(0.,0.),board:None,grip:Default::default(),adjust:None,detail:None,detail_phase:SpringValue::smooth(0.),gesture:None,
+            sizes: [0; BASE],
             modules: 0,
             editing: false,
             unlocked: false,
             gallery: false,
+            gallery_frames:[None;40],
             gallery_scroll: SpringValue::scroll(0.),
             gallery_reveal:SpringValue::smooth(0.),
+            collapsed_height:0.,
             positions: vec![],
             focus: None,
             bar: Default::default(),
@@ -72,8 +83,7 @@ fn in_body(a: A) -> bool {
             | A::MonitorBrightnessSlider(_, _)
             | A::ToggleVolumeMute
             | A::OpenVolumeMixer
-            | A::OpenSystemSettings
-            | A::LockScreen
+
             | A::EditMoveSliders
 
             | A::EditCcGridItem(_)
@@ -112,8 +122,22 @@ impl CenterPage {
     }
 }
 
+pub(super) fn transition_rect(a:RectF,b:RectF,t:f32)->RectF{
+    let t=t.clamp(0.,1.);
+    RectF::new(a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,a.w+(b.w-a.w)*t,a.h+(b.h-a.h)*t)
+}
 impl CenterNav {
-    pub fn gallery_visible(&self)->bool{self.gallery||self.gallery_reveal.value>0.005}
+    pub fn gallery_visible(&self)->bool{self.gallery || !self.gallery_reveal.is_settled()}
+    /// 仅在开合端点调整宿主表面。中间帧在表面内固定靠状态栏的一边。
+    pub fn gallery_frame(&self,total:f32,bottom:bool)->GalleryFrame {
+        if !self.gallery_visible(){return GalleryFrame{origin:0.,main:total,extent:total}}
+        let t=self.gallery_reveal.value.clamp(0.,1.);
+        let expanded_main=Gallery::main_height(total);
+        let rest=if self.collapsed_height>0.{self.collapsed_height.min(total)}else{expanded_main};
+        let extent=rest+(total-rest)*t;
+        let main=rest+(expanded_main-rest)*t;
+        GalleryFrame{origin:if bottom{total-extent}else{0.},main,extent}
+    }
     pub fn toggle_gallery(&mut self){
         self.gallery=!self.gallery;
         self.focus=None;
@@ -124,19 +148,120 @@ impl CenterNav {
         let Some(b)=layout.board else{return false};
         if !layout.viewport().contains(x,y){return false}
         let Some(i)=(0..super::grid::MAX).find(|i|b.cells[*i].w>0 && layout.tile(*i).contains(x,y))else{return false};
-        if i>=12&&!self.unlocked{return true}
         let r=layout.tile(i);
-        let resize=self.adjust==Some(i)&&x>=r.right()-26.&&y>=r.bottom()-26.;
+        let resize=self.adjust==Some(i)&&x>=r.right()-18.&&y>=r.bottom()-18.;
         if self.adjust!=Some(i){self.adjust=None}
+        self.incoming.clear();
+        self.held_origin=r;
+        self.grip.select(self.adjust);
+        if resize{self.grip.press();}
+        self.drag_delta=(0.,0.);
         self.gesture=Some((i,x,y,resize,b));
         true
     }
     pub fn grid_move(&mut self,x:f32,y:f32){
         if let Some((i,sx,sy,resize,b))=self.gesture{
-            let next=b.changed(i,x-sx,y-sy,resize);
-            if !self.unlocked && next.cells[12..]!=b.cells[12..]{self.board=Some(b)}
-            else{self.board=Some(next)}
+            self.drag_delta=(x-sx,y-sy);
+            if resize {
+                let c=b.cells[i];
+                let w=c.w as i32+crate::grid_resize::steps(x-sx,b.pitch);
+                let h=c.h as i32+crate::grid_resize::steps(y-sy,b.row_pitch());
+                let current=self.board.unwrap_or(b);
+                let prev=current.cells[i];
+                let valid=(1..=(b.cols-c.x) as i32).contains(&w)&&(1..=4).contains(&h);
+                let mut accepted=false;
+                if valid {
+                    let next=b.changed(i,x-sx,y-sy,true);
+                    let t=next.cells[i];
+                    accepted=t.w as i32==w && t.h as i32==h && t.x==c.x && t.y==c.y &&
+                        next.cells.iter().enumerate().all(|(j,d)| j==i||d.w==0||
+                           d.x+d.w<=t.x||t.x+t.w<=d.x||d.y+d.h<=t.y||t.y+t.h<=d.y);
+                    if accepted && (prev.w!=t.w||prev.h!=t.h) {
+                        self.grip.transition(current.rect(i),next.rect(i));
+                        self.board=Some(next);
+                    }
+                }
+                let dest=self.board.unwrap_or(b).cells[i];
+                self.grip.drag(x-sx-(dest.w as f32-c.w as f32)*b.pitch,y-sy-(dest.h as f32-c.h as f32)*b.row_pitch(),accepted);
+            } else { self.board=Some(b.changed(i,x-sx,y-sy,false)); }
         }
+    }
+    pub fn lifted(&self)->Option<(usize,RectF)>{
+        let (i,_,_,resize,b)=self.gesture?;
+        let (dx,dy)=self.drag_delta;
+        if resize || dx.hypot(dy)<5. {return None}
+        Some((i,b.rect(i).translate(dx,dy)))
+    }
+    pub fn show_level(&mut self,index:Option<usize>){
+        let target=if index.is_some(){1.}else{0.};
+        if crate::motion::effective_motion_level()==0{
+            self.detail=index;
+            self.detail_phase.snap(target);
+        }else{
+            self.detail=index.or(self.detail);
+            self.detail_phase.set_target(target);
+        }
+        self.focus=None;
+    }
+    pub fn reveal_added(&mut self,l:ControlLayout){
+        let Some(i)=self.incoming.last().map(|v|v.0) else{return};
+        let r=l.tile(i);
+        let view=l.viewport();
+        let delta=if r.y<view.y || r.h>view.h{r.y-view.y}else{(r.bottom()-view.bottom()).max(0.)};
+        self.position.set_target((l.scroll+delta).clamp(0.,l.max_scroll));
+    }
+    pub fn add_from_gallery(&mut self, layout:EditLayout, pool:usize, i:usize, height:f32, delta:(f32,f32)){
+        let Some(g)=layout.gallery else{return};
+        self.adjust=None;
+        self.focus=None;
+        self.incoming.retain(|entry|entry.0!=i);
+        if crate::motion::effective_motion_level()==0{return}
+        let mut phase=SpringValue::smooth(0.);
+        phase.set_target(1.);
+        self.incoming.push((i,g.cell(pool).translate(delta.0,delta.1),height,phase));
+    }
+    pub(super) fn floating(&self,i:usize)->bool{
+        self.held_card().is_some_and(|v|v.0==i)||self.incoming.iter().any(|v|v.0==i)
+    }
+    pub(super) fn overlay_cards(&self,l:ControlLayout,total:f32)->impl Iterator<Item=(usize,RectF)> + '_{
+        self.incoming.iter().map(move |(i,source,old,phase)|{
+            let from=source.translate(0.,if l.bottom{total-*old}else{0.});
+            (*i,transition_rect(from,l.tile(*i),phase.value))
+        }).chain(self.held_card())
+    }
+    pub fn held_card(&self)->Option<(usize,RectF)>{
+        let (i,_)=self.lifted()?;
+        Some((i,self.held_origin.translate(self.drag_delta.0,self.drag_delta.1)))
+    }
+    pub fn drop_to_pool(&self, width:f32, height:f32, x:f32, y:f32)->bool{
+        self.gallery && self.lifted().is_some() && x>=0. && x<width
+            && y>=self.gallery_frame(height,false).main && y<self.gallery_frame(height,false).extent
+    }
+    /// 手中磁贴按像素跟随，邻格按吸附目标让位。松手从最后一帧继续。
+    pub fn animate_grid(&mut self, motion:&mut crate::LumaReorderBoard, ids:&[String], devices:&[String]) {
+        let lifted=self.lifted();
+        let Some(b)=self.board.as_mut() else{return};
+        b.animate(motion,ids,devices);
+        let Some((i,_,_,resize,origin))=self.gesture else{return};
+        let Some(id)=(if i<BASE{ids.get(i)}else{devices.get(i-BASE)})else{return};
+        let Some(tile)=motion.active_items.iter_mut().find(|t|t.id==*id)else{return};
+        if resize {
+            let mut target=*b;
+            target.frames.fill(None);
+            let r=self.grip.rect(target.rect(i));
+            b.frames[i]=Some(r);
+            // 松手时从同一帧续接重排，避免跳到另一条尺寸曲线。
+            tile.width_spring.snap(r.w);
+            tile.height_spring.snap(r.h);
+            tile.width_spring.set_target(target.rect(i).w);
+            tile.height_spring.set_target(target.rect(i).h);
+            return;
+        }
+        let Some((_,r))=lifted else{return};
+        tile.snap_to(r.x,r.y);
+        tile.width_spring.snap(r.w);
+        tile.height_spring.snap(r.h);
+        b.frames[i]=Some(origin.rect(i));
     }
     pub fn grid_cancel(&mut self){
         if let Some((_,_,_,_,before))=self.gesture.take(){self.board=Some(before)}
@@ -156,7 +281,18 @@ impl CenterNav {
         }
     }
     pub fn step(&mut self, dt: f32) -> bool {
-        self.position.step(dt) | self.rubber.step(dt) | self.bar.tick(dt) | self.gallery_scroll.step(dt) | self.gallery_reveal.step(dt)
+        self.grip.select(self.adjust);
+        if !matches!(self.gesture,Some((_,_,_,true,_))) {self.grip.release();}
+        let flying=self.grip.tick(dt) | !self.incoming.is_empty();
+        self.incoming.retain_mut(|(_,_,_,s)|{
+            s.step(dt);
+            !s.is_settled() && crate::motion::effective_motion_level()!=0
+        });
+        let level=self.detail.is_some();
+        let changing=level && self.detail_phase.step(dt);
+        let closed=level && self.detail_phase.target==0. && self.detail_phase.is_settled();
+        if closed{self.detail=None;}
+        flying | changing | closed | self.position.step(dt) | self.rubber.step(dt) | self.bar.tick(dt) | self.gallery_scroll.step(dt) | self.gallery_reveal.step(dt)
     }
     pub fn wheel(&mut self, p: &CenterPage, delta: f32) -> bool {
         if p.max <= 0.0 {
@@ -309,8 +445,8 @@ impl ControlLayout {
         for &i in split {
             if let Some(k) = targets.iter().position(|t| t.0 == A::CcGridTile(i)) {
                 let r = &mut targets[k].1;
-                r.w = (r.w - 29.0).max(1.0);
-                let arrow = RectF::new(r.right(), r.y, 29.0, r.h);
+                let arrow = super::detail_target(*r);
+                if arrow.h == r.h { r.w = (r.w - arrow.w).max(1.0); }
                 targets.insert(k + 1, (A::CcTileArrow(i), arrow, 9.0));
             }
         }
@@ -324,8 +460,15 @@ impl ControlLayout {
     }
 }
 
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct GalleryFrame {
+    pub origin:f32,
+    pub main:f32,
+    pub extent:f32,
+}
 #[derive(Clone,Copy,Debug)]
 pub struct Gallery {
+ pub frames:[Option<RectF>;40],
  pub view:RectF,
  pub offset:f32,
  pub max:f32,
@@ -334,15 +477,30 @@ pub struct Gallery {
 impl Gallery{
  pub fn main_height(total:f32)->f32{(total/1.5).max(136.).min(total)}
  pub fn new(w:f32,total:f32,count:usize,scroll:f32)->Self{
-   let y=Self::main_height(total);
+   Self::at(w,total,count,scroll,Self::main_height(total))
+ }
+ pub fn at(w:f32,total:f32,count:usize,scroll:f32,y:f32)->Self{
    let view=RectF::new(8.,y+34.,w-16.,(total-y-42.).max(0.));
    let cols=ControlLayout::quick_columns(w);
-   let max=(count.div_ceil(cols) as f32*76.-view.h).max(0.);
-   Self{view,cols,max,offset:scroll.clamp(0.,max)}
+   let max=(count.div_ceil(cols) as f32*62.-view.h).max(0.);
+   Self{frames:[None;40],view,cols,max,offset:scroll.clamp(0.,max)}
  }
- pub fn cell(self,i:usize)->RectF{
+ pub fn animate(&mut self,board:&mut crate::LumaReorderBoard,items:&[(String,String,String)]){
+    let mut old=std::mem::take(&mut board.pool_items);
+    let entering=old.is_empty();
+    for (i,(id,glyph,label)) in items.iter().enumerate().take(self.frames.len()){
+        let r=self.cell(i).translate(0.,self.offset);
+        let mut tile=old.iter().position(|t|t.id==*id).map(|j|old.swap_remove(j))
+            .unwrap_or_else(||crate::LumaTileItem::new(id,label,glyph,crate::Rgba::from_u8(0,0,0,0)));
+        if !entering && !tile.initialized {tile.fly_rect(r.inset(5.,5.).translate(0.,-10.));}
+        self.frames[i]=Some(tile.fly_rect(r));
+        board.pool_items.push(tile);
+    }
+ }
+ pub fn cell(&self,i:usize)->RectF{
+    if let Some(Some(r))=self.frames.get(i){return r.translate(0.,-self.offset)}
     let pitch=(self.view.w-6.)/self.cols as f32;
-    RectF::new(self.view.x+4.+pitch*(i%self.cols) as f32,self.view.y+3.+76.*(i/self.cols) as f32-self.offset,pitch-8.,68.)
+    RectF::new(self.view.x+4.+pitch*(i%self.cols) as f32,self.view.y+3.+62.*(i/self.cols) as f32-self.offset,pitch-8.,54.)
  }
 }
 #[derive(Clone, Copy)]
@@ -363,7 +521,7 @@ pub struct EditLayout {
 impl EditLayout {
     pub fn new(w: f32, h: f32, grid: usize, pool: usize, offset: f32) -> Self {
         let cols = (((w - 20.0) / 84.0) as usize).clamp(2, 6);
-        let grid = grid.min(12);
+        let grid = grid.min(BASE);
         let view = RectF::new(0.0, 68.0, w, (h - 116.0).max(0.0));
         let mut layout = Self {
             live: None,
@@ -394,14 +552,14 @@ impl EditLayout {
         let mut edit = Self::new(layout.width, layout.height, layout.tiles, 0, 0.0);
         edit.live = Some(layout);
         if let Some(b)=layout.board{edit.cols=b.cols as usize;}
-        edit.unlocked = unlocked;
+        edit.unlocked = unlocked || layout.board.is_some();
         edit.view = layout.viewport();
         edit.offset = layout.scroll;
         edit.max = layout.max_scroll;
         let w = layout.width;
         let y = layout.header();
         if w<322.{
-            let unit=(w-24.)/5.;
+            let unit=if layout.board.is_some(){(w-21.)/4.}else{(w-24.)/5.};
             edit.close=RectF::new(6.,y,unit,30.);
             edit.buttons=[RectF::new(9.+unit,y,unit,30.),RectF::new(w-6.-unit,y,unit,30.),edit.close];
             return edit
@@ -417,7 +575,11 @@ impl EditLayout {
     pub fn with_gallery(mut self,total:f32,pool:usize,nav:&CenterNav)->Self{
         if nav.gallery_visible() && let Some(l)=self.live{
             self.pool=pool;
-            self.gallery=Some(Gallery::new(l.width,total,pool,nav.gallery_scroll.value));
+            let frame=nav.gallery_frame(total,l.bottom);
+            let mut gallery=Gallery::at(l.width,total,pool,nav.gallery_scroll.value,l.height);
+            gallery.view.h=gallery.view.h.min((frame.extent-gallery.view.y).max(0.));
+            gallery.frames=nav.gallery_frames;
+            self.gallery=Some(gallery);
         }
         self
     }
@@ -429,10 +591,11 @@ impl EditLayout {
             10.0,
         )];
         if l.board.is_some(){
-            v.push((A::EditSwapSliders,RectF::new(l.width-152.,l.header(),78.,30.),10.));
+            v.clear();
+            v.push((A::EditSwapSliders,RectF::new(112.,l.header(),(l.width-188.).clamp(48.,104.),30.),10.));
         }
         if l.width<322.{
-            let unit=(l.width-24.)/5.;
+            let unit=if l.board.is_some(){(l.width-21.)/4.}else{(l.width-24.)/5.};
             for (i,t) in v.iter_mut().enumerate(){t.1=RectF::new(6.+(i+2)as f32*(unit+3.),l.header(),unit,30.)}
         }
         if self.unlocked {
@@ -488,7 +651,7 @@ impl EditLayout {
         let layout=self.live?;
         let board=layout.board?;
         if !self.view.contains(x,y)||x<super::CONTROL_CENTER_PAD_DIP||x>layout.width-super::CONTROL_CENTER_PAD_DIP{return None}
-        let line=(y-layout.shift()-54.)/board.pitch;
+        let line=(y-layout.shift()-54.)/board.row_pitch();
         if !(0.0..board.rows as f32+0.5).contains(&line){return None}
         cell.w=cell.w.clamp(1,board.cols);
         cell.h=cell.h.clamp(1,4);
@@ -516,7 +679,7 @@ impl EditLayout {
         for i in 0..self.grid {
             targets.push((A::EditCcGridItem(i), self.cell(i, false), 11.0));
         }
-        if self.grid < 12 || self.gallery.is_some() {
+        if self.grid < BASE || self.gallery.is_some() {
             for i in 0..self.pool {
                 targets.push((A::EditCcPoolItem(i), self.cell(i, true), 10.0));
             }
@@ -557,10 +720,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gallery_flight_and_full_catalog_keep_device_slots_separate(){
+        use super::super::grid::{Board, recommendations};
+        assert_eq!(recommendations("volume")[0],(1,4));
+        assert_eq!(recommendations("brightness:merged")[0],(1,4));
+        assert_eq!(recommendations("wifi")[0],(1,2));
+        let ids=(0..BASE).map(|i|i.to_string()).collect::<Vec<_>>();
+        let b=Board::resolve(372.,&ids,&["volume".into()],&Default::default(),[1;BASE],0,false);
+        assert!(BASE>12 && b.cells[..=BASE].iter().all(|c|c.w>0));
+        for bottom in [false,true]{
+            let mut nav=CenterNav::default();
+            nav.board=Some(b);
+            nav.toggle_gallery();
+            nav.gallery_reveal.snap(1.);
+            let l=ControlLayout::new(372.,284.,BASE,0,false,bottom).with_nav(&nav);
+            let edit=EditLayout::inplace(l,true).with_gallery(426.,1,&nav);
+            let src=edit.gallery.unwrap().cell(0);
+            nav.add_from_gallery(edit,0,BASE-1,426.,(0.,0.));
+            if crate::motion::effective_motion_level()==0{continue}
+            assert_eq!(nav.overlay_cards(l,426.).next().unwrap().1.y,src.y);
+            nav.reveal_added(l);
+            nav.step(0.016);
+            let mid=nav.overlay_cards(l,426.).next().unwrap().1;
+            assert_ne!(mid.y,src.y);
+            for _ in 0..180 {nav.step(0.016);}
+            assert!(nav.overlay_cards(l,426.).next().is_none());
+            let dst=ControlLayout::new(372.,284.,BASE,0,false,bottom).with_nav(&nav);
+            assert!(dst.tile(BASE-1).bottom()<=dst.viewport().bottom()+1.);
+        }
+    }
+    #[test]
     fn gallery_drop_uses_empty_cell_without_reordering_neighbors(){
         use super::super::grid::{Board,Cell};
         let mut nav=CenterNav::default();
-        let b=Board::resolve(372.,&["a".into()],&[],&Default::default(),[1;12],0,false);
+        let b=Board::resolve(372.,&["a".into()],&[],&Default::default(),[1; BASE],0,false);
         nav.board=Some(b);
         let l=ControlLayout::new(372.,240.,1,0,false,false).with_nav(&nav);
         let edit=EditLayout::inplace(l,false);
@@ -570,21 +763,39 @@ mod tests {
         assert!(edit.drop_cell(315.,300.,dest).is_none());
     }
     #[test]
-    fn locked_levels_resize_cancel_and_free_slots(){
+    fn levels_move_without_unlock_and_resize_only_on_handle(){
         let mut nav=CenterNav::default();
         let b=super::super::grid::Board::resolve(372.,&[],&["volume".into()],&Default::default(),nav.sizes,0,false);
         nav.board=Some(b);
         let l=ControlLayout::new(372.,420.,0,0,false,false).with_nav(&nav);
-        let r=l.tile(12);
+        let r=l.tile(BASE);
         nav.grid_down(l,r.x+12.,r.y+10.);
-        assert!(nav.gesture.is_none());
-        nav.unlocked=true;
-        nav.adjust=Some(12);
+        assert!(nav.gesture.is_some());
+        assert!(!EditLayout::inplace(l,false).locks().iter().any(|v|v.0==A::EditUnlock));
+        nav.gallery=true;
+        nav.gallery_reveal.snap(1.);
+        nav.grid_move(40.,460.);
+        let (_,held)=nav.lifted().unwrap();
+        assert_eq!((held.w,held.h),(r.w,r.h));
+        assert!(nav.drop_to_pool(372.,630.,40.,460.));
+        assert!(!nav.drop_to_pool(372.,630.,40.,410.));
+        nav.grid_cancel();
+        nav.adjust=Some(BASE);
         assert!(nav.grid_down(l,r.right()-5.,r.bottom()-5.));
         nav.grid_move(r.right()-5.-2.*b.pitch,r.bottom()-5.);
-        assert_eq!(nav.board.unwrap().cells[12].w,2);
+        assert_eq!(nav.board.unwrap().cells[BASE].w,2);
+        assert!(!nav.drop_to_pool(372.,630.,40.,460.));
         nav.grid_cancel();
         assert_eq!(nav.board.unwrap().cells,b.cells);
+        for _ in 0..60 {nav.step(0.016);}
+        nav.adjust=None;
+        nav.grip.select(None);
+        assert!(nav.grip.paint(BASE).is_some());
+        assert!(nav.grid_down(l,r.right()-5.,r.bottom()-5.));
+        assert!(matches!(nav.gesture,Some((_,_,_,false,_))));
+        nav.grid_cancel();
+        for _ in 0..60 {nav.step(0.016);}
+        assert!(nav.grip.paint(BASE).is_none());
     }
     #[test]
     fn compact_level_opens_without_setting_and_respects_vertical_drag(){
@@ -596,9 +807,9 @@ mod tests {
             nav.board=Some(super::super::grid::Board::resolve(372.,&[],&["display".into(),"volume".into()],&saved,nav.sizes,0,false));
             let base=ControlLayout::new(372.,440.,0,1,false,bottom);
             let l=base.with_nav(&nav);
-            let r=l.tile(12);
+            let r=l.tile(BASE);
             assert_eq!(l.hit(r.x+12.,r.y+18.).unwrap().0,A::LevelPage(Some(0)));
-            let v=l.tile(13);
+            let v=l.tile(BASE+1);
             assert!((l.level_ratio(1,v.x+1.,v.y+v.h*0.25)-0.75).abs()<0.001);
             nav.detail=Some(0);
             let detail=base.with_nav(&nav);
@@ -608,12 +819,38 @@ mod tests {
         }
     }
     #[test]
+    fn gallery_anchor_survives_clamp_and_reversal(){
+        for bottom in [false,true]{
+            for (rest,total) in [(420.,630.),(580.,630.),(630.,630.)]{
+                let mut nav=CenterNav::default();
+                nav.collapsed_height=rest;
+                nav.gallery=true;
+                for t in [0.,0.25,0.65,0.33,0.75,1.]{
+                    nav.gallery_reveal.snap(t);
+                    let f=nav.gallery_frame(total,bottom);
+                    assert!((f.origin+if bottom{f.extent}else{0.}-if bottom{total}else{0.}).abs()<0.01);
+                    assert!((f.extent-f.main-210.*t).abs()<0.01);
+                    assert!((f.extent-(rest+(total-rest)*t)).abs()<0.01);
+                    let y=132.+f.origin;
+                    assert_eq!(y-f.origin,132.);
+                }
+                nav.gallery_reveal.snap(0.4);
+                nav.gallery_reveal.set_target(1.);
+                let mid=nav.gallery_frame(total,bottom);
+                nav.gallery=false;
+                nav.gallery_reveal.set_target(0.);
+                assert_eq!(nav.gallery_frame(total,bottom),mid);
+            }
+        }
+    }
+    #[test]
     fn gallery_preserves_live_geometry_and_scroll(){
         for bottom in [false,true]{
             let mut nav=CenterNav::default();
             nav.sizes[0]=2;
             let live=ControlLayout::new(372.,420.,8,2,false,bottom).with_nav(&nav);
             nav.gallery=true;
+            nav.gallery_reveal.snap(1.);
             let mut e=EditLayout::inplace(live,false).with_gallery(630.,19,&nav);
             assert_eq!(Gallery::main_height(630.),420.);
             assert_eq!(e.cell(0,false).w,live.tile(0).w);
@@ -715,7 +952,7 @@ mod tests {
                 for modules in 0..12 {
                     let mut nav = CenterNav::default();
                     nav.modules = modules;
-                    nav.sizes = [2, 2, 3, 1, 1, 2, 1, 1, 1, 1, 3, 2];
+                    nav.sizes[..12].copy_from_slice(&[2, 2, 3, 1, 1, 2, 1, 1, 1, 1, 3, 2]);
                     let h = ControlLayout::sized_height(width, 12, 2, true, nav.sizes, modules);
                     let l = ControlLayout::new(width, h, 12, 2, true, bottom).with_nav(&nav);
                     let edit = EditLayout::inplace(l, false);

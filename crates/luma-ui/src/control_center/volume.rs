@@ -4,6 +4,39 @@ use super::{
 };
 use crate::{ButtonTone, LumaCanvas, LumaPalette, RectF, RippleLayer, RipplePool, TextStyle};
 
+/// 与控制中心共用表面。面板尺寸保持稳定，合成器展开只改变列表。
+#[derive(Clone, Copy)]
+pub struct EmbeddedPage {
+    pub source: RectF,
+    pub width: f32,
+    pub height: f32,
+    pub dpi: f32,
+}
+
+impl EmbeddedPage {
+    pub fn layout(self, devices: usize) -> VolumeLayout {
+        VolumeLayout::popup(self.width,self.height,devices,1.,1.,false,true)
+    }
+    pub fn visible(self, devices: usize, sessions: usize) -> usize {
+        VolumeLayout::capacity(devices,sessions,self.height).1
+    }
+    pub fn cover(self, t:f32)->RectF {
+        super::navigation::transition_rect(self.source,self.layout(0).shell,t.clamp(0.,1.))
+    }
+    pub fn draw(self,c:&LumaCanvas,p:&LumaPalette,progress:f32,paint:impl FnOnce(f32)){
+        let t=progress.clamp(0.,1.);
+        if t<0.001{return;}
+        let cover=self.cover(t);
+        c.fill_rounded(cover,10.+6.*t,p.window_bg.with_alpha(1.));
+        if t<0.995 {c.draw_flyout_glass_shell(cover,10.+6.*t,p,t);}
+        if t>0.18 {
+            c.push_clip(cover.inset(5.*(1.-t),5.*(1.-t)));
+            paint(((t-0.18)/0.82).clamp(0.,1.));
+            c.pop_clip();
+        }
+    }
+}
+
 fn speaker(
     c: &LumaCanvas,
     p: &LumaPalette,
@@ -15,9 +48,9 @@ fn speaker(
     down: bool,
     alpha: f32,
 ) {
-    let press = if down { 1. } else { 0. };
+    let press=super::view::press_progress(5001,down);
     let radius = if rect.w > 40. { 9. } else { 7. };
-    if hover > 0.005 || down {
+    if hover > 0.005 || press>0.001 {
         c.fill_rounded(
             rect,
             radius,
@@ -28,8 +61,8 @@ fn speaker(
     crate::icons::d2d::draw_volume_icon(
         c,
         rect.x + rect.w * 0.5,
-        rect.y + rect.h * 0.5 + press,
-        size - press * 2.,
+        rect.y + rect.h * 0.5,
+        size,
         if muted { 0. } else { volume },
         p.text_primary.lerp(p.accent, hover).mul_alpha(alpha),
         if muted { p.danger } else { p.text_secondary }.mul_alpha(alpha),
@@ -57,6 +90,7 @@ pub fn draw_volume_popup<'a>(
     bottom: bool,
     back: bool,
     ink: &RipplePool,
+    scrollbar: &crate::scrollbar::ScrollBar,
 ) {
     let t = progress.clamp(0., 1.);
     let m = mix.clamp(0., 1.);
@@ -247,9 +281,7 @@ pub fn draw_volume_popup<'a>(
                 alpha,
             );
         }
-        if let Some(r) = l.scroll_thumb(offset, visible, sessions) {
-            c.fill_rounded(r, 1.5, p.text_secondary.with_alpha(0.56 * alpha));
-        }
+        scrollbar.draw_styled(c,l.mixer_metrics(offset,visible,sessions),p.text_secondary,p.text_primary,alpha);
         c.pop_clip();
     }
     let fh = smooth_hover(0, 113, hover == Part::Settings);
@@ -279,6 +311,30 @@ mod offscreen {
         },
         System::Com::*,
     };
+
+    #[test]
+    fn embedded_volume_grows_from_tile_and_keeps_hits_on_the_same_surface(){
+        let source=RectF::new(74.,118.,196.,52.);
+        for (height,dpi) in [(248.,96.),(460.,144.),(620.,120.)] {
+            let page=EmbeddedPage{source,width:368.,height,dpi};
+            let layout=page.layout(6);
+            let start=page.cover(0.);
+            assert_eq!((start.x,start.y,start.w,start.h),(74.,118.,196.,52.));
+            let mid=page.cover(0.5);
+            let end=page.cover(1.);
+            assert!(mid.w>source.w&&mid.w<end.w&&mid.h>source.h&&mid.h<end.h);
+            assert_eq!((end.x,end.y,end.w,end.h),(1.,1.,366.,height-2.));
+            let rows=page.visible(6,32);
+            let hit=|r:RectF| layout.target(r.x+r.w*0.5,r.y+r.h*0.5,true,6,rows).0;
+            assert_eq!(hit(layout.back),Part::Back);
+            assert_eq!(hit(layout.mute),Part::Mute);
+            assert_eq!(hit(layout.device(5)),Part::Device(5));
+            assert_eq!(hit(layout.foot),Part::Settings);
+            assert_eq!(hit(layout.mixer),Part::Mixer);
+            assert!(matches!(hit(layout.slider), Part::Slider(_)));
+            assert!(matches!(hit(layout.session(rows-1).2), Part::SessionSlider(i,_) if i==rows-1));
+        }
+    }
 
     #[test]
     fn volume_popup_wic_frames() -> windows::core::Result<()> {
@@ -351,6 +407,7 @@ mod offscreen {
                         bottom,
                         true,
                         &RipplePool::default(),
+                        &Default::default(),
                     );
                     target.EndDraw(None, None)?;
                     let mut pixels = vec![0u8; (4 * px * py) as usize];

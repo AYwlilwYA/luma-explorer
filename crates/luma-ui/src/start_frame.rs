@@ -1,4 +1,8 @@
 use crate::widgets::RectF;
+#[path = "start_power.rs"]
+pub mod power;
+#[path = "start_avatar.rs"]
+pub mod avatar;
 
 /// 同一投影用于列表绘制和命中。缩放中心锁定在应用栏内。
 #[derive(Clone, Copy)]
@@ -218,9 +222,13 @@ pub struct StartPane {
 }
 
 impl StartPane {
+    pub fn clipboard_rect(right: f32, top: f32, height: f32, from_right: usize) -> RectF {
+        RectF::new(right - (from_right + 1) as f32 * 78., top + 4., 72., height - 8.)
+    }
+
     pub fn update(&mut self, hover: StartMenu2Hit, pressed: Option<StartMenu2Hit>) {
         use StartMenu2Hit::*;
-        let target = matches!(hover, RightTab(_) | FileShortcut(_) | RailAction(1)).then_some(hover);
+        let target = matches!(hover, PowerAction(_) | RightTab(_) | FileShortcut(_) | ClipboardAction(_) | RailAction(0 | 1)).then_some(hover);
         self.deck.set_hovered(target);
         self.deck.set_pressed(target.filter(|&hit| Some(hit) == pressed));
     }
@@ -228,7 +236,7 @@ impl StartPane {
     // 水墨使用控件局部坐标，随标签页横移和菜单开合一起移动。
     pub fn press(&mut self, frame: &StartMenuFrame, hit: StartMenu2Hit, pointer: Option<(f32, f32)>) -> bool {
         use StartMenu2Hit::*;
-        if !matches!(hit, RightTab(_) | FileShortcut(_) | RailAction(1)) { return false; }
+        if !matches!(hit, PowerAction(_) | RightTab(_) | FileShortcut(_) | ClipboardAction(_) | RailAction(0 | 1)) { return false; }
         let Some(slot) = frame.slots.iter().find(|s| s.hit == hit) else { return false; };
         let r = slot.rect;
         let (x, y) = pointer.unwrap_or((r.x + r.w * 0.5, r.y + r.h * 0.5));
@@ -295,11 +303,18 @@ impl StartPane {
     }
 
     #[cfg(windows)]
+    pub fn draw_clipboard_action(&self,c:&crate::LumaCanvas,r:RectF,p:&crate::LumaPalette,i:usize,label:&str,a:f32){
+        let hit=StartMenu2Hit::ClipboardAction(i);
+        c.draw_button_rounded(r,7.,label,crate::ButtonTone::Ghost,p,self.deck.hover_amount(hit),self.deck.press_amount(hit),a);
+        self.draw_ink(c,hit,r,p,a);
+    }
+
+    #[cfg(windows)]
     pub fn draw_folder(&self, c: &crate::LumaCanvas, r: RectF, p: &crate::LumaPalette, a: f32) {
         let hit = StartMenu2Hit::RailAction(1);
         let (h, d) = (self.deck.hover_amount(hit), self.deck.press_amount(hit));
         c.draw_button_rounded(r, 9., "", crate::ButtonTone::Ghost, p, h, d, a);
-        let icon = r.inset((r.w - 20.) * 0.5 + d, (r.h - 20.) * 0.5 + d);
+        let icon = r.inset((r.w - 20.) * 0.5, (r.h - 20.) * 0.5);
         c.draw_flat_symbol(icon, crate::icons::LumaIcon::Folder, p.text_secondary.lerp(p.accent, h).mul_alpha(a));
         self.draw_ink(c, hit, r, p, a);
     }
@@ -309,7 +324,7 @@ impl StartPane {
         let [l, r] = tabs;
         let pill = RectF::new(l.x + (r.x - l.x) * t, l.y, l.w + (r.w - l.w) * t, l.h);
         c.fill_rounded(pill, START_TAB_RADIUS, p.accent_soft.mul_alpha(a));
-        c.stroke_rounded(pill, START_TAB_RADIUS, 1., p.accent.mul_alpha(a * 0.85));
+        c.stroke_rounded(pill, START_TAB_RADIUS, 1., p.accent.mul_alpha(a * 0.28));
         for (i, r) in tabs.into_iter().enumerate() {
             let hit = StartMenu2Hit::RightTab(i);
             let (h, d) = (self.deck.hover_amount(hit), self.deck.press_amount(hit));
@@ -317,9 +332,9 @@ impl StartPane {
             let selected = if i == 0 { 1. - t } else { t };
             let fg = p.text_secondary.lerp(p.text_primary, h.max(selected)).mul_alpha(a);
             let mut label = r;
-            label.y += d;
+            label.y = r.y;
             if i == 1 {
-                c.draw_flat_symbol(RectF::new(r.x + 29., r.y + 5. + d, 18., 18.), crate::icons::LumaIcon::Folder, fg);
+                c.draw_flat_symbol(RectF::new(r.x + 29., r.y + 5., 18., 18.), crate::icons::LumaIcon::Folder, fg);
                 label.x += 11.;
             }
             c.draw_text_centered(if i == 0 { "常用磁贴" } else { "文件" }, label, crate::TextStyle::BodyBold, fg);
@@ -343,7 +358,7 @@ impl StartPane {
             "🖼" => LumaIcon::ViewGrid,
             _ => LumaIcon::Folder,
         };
-        let y = r.y + d;
+        let y = r.y;
         c.draw_flat_symbol(RectF::new(r.x + 11., y + 14., 24., 24.), icon, p.accent.mul_alpha(a));
         let w = (r.w - 52.).max(0.);
         c.draw_text_vcenter(title, RectF::new(r.x + 42., y + 6., w, 21.), crate::TextStyle::BodyBold,
@@ -418,6 +433,9 @@ impl StartMenuFrame {
     }
     pub fn clip_to(&mut self, clip: RectF) {
         self.clip = intersect(self.viewport, clip);
+    }
+    pub fn tile_rect(&self,i:usize)->Option<RectF>{
+        self.slots.iter().find(|s|s.hit==StartMenu2Hit::PinnedTile(i)).map(|s|s.rect)
     }
     pub fn begin_power(&mut self) {
         self.modal = true;
@@ -497,6 +515,25 @@ impl StartMenuFrame {
 mod tests {
     use super::*;
     use StartMenu2Hit::*;
+
+    #[test]
+    fn clipboard_buttons_follow_visible_order_and_press() {
+        let mut frame = StartMenuFrame::new(808., 528., 0.);
+        let mut pane = StartPane::default();
+        for i in 0..2 {
+            let r = StartPane::clipboard_rect(790., 56., 34., 1-i);
+            let hit = ClipboardAction(i);
+            frame.push(hit, r, 7.);
+            let pt = (r.x + 30., r.y + 12.);
+            assert_eq!(frame.hit(pt.0, pt.1, false, false), hit);
+            assert!(pane.press(&frame, hit, Some(pt)));
+            pane.update(hit, Some(hit));
+            pane.tick(0.016);
+            assert!(pane.deck.press_amount(hit) > 0.);
+            pane.release();
+        }
+        assert_eq!(frame.hit(709., 70., false, false), None);
+    }
 
     #[test]
     fn slide_overflow_and_scroll_use_clipped_frame_bounds() {

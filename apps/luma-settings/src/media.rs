@@ -54,7 +54,7 @@ fn native(value: i32, min: u32, max: u32) -> Result<u32, String> {
 }
 
 #[cfg(windows)]
-mod audio;
+pub(crate) mod audio;
 
 #[cfg(windows)]
 mod win {
@@ -168,6 +168,25 @@ mod win {
             audio::read()
         }
     }
+    // 复用控制中心的设备接口路径，仅读取名称，不探测亮度。
+    pub fn level_names() -> Vec<(String, String)> {
+        monitors().into_iter().enumerate().map(|(index,(name,monitor))| {
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of_val(&info) as u32;
+            let primary = unsafe { GetMonitorInfoW(monitor,&mut info.monitorInfo) }.as_bool()
+                && info.monitorInfo.dwFlags & 1 != 0;
+            let mut dev=DISPLAY_DEVICEW::default();
+            dev.cb=std::mem::size_of_val(&dev) as u32;
+            let key:Vec<u16>=name.encode_utf16().chain([0]).collect();
+            let _ = unsafe { EnumDisplayDevicesW(PCWSTR(key.as_ptr()),0,&mut dev,1) };
+            let text=|b:&[u16]|String::from_utf16_lossy(&b[..b.iter().position(|v|*v==0).unwrap_or(b.len())]);
+            let path=text(&dev.DeviceID);
+            let desc=text(&dev.DeviceString);
+            let desc=if desc.trim().is_empty(){format!("显示器 {}",index+1)}else{desc};
+            let role=if primary{"主屏"}else{"副屏"};
+            (format!("brightness:{}",if path.is_empty(){name}else{path}),format!("{role} · {desc}"))
+        }).collect()
+    }
     fn read_displays() -> Vec<Control> {
         let mut rows = Vec::new();
         for (idx, (name, m)) in monitors().into_iter().enumerate() {
@@ -245,7 +264,7 @@ mod win {
     }
 }
 #[cfg(windows)]
-pub use win::{read, write};
+pub use win::{level_names, read, write};
 
 #[cfg(test)]
 mod tests {

@@ -81,7 +81,7 @@ struct App {
     selecting: bool,
     reporting: Option<Point>,
     menu: bool,
-    menu_anim: f32,
+    profile_menu: luma_ui::LumaMenu,
     focus: bool,
     cursor: bool,
     blink: Instant,
@@ -137,7 +137,7 @@ impl App {
             synced_styles: HashMap::new(),
             hwnd,
             surface: None,
-            title: LumaTitleBar::new("Luma 终端", ">_").with_terminal_emblem(),
+            title: LumaTitleBar::new("", ">_").with_terminal_emblem(),
             tabs,
             single_tab_drag: None,
             hits: vec![],
@@ -154,7 +154,7 @@ impl App {
             selecting: false,
             reporting: None,
             menu: false,
-            menu_anim: 0.0,
+            profile_menu: Default::default(),
             focus: false,
             cursor: true,
             blink: Instant::now(),
@@ -434,6 +434,12 @@ impl App {
             return true;
         }
         if self.menu {
+            if matches!(vk,13|27|35|36|38|40) {
+                let choice=self.profile_menu.dropdown_key(vk as u16,repeated);
+                self.menu=self.profile_menu.open;
+                if let Some(i)=choice.and_then(|v|v.parse().ok()){ self.menu_action(i); }
+                return true;
+            }
             self.menu = false;
             if vk == 27 {
                 return true;
@@ -597,10 +603,7 @@ impl App {
                 if self.profile().contains(x, y) {
                     chrome = Some((self.profile(), 7.0));
                 } else if self.menu {
-                    if let Some(row) = (0..panes::MENU_COUNT)
-                        .map(|i| self.menu_row(i))
-                        .find(|r| r.contains(x, y))
-                    {
+                    if let Some(row)=self.profile_menu.command_row_at(x,y) {
                         chrome = Some((row, 6.0));
                     }
                 } else if let Some(hit) = self.tab_hit_at(x, y) {
@@ -679,11 +682,13 @@ impl App {
         }
         if self.profile().contains(x, y) {
             self.menu = !self.menu;
+            if self.menu {self.open_profile_menu();}else{self.profile_menu.close();}
             return;
         }
         if self.menu {
-            self.menu = false;
-            self.menu_action(x, y);
+            let hit=self.profile_menu.handle_click(x,y);
+            self.menu=self.profile_menu.open;
+            if let luma_ui::MenuClickResult::Action(id)=hit && let Ok(i)=id.parse(){self.menu_action(i);}
             return;
         }
         match self.tab_at(x, y) {
@@ -775,6 +780,7 @@ impl App {
         }
     }
     fn mouse_move(&mut self, x: f32, y: f32) {
+        if self.menu {self.profile_menu.update_hover(x,y);}
         let prev = self.hovered.replace((x, y));
         if self.scrollbar.dragging() {
             self.drag_scroll(y);
@@ -1219,20 +1225,8 @@ impl App {
             dirty = true;
         }
         dirty |= self.tab_menu.tick(dt);
-        let menu_target = if self.menu { 1.0f32 } else { 0.0f32 };
-        if (menu_target - self.menu_anim).abs() > 0.002 {
-            if luma_ui::motion::effective_motion_level() == 0 {
-                self.menu_anim = menu_target;
-            } else {
-                let speed = if self.menu { 18.0f32 } else { 22.0f32 };
-                let step = 1.0 - (-speed * dt).exp();
-                self.menu_anim += (menu_target - self.menu_anim) * step;
-                if (menu_target - self.menu_anim).abs() <= 0.004 {
-                    self.menu_anim = menu_target;
-                }
-            }
-            dirty = true;
-        }
+        if !self.menu && self.profile_menu.open {self.profile_menu.close();}
+        dirty |= self.profile_menu.tick(dt);
         let settings_changed = self.settings.as_mut().is_some_and(|s| s.tick(dt));
         if self.settings.as_ref().is_some_and(|s| s.finished()) {
             self.settings = None;
@@ -1286,6 +1280,7 @@ impl App {
         // 持续输出和标签动画用较短周期，空闲时减少唤醒。
         let fast = scrolling
             || self.tabs.is_animating()
+            || self.profile_menu.is_animating() || self.profile_menu.open!=self.menu
             || self.tab_menu.is_animating()
             || ripples_anim
             || self.last_output.elapsed() < Duration::from_millis(160);

@@ -39,7 +39,7 @@ fn row(clip: RectF, y: f32, custom: bool) -> [RectF; 4] {
 #[cfg(windows)]
 pub fn draw<T: Copy + Eq>(
     c: &crate::LumaCanvas, p: &crate::LumaPalette, clip: RectF, top: f32, items: &[Item<'_, T>],
-    expanded: bool, filter: Option<T>, has_selection: bool, feedback: impl Fn(RectF) -> (f32, bool),
+    expanded: bool, filter: Option<T>, has_selection: bool, feedback: impl Fn(RectF) -> (f32, f32),
 ) -> Vec<(RectF, TagAction<T>)> {
     use crate::{ButtonTone, LumaIcon, Rgba, TextStyle};
     use TagAction::*;
@@ -51,17 +51,18 @@ pub fn draw<T: Copy + Eq>(
         let (h, down) = if enabled {
             hits.push((hit, action));
             feedback(hit)
-        } else { (0., false) };
+        } else { (0., 0.) };
         if enabled { c.draw_file_shadow(r, 6., p, h, 1.); }
         c.draw_button_rounded(r, 6., label, if tinted { ButtonTone::Tinted } else { ButtonTone::Ghost },
-            p, h, if down { 1. } else { 0. }, if enabled { 1. } else { 0.42 });
+            p,h,0.,if enabled {1.}else{0.42});
+        c.fill_rounded(r,6.,p.text_primary.with_alpha(0.09*down));
         let icon = match action {
             Rename(_) => Some((LumaIcon::Rename, p.text_secondary)),
             Delete(_) => Some((LumaIcon::Delete, p.danger)),
             _ => None,
         };
         if let Some((icon, color)) = icon {
-            c.draw_luma_icon(icon, r.x + r.w / 2., r.y + r.h / 2., if down { 12. } else { 14. }, color);
+            c.draw_luma_icon(icon, r.x + r.w / 2., r.y + r.h / 2., 14., color);
         }
     };
     let end = clip.right();

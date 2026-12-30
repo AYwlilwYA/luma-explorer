@@ -54,7 +54,7 @@ fn radios(request: Option<(&str, i32)>) -> Result<Vec<Control>, String> {
     for r in all {
         let (kind, label) = match r.Kind() {
             Ok(RadioKind::WiFi) => ("wifi", "Wi-Fi"),
-            Ok(RadioKind::Bluetooth) => ("bt", "蓝牙"),
+
             _ => continue,
         };
         let name = r

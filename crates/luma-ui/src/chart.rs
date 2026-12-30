@@ -498,7 +498,8 @@ impl crate::widgets::d2d::LumaCanvas {
         self.stroke_rounded(rect, 6.0, 1.0, border);
         self.draw_proximity_reveal(rect, 6.0, palette, alpha, false);
 
-        let plot_r = RectF::new(rect.x + 3.0, rect.y + 3.0, (rect.w - 6.0).max(8.0), (rect.h - 6.0).max(8.0));
+        let reserve=if rect.h<32.{(rect.w*0.58).max(40.)}else{rect.w*0.44};
+        let plot_r=RectF::new(rect.x+reserve,rect.y+3.,(rect.w-reserve-4.).max(1.),(rect.h-6.).max(1.));
         if chart.samples.len() >= 2 {
             let n = chart.samples.len();
             let cap = chart.max_samples.max(2);
@@ -524,6 +525,7 @@ impl crate::widgets::d2d::LumaCanvas {
             }
         }
 
+        self.fill_rounded(RectF::new(rect.x+2.,rect.y+2.,(rect.w-4.).max(1.),(rect.h-4.).max(1.)),4.,palette.window_bg.mul_alpha(0.28*alpha));
         self.draw_text(
             label,
             RectF::new(rect.x + 5.0, rect.y + 1.0, (rect.w * 0.55).max(20.0), 14.0),

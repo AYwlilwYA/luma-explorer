@@ -305,18 +305,16 @@ pub fn compute_column_widths(columns: &[LumaListColumn], total_w: f32) -> Vec<f3
     }
     if flex_weight_sum > 0.0 {
         let rem_total = (total_w - fixed_sum).max(0.0);
-        let mut flex_used = 0.0f32;
-        for (i, c) in columns.iter().enumerate() {
-            if !c.visible || c.width_px.is_some() {
-                continue;
-            }
-            let w = if Some(i) == last_flex {
-                (rem_total - flex_used).max(c.min_width)
-            } else {
-                (rem_total * (c.width_weight.max(0.05) / flex_weight_sum)).max(c.min_width)
-            };
-            out[i] = w;
-            flex_used += w;
+        // 先保留每列下限，再按权重分配余量。过窄时由横滚承接。
+        let min_sum:f32=columns.iter().filter(|c|c.visible && c.width_px.is_none()).map(|c|c.min_width).sum();
+        let mut extra=(rem_total-min_sum).max(0.);
+        for (i,c) in columns.iter().enumerate(){
+            if !c.visible || c.width_px.is_some(){continue}
+            let weight=c.width_weight.max(0.05);
+            let share=if Some(i)==last_flex{extra}else{extra*weight/flex_weight_sum.max(weight)};
+            out[i]=c.min_width+share;
+            extra=(extra-share).max(0.);
+            flex_weight_sum-=weight;
         }
     }
     out
@@ -902,10 +900,11 @@ pub mod d2d {
             self.fill_rounded(rect, tokens.corner_radius + 1.0, tokens.bg.mul_alpha(alpha));
             self.stroke_rounded(rect, tokens.corner_radius + 1.0, 1.0, tokens.divider.mul_alpha(alpha));
 
-            lv.last_total_w = rect.w;
-            let col_widths = compute_column_widths(&lv.columns, rect.w);
+            let viewport_w=(rect.w-12.).max(1.);
+            lv.last_total_w = viewport_w;
+            let col_widths = compute_column_widths(&lv.columns, viewport_w);
             let total_cols_w: f32 = col_widths.iter().sum();
-            let max_sx = (total_cols_w - rect.w).max(0.0);
+            let max_sx = (total_cols_w - viewport_w).max(0.0);
             lv.max_scroll_x = max_sx;
             lv.scroll_x = lv.scroll_x.clamp(0.0, max_sx);
 
@@ -1092,7 +1091,7 @@ pub mod d2d {
                 if row.is_group_header && !is_sel {
                     self.fill_rounded(rr, 6.0, tokens.header_bg.mul_alpha(0.55 * alpha));
                 }
-                self.draw_proximity_reveal(rr, 6.0, palette, alpha, false);
+                self.draw_row_reveal(rr, 6.0, palette, alpha, false);
 
                 let indent_px = (row.indent_level as f32 * 16.0).min(64.0);
                 let mut left_pad = 10.0 + indent_px;

@@ -329,6 +329,7 @@ pub mod win {
         PlaybackProgress{id:u64,paused:bool,position:u32,duration:u32},
         AddressChoices { query: crate::navigation::AddressQuery, paths: Vec<String> },
         FolderCreated { tab_id: u64, pane: PaneId, parent_dir: PathBuf, result: Result<PathBuf,String> },
+        TreeChildren { key:String, request:u64, result:Result<Vec<(String,String)>,String> },
         SidebarBranch { tab_id: u64, pane: PaneId, path: String, tree: crate::navigation::Tree },
         Conflict(crate::state::ConflictPromptUi),
         DropConflict(u64),

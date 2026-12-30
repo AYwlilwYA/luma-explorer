@@ -469,7 +469,7 @@ pub mod d2d {
                 self.draw_flat_feedback(row, 10., palette, crate::flat_app::Feedback::new(r.hover.value, r.press.value), alpha);
                 self.draw_borderless_proximity_glow(row, 10., palette, r.hover.value, alpha);
                 if list.focus == Some(i) { self.stroke_rounded(row,10.,1.5,palette.accent.mul_alpha(alpha)); }
-                self.draw_luma_icon(item.icon, row.x+28., row.y+35., 20., palette.accent.mul_alpha(alpha));
+                self.draw_luma_icon(item.icon, row.x+28., row.y+35., 20., palette.text_secondary.mul_alpha(alpha));
                 let right = if row.h > 90. { row.right() } else { ctrl.x };
                 let text_w = (right-row.x-64.).max(1.);
                 self.draw_text(&item.title, RectF::new(row.x+52., row.y+13., text_w, 21.),
@@ -498,7 +498,7 @@ pub mod d2d {
                         }
                     }
                     LumaSettingKind::Action(label) => {
-                        self.draw_button_rounded(ctrl, 7., label, ButtonTone::Secondary, palette, r.hover.value, r.press.value, alpha);
+                        self.draw_button_rounded(ctrl, 7., label, ButtonTone::Ghost, palette, r.hover.value, r.press.value, alpha);
                         hit(ctrl, 0);
                     }
                 }

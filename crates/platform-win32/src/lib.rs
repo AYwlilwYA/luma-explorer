@@ -5,6 +5,8 @@ mod associations;
 #[cfg(windows)]
 pub mod takeover;
 #[cfg(windows)]
+pub mod top_strip;
+#[cfg(windows)]
 pub mod terminal_takeover;
 #[cfg(windows)]
 pub mod task_takeover;
@@ -32,6 +34,8 @@ pub mod audio;
 pub mod printers;
 #[cfg(windows)]
 pub mod hotspot;
+#[cfg(windows)]
+pub mod bluetooth;
 pub use audio::{AppAudioSession, AudioOutputDevice};
 #[cfg(windows)]
 pub mod drag_overlay;

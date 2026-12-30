@@ -9,7 +9,7 @@
 pub mod win_luma_popups {
     use crate::{
         PrivacyPopupAction, VolumeDeviceVisual, VolumePopupAction,
-        VolumeSessionVisual, CLOCK_POPUP_PAD_DIP, CTX_MENU_PAD_DIP, CTX_MENU_ROW_GAP_DIP, CTX_MENU_ROW_H_DIP,
+        VolumeSessionVisual, CLOCK_POPUP_PAD_DIP,
         PRIVACY_POPUP_PAD_DIP,
     };
     use luma_ui::icons::{LumaIcon, d2d::draw_icon};
@@ -134,7 +134,7 @@ pub mod win_luma_popups {
         open_progress: f32,
         open_from_bottom: bool,
         show_back_arrow: bool,
-        ripples: &luma_ui::RipplePool,
+        ripples: &luma_ui::RipplePool, scrollbar: &luma_ui::scrollbar::ScrollBar,
     ) {
         use luma_ui::control_center::popup_ink::{VolumeLayout, VolumePart as Part};
         use VolumePopupAction as Act;
@@ -156,7 +156,7 @@ pub mod win_luma_popups {
             mixer_expanded, mixer_progress, sessions.len(),
             |i| (&sessions[i].name, sessions[i].volume, sessions[i].muted),
             mixer_scroll, visible_mixer_rows, hover, pressed, open_progress,
-            open_from_bottom, show_back_arrow, ripples,
+            open_from_bottom, show_back_arrow, ripples, scrollbar,
         );
     }
 
@@ -280,159 +280,6 @@ pub mod win_luma_popups {
 
     pub use luma_ui::notification_center::banner::render_luma_toast_banner;
 
-    /// 11. Unified `luma-ui` Glass Context Menu & Cascading Submenu (r230)
-    /// Full 2D corner-origin bloom + smooth alpha/lift on both open and collapse,
-    /// gliding frosted highlight pill, accent bar, vector chevrons, and smooth hover tints.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_luma_context_menu(
-        canvas: &LumaCanvas,
-        palette: &LumaPalette,
-        w: f32,
-        h: f32,
-        labels: &[String],
-        hovered_idx: Option<usize>,
-        highlight_y_dip: Option<f32>,
-        open_progress: f32,
-        fold_from_top: bool,
-        fold_from_left: bool,
-    ) {
-        let raw_t = open_progress.clamp(0.0, 1.08);
-        let fold_t = raw_t.clamp(0.0, 1.0);
-        if fold_t <= 0.03 {
-            return;
-        }
-        // Smooth organic alpha curve (prevents harsh guillotine pop on collapse)
-        let alpha = fold_t.powf(0.82).clamp(0.0, 1.0);
-        // Gentle scale from cursor anchor corner (0.82 -> 1.0 + tiny spring overshoot)
-        let scale_w = (0.82 + 0.18 * raw_t).clamp(0.70, 1.02);
-        let scale_h = (0.68 + 0.32 * raw_t).clamp(0.45, 1.02);
-        let vis_w = (w * scale_w).max(24.0).min(w);
-        let vis_h = (h * scale_h).max(16.0).min(h);
-        let x0 = if fold_from_left { 0.0 } else { (w - vis_w).max(0.0) };
-        let y0 = if fold_from_top { 0.0 } else { (h - vis_h).max(0.0) };
-        // Subtle 5 DIP directional glide toward/away from cursor origin
-        let lift_y = (1.0 - fold_t) * if fold_from_top { -5.0 } else { 5.0 };
-
-        let radius = luma_ui::menu::LumaMenuVisualTokens::dark_default().corner_radius;
-        let shell = RectF::new(
-            x0 + 1.0,
-            y0 + 1.0,
-            (vis_w - 2.0).max(20.0),
-            (vis_h - 2.0).max(12.0),
-        );
-        canvas.draw_flyout_glass_shell(shell, radius, palette, alpha);
-        // D9: Lower early-frame cutoff so opening/hovered context menus never flash empty.
-        if fold_t < 0.05 {
-            return;
-        }
-
-        canvas.push_clip(shell);
-        let content_alpha = ((fold_t - 0.04) / 0.96).clamp(0.0, 1.0);
-        let content_x = x0;
-        let content_w = vis_w;
-
-        // Smooth gliding hover highlight pill + glowing left accent bar
-        if let Some(hy) = highlight_y_dip {
-            let hl_y = y0 + hy + lift_y;
-            let hl = RectF::new(
-                content_x + CTX_MENU_PAD_DIP - 1.0,
-                hl_y,
-                (content_w - (CTX_MENU_PAD_DIP - 1.0) * 2.0).max(32.0),
-                CTX_MENU_ROW_H_DIP,
-            );
-            // Unified luma-files ctx_menu hover surface & border
-            canvas.fill_rounded(hl, 7.5, palette.card_hover.mul_alpha(content_alpha));
-            canvas.stroke_rounded(
-                hl,
-                7.5,
-                0.85,
-                palette.card_border_hover.mul_alpha(0.65 * content_alpha),
-            );
-            // Slim glowing left accent pill
-            let bar = RectF::new(
-                hl.x + 3.0,
-                hl.y + 8.0,
-                3.0,
-                (CTX_MENU_ROW_H_DIP - 16.0).max(8.0),
-            );
-            canvas.fill_rounded(bar, 1.5, palette.accent.mul_alpha(0.95 * content_alpha));
-        }
-
-        let stride = CTX_MENU_ROW_H_DIP + CTX_MENU_ROW_GAP_DIP;
-        for (i, raw_label) in labels.iter().enumerate() {
-            let top = y0 + CTX_MENU_PAD_DIP + (i as f32) * stride + lift_y;
-            let (sep_before, label_full) = if let Some(rest) = raw_label.strip_prefix('\x1f') {
-                (true, rest)
-            } else {
-                (false, raw_label.as_str())
-            };
-            if sep_before && i > 0 {
-                canvas.fill_rect(
-                    RectF::new(
-                        content_x + CTX_MENU_PAD_DIP + 8.0,
-                        top - 2.0,
-                        (content_w - (CTX_MENU_PAD_DIP + 8.0) * 2.0).max(24.0),
-                        1.0,
-                    ),
-                    palette.card_border.mul_alpha(0.55 * content_alpha),
-                );
-            }
-
-            let is_hov = hovered_idx == Some(i);
-            let hov_t = smooth_hover(12, i as u32, is_hov);
-            let has_chevron = label_full.ends_with('▸') || label_full.ends_with('›');
-            let display_label = if has_chevron {
-                label_full
-                    .trim_end_matches('▸')
-                    .trim_end_matches('›')
-                    .trim_end()
-            } else {
-                label_full
-            };
-            let is_checked = display_label.starts_with('✓');
-            let text_col = if is_checked {
-                palette
-                    .accent
-                    .lerp(palette.text_primary, 0.35 + 0.35 * hov_t)
-                    .mul_alpha(content_alpha)
-            } else {
-                palette
-                    .text_secondary
-                    .lerp(palette.text_primary, 0.25 + 0.75 * hov_t)
-                    .mul_alpha(content_alpha)
-            };
-            let right_reserve = if has_chevron { 26.0 } else { 10.0 };
-            let text_rc = RectF::new(
-                content_x + CTX_MENU_PAD_DIP + 13.0,
-                top,
-                (content_w - CTX_MENU_PAD_DIP * 2.0 - 13.0 - right_reserve).max(40.0),
-                CTX_MENU_ROW_H_DIP,
-            );
-            canvas.draw_text_vcenter(
-                display_label,
-                text_rc,
-                if is_hov { TextStyle::BodyBold } else { TextStyle::Body },
-                text_col,
-            );
-            if has_chevron {
-                let chev_rc = RectF::new(
-                    content_x + content_w - CTX_MENU_PAD_DIP - 20.0,
-                    top,
-                    16.0,
-                    CTX_MENU_ROW_H_DIP,
-                );
-                canvas.draw_text_centered(
-                    "›",
-                    chev_rc,
-                    TextStyle::BodyBold,
-                    palette
-                        .text_muted
-                        .lerp(palette.accent, hov_t)
-                        .mul_alpha(content_alpha),
-                );
-            }
-        }
-        canvas.pop_clip();
-    }
+    pub use luma_ui::menu::d2d::render_luma_context_menu;
 
 }

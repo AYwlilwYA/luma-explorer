@@ -2,9 +2,9 @@
 AppId=LumaDesktopR266
 AppName=Luma 桌面
 AppVerName=Luma 桌面
-AppVersion=266.75
+AppVersion=266.76
 AppPublisher=Luma
-VersionInfoVersion=266.75.0.0
+VersionInfoVersion=266.76.0.0
 VersionInfoDescription=Luma 桌面安装程序
 DefaultDirName={localappdata}\Programs\Luma-r266
 PrivilegesRequired=lowest

@@ -105,6 +105,27 @@ pub struct ToolbarHit {
     pub rect: RectF,
 }
 
+/// 颜色状态随命令标识走，不参与工具栏布局。
+#[derive(Default)]
+pub struct ToolbarMotion {
+    targets:Vec<ToolbarHit>,
+    deck:crate::HoverDeck<&'static str>,
+}
+impl ToolbarMotion {
+    pub fn sync(&mut self,hits:&[ToolbarHit]){
+        self.targets.clear();
+        self.targets.extend_from_slice(hits);
+    }
+    fn key(&self,p:Option<(f32,f32)>)->Option<&'static str>{
+        p.and_then(|(x,y)|self.targets.iter().find(|t|t.rect.contains(x,y)).map(|t|t.id))
+    }
+    pub fn hover(&mut self,p:Option<(f32,f32)>){self.deck.set_hovered(self.key(p));}
+    pub fn press(&mut self,p:Option<(f32,f32)>){self.deck.set_pressed(self.key(p));}
+    pub fn feedback(&self,id:&'static str)->(f32,f32){(self.deck.hover_amount(id),self.deck.press_amount(id))}
+    pub fn tick(&mut self,dt:f32)->bool{self.deck.tick(dt)}
+    pub fn active(&self)->bool{self.deck.is_animating()}
+}
+
 /// Computes horizontal item rects for a `LumaToolbar` inside `bar_rect`.
 pub fn layout_toolbar_items(bar_rect: RectF, items: &[LumaToolbarItem]) -> Vec<RectF> {
     let mut out = Vec::with_capacity(items.len());
@@ -261,15 +282,15 @@ pub mod d2d {
 
     impl LumaCanvas {
         pub fn draw_command_slot(&self, item: &super::CommandSlot<'_>, rect: RectF,
-            palette: &LumaPalette, hover: f32, pressed: bool, focused: bool) {
+            palette: &LumaPalette, hover: f32, press: f32, focused: bool) {
             let hot = if item.enabled { hover.clamp(0., 1.) } else { 0. };
-            let down = item.enabled && pressed;
-            let r = RectF::new(rect.x,rect.y + if down {1.} else {0.},rect.w,rect.h);
-            let mut bg = if item.selected { palette.accent_soft } else { palette.text_primary.with_alpha(0.045) };
-            if down { bg=bg.lerp(palette.accent,0.19); }
+            let press=if item.enabled {press.clamp(0.,1.)}else{0.};
+            let r = rect;
+            let bg = if item.selected { palette.card_hover } else { palette.card_hover.with_alpha(0.) };
             let fg = if !item.enabled {palette.text_muted.mul_alpha(0.48)}
-                else if item.selected {palette.accent} else {palette.text_primary};
+                else if item.selected {palette.text_primary} else {palette.text_secondary.lerp(palette.text_primary,hot)};
             self.fill_rounded(r,6.,bg.lerp(palette.card_hover,hot*0.6));
+            self.fill_rounded(r,6.,palette.text_primary.with_alpha(0.09*press));
             if item.enabled {
                 self.draw_file_reveal(r,6.,palette,hot,1.);
                 if focused || hot>0.01 {
@@ -393,6 +414,13 @@ pub mod d2d {
             cursor: Option<(f32, f32)>,
             alpha: f32,
         ) -> Vec<ToolbarHit> {
+            self.draw_toolbar_motion(bar_rect,items,corner_radius,palette,alpha,|_,_,r|{
+                (if cursor.is_some_and(|(x,y)|r.contains(x,y)){1.}else{0.},0.)
+            })
+        }
+
+        pub fn draw_toolbar_motion(&self,bar_rect:RectF,items:&[LumaToolbarItem],corner_radius:f32,
+            palette:&LumaPalette,alpha:f32,feedback:impl Fn(usize,&'static str,RectF)->(f32,f32))->Vec<ToolbarHit>{
             let mut hits = Vec::new();
             let rects = layout_toolbar_items(bar_rect, items);
             for (item, rr) in items.iter().zip(rects.into_iter()) {
@@ -407,17 +435,18 @@ pub mod d2d {
                     );
                     continue;
                 }
-                let hov = !item.disabled && cursor.map(|(mx, my)| rr.contains(mx, my)).unwrap_or(false);
+                let (hot,press)=if item.disabled {(0.,0.)}else{feedback(hits.len(),item.id,rr)};
+                let ghost=matches!(item.tone,ButtonTone::Ghost) && !item.active;
                 let bg = if item.disabled {
                     palette.pill_bg.mul_alpha(0.35)
                 } else if item.active || matches!(item.tone, ButtonTone::Tinted) {
-                    if hov { palette.accent_soft.lerp(palette.accent, 0.16) } else { palette.accent_soft }
+                    palette.accent_soft.lerp(palette.accent,0.16*hot)
                 } else if matches!(item.tone, ButtonTone::Primary) {
-                    if hov { palette.accent_hover } else { palette.accent }
-                } else if hov {
-                    palette.card_hover
+                    palette.accent.lerp(palette.accent_hover,hot)
+                } else if ghost {
+                    palette.card_hover.mul_alpha(hot)
                 } else {
-                    palette.pill_bg.mul_alpha(0.75)
+                    palette.pill_bg.mul_alpha(0.75).lerp(palette.card_hover,hot)
                 };
                 let fg = if item.disabled {
                     palette.text_muted.mul_alpha(0.45)
@@ -429,7 +458,11 @@ pub mod d2d {
                     palette.text_primary
                 };
 
-                self.fill_rounded(rr, corner_radius, bg.mul_alpha(alpha));
+                if !ghost || hot>0. { self.fill_rounded(rr,corner_radius,bg.mul_alpha(alpha)); }
+                if press>0. {
+                    self.fill_rounded(rr,corner_radius,palette.text_primary.with_alpha(0.10*alpha*press.clamp(0.,1.)));
+                }
+                if !ghost {
                 self.stroke_rounded(
                     rr,
                     corner_radius,
@@ -440,6 +473,7 @@ pub mod d2d {
                         palette.card_border.mul_alpha(alpha * if item.disabled { 0.4 } else { 1.0 })
                     },
                 );
+                }
                 if !item.disabled {
                     self.draw_proximity_reveal(rr, corner_radius, palette, alpha, false);
                 }
@@ -473,6 +507,25 @@ pub mod d2d {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree157_toolbar_press_keeps_hit_rect() {
+        let mut motion = ToolbarMotion::default();
+        motion.sync(&[ToolbarHit { id: "run", rect: RectF::new(10., 10., 30., 30.) }]);
+        let edge = Some((10.1, 10.1));
+        motion.press(edge);
+        motion.tick(1. / 60.);
+        let first = motion.feedback("run").1;
+        assert!(first > 0. && (first < 1. || crate::effective_motion_level() == 0));
+        for _ in 0..100 { motion.tick(1. / 60.); }
+        assert!(motion.feedback("run").1 > 0.98);
+        motion.press(None);
+        assert_eq!(motion.key(edge), Some("run"));
+        motion.tick(1. / 60.);
+        assert!(motion.feedback("run").1 > 0. || crate::effective_motion_level() == 0);
+        for _ in 0..100 { motion.tick(1. / 60.); }
+        assert!(motion.feedback("run").1 < 0.01);
+    }
 
     #[test]
     fn preview_remains_available_at_800_and_restores_sidebar_on_close() {
